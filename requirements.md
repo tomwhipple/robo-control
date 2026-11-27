@@ -137,6 +137,10 @@ Note that this section is underspecified and open to suggestions.
 
 The console is a native application. No web UI.
 
+The console is written in Python. Every unhandled exception MUST be caught and logged, and a stack trace not seen before is filed as a GitHub issue.
+
+The console MUST always launch from the main checkout. It expects the robot codebases in adjacent directories, and its launch command builds what it needs from them.
+
 Windows: 1 per robot. Optional window for external cameras
 
 Always visible: robot state, stop, who holds control, link age, battery, faults, and whether recording is running.

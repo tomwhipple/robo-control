@@ -12,8 +12,8 @@
 | Log container                             | **Adopt MCAP** for bus messages                                                                                       | MIT; no ROS needed; stores any serialisation with its schema; each message keeps a source and a receipt time                                                                                                                      | —                                                                                                             |
 | Video                                     | **Recorded at the camera, off the bus**, as a video file plus per-frame capture times, listed in the session manifest | Video need not be on the bus if it can be correlated later; the bench cameras already record this way (mp4 + `.pts`)                                                                                                              | Live viewing needs its own stream per camera                                                                  |
 | Message schemas                           | **Protobuf**, using Foxglove's published schemas where one exists                                                     | Rerun and Lichtblick decode them without custom code; unknown Protobuf messages are still plottable by reflection                                                                                                                 | None found                                                                                                    |
-| History view                              | **Rerun**, pinned, as the first implementation (open: Q2)                                                             | Native viewer; time series, message table, video, 3-D; reads MCAP; imports MuJoCo models (0.44, 2026-11-25); serves live data and files                                                                                           | Breaking releases every few weeks; a second window; native video playback had problems in 0.24, not rechecked |
-| Teleop, live state, safety bar, authority | **Build new in robo-control**, rover first                                                                            | No tool surveyed can command a robot with a dead-man. Console v2 seemed very buggy on a brief try, so it is a source of parts and tests, not the base                                                                             | Language is open (§3, Q11)                                                                                    |
+| History view                              | **Rerun**, pinned, in its own window (accepted, at least at first)                                                             | Native viewer; time series, message table, video, 3-D; reads MCAP; imports MuJoCo models (0.44, 2026-11-25); serves live data and files                                                                                           | Breaking releases every few weeks; a second window; native video playback had problems in 0.24, not rechecked |
+| Teleop, live state, safety bar, authority | **Build new in robo-control**, rover first                                                                            | No tool surveyed can command a robot with a dead-man. Console v2 seemed very buggy on a brief try, so it is a source of parts and tests, not the base                                                                             | Python's run-time errors: covered by tests and crash reporting (§3)                                                                                    |
 | Agent interface                           | **Build** a small MCP server over the bus                                                                             | Every existing robot MCP server wraps ROS. MCP is model-agnostic, so local and hosted models both work                                                                                                                            | —                                                                                                             |
 | Framework                                 | **Not ROS 2, not ArduPilot/MAVLink, not LeRobot**                                                                     | ROS 2: macOS is Tier 3 (source build) and micro-ROS for ESP-IDF says "not ready for production use". MAVLink: no biped support. LeRobot: assumes the host drives the servo bus at ~30 Hz, and derives timestamps from frame index | Revisit ROS 2 only if the rover reaches lidar SLAM (its design's stage 4)                                     |
 
@@ -58,7 +58,7 @@ side and the bus on the other, and it is the only thing that does.
 | `cmd/intent` | controller → adapter    | The robot's high-level command (biped: vx, vy, wz, crouch…; rover: v, ω, pan) with sequence number                |
 | `cmd/stop`   | anyone → adapter        | Stop; never needs control                                                                                         |
 | `control`    | adapter → all           | Who holds control, their role (human, agent), since when                                                          |
-| `cli`        | controller ↔ adapter    | Firmware text command line, passed through and logged (Q4)                                                        |
+| `cli`        | controller ↔ adapter    | Biped only: the ESP32's text command line, relayed and logged (Q4)                                                        |
 
 `session` carries the logger's state (recording, idle, absent). `lab/…` carries external-camera
 announcements and tag poses.
@@ -66,8 +66,8 @@ announcements and tag poses.
 **Robot description.** A file in the robot's repo, generated from its CAD and committed once: joints or
 wheels with limits, sensors, cameras, command channels and ranges, state names, and the display model.
 The console loads it from the robot's checkout; the adapter publishes only which commit it was built
-from. For the biped the model is the plant its build already generates from CAD, which that repo does
-not track; the committed description points at the build target (Q12).
+from. Where the model is itself a build product (the biped's plant, generated from CAD into `build/`), the
+description names it and `make run-console` builds it (§4).
 
 **Authority.** One commander per robot, held as a lease that expires without renewal. Anyone may take a
 free lease; a human console takes it from an agent at any time. Stop is honoured from anyone. Limits
@@ -100,7 +100,7 @@ beside the recording (the biped's #259).
 
 ## 3. Language
 
-Recommended: **Python for the console, C++ for everything that runs on a robot.**
+Decided: **Python for the console, C++ for everything that runs on a robot.**
 
 |                    | For                                                                                                                                                                                                       | Against                                                                                                                                                |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -110,13 +110,26 @@ Recommended: **Python for the console, C++ for everything that runs on a robot.*
 | **Swift**          | Best native macOS feel                                                                                                                                                                                    | macOS only, and the console is a function that may run on the Linux server; no Zenoh Swift binding is listed                                           |
 
 Why Python: the console is mostly views over MuJoCo, plots and Rerun, where Python has the first-class
-libraries, and UI work is where iteration speed matters. The bugs filed against v2 (#234–#246) were
-focus and key-handling logic, which a Qt console in C++ would have had to get right too.
+libraries, and UI work is where iteration speed matters.
 
 To keep the safety rules in one place: the lease, dead-man and stop logic is a small C++ library, which
-`roverd` needs in C++ anyway, and the Python console loads it (as v2 loads `libbimo_console`). If one
-language across console and robot matters more than iteration speed, C++/Qt is the coherent
-alternative. Rust is worth it only if History must be a tab and Rerun is the way to get there (Q2).
+`roverd` needs in C++ anyway, and the Python console loads it (as v2 loads `libbimo_console`).
+
+**Crash reporting.** Python's weakness is that errors surface at run time, so every one is caught and
+reported:
+
+- One handler covers the main thread, worker threads and Qt callbacks (`sys.excepthook`,
+  `threading.excepthook`; PyQt6 aborts the process on an unhandled exception in a slot unless a hook is
+  installed), with `faulthandler` for crashes in native code.
+- The handler's first act is to send stop and release control. Then it writes the trace, console
+  commit, robot and session id to `crashes/` (untracked) and shows the operator a notice. The console
+  keeps running where it can.
+- A trace is fingerprinted by exception type and call path (files and functions, no line numbers or
+  values). A fingerprint not seen before is filed as a GitHub issue through `gh`, with home-directory
+  paths removed; a known one adds a count to its issue. Filing happens in the background and never
+  blocks the window.
+- Until the repo has a GitHub remote, traces stay in `crashes/` and are filed when one exists.
+- Issues are filed under whichever account `gh` is logged into on that machine.
 
 ## 4. Repository layout
 
@@ -133,8 +146,22 @@ robo-control/
 ```
 
 Robot-specific code lives in the robot's repo: its adapter, its description, its twin, and a console
-plugin (pre-drive checks, any robot-specific tab). robo-control imports nothing from a robot repo by
-path; each robot repo depends on `schemas` and `core` at a pinned commit.
+plugin (pre-drive checks, any robot-specific tab).
+
+**Finding the robots.** The console expects the robot repos in adjacent directories (`../robot`,
+`../rover-cam`), and the robot repos find `schemas` and `core` in `../robo-control` the same way. One
+variable overrides the location.
+
+**Running.** `make run-console ROBOT=rover` (or `biped`; `SIM=1` for the twin) first runs one agreed
+target in the robot's repo, which builds whatever the console needs there (adapter, twin, model) if it
+is stale, then opens the window. robo-control knows that target's name and nothing else about the
+robot's build.
+
+**The main checkout always launches.** `main` in `~/code/robo-control` is what Tom runs, against the
+main checkouts beside it. Development happens in worktrees and reaches `main` only by fast-forward
+after the gate, and the gate includes a launch test: the console starts against each robot's twin,
+drives it for a few seconds and exits cleanly. A worktree run uses its own bus namespace, so a console
+under development cannot command a robot that the main checkout is driving.
 
 ## 5. Phases
 
@@ -145,7 +172,7 @@ Each phase ends with something that runs and a check that proves it.
 - Local git repo (done, 0b9f77c); `AGENTS.md` (native windows only, gates, recorded data out of git).
 - **S1, history on real data.** Convert one existing biped session (`.frec`, console JSONL, mp4 +
   `.pts`) to MCAP and open it in Rerun with the biped's model. *Check:* scrubbing moves plots, pose and
-  video together; list what Rerun cannot do from the History tab's requirements. Decides Q2.
+  video together; list what Rerun cannot do from the History tab's requirements. Records what a later in-console History tab would have to add.
 - **S2, bus on the real network.** Zenoh between laptop, lab server and the rover's Pi: 20 Hz commands
   and 50 Hz state for 30 min over Wi-Fi. *Check:* latency distribution and loss, written down.
 - **S3, clocks.** Point laptop, lab server and Pi at the router's NTP; measure each offset and the
@@ -217,7 +244,7 @@ flight collector, and the rover's SSH CLI, each only after its replacement has b
 2. **Biped adapter.** Owns the link (UDP 4210/4211 now; the same framing over UART0 once on the Pi),
    ingests flight records (4220) in place of `flight_collector.py`, carries the Wi-Fi CLI as the `cli`
    topic. It becomes the beacon's single recipient, which removes the reason for the three ad-hoc
-   relays. In Python, on `link/protocol.py`, unless Q11 goes to C++ (the C++ port already exists).
+   relays. In Python, on `link/protocol.py`.
 3. **The Pi (#87, #109).** It is to be connected soon. The adapter on the Pi over UART0, which the
    firmware already demuxes, answers #87's open Pi↔ESP32 link question without a new protocol, and the
    beacon's power block gives the Pi battery state (#109). Fitting the Pi is a prerequisite of the
@@ -225,7 +252,7 @@ flight collector, and the rover's SSH CLI, each only after its replacement has b
 4. **No firmware or wire change.** Noted for later: all eight command flag bits are used, the beacon
    carries no robot id (the adapter supplies it), and commands carry no timestamp (the adapter stamps).
 5. **Robot description** committed, generated from CAD: 17 joints with limits, the command envelope of
-   the deployed policy, state names, pointer to the plant (Q12).
+   the deployed policy, state names, and the name of the plant its build generates.
 6. **Scripted motion.** Hardware walking today is host-planned tracks over the Wi-Fi CLI (#297), outside
    the link protocol and the twin. The `cli` topic makes those sessions visible and logged; a track
    command on the bus waits for #297's firmware track player.
@@ -309,15 +336,24 @@ Decided (Tom, 2026-11-26 and -27):
 - The History view serves live data and files alike.
 - Recorded data stays out of git except documentation examples.
 - A local repo now; GitHub later.
+- The console is Python. Every unhandled exception is logged, and new stack traces are filed as GitHub
+  issues.
+- The console always launches from the main checkout.
+- History in a separate Rerun window is fine, especially at first.
+- The console expects robot codebases in adjacent directories; `make run-console` triggers a dependent
+  build when needed.
 
 Open:
 
-- **Q2. History in a second window.** Rerun would be a separate viewer window. Acceptable, or must
-  History be a tab in the console? Default if unanswered: decide from spike S1.
-- **Q4. Low-level work.** Is passing the firmware command line through (logged) enough for v1, with
-  calibration and register writes staying in each robot's tools? Default: yes.
-- **Q11. Console language.** Python is recommended (§3); C++/Qt is the alternative if one language
-  matters more. Phase 1's `core` is C++ either way.
-- **Q12. Biped model in git.** The biped's plant is generated from CAD into `build/`, which that repo
-  deliberately does not track. Is a committed description that points at the build target what "present
-  in git" should mean there, or should an exported display model be committed?
+- **Q4. The firmware command line.** This is the text command line inside the biped's ESP32 firmware
+  (`pose`, `move`, `home`, `track`, `torque`, …). It runs on the microcontroller, not on a Pi, and is
+  reached today over the USB tether or over Wi-Fi (UDP 4213, authenticated, refused while armed) with
+  `tools/wcli.py` from the laptop or lab server. It matters because the biped's hardware walking is
+  currently `track` commands sent this way (#297), which the link protocol and so the console cannot
+  express. "Passing it through" means: a pane in the biped's console window where a line is typed, the
+  biped's adapter relays it to the firmware and returns the reply, and both are logged in the session
+  beside the telemetry. The firmware keeps its own rules about which commands it accepts and when.
+  Once the Pi is fitted, the adapter on the Pi does the relaying; the command line itself stays in the
+  firmware. The rover needs none of this: its four serial commands are all covered by bus topics.
+  Proposed: biped only, in Phase 5, holder of control only; calibration and register writes stay in
+  the biped's own tools. Nothing before Phase 5 depends on the answer.
