@@ -1,0 +1,14 @@
+PyQt6
+pyqtgraph
+pygame
+mujoco
+eclipse-zenoh
+mcap
+mcap-protobuf-support
+protobuf>=7.36.2,<7.37
+rerun-sdk
+numpy
+pillow
+pytest
+pytest-qt
+pytest-timeout

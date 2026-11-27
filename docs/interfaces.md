@@ -1,0 +1,174 @@
+# Interfaces
+
+The contracts between the console, the bus, a robot's adapter and its firmware. Messages are in
+[`schemas/robo_v1.proto`](../schemas/robo_v1.proto).
+
+## 1. Bus
+
+Zenoh 1.x, messages are serialized Protobuf (`robo.v1.*`), one message per sample.
+
+Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO_NS`):
+
+| Key | Message | Publisher | Rate / delivery |
+|---|---|---|---|
+| `<ns>/robot/<id>/info` | `Info` | adapter | every 2 s |
+| `<ns>/robot/<id>/state` | `State` | adapter | 20 Hz, best effort, drop |
+| `<ns>/robot/<id>/event` | `Event` | adapter | on occurrence, reliable |
+| `<ns>/robot/<id>/control/state` | `ControlState` | adapter | on change and every 500 ms, reliable |
+| `<ns>/robot/<id>/control/request` | `ControlRequest` | controllers | on demand, reliable |
+| `<ns>/robot/<id>/cmd/intent` | `Intent` | the controller holding control | 20 Hz, best effort, drop |
+| `<ns>/robot/<id>/cmd/stop` | `Stop` | anyone | on demand, reliable; sent 3 times 50 ms apart |
+| `<ns>/session/state` | `SessionState` | logger | 1 Hz |
+| `<ns>/session/note` | `Note` | anyone | on demand, reliable |
+
+Robots are discovered by subscribing to `<ns>/robot/*/info`.
+
+Session configuration comes from the environment, the same in every language:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `ROBO_NS` | key namespace | `robo` |
+| `ROBO_ZENOH_MODE` | `peer` or `client` | `peer` |
+| `ROBO_ZENOH_LISTEN` | comma-separated endpoints to listen on | unset |
+| `ROBO_ZENOH_CONNECT` | comma-separated endpoints to connect to | unset |
+| `ROBO_ZENOH_SCOUTING` | `1` multicast scouting on, `0` off | `1` |
+
+A simulated run sets `ROBO_ZENOH_SCOUTING=0`, has the adapter listen on a loopback TCP endpoint and
+the others connect to it, so a simulation never appears on the lab network.
+
+`Header.source_time_ns` is UTC. `Header.synced` is true only when the publisher knows its clock is
+synchronised (Linux: `timedatectl`/chrony report; macOS and anything unknown: false).
+
+## 2. Control
+
+The adapter owns the robot's control lease. The rules are implemented once, in `core/` (C++), and used
+by every adapter.
+
+- **Take.** A controller publishes `ControlRequest{ACTION_TAKE}`. It is granted when control is free,
+  when the requester is `ROLE_HUMAN` (a human takes from an agent or from another human), or when the
+  requester already holds it. An agent's request while a human holds control is denied. Every grant
+  and denial is an `Event` (`CONTROL_TAKEN`, `CONTROL_DENIED`) and a grant changes `ControlState`.
+- **Hold.** The holder's `Intent` stream is the heartbeat. With no `Intent` from the holder for
+  `LEASE_TIMEOUT_MS = 3000` the lease is released (`CONTROL_EXPIRED`).
+- **Intent.** An `Intent` is relayed to the firmware only if `controller_id` is the holder and no stop
+  is latched. Others are dropped and counted. Each relayed `Intent` produces exactly one firmware
+  command; the adapter never repeats or synthesises one. Channels absent from an `Intent` keep their
+  last value for position-like channels (`hold: true` in the description) and are zero otherwise.
+  Values are clamped to the description's range.
+- **Stop.** `Stop` from anyone: the adapter sends the firmware's stop at once, latches
+  `ControlState.stopped`, and drops every `Intent` until the next granted `ACTION_TAKE` (the holder
+  re-takes to resume). Event `STOP`.
+- **Release.** `ACTION_RELEASE` from the holder frees control and sends the firmware's stop.
+- **Dead-man.** The firmware stops by itself when commands stop arriving (rover: 300 ms). The adapter
+  adds nothing to that; a controller that wants the robot to keep moving keeps sending.
+
+Controller rules (console and agent interface), also in `core/`:
+
+- A controller sends `Intent` at 20 Hz for as long as it holds control, with all motion channels zero
+  unless its dead-man is held.
+- Keyboard: the dead-man is the motion key itself; key release or window focus loss zeroes motion on
+  the next `Intent`.
+- Game controller: motion is non-zero only while the dead-man button is held.
+- Quit, crash or unhandled exception: publish `Stop`, then `ACTION_RELEASE`.
+
+## 3. Robot repository
+
+A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrides). It provides:
+
+- `robo/robot.json`: the robot description (below), committed.
+- `make robo-control`: builds everything the console needs from that repo (adapter, twin, model), only
+  if stale. Run by `make run-console`.
+
+```jsonc
+{
+  "id": "rover",                    // bus id
+  "name": "Rover",
+  "kind": "diff_drive",
+  "repo_dir": "rover-cam",
+  "intent_channels": [              // what Intent.channels may carry
+    {"name": "linear",  "min": -1, "max": 1, "default": 0, "hold": false, "label": "forward"},
+    {"name": "angular", "min": -1, "max": 1, "default": 0, "hold": false, "label": "turn (+ = left)"},
+    {"name": "pan",     "min": 0, "max": 180, "default": 90, "hold": true, "unit": "deg"}
+  ],
+  "actuators": [ {"name": "left_wheel", "unit": "pwm", "min": -150, "max": 150}, ... ],
+  "sensors":   [ {"name": "range", "unit": "cm", "min": 0, "max": 400, "warn_below": 80}, ... ],
+  "power":     {"nominal_v": 11.1, "min_v": 10.5, "max_v": 12.6},
+  "geometry":  { ... kind-specific, for the schematic ... },
+  "model":     "sim/rover.xml",     // MuJoCo model, relative to the repo
+  "launch": {
+    "sim":  [ {"name": "twin", "cmd": ["..."]}, {"name": "adapter", "cmd": ["..."]} ],
+    "real": []                      // adapter runs on the robot; nothing to start locally
+  }
+}
+```
+
+In `launch` commands, `{repo}` is the robot repo, `{python}` the console's interpreter, `{run_dir}` a
+per-run scratch directory, and `{port:<name>}` a free TCP port chosen per run (the same name gives the
+same port in every command).
+
+## 4. Rover firmware serial protocol (v2)
+
+115200 8N1. ASCII lines ending `\n`. Every line in both directions is `$<payload>*HH`, where `HH` is
+the XOR of the payload's bytes in upper-case hex. A line with a bad or missing checksum is ignored (and
+counted). Fields are space-separated decimal integers.
+
+Pi → firmware:
+
+| Payload | Meaning |
+|---|---|
+| `V <left> <right> <seq>` | Drive: PWM −255…255 per side, sign = direction. Valid for `CMD_TIMEOUT_MS = 300`; without a newer `V` the motors stop. |
+| `P <deg>` | Pan the camera, 0…180. |
+| `S` | Stop now. |
+| `?` | Request the hello line. |
+
+Firmware → Pi:
+
+| Payload | Meaning |
+|---|---|
+| `H rover <version> pwm_max=<n> standoff_cm=<n> min_mv=<n> timeout_ms=<n>` | Hello: at boot and on `?`. |
+| `T <ms> <mv> <cm> <left> <right> <pan> <flags> <loop_us> <seq>` | State, every 50 ms: `millis()`, pack mV, range cm (999 = no echo), PWM applied per side after limits, pan degrees, flags, longest loop in the last period in µs, `seq` of the last `V` accepted. |
+| `E <code> <text…>` | A command was refused or malformed. |
+
+Flags (bit mask): 1 `MOVING`, 2 `BLOCKED` (forward refused by the stand-off), 4 `LOW_PACK`,
+8 `CMD_TIMEOUT` (the last motion ended by timeout), 16 `BAD_LINE` (a line failed its checksum since the
+last `T`).
+
+Limits, enforced by the firmware:
+
+- Each side's PWM is clamped to `PWM_MAX = 150`.
+- Stand-off: while range < `STANDOFF_CM = 80`, any command with `left + right > 0` is replaced by
+  stop and `BLOCKED` is set. Reversing and turning on the spot are allowed. The check runs every loop,
+  so driving into range stops the rover.
+- Low pack: below `MIN_PACK_MV = 10500` nothing drives and `LOW_PACK` is set.
+
+The firmware logic is `firmware/rover/rover_core.{h,cpp}` in the rover repo: C++ with no Arduino
+dependency and no heap. The sketch calls it; the simulated twin loads the same source as a host library
+with this C ABI:
+
+```c
+void*  rc_host_new(void);
+void   rc_host_free(void* rc);
+void   rc_host_rx(void* rc, const uint8_t* data, size_t n);      /* bytes from the Pi */
+void   rc_host_tick(void* rc, uint32_t now_ms, uint16_t pack_mv, uint16_t range_cm, uint32_t loop_us,
+                    int16_t* left_pwm, int16_t* right_pwm, uint8_t* pan_deg);   /* once per loop */
+size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the Pi */
+```
+
+## 5. Rover adapter (`roverd`)
+
+- Intent to firmware: `left = (linear − angular) · PWM_MAX`, `right = (linear + angular) · PWM_MAX`,
+  scaled down together if either exceeds `PWM_MAX`; `PWM_MAX` from the hello line. Positive `angular`
+  turns left. A changed `pan` sends `P`.
+- `State.actuators`: `left_wheel`, `right_wheel` (`commanded` = what the intent asked, `applied` = the
+  `T` line's value, no `measured`), `pan`. `State.sensors`: `range` (invalid at 999), `pack`.
+  `State.mode`: `NO_LINK` (no `T` for 500 ms), else `LOW_PACK`, `BLOCKED`, `MOVING`, `IDLE` in that
+  priority.
+- Time: `source_time_ns` of a `State` is the firmware's `millis()` mapped onto the host clock (offset
+  = minimum of host receive time − `millis()` over a sliding window, which tracks the least-delayed
+  line).
+- A firmware flag appearing produces one `Event`.
+
+## 6. Cameras
+
+A camera is an MJPEG-over-HTTP stream (`multipart/x-mixed-replace`), announced by name in
+`Info.cameras`. Video is recorded at the camera with per-frame capture times, not on the bus.

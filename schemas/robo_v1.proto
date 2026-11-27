@@ -1,0 +1,134 @@
+// Bus messages for robo-control. The contract around them is docs/interfaces.md.
+syntax = "proto3";
+
+package robo.v1;
+
+message Header {
+  // UTC, nanoseconds since the Unix epoch, taken where the data originated.
+  uint64 source_time_ns = 1;
+  // False when the source's clock is not known to be synchronised.
+  bool synced = 2;
+  // Per publisher, per topic, starting at 1.
+  uint64 seq = 3;
+  // Simulation time in ns; 0 on a real robot.
+  uint64 sim_time_ns = 4;
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_HUMAN = 1;
+  ROLE_AGENT = 2;
+}
+
+// robot/<id>/info: republished every 2 s.
+message Info {
+  Header header = 1;
+  string robot_id = 2;
+  string kind = 3;                  // "diff_drive", "biped"
+  string firmware_version = 4;
+  string adapter_version = 5;
+  string description_commit = 6;    // git commit of the robot repo the adapter was built from
+  bool simulated = 7;
+  map<string, string> cameras = 8;  // name -> MJPEG-over-HTTP URL
+  map<string, string> limits = 9;   // firmware-reported limits, for display
+}
+
+message Actuator {
+  string name = 1;       // matches the robot description
+  float commanded = 2;   // what the controller asked for
+  float applied = 3;     // what the firmware applied after its limits
+  float measured = 4;    // valid only when has_measured
+  bool has_measured = 5;
+  bool active = 6;       // driven right now
+}
+
+message Sensor {
+  string name = 1;
+  float value = 2;
+  bool valid = 3;
+}
+
+// robot/<id>/state
+message State {
+  Header header = 1;
+  string mode = 2;                 // robot's own state name, e.g. "IDLE", "MOVING", "BLOCKED", "LOW_PACK", "NO_LINK"
+  repeated Actuator actuators = 3;
+  repeated Sensor sensors = 4;
+  float pack_v = 5;
+  repeated string flags = 6;       // active limit/fault flags, e.g. "BLOCKED", "LOW_PACK", "CMD_TIMEOUT"
+  float loop_time_ms = 7;          // firmware loop time
+  uint32 deadline_misses = 8;
+  float firmware_link_age_ms = 9;  // since the adapter last heard the firmware
+  uint64 last_intent_seq = 10;     // seq of the last Intent relayed
+}
+
+enum Severity {
+  SEVERITY_UNSPECIFIED = 0;
+  SEVERITY_INFO = 1;
+  SEVERITY_WARNING = 2;
+  SEVERITY_ERROR = 3;
+}
+
+// robot/<id>/event
+message Event {
+  Header header = 1;
+  Severity severity = 2;
+  string code = 3;   // stable, e.g. "CONTROL_TAKEN", "CONTROL_DENIED", "STOP", "BLOCKED", "FIRMWARE_ERROR"
+  string text = 4;
+}
+
+// robot/<id>/cmd/intent
+message Intent {
+  Header header = 1;
+  string controller_id = 2;
+  map<string, float> channels = 3;  // names and ranges from the robot description
+}
+
+// robot/<id>/cmd/stop
+message Stop {
+  Header header = 1;
+  string sender_id = 2;
+  string reason = 3;
+}
+
+// robot/<id>/control/request
+message ControlRequest {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_TAKE = 1;
+    ACTION_RELEASE = 2;
+  }
+  Header header = 1;
+  string controller_id = 2;
+  Role role = 3;
+  Action action = 4;
+  string label = 5;  // shown to operators, e.g. "console on tw-laptop", "agent"
+}
+
+// robot/<id>/control/state: on every change and every 500 ms.
+message ControlState {
+  Header header = 1;
+  string holder_id = 2;   // empty = free
+  Role holder_role = 3;
+  string holder_label = 4;
+  uint64 held_since_ns = 5;
+  bool stopped = 6;       // a Stop is latched; cleared by the next granted TAKE
+}
+
+// session/state: published by the logger every 1 s. Absence for 3 s = no logger.
+message SessionState {
+  Header header = 1;
+  bool recording = 2;
+  string session_id = 3;
+  string path = 4;
+  float idle_s = 5;         // since the last activity
+  uint64 messages = 6;
+  uint64 bytes = 7;
+}
+
+// session/note: free text an operator or agent adds to the session.
+message Note {
+  Header header = 1;
+  string author = 2;
+  string text = 3;
+}
