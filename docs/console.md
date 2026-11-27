@@ -37,7 +37,10 @@ console recorded an internal error (it stopped and released first).
 - **Events.** Robot Events, control changes, Stops and session Notes in source-time order, filterable by
   severity and text; a line to add a Note to the session.
 - **Setup.** Bind a game controller, see its sticks and buttons live, change its mapping, deadzone and the
-  max-speed scale; the keyboard map; bus details.
+  max-speed scale; the keyboard map; bus details. A banner states that input is not sent to the robot
+  while this tab is showing (see Driving). The game-controller box says *No game controller detected.* when
+  nothing is attached, and shows an amber notice when a controller is attached that the console cannot
+  read (see Game controller).
 
 ## Driving
 
@@ -47,6 +50,15 @@ nothing and the firmware's timeout stops the robot. Motion is zero unless a dead
 After taking control or a stop, motion stays zero until the dead-man has been let go once. Pan is a
 setpoint and keeps its value between presses. Closing the window, or an internal error, sends Stop and
 then releases control.
+
+**While the Setup tab is showing, keyboard and pad input never reaches the robot.** The window sets an
+input inhibit on its `Controller` (`set_input_inhibited`, from the tab-changed signal): the Intent stream
+continues at 20 Hz if this window holds control, but every motion channel is zero and the pan setpoint
+does not change, so entering Setup zeroes motion on the next tick. Pad buttons mapped to STOP and TAKE
+CONTROL, and the keys T / R, do nothing (the pad view still lights them). The STOP button, Space and Esc,
+and the safety bar's TAKE CONTROL / RELEASE still work. Nothing arms while inhibited, so on leaving Setup
+motion stays zero until the dead-man (pad) or motion key (keyboard) has been let go and pressed again. The
+safety bar's game-controller cell reads *testing — not driving*.
 
 ### Keyboard
 
@@ -75,6 +87,20 @@ Nintendo pads; the pad keeps working when the window is not focused.
 | d-pad left / right | pan left / right |
 | east face button (B Xbox, A Nintendo, ○ PlayStation) | STOP |
 | start / menu / + | take control |
+
+The Setup tab draws the pad in one of two layouts (Xbox-style, the default, or PlayStation / Switch Pro
+style) with face-button letters from one of three label sets (Xbox, Nintendo, PlayStation); both are saved
+per robot (`pad_layout`, `pad_labels`) and the mapping dropdowns use the chosen label set. They change only
+the drawing and the text: the mapping stays positional, so the east button is STOP whatever its cap says,
+and a pad that enumerates as a Nintendo pad but is printed with Xbox letters works unchanged.
+
+If no pad is readable but a USB game controller is attached, Setup shows a notice instead of an empty
+list. On macOS the USB registry (`ioreg`, run off the GUI thread every few seconds while Setup is showing)
+is searched for Xbox 360 (XInput) identities (vendor 0x045e, products 0x028e, 0x0719, 0x0291) and for
+vendor-specific devices named controller / gamepad / Xbox; macOS has no driver for that protocol, so the
+pad must be switched to a mode it can read. Other platforms, or a failing `ioreg`, show no notice. The pad
+list is re-enumerated every 2 s as well as on hot-plug events, so a pad appears after a mode switch or
+replug without restarting the console.
 
 Single-stick driving puts forward and turn on the left stick and pan on the right stick X. Stick values
 pass a deadzone (default 0.12) and are scaled by max speed (default 60 %).

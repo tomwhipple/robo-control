@@ -14,5 +14,5 @@ console-shots: proto ## screenshots of the console's tabs (offscreen) into build
 	done
 
 console-test: proto ## the controller, console and crash-reporting tests
-	QT_QPA_PLATFORM=offscreen $(PY) -m pytest -q tests/test_controller.py tests/test_console.py \
-	  tests/test_console_launch.py tests/test_crash.py
+	QT_QPA_PLATFORM=offscreen $(PY) -m pytest -q tests/test_controller.py tests/test_console*.py \
+	  tests/test_crash.py

@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QApplication, QWidget
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo.console.settings import Settings
+from robo.console.usb_scan import UsbScanner
 from robo.console.window import ConsoleWindow
 from robo.controller import Controller
 from robo.testing.fake_pad import FakePad, FakePadBackend
@@ -32,7 +33,7 @@ def console(qtbot, wire, tmp_path, monkeypatch):
     monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
     pads = FakePadBackend()
     win = ConsoleWindow(wire.description, wire.bus(), label="test console", pad_backend=pads,
-                        settings=Settings("rover", tmp_path / "cfg"))
+                        settings=Settings("rover", tmp_path / "cfg"), usb_scanner=UsbScanner(enabled=False))
     win.pads = pads
     win.show()
     win.activateWindow()
@@ -318,3 +319,118 @@ def test_safety_bar_shows_state(qtbot, wire, console):
     qtbot.waitUntil(lambda: console.bar.mode.text() == "BLOCKED", timeout=2000)
     qtbot.keyRelease(console, K.Key_W)
     assert all(a == 0 for a in wire.adapter.applied)
+
+
+# -- the Setup tab: input is tested there, never sent ------------------------------------------------
+def to_setup(qtbot, win):
+    win.tabs.setCurrentWidget(win.setup_tab)
+    qtbot.wait(120)
+
+
+def leave_setup(qtbot, win):
+    win.tabs.setCurrentWidget(win.state_tab)
+    qtbot.wait(120)
+
+
+def all_zero(msgs):
+    return all(m.channels["linear"] == 0 and m.channels["angular"] == 0 for m in msgs)
+
+
+def test_setup_zeroes_a_held_key_on_the_next_tick_and_rearms_on_leaving(qtbot, wire, console):
+    take(qtbot, console)
+    qtbot.keyPress(console, K.Key_W)
+    qtbot.waitUntil(lambda: any(m.channels["linear"] > 0 for m in mine(wire, console)), timeout=2000)
+    seq = last_seq(console)
+    console.tabs.setCurrentWidget(console.setup_tab)
+    assert next_intent_after(qtbot, wire, console, seq).channels["linear"] == 0
+    qtbot.wait(400)
+    assert all_zero([m for m in mine(wire, console) if m.header.seq > seq]) and mine(wire, console)[-1].header.seq > seq + 5
+    leave_setup(qtbot, console)
+    n = last_seq(console)
+    qtbot.wait(400)                                         # W is still held: not re-armed
+    assert all_zero([m for m in mine(wire, console) if m.header.seq > n])
+    qtbot.keyRelease(console, K.Key_W)
+    qtbot.wait(120)
+    qtbot.keyPress(console, K.Key_W)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+    qtbot.keyRelease(console, K.Key_W)
+
+
+def test_setup_pad_deadman_and_stick_send_only_zero_then_rearm(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    take(qtbot, console)
+    to_setup(qtbot, console)
+    seq = last_seq(console)
+    pad.move("lefty", -1.0)
+    pad.move("rightx", -0.5)
+    pad.press("rightshoulder")
+    qtbot.wait(500)
+    new = [m for m in mine(wire, console) if m.header.seq > seq]
+    assert len(new) >= 5 and all_zero(new)
+    assert console.setup_tab.pad_view.snap.buttons["rightshoulder"]          # still lit in the live view
+    leave_setup(qtbot, console)
+    n = last_seq(console)
+    qtbot.wait(400)
+    assert all_zero([m for m in mine(wire, console) if m.header.seq > n])
+    pad.release("rightshoulder")
+    qtbot.wait(120)
+    pad.press("rightshoulder")
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+
+
+def test_setup_pad_stop_and_take_do_nothing(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    to_setup(qtbot, console)
+    pad.press("start")
+    qtbot.wait(400)
+    assert not console.controller.wants_control
+    assert not [r for r in wire.adapter.received
+                if r.topic == "control/request" and r.msg.controller_id == console.controller.id]
+    pad.press("start", False)
+    take(qtbot, console)
+    pad.press("b")
+    qtbot.wait(500)
+    assert stops(wire, console) == []
+    assert console.setup_tab.pad_view.snap.buttons["b"]
+    leave_setup(qtbot, console)
+    pad.press("b", False)
+    qtbot.wait(100)
+    pad.press("b")                                          # outside Setup the same button stops
+    qtbot.waitUntil(lambda: len(stops(wire, console)) == 3, timeout=2000)
+
+
+def test_setup_stop_still_reachable_and_take_release_keys_do_nothing(qtbot, wire, console):
+    to_setup(qtbot, console)
+    qtbot.keyClick(console, K.Key_T)
+    qtbot.wait(200)
+    assert not console.controller.wants_control
+    qtbot.keyClick(console, K.Key_Space)
+    qtbot.waitUntil(lambda: len(stops(wire, console)) == 3, timeout=2000)
+    qtbot.keyClick(console, K.Key_Escape)
+    qtbot.waitUntil(lambda: len(stops(wire, console)) == 6, timeout=2000)
+    qtbot.mouseClick(console.bar.stop, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: len(stops(wire, console)) == 9, timeout=2000)
+    qtbot.mouseClick(console.bar.take, Qt.MouseButton.LeftButton)       # the bar's buttons still work
+    qtbot.waitUntil(lambda: console.controller.holds_control, timeout=3000)
+    qtbot.keyClick(console, K.Key_R)
+    qtbot.wait(200)
+    assert console.controller.holds_control
+
+
+def test_setup_pan_does_not_change(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    take(qtbot, console)
+    qtbot.keyClick(console, K.Key_Q)
+    qtbot.wait(150)
+    pan = mine(wire, console)[-1].channels["pan"]
+    to_setup(qtbot, console)
+    seq = last_seq(console)
+    for _ in range(5):
+        qtbot.keyClick(console, K.Key_Q)
+        qtbot.keyClick(console, K.Key_E)
+        qtbot.keyClick(console, K.Key_E)
+    pad.press("dpleft")
+    qtbot.wait(500)
+    pad.press("dpleft", False)
+    new = [m for m in mine(wire, console) if m.header.seq > seq]
+    assert new and all(m.channels["pan"] == pan for m in new)

@@ -7,6 +7,7 @@ pygame runs with no window of its own; SDL events are pumped from the console's 
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Protocol
 
@@ -17,18 +18,56 @@ os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
 os.environ.setdefault("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0")
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
+RESCAN_S = 2.0
 BUTTONS = ["a", "b", "x", "y", "back", "guide", "start", "leftstick", "rightstick", "leftshoulder",
            "rightshoulder", "dpup", "dpdown", "dpleft", "dpright"]
 AXES = ["leftx", "lefty", "rightx", "righty", "lefttrigger", "righttrigger"]
-BUTTON_LABELS = {
-    "a": "south face (A Xbox, B Nintendo, ✕ PS)", "b": "east face (B Xbox, A Nintendo, ○ PS)",
-    "x": "west face", "y": "north face", "back": "back / select / −", "guide": "guide / home",
-    "start": "start / menu / +", "leftstick": "left stick click", "rightstick": "right stick click",
-    "leftshoulder": "left bumper (LB / L)", "rightshoulder": "right bumper (RB / R)",
-    "dpup": "d-pad up", "dpdown": "d-pad down", "dpleft": "d-pad left", "dpright": "d-pad right",
+# Names for the face and system controls under each printed-label convention. Mapping is positional
+# (SDL GameController layout); only the text and the drawing change with the label set.
+LABEL_SETS = {
+    "xbox": "Xbox (A south, B east, X west, Y north)",
+    "nintendo": "Nintendo (B south, A east, Y west, X north)",
+    "playstation": "PlayStation (cross, circle, square, triangle)",
 }
-AXIS_LABELS = {"leftx": "left stick X", "lefty": "left stick Y", "rightx": "right stick X",
-               "righty": "right stick Y", "lefttrigger": "left trigger", "righttrigger": "right trigger"}
+DEFAULT_LABELS = "xbox"
+FACE_CAPS = {   # SDL position -> printed cap
+    "xbox": {"a": "A", "b": "B", "x": "X", "y": "Y"},
+    "nintendo": {"a": "B", "b": "A", "x": "Y", "y": "X"},
+    "playstation": {"a": "✕", "b": "○", "x": "□", "y": "△"},
+}
+_SYSTEM = {   # back, start, guide, left/right bumper, left/right trigger
+    "xbox": ("View", "Menu", "Home", ("LB", "RB"), ("LT", "RT")),
+    "nintendo": ("−", "+", "Home", ("L", "R"), ("ZL", "ZR")),
+    "playstation": ("Create", "Options", "PS", ("L1", "R1"), ("L2", "R2")),
+}
+
+
+def system_caps(labels: str) -> dict[str, str]:
+    back, start, guide, (lb, rb), (lt, rt) = _SYSTEM[labels if labels in _SYSTEM else DEFAULT_LABELS]
+    return {"back": back, "start": start, "guide": guide, "leftshoulder": lb, "rightshoulder": rb,
+            "lefttrigger": lt, "righttrigger": rt}
+
+
+def button_labels(labels: str = DEFAULT_LABELS) -> dict[str, str]:
+    labels = labels if labels in LABEL_SETS else DEFAULT_LABELS
+    caps, sys_ = FACE_CAPS[labels], system_caps(labels)
+    out = {"a": f"south face ({caps['a']})", "b": f"east face ({caps['b']})",
+           "x": f"west face ({caps['x']})", "y": f"north face ({caps['y']})",
+           "back": f"back ({sys_['back']})", "guide": f"guide ({sys_['guide']})",
+           "start": f"start ({sys_['start']})", "leftstick": "left stick click", "rightstick": "right stick click",
+           "leftshoulder": f"left bumper ({sys_['leftshoulder']})",
+           "rightshoulder": f"right bumper ({sys_['rightshoulder']})",
+           "dpup": "d-pad up", "dpdown": "d-pad down", "dpleft": "d-pad left", "dpright": "d-pad right"}
+    return out
+
+
+def axis_labels(labels: str = DEFAULT_LABELS) -> dict[str, str]:
+    sys_ = system_caps(labels if labels in LABEL_SETS else DEFAULT_LABELS)
+    return {"leftx": "left stick X", "lefty": "left stick Y", "rightx": "right stick X",
+            "righty": "right stick Y", "lefttrigger": f"left trigger ({sys_['lefttrigger']})",
+            "righttrigger": f"right trigger ({sys_['righttrigger']})"}
+
+
 # Joysticks SDL has no GameController mapping for: assume the common Xbox-style raw order.
 RAW_BUTTONS = {"a": 0, "b": 1, "x": 2, "y": 3, "leftshoulder": 4, "rightshoulder": 5, "back": 6, "start": 7,
                "guide": 8, "leftstick": 9, "rightstick": 10}
@@ -85,6 +124,7 @@ class PygameBackend:
         sdl_controller.init()
         self._devices: dict[str, tuple[PadInfo, object]] = {}
         self._dirty = True
+        self._next_rescan = 0.0
 
     def poll(self) -> None:
         pg = self.pg
@@ -92,6 +132,10 @@ class PygameBackend:
             if ev.type in (pg.JOYDEVICEADDED, pg.JOYDEVICEREMOVED, pg.CONTROLLERDEVICEADDED,
                            pg.CONTROLLERDEVICEREMOVED):
                 self._dirty = True
+        now = time.monotonic()
+        if now >= self._next_rescan:   # also re-enumerate periodically, should an event be missed
+            self._next_rescan = now + RESCAN_S
+            self._dirty = True
         if self._dirty:
             self._rescan()
 

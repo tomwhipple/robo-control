@@ -157,6 +157,7 @@ class Controller:
         self._positions: dict[str, float | None] = {c.name: None for c in description.position_channels}
         self._deadman = False
         self._armed = False
+        self._inhibited = False
         self._want = False
         self._was_holder = False
         self._control: pb.ControlState | None = None
@@ -254,14 +255,31 @@ class Controller:
     def set_deadman(self, engaged: bool) -> None:
         with self._lock:
             self._deadman = bool(engaged)
-            if not engaged:
+            if not engaged and not self._inhibited:
                 self._armed = True
+
+    def set_input_inhibited(self, inhibited: bool) -> None:
+        """While inhibited the Intent stream continues but motion is zero and setpoints do not change.
+
+        Entering disarms, and nothing arms while inhibited, so after leaving, motion stays zero until the
+        dead-man has been released once (as after a take or a stop).
+        """
+        with self._lock:
+            self._inhibited = bool(inhibited)
+            if inhibited:
+                self._armed = False
+
+    @property
+    def input_inhibited(self) -> bool:
+        return self._inhibited
 
     def set_position(self, channel: str, value: float) -> None:
         ch = self.description.channel(channel)
         if ch is None or not ch.hold:
             raise KeyError(f"{channel!r} is not a position channel of {self.robot_id}")
         with self._lock:
+            if self._inhibited:
+                return
             self._positions[channel] = ch.clamp(value)
 
     def position(self, channel: str) -> float:
@@ -344,9 +362,9 @@ class Controller:
         with self._lock:
             if not self._holds():
                 return None
-            if not self._deadman:
+            if not self._deadman and not self._inhibited:
                 self._armed = True
-            live = self._deadman and self._armed and not self.stopped
+            live = self._deadman and self._armed and not self.stopped and not self._inhibited
             msg = pb.Intent(controller_id=self.id)
             for c in self.description.motion_channels:
                 msg.channels[c.name] = c.clamp(self._motion[c.name]) if live else 0.0

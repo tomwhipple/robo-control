@@ -25,6 +25,7 @@ from robo.console.settings import Settings
 from robo.console.tabs.events import EventsTab
 from robo.console.tabs.setup import SetupTab
 from robo.console.tabs.state import StateTab
+from robo.console.usb_scan import UsbScanner
 from robo.console.widgets import Notice
 from robo.controller import INTENT_HZ, Controller, RobotDescription, role_name
 
@@ -54,7 +55,7 @@ class ConsoleWindow(QMainWindow):
 
     def __init__(self, description: RobotDescription, bus: busmod.Bus, *, label: str = "console",
                  pad_backend: PadBackend | None = None, settings: Settings | None = None,
-                 controller: Controller | None = None) -> None:
+                 controller: Controller | None = None, usb_scanner: UsbScanner | None = None) -> None:
         super().__init__()
         self.d = description
         self.bus = bus
@@ -109,12 +110,17 @@ class ConsoleWindow(QMainWindow):
         self.events_tab = EventsTab()
         self.events_tab.note_requested.connect(self.add_note)
         self.tabs.addTab(self.events_tab, "Events")
-        self.setup_tab = SetupTab(self.binding, self.mapping, self.mixer.max_speed, self.controller)
+        self.setup_tab = SetupTab(self.binding, self.mapping, self.mixer.max_speed, self.controller,
+                                  layout=self.settings.get("pad_layout", "xbox"),
+                                  labels=self.settings.get("pad_labels", "xbox"), usb_scanner=usb_scanner)
+        self.setup_tab.look_changed.connect(self._set_pad_look)
         self.setup_tab.mapping_changed.connect(lambda: self.settings.set("mapping", self.mapping.to_dict()))
         self.setup_tab.max_speed_changed.connect(self._set_max_speed)
         self.tabs.addTab(self.setup_tab, "Setup")
         lay.addWidget(self.tabs, 1)
         self.setCentralWidget(central)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self._on_tab_changed()
 
         self.bar.stop_clicked.connect(lambda: self.stop("STOP button"))
         self.bar.take_clicked.connect(self.take_control)
@@ -169,6 +175,18 @@ class ConsoleWindow(QMainWindow):
     def add_note(self, text: str) -> None:
         self.bus.publish(busmod.session_key("note"), pb.Note(author=self.controller.label, text=text))
 
+    def _set_pad_look(self, layout: str, labels: str) -> None:
+        self.settings.set("pad_layout", layout)
+        self.settings.set("pad_labels", labels)
+
+    @property
+    def input_inhibited(self) -> bool:
+        """The Setup tab is for testing the controller and keys: nothing reaches the robot from them."""
+        return self.tabs.currentWidget() is self.setup_tab
+
+    def _on_tab_changed(self, _index: int = 0) -> None:
+        self.controller.set_input_inhibited(self.input_inhibited)
+
     def _set_max_speed(self, v: float) -> None:
         self.mixer.max_speed = v
         self.settings.set("max_speed", v)
@@ -193,6 +211,8 @@ class ConsoleWindow(QMainWindow):
         cmd = self.pad_reader.command(snap) if snap is not None else None
         if snap is None:
             self.pad_reader.reset()
+        if self.input_inhibited:
+            cmd = None   # still read (edges keep tracking) and drawn, never acted on
         self.pad_deadman = bool(cmd and cmd.deadman)
         if cmd and cmd.stop:
             self.stop("game controller STOP")
@@ -240,6 +260,8 @@ class ConsoleWindow(QMainWindow):
         if key in (K.Key_Q, K.Key_E):
             if down:
                 self.mixer.nudge_aim(1 if key == K.Key_Q else -1)
+            return True
+        if key in (K.Key_T, K.Key_R) and self.input_inhibited:
             return True
         if key == K.Key_T:
             if down and not ev.isAutoRepeat():
@@ -358,9 +380,12 @@ class ConsoleWindow(QMainWindow):
         bound = self.binding.bound
         if bound is not None:
             held = self.pad_deadman
-            self.bar.set_pad(bound.name if len(bound.name) <= 26 else bound.name[:25] + "…",
-                             "dead-man HELD" if held else "dead-man released",
-                             theme.OK if held else theme.TEXT)
+            name = bound.name if len(bound.name) <= 26 else bound.name[:25] + "…"
+            if self.input_inhibited:
+                self.bar.set_pad(name, "testing — not driving", theme.INFO)
+            else:
+                self.bar.set_pad(name, "dead-man HELD" if held else "dead-man released",
+                                 theme.OK if held else theme.TEXT)
         elif self.binding.unplugged:
             self.bar.set_pad("UNPLUGGED", self.binding.wanted_name or "", theme.BAD)
         else:
@@ -390,6 +415,7 @@ class ConsoleWindow(QMainWindow):
         finally:
             self.bridge.close()
             self.binding.close()
+            self.setup_tab.usb.close()
             self.state_tab.perception.close_streams()
             app = QApplication.instance()
             if app is not None:
