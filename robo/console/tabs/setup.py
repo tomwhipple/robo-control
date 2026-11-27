@@ -148,7 +148,6 @@ class SetupTab(QWidget):
         form.addRow("Turn", ang)
         form.addRow("Pan left", combo("pan_left", BUTTONS, bl_))
         form.addRow("Pan right", combo("pan_right", BUTTONS, bl_))
-        form.addRow("Pan (single stick)", combo("pan_axis", AXES, al_))
         form.addRow("STOP", combo("stop", BUTTONS, bl_))
         form.addRow("Take control", combo("take", BUTTONS, bl_))
         dz = QHBoxLayout()
@@ -242,20 +241,18 @@ class SetupTab(QWidget):
 
     def _sync_enabled(self) -> None:
         single = self.mapping.single_stick
-        for f in ("linear", "angular", "pan_left", "pan_right"):
+        for f in ("linear", "angular"):
             self.combos[f].setEnabled(not single)
         self.lin_inv.setEnabled(not single)
         self.ang_inv.setEnabled(not single)
-        self.combos["pan_axis"].setEnabled(single)
 
     def _highlight(self) -> None:
         m = self.mapping
         v = self.pad_view
         v.highlight = {m.deadman: theme.OK, m.stop: theme.BAD, m.take: theme.INFO}
         v.role_names = {m.deadman: "dead-man", m.stop: "STOP", m.take: "take control"}
-        if not m.single_stick:
-            v.highlight.update({m.pan_left: theme.COMMANDED, m.pan_right: theme.COMMANDED})
-            v.role_names.update({m.pan_left: "pan", m.pan_right: "pan"})
+        v.highlight.update({m.pan_left: theme.COMMANDED, m.pan_right: theme.COMMANDED})
+        v.role_names.update({m.pan_left: "pan", m.pan_right: "pan"})
         v.update()
 
     def _look(self) -> None:

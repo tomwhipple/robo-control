@@ -77,7 +77,8 @@ Only the window holding control sends `Intent`s, at 20 Hz from the GUI thread, s
 nothing and the firmware's timeout stops the robot. Motion is zero unless a dead-man is held: a motion key
 (only while the window is active and not while typing in a text field), or the pad's dead-man button.
 After taking control or a stop, motion stays zero until the dead-man has been let go once. Pan is a
-setpoint and keeps its value between presses. Closing the window, or an internal error, sends Stop and
+setpoint and keeps its value between presses. It moves only while this console holds control, so taking
+control never sends a pan angle built up beforehand. Closing the window, or an internal error, sends Stop and
 then releases control.
 
 **While the Setup tab is showing, keyboard and pad input never reaches the robot.** The window sets an
@@ -131,7 +132,8 @@ pad must be switched to a mode it can read. Other platforms, or a failing `ioreg
 list is re-enumerated every 2 s as well as on hot-plug events, so a pad appears after a mode switch or
 replug without restarting the console.
 
-Single-stick driving puts forward and turn on the left stick and pan on the right stick X. Stick values
+Single-stick driving puts forward and turn on the left stick. Pan is on the two pan buttons in either
+layout, never on a stick. Stick values
 pass a deadzone (default 0.12) and are scaled by max speed (default 60 %).
 
 ## Without a robot

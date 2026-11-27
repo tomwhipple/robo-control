@@ -96,10 +96,12 @@ class InputMixer:
             v = fwd if ch.name == self.roles.forward else turn if ch.name == self.roles.turn else 0.0
             self.c.set_motion(ch.name, _scale(v, ch.min, ch.max) if (kb_on or pad_on) else 0.0)
         self.c.set_deadman(kb_on or pad_on)
-        if pad is not None and pad.pan_rate and self.roles.aim:
+        # A setpoint moves only while this console holds control: one built up beforehand would be
+        # sent, whole, in the first Intent after taking it.
+        if pad is not None and pad.pan_rate and self.roles.aim and self.c.holds_control:
             self.c.nudge_position(self.roles.aim, pad.pan_rate * dt * self.roles.aim_sign)
 
     def nudge_aim(self, direction: int) -> None:
         """Q/E: direction +1 = left."""
-        if self.roles.aim:
+        if self.roles.aim and self.c.holds_control:
             self.c.nudge_position(self.roles.aim, direction * PAN_KEY_STEP * self.roles.aim_sign)

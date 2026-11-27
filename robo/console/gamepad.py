@@ -212,14 +212,13 @@ class PadMapping:
     linear_invert: bool = True      # stick up reads negative; up = forward
     angular: str = "rightx"
     angular_invert: bool = True     # stick right reads positive; left = positive turn
-    single_stick: bool = False      # linear/angular on the left stick, pan on the right stick X
+    single_stick: bool = False      # linear/angular on the left stick
     pan_left: str = "dpleft"
     pan_right: str = "dpright"
-    pan_axis: str = "rightx"        # used when single_stick
     stop: str = "b"
     take: str = "start"
     deadzone: float = 0.12
-    pan_rate: float = 90.0          # deg/s (channel units/s) at full deflection
+    pan_rate: float = 90.0          # deg/s (channel units/s) while a pan button is held
 
     @classmethod
     def from_dict(cls, d: dict) -> "PadMapping":
@@ -272,10 +271,10 @@ class PadReader:
         self._prev = {"stop": stop_now, "take": take_now}
         if m.single_stick:
             fwd, turn = -a.get("lefty", 0.0), -a.get("leftx", 0.0)
-            cmd.pan_rate = -_dz(a.get(m.pan_axis, 0.0), m.deadzone) * m.pan_rate
         else:
             fwd = a.get(m.linear, 0.0) * (-1 if m.linear_invert else 1)
             turn = a.get(m.angular, 0.0) * (-1 if m.angular_invert else 1)
-            cmd.pan_rate = (b.get(m.pan_left, False) - b.get(m.pan_right, False)) * m.pan_rate
+        # Pan comes from the two pan buttons only: a stick that rests off centre must not aim the robot.
+        cmd.pan_rate = (b.get(m.pan_left, False) - b.get(m.pan_right, False)) * m.pan_rate
         cmd.forward, cmd.turn = _dz(fwd, m.deadzone), _dz(turn, m.deadzone)
         return cmd

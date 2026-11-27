@@ -157,6 +157,40 @@ def test_pad_motion_only_with_deadman(qtbot, wire, console):
     assert nxt.channels["linear"] == 0 and nxt.channels["angular"] == 0
 
 
+def test_pad_pan_is_the_pan_buttons_only(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    take(qtbot, console)
+    qtbot.waitUntil(lambda: len(mine(wire, console)) > 0, timeout=2000)
+    start = next(a.applied for a in console.controller.state.actuators if a.name == "pan")
+    for axis in ("rightx", "righty", "leftx", "lefty"):
+        pad.move(axis, -1.0)
+    pad.press("rightshoulder")
+    qtbot.wait(400)
+    assert all("pan" not in m.channels for m in mine(wire, console)), "no stick moves the pan"
+    pad.press("dpleft")
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["pan"] > start + 5, timeout=2000)
+    pad.release("dpleft")
+    seq = last_seq(console)
+    held = next_intent_after(qtbot, wire, console, seq).channels["pan"]
+    qtbot.wait(200)
+    assert mine(wire, console)[-1].channels["pan"] == held, "the pan holds between presses"
+    pad.press("dpright")
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["pan"] < held - 5, timeout=2000)
+
+
+def test_pan_inputs_before_taking_control_are_not_sent(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    pad.press("dpleft")
+    qtbot.wait(600)                    # 90 deg/s: this would be some 50 degrees
+    for _ in range(6):
+        console.mixer.nudge_aim(1)     # Q, 5 degrees a press
+    pad.release("dpleft")
+    qtbot.wait(100)
+    take(qtbot, console)
+    qtbot.waitUntil(lambda: len(mine(wire, console)) > 3, timeout=2000)
+    assert all("pan" not in m.channels for m in mine(wire, console)), "no pan setpoint was built up"
+
+
 def test_pad_unplug_zeroes_and_warns(qtbot, wire, console):
     pad = bound_pad(qtbot, console)
     take(qtbot, console)

@@ -114,7 +114,7 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
   "intent_channels": [              // what Intent.channels may carry
     {"name": "linear",  "min": -1, "max": 1, "default": 0, "hold": false, "label": "forward"},
     {"name": "angular", "min": -1, "max": 1, "default": 0, "hold": false, "label": "turn (+ = left)"},
-    {"name": "pan",     "min": 0, "max": 180, "default": 90, "hold": true, "unit": "deg"}
+    {"name": "pan",     "min": -90, "max": 90, "default": 0, "hold": true, "unit": "deg"}
   ],
   "actuators": [ {"name": "left_wheel", "unit": "pwm", "min": -150, "max": 150}, ... ],
   "sensors":   [ {"name": "range", "unit": "cm", "min": 0, "max": 400, "warn_below": 80}, ... ],
@@ -143,7 +143,7 @@ Pi → firmware:
 | Payload | Meaning |
 |---|---|
 | `V <left> <right> <seq>` | Drive: PWM −255…255 per side, sign = direction. Valid for `CMD_TIMEOUT_MS = 300`; without a newer `V` the motors stop. |
-| `P <deg>` | Pan the camera, 0…180. |
+| `P <deg>` | Pan target, -90…90: 0 straight ahead, positive to the left. The firmware clamps it to the pan's edges and moves there at 62.5 deg/s. |
 | `S` | Stop now. |
 | `?` | Request the hello line. |
 
@@ -176,7 +176,7 @@ void*  rc_host_new(void);
 void   rc_host_free(void* rc);
 void   rc_host_rx(void* rc, const uint8_t* data, size_t n);      /* bytes from the Pi */
 void   rc_host_tick(void* rc, uint32_t now_ms, uint16_t pack_mv, uint16_t range_cm, uint32_t loop_us,
-                    int16_t* left_pwm, int16_t* right_pwm, uint8_t* pan_deg);   /* once per loop */
+                    int16_t* left_pwm, int16_t* right_pwm, int8_t* pan_deg);   /* once per loop */
 size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the Pi */
 ```
 
@@ -184,7 +184,8 @@ size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the
 
 - Intent to firmware: `left = (linear − angular) · PWM_MAX`, `right = (linear + angular) · PWM_MAX`,
   scaled down together if either exceeds `PWM_MAX`; `PWM_MAX` from the hello line. Positive `angular`
-  turns left. A changed `pan` sends `P`.
+  turns left. A changed `pan` sends `P`. A stop halts the pan where it is, and the next `pan` is sent
+  again even if it is the same angle.
 - `State.actuators`: `left_wheel`, `right_wheel` (`commanded` = what the intent asked, `applied` = the
   `T` line's value, no `measured`), `pan`. `State.sensors`: `range` (invalid at 999), `pack`.
   `State.mode`: `NO_LINK` (no `T` for 500 ms), else `LOW_PACK`, `BLOCKED`, `MOVING`, `IDLE` in that
@@ -193,6 +194,8 @@ size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the
   = minimum of host receive time − `millis()` over a sliding window, which tracks the least-delayed
   line).
 - A firmware flag appearing produces one `Event`.
+- `Event` `READY` once a subscriber is listening on the event topic (or 10 s after start), and
+  `SHUTDOWN` when the adapter is stopping; its text says when the host itself is shutting down.
 
 ## 6. Cameras
 
