@@ -1,0 +1,102 @@
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import robo_v1_pb2 as pb
+from robo import bus
+from robo.logger import reader
+from robo.logger.synth import write_demo_session
+
+pytestmark = pytest.mark.timeout(120)
+REPO = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def sessions(tmp_path_factory):
+    d = tmp_path_factory.mktemp("sessions")
+    write_demo_session(d, robot="rover", seconds=6)
+    write_demo_session(d, robot="other", seconds=3, t0_ns=1_795_100_000_000_000_000)
+    return d
+
+
+def test_to_rerun_save_produces_rrd(sessions, tmp_path):
+    (sess,) = [s.path for s in reader.list_sessions(sessions, robot="rover")]
+    out = tmp_path / "out.rrd"
+    env = {**os.environ, "PYTHONPATH": f"{REPO}:{REPO}/build/gen/py"}
+    r = subprocess.run([sys.executable, "-m", "robo.logger.to_rerun", "--session", str(sess), "--save", str(out)],
+                       capture_output=True, text=True, env=env, cwd=REPO, timeout=100)
+    assert r.returncode == 0, r.stderr
+    assert out.stat().st_size > 10_000
+    rerun = Path(sys.executable).parent / "rerun"
+    pr = subprocess.run([str(rerun), "rrd", "print", str(out)], capture_output=True, text=True, timeout=60)
+    assert "/robots/rover/act/left_wheel/commanded" in pr.stdout
+    assert "/robots/rover/act/left_wheel/applied" in pr.stdout
+    assert "/bus/rover/state" in pr.stdout and "/robots/rover/log" in pr.stdout
+
+
+def test_to_rerun_rejects_non_session(tmp_path):
+    env = {**os.environ, "PYTHONPATH": f"{REPO}:{REPO}/build/gen/py"}
+    r = subprocess.run([sys.executable, "-m", "robo.logger.to_rerun", "--session", str(tmp_path), "--save", "x.rrd"],
+                       capture_output=True, text=True, env=env, cwd=REPO, timeout=60)
+    assert r.returncode == 1 and "not a session" in r.stderr
+
+
+class Desc:
+    id = "rover"
+    name = "Rover"
+
+
+def test_history_tab_lists_sessions_and_shows_status(qtbot, monkeypatch, sessions):
+    from robo.console.tabs.history import HistoryTab
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    monkeypatch.setenv("ROBO_NS", "t_hist")
+    monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
+    monkeypatch.setenv("ROBO_ZENOH_LISTEN", f"tcp/127.0.0.1:{port}")
+    pub = bus.Bus()
+    monkeypatch.delenv("ROBO_ZENOH_LISTEN")
+    monkeypatch.setenv("ROBO_ZENOH_CONNECT", f"tcp/127.0.0.1:{port}")
+    own = bus.Bus()
+    tab = HistoryTab(Desc(), own, sessions_dir=sessions)
+    qtbot.addWidget(tab)
+    tab.show()
+    assert tab.table.rowCount() == 1  # only the rover's session, not "other"'s
+    assert tab.table.item(0, 2).text() == str(reader.list_sessions(sessions, robot="rover")[0].messages)
+    assert "No logger" in tab.status.text()
+    assert not tab.open_btn.isEnabled()
+    tab.table.selectRow(0)
+    assert tab.open_btn.isEnabled()
+
+    def publish_until(pred, **fields):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            pub.publish(bus.session_key("state"), pb.SessionState(**fields))
+            qtbot.wait(150)
+            if pred():
+                return
+        raise AssertionError(tab.status.text())
+
+    publish_until(lambda: "Recording" in tab.status.text(), recording=True, session_id="abc", messages=42)
+    assert "abc" in tab.status.text() and "42" in tab.status.text()
+    publish_until(lambda: "idle" in tab.status.text(), recording=False, idle_s=200.0)
+    qtbot.waitUntil(lambda: "No logger" in tab.status.text(), timeout=6000)
+
+    # the launcher runs the CLI and reports failures inline
+    tab._command = lambda *a: [sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(3)"]
+    tab.open_selected()
+    qtbot.waitUntil(lambda: tab.error.isVisible() and "boom" in tab.error.text(), timeout=8000)
+    # no duplicate live views
+    tab._command = lambda *a: [sys.executable, "-c", "import time; time.sleep(30)"]
+    tab.open_live()
+    first = tab._live
+    tab.open_live()
+    assert tab._live is first and not tab.live_btn.isEnabled()
+    tab.shutdown()
+    first.wait(10)
+    tab.close(); own.close(); pub.close()
