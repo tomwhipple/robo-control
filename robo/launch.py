@@ -111,6 +111,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--robot", default="rover")
     ap.add_argument("--sim", action="store_true", help="run the robot's simulated twin locally")
     ap.add_argument("--no-logger", action="store_true")
+    ap.add_argument("--no-console", action="store_true", help="run everything but the window, until interrupted")
+    ap.add_argument("--bus-port", type=int, help="loopback TCP port for a simulated run's bus (default: a free one)")
+    ap.add_argument("--run-dir", type=Path, help="scratch directory for this run (default: a new temp directory)")
     ap.add_argument("--no-build", action="store_true", help="skip the robot repo's `make robo-control`")
     ap.add_argument("--extra", action="append", default=[], metavar="NAME=ARGS",
                     help="extra arguments for a launched process (twin, adapter, logger, console)")
@@ -139,7 +142,12 @@ def main(argv: list[str] | None = None) -> int:
         # A development checkout must not command a robot the main checkout is driving.
         env["ROBO_NS"] = "robo_dev_" + re.sub(r"\W", "_", CHECKOUT.name)
 
-    run = Run(Path(tempfile.mkdtemp(prefix=f"robo-{args.robot}-")))
+    if args.run_dir:
+        args.run_dir.mkdir(parents=True, exist_ok=True)
+    run = Run(args.run_dir or Path(tempfile.mkdtemp(prefix=f"robo-{args.robot}-")))
+    if args.bus_port:
+        run.ports["bus"] = args.bus_port
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True, text=True)
     subst = {"repo": str(repo), "python": python, "run_dir": str(run.run_dir),
              "robot_id": description["id"], "commit": commit.stdout.strip() or "unknown"}
@@ -162,6 +170,11 @@ def main(argv: list[str] | None = None) -> int:
             env = connect
         if not args.no_logger:
             run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []), env, CHECKOUT)
+        if args.no_console:
+            print(f"{description['name']}: running without a console; logs in {run.run_dir}", flush=True)
+            while True:
+                run.check_alive()
+                time.sleep(0.2)
         console = run.start("console", [python, "-m", "robo.console", "--robot", description["id"],
                                         "--description", str(description_path)] + extra.get("console", []),
                             env, CHECKOUT)
