@@ -1,0 +1,189 @@
+"""Start a robot's console, and for a simulated run everything under it.
+
+    python -m robo.launch --robot rover --sim
+
+Builds what the console needs in the robot's repo, starts the processes its description lists
+(docs/interfaces.md §3), the logger and the console window, and stops them all when the window closes.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CHECKOUT = Path(__file__).resolve().parent.parent
+
+
+def main_checkout() -> Path:
+    out = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         cwd=CHECKOUT, capture_output=True, text=True)
+    return Path(out.stdout.strip()).parent if out.returncode == 0 else CHECKOUT
+
+
+def robot_repo(robot_id: str) -> Path:
+    override = os.environ.get(f"ROBO_ROBOT_PATH_{robot_id.upper()}")
+    if override:
+        return Path(override).expanduser().resolve()
+    registry = json.loads((CHECKOUT / "robots.json").read_text())
+    if robot_id not in registry:
+        sys.exit(f"unknown robot '{robot_id}': robots.json lists {sorted(registry)}")
+    return (main_checkout().parent / registry[robot_id]).resolve()
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Run:
+    def __init__(self, run_dir: Path) -> None:
+        self.run_dir = run_dir
+        self.procs: list[tuple[str, subprocess.Popen]] = []
+        self.ports: dict[str, int] = {}
+
+    def port(self, name: str) -> int:
+        if name not in self.ports:
+            self.ports[name] = free_port()
+        return self.ports[name]
+
+    def expand(self, text: str, subst: dict[str, str]) -> str:
+        text = re.sub(r"\{port:(\w+)\}", lambda m: str(self.port(m.group(1))), text)
+        for k, v in subst.items():
+            text = text.replace("{" + k + "}", v)
+        return text
+
+    def start(self, name: str, cmd: list[str], env: dict[str, str], cwd: Path) -> subprocess.Popen:
+        log = open(self.run_dir / f"{name}.log", "wb")
+        proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+        self.procs.append((name, proc))
+        return proc
+
+    def log_tail(self, name: str, lines: int = 25) -> str:
+        try:
+            text = (self.run_dir / f"{name}.log").read_text(errors="replace")
+        except OSError:
+            return ""
+        return "\n".join(text.splitlines()[-lines:])
+
+    def check_alive(self) -> None:
+        for name, proc in self.procs:
+            if proc.poll() is not None:
+                raise RuntimeError(f"{name} exited with code {proc.returncode}:\n{self.log_tail(name)}")
+
+    def wait_for(self, what: str, ready, timeout: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not ready():
+            self.check_alive()
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"timed out waiting for {what}")
+            time.sleep(0.05)
+
+    def stop_all(self) -> None:
+        for _, proc in reversed(self.procs):
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        for _, proc in reversed(self.procs):
+            try:
+                proc.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def port_open(port: int) -> bool:
+    with socket.socket() as s:
+        s.settimeout(0.2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--robot", default="rover")
+    ap.add_argument("--sim", action="store_true", help="run the robot's simulated twin locally")
+    ap.add_argument("--no-logger", action="store_true")
+    ap.add_argument("--no-build", action="store_true", help="skip the robot repo's `make robo-control`")
+    ap.add_argument("--extra", action="append", default=[], metavar="NAME=ARGS",
+                    help="extra arguments for a launched process (twin, adapter, logger, console)")
+    args = ap.parse_args(argv)
+
+    extra: dict[str, list[str]] = {}
+    for item in args.extra:
+        name, _, rest = item.partition("=")
+        extra.setdefault(name, []).extend(shlex.split(rest))
+
+    repo = robot_repo(args.robot)
+    if not (repo / "robo" / "robot.json").exists():
+        sys.exit(f"no robot description at {repo}/robo/robot.json")
+    python = sys.executable
+    if not args.no_build:
+        build = subprocess.run(["make", "-C", str(repo), "robo-control",
+                                f"ROBO_CONTROL_DIR={CHECKOUT}", f"PY={python}"])
+        if build.returncode:
+            sys.exit(f"`make robo-control` failed in {repo}")
+    description_path = repo / "robo" / "robot.json"
+    description = json.loads(description_path.read_text())
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(CHECKOUT), str(CHECKOUT / "build" / "gen" / "py")])
+    if CHECKOUT != main_checkout() and "ROBO_NS" not in env:
+        # A development checkout must not command a robot the main checkout is driving.
+        env["ROBO_NS"] = "robo_dev_" + re.sub(r"\W", "_", CHECKOUT.name)
+
+    run = Run(Path(tempfile.mkdtemp(prefix=f"robo-{args.robot}-")))
+    commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True, text=True)
+    subst = {"repo": str(repo), "python": python, "run_dir": str(run.run_dir),
+             "robot_id": description["id"], "commit": commit.stdout.strip() or "unknown"}
+    code = 1
+    try:
+        if args.sim:
+            bus_port = run.port("bus")
+            env["ROBO_ZENOH_SCOUTING"] = "0"
+            connect = dict(env, ROBO_ZENOH_CONNECT=f"tcp/127.0.0.1:{bus_port}")
+            listen = dict(env, ROBO_ZENOH_LISTEN=f"tcp/127.0.0.1:{bus_port}")
+            for spec in description["launch"]["sim"]:
+                name = spec["name"]
+                cmd = [run.expand(c, subst) for c in spec["cmd"]] + extra.get(name, [])
+                run.start(name, cmd, listen if spec.get("bus") == "listen" else connect, repo)
+                if "ready_file" in spec:
+                    path = Path(run.expand(spec["ready_file"], subst))
+                    run.wait_for(f"{name} ({path.name})", path.exists)
+                if spec.get("bus") == "listen":
+                    run.wait_for(f"{name} (bus endpoint)", lambda: port_open(bus_port))
+            env = connect
+        if not args.no_logger:
+            run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []), env, CHECKOUT)
+        console = run.start("console", [python, "-m", "robo.console", "--robot", description["id"],
+                                        "--description", str(description_path)] + extra.get("console", []),
+                            env, CHECKOUT)
+        print(f"{description['name']}: console running; logs in {run.run_dir}", flush=True)
+        while console.poll() is None:
+            for name, proc in run.procs:
+                if proc is not console and proc.poll() is not None:
+                    print(f"warning: {name} exited with code {proc.returncode}:\n{run.log_tail(name)}",
+                          file=sys.stderr, flush=True)
+                    run.procs.remove((name, proc))
+            time.sleep(0.2)
+        code = console.returncode
+        if code:
+            print(run.log_tail("console"), file=sys.stderr)
+    except RuntimeError as err:
+        print(f"launch failed: {err}", file=sys.stderr)
+    except KeyboardInterrupt:
+        code = 130
+    finally:
+        run.stop_all()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,51 @@
+# Working practices for this repo
+
+*For anyone, human or agent, making changes here. What the system must do is
+[requirements.md](requirements.md); how it is being built is [plan.md](plan.md); the contracts between
+its parts are [docs/interfaces.md](docs/interfaces.md).*
+
+## The main checkout always launches
+
+`make run-console ROBOT=rover SIM=1` in the main checkout must always work: it is what the owner runs.
+
+- Work in a worktree (`.claude/worktrees/<task>`), never in the main checkout.
+- `main` moves only by fast-forward, and only after `make gate` passes on the commit being merged.
+  The gate includes a launch test that starts the whole simulated stack and drives it.
+- A console started from a worktree uses its own bus namespace, so it cannot command a robot the main
+  checkout is driving.
+
+## Native windows only
+
+No web UI for a local tool: no Flask page, no browser tab. The console is a Qt window; the History view
+is the Rerun viewer, a native application. A camera is an MJPEG stream the console reads, not a page.
+
+## Robots live in their own repos
+
+Robot code (firmware, adapter, simulated twin, description) lives in the robot's repo, in a directory
+beside this one (`robots.json`). This repo knows a robot only through its `robo/robot.json` and its
+`make robo-control` target. Nothing here imports from a robot repo by path.
+
+## Safety rules are tested on the wire
+
+A test of a safety rule (dead-man, stop, control hand-over) asserts the messages a robot adapter
+receives, not the state of a widget. The adapter-side rules are in `core/` (C++), the controller-side
+rules in `robo/controller.py`; neither is reimplemented elsewhere.
+
+## Recorded data stays out of git
+
+Sessions, video and crash records are never committed, except a small example a document needs.
+
+## Documents describe the current design
+
+No "was X, now Y" in a design document. History is in git.
+
+## Gates
+
+`make gate` runs everything below; run it before merging to `main` and report what it said.
+
+| target | covers |
+|---|---|
+| `make test` | Python tests: bus, controller and console rules on the wire, logger, crash reporting |
+| `make core-test` | the C++ control lease, under ASan/UBSan |
+| `make robots-test` | each robot repo's own tests (firmware logic, adapter, twin) |
+| `make launch-test` | the simulated stack starts, a test controller drives the twin, everything exits cleanly |
