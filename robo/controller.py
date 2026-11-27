@@ -170,9 +170,12 @@ class Controller:
         self.intents_sent = 0
         self.stops_sent = 0
         self._listeners: list[Callable[[str, Any], None]] = []
+        self._min_generation = 0
         if subscribe:
             for topic in ("control/state", "state", "info"):
                 bus.subscribe(self._keys[topic], self._on_message)
+        if hasattr(bus, "on_reconnect"):
+            bus.on_reconnect(lambda _generation: self.forget_robot())
 
     # -- bus input ---------------------------------------------------------------------------------
     def add_listener(self, fn: Callable[[str, Any], None]) -> None:
@@ -180,6 +183,8 @@ class Controller:
         self._listeners.append(fn)
 
     def _on_message(self, key: str, msg: Any) -> None:
+        if getattr(self.bus, "delivering_generation", 0) < self._min_generation:
+            return
         topic = busmod.topic_of(key)[1]
         self.handle(topic, msg)
         for fn in list(self._listeners):
@@ -200,6 +205,24 @@ class Controller:
                 self._state, self._state_rx = msg, now
             elif topic == "info":
                 self._info, self._info_rx = msg, now
+
+    def forget_robot(self, min_generation: int | None = None) -> None:
+        """Drop everything learned from the robot and stop wanting control: the bus now leads somewhere
+        else (Bus.reconnect calls this), and control is never carried across a reconnect. With
+        min_generation, messages from older bus generations are ignored from now on."""
+        with self._lock:
+            if min_generation is not None:
+                self._min_generation = min_generation
+            self._want = False
+            self._was_holder = False
+            self._armed = False
+            self._control = self._control_rx = None
+            self._state = self._state_rx = None
+            self._info = self._info_rx = None
+            for k in self._motion:
+                self._motion[k] = 0.0
+            for k in self._positions:
+                self._positions[k] = None
 
     # -- what the bus says -------------------------------------------------------------------------
     def _holds(self) -> bool:

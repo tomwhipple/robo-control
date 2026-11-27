@@ -29,7 +29,7 @@ Session configuration comes from the environment, the same in every language:
 |---|---|---|
 | `ROBO_NS` | key namespace | `robo` |
 | `ROBO_ZENOH_MODE` | `peer` or `client` | `peer` |
-| `ROBO_ZENOH_LISTEN` | comma-separated endpoints to listen on | unset |
+| `ROBO_ZENOH_LISTEN` | comma-separated endpoints to listen on | adapter: `tcp/[::]:7447`; others: Zenoh's default |
 | `ROBO_ZENOH_CONNECT` | comma-separated endpoints to connect to | unset |
 | `ROBO_ZENOH_SCOUTING` | `1` multicast scouting on, `0` off | `1` |
 
@@ -38,6 +38,28 @@ network multicast scouting links every peer to every other. A simulated run sets
 `ROBO_ZENOH_SCOUTING=0` so it never appears on the lab network: the adapter listens on a known
 loopback TCP endpoint, every other process connects to it and listens on a loopback port of its own,
 and Zenoh's gossip (always on) tells them about each other so they link up directly.
+
+**The adapter's port.** `ROBO_DEFAULT_PORT = 7447` (`robo/endpoints.py`, `core/include/robo/bus_env.hpp`).
+An adapter without `ROBO_ZENOH_LISTEN` listens on every interface on that port (`tcp/[::]:7447`), so a
+console can reach a robot by address where multicast does not get through. If the port is taken (a
+second adapter on the same machine), the adapter warns and listens on a free port instead; scouting
+still finds it. An explicit `ROBO_ZENOH_LISTEN` always wins (a simulated run sets one). Other processes
+keep Zenoh's default (a free port on every interface). The C++ helper is `open_adapter_session()`.
+
+**Where the robot is.** `Info.hostname` is the machine the adapter runs on, `Info.endpoints` the
+endpoints it listens on with concrete addresses: an any-address listen endpoint is reported once per
+non-loopback IPv4 address of the machine (`tcp/192.168.2.31:7447`), or as loopback when the machine has
+none; a concrete endpoint is reported as it is.
+
+**How the console finds the robot.** At startup: `ROBO_ZENOH_CONNECT` if set (the launcher sets it
+for a simulated run); otherwise the robot host saved in the console's settings for that robot
+(`robot_host`: a hostname, IPv4 address or bracketed IPv6 address, optionally `:port`, default 7447, or
+a full endpoint `tcp/host:port`), connected to directly with multicast off; otherwise multicast
+scouting. The operator can change it in the Setup tab ([console.md](console.md)); the console then
+releases control, closes its bus session and opens one to the new endpoint (`Bus.reconnect`), keeping
+its subscriptions. On a real run the launcher gives the logger the same saved host as
+`ROBO_ZENOH_CONNECT`; a host changed in a running console does not move the logger, which keeps
+recording what it reached at launch.
 
 `Header.source_time_ns` is UTC. `Header.synced` is true only when the publisher knows its clock is
 synchronised (Linux: `timedatectl`/chrony report; macOS and anything unknown: false).

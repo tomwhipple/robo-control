@@ -93,7 +93,7 @@ def test_scanner_runs_a_command_and_parses_it(qtbot, tmp_path):
     assert not UsbScanner(enabled=False).available
 
 
-def test_setup_tab_shows_hint_and_explicit_empty_state(qtbot, tmp_path, monkeypatch):
+def test_setup_tab_shows_hint_and_explicit_empty_state(qtbot, tmp_path, monkeypatch, request):
     from robo.console.pad_binding import PadBinding
     from robo.console.gamepad import PadMapping
     from robo.console.tabs.setup import SetupTab
@@ -106,7 +106,9 @@ def test_setup_tab_shows_hint_and_explicit_empty_state(qtbot, tmp_path, monkeypa
     desc = RobotDescription.load(DEFAULT_DESCRIPTION)
     backend = FakePadBackend()
     binding = PadBinding(backend, Settings("rover", tmp_path), "rover", lock_dir=tmp_path)
-    tab = SetupTab(binding, PadMapping(), 0.6, Controller(busmod.Bus(), desc, subscribe=False),
+    bus = busmod.Bus()
+    request.addfinalizer(bus.close)       # an open session's subscriber threads keep Python from exiting
+    tab = SetupTab(binding, PadMapping(), 0.6, Controller(bus, desc, subscribe=False),
                    usb_scanner=UsbScanner(enabled=False))
     qtbot.addWidget(tab)
     tab.show()
@@ -174,16 +176,21 @@ def test_labels_are_text_only():
     assert FACE_CAPS["nintendo"]["a"] == "B" and axis_labels("nintendo")["lefttrigger"].endswith("(ZL)")
 
 
-def test_look_settings_round_trip_and_relabel_the_dropdowns(qtbot, tmp_path):
+def test_look_settings_round_trip_and_relabel_the_dropdowns(qtbot, tmp_path, monkeypatch):
     from robo.console.window import ConsoleWindow
     from robo.testing.fake_adapter import DEFAULT_DESCRIPTION
     from robo.testing.fake_pad import FakePadBackend
     from robo.controller import Controller, RobotDescription
     from robo import bus as busmod
 
+    # Its own namespace, off the network: closing the window publishes Stop.
+    monkeypatch.setenv("ROBO_NS", "t_pad_look")
+    monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
+    monkeypatch.delenv("ROBO_ZENOH_CONNECT", raising=False)
     desc = RobotDescription.load(DEFAULT_DESCRIPTION)
     settings = Settings("rover", tmp_path)
-    win = ConsoleWindow(desc, busmod.Bus(), pad_backend=FakePadBackend(), settings=settings,
+    bus = busmod.Bus()
+    win = ConsoleWindow(desc, bus, pad_backend=FakePadBackend(), settings=settings,
                         usb_scanner=UsbScanner(enabled=False))
     qtbot.addWidget(win)
     try:
@@ -199,3 +206,4 @@ def test_look_settings_round_trip_and_relabel_the_dropdowns(qtbot, tmp_path):
         assert (again.get("pad_layout"), again.get("pad_labels")) == ("symmetric", "nintendo")
     finally:
         win.shutdown()
+        bus.close()

@@ -6,6 +6,7 @@ and the firmware's own timeout stops the robot.
 from __future__ import annotations
 
 import datetime as dt
+import threading
 import time
 
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
@@ -16,6 +17,7 @@ from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo.console import theme
+from robo.console import connection as conn
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
 from robo.console.inputs import InputMixer, KeyboardState
@@ -52,10 +54,12 @@ def _since(ns: int) -> str:
 
 class ConsoleWindow(QMainWindow):
     crash_reported = pyqtSignal(dict)
+    reconnected = pyqtSignal(str)   # "" on success, else the error
 
     def __init__(self, description: RobotDescription, bus: busmod.Bus, *, label: str = "console",
                  pad_backend: PadBackend | None = None, settings: Settings | None = None,
-                 controller: Controller | None = None, usb_scanner: UsbScanner | None = None) -> None:
+                 controller: Controller | None = None, usb_scanner: UsbScanner | None = None,
+                 startup: conn.StartupConnection | None = None) -> None:
         super().__init__()
         self.d = description
         self.bus = bus
@@ -73,6 +77,9 @@ class ConsoleWindow(QMainWindow):
         self._state: pb.State | None = None
         self._state_rx: float | None = None
         self._info: pb.Info | None = None
+        self._info_rx: float | None = None
+        self._reconnecting = False
+        self._attach_t = time.monotonic()
         self._session: pb.SessionState | None = None
         self._session_rx: float | None = None
         self._last_control: tuple | None = None
@@ -110,9 +117,14 @@ class ConsoleWindow(QMainWindow):
         self.events_tab = EventsTab()
         self.events_tab.note_requested.connect(self.add_note)
         self.tabs.addTab(self.events_tab, "Events")
+        startup = startup or conn.describe_bus(bus)
         self.setup_tab = SetupTab(self.binding, self.mapping, self.mixer.max_speed, self.controller,
                                   layout=self.settings.get("pad_layout", "xbox"),
-                                  labels=self.settings.get("pad_labels", "xbox"), usb_scanner=usb_scanner)
+                                  labels=self.settings.get("pad_labels", "xbox"), usb_scanner=usb_scanner,
+                                  host_text=startup.text, host_launcher_set=startup.source == conn.LAUNCHER,
+                                  host_note=startup.note)
+        self.setup_tab.connection.apply_requested.connect(self.apply_robot_host)
+        self.reconnected.connect(self._on_reconnected)
         self.setup_tab.look_changed.connect(self._set_pad_look)
         self.setup_tab.mapping_changed.connect(lambda: self.settings.set("mapping", self.mapping.to_dict()))
         self.setup_tab.max_speed_changed.connect(self._set_max_speed)
@@ -171,6 +183,56 @@ class ConsoleWindow(QMainWindow):
 
     def release_control(self) -> None:
         self.controller.release()
+
+    def apply_robot_host(self, text: str) -> None:
+        """Point the bus at another robot host ("" = find it on the local network), saved per robot.
+
+        Control is never carried across: a console holding it sends Stop, then RELEASE, first. The
+        session swap runs on a thread (zenoh.open blocks for about half a second); messages from the old
+        session are dropped from here on.
+        """
+        if self._reconnecting or self._closed:
+            return
+        endpoint = busmod.robot_endpoint(text)
+        if self.controller.wants_control or self.controller.holds_control:
+            self.controller.shutdown("console switching robot host")
+        self.settings.set(conn.HOST_KEY, text or None)
+        self._reconnecting = True
+        self.setup_tab.connection.set_busy(True)
+        self.bridge.expect_generation(self.bus.generation + 1)
+        self.controller.forget_robot(self.bus.generation + 1)
+        self._forget_robot()
+
+        def work() -> None:
+            try:
+                self.bus.reconnect([endpoint] if endpoint else None)
+                err = ""
+            except Exception as e:  # an endpoint Zenoh rejects; the old session is kept
+                err = f"{type(e).__name__}: {e}"
+            try:
+                self.reconnected.emit(err)
+            except RuntimeError:  # the window is gone
+                pass
+
+        threading.Thread(target=work, name="bus-reconnect", daemon=True).start()
+
+    def _on_reconnected(self, err: str) -> None:
+        self._reconnecting = False
+        self._attach_t = time.monotonic()
+        self.setup_tab.connection.set_busy(False)
+        if err:
+            self.bridge.expect_generation(self.bus.generation)
+            self.controller.forget_robot(self.bus.generation)
+            self.setup_tab.connection.set_failed(err)
+        self.refresh()
+
+    def _forget_robot(self) -> None:
+        self._state = self._state_rx = None
+        self._info = self._info_rx = None
+        self._last_control = None
+        self.bar.set_simulated(False)
+        self.state_tab.clear()
+        self.state_tab.perception.clear_cameras()
 
     def add_note(self, text: str) -> None:
         self.bus.publish(busmod.session_key("note"), pb.Note(author=self.controller.label, text=text))
@@ -293,7 +355,7 @@ class ConsoleWindow(QMainWindow):
         self.state_tab.show_state(st)
 
     def _on_info(self, info: pb.Info) -> None:
-        self._info = info
+        self._info, self._info_rx = info, time.monotonic()
         self.bar.set_simulated(info.simulated)
         self.state_tab.perception.set_cameras(dict(info.cameras))
 
@@ -399,6 +461,9 @@ class ConsoleWindow(QMainWindow):
         else:
             self.bar.set_recording("idle — not recording", theme.MUTED, False)
         self.state_tab.perception.tick()
+        rx = [t for t in (self._state_rx, self._info_rx) if t is not None]
+        self.setup_tab.connection.show_attachment(self._info, now - max(rx) if rx else None,
+                                                  now - self._attach_t, self.bus.connect, self.bus.scouting)
         self._refreshes += 1
         if self.tabs.currentWidget() is self.setup_tab and self._refreshes % 5 == 0:
             self.setup_tab.refresh_pads()

@@ -2,16 +2,27 @@
 // rules as robo/bus/__init__.py. Header-only; needs zenoh-cpp (zenoh-c backend).
 #pragma once
 
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
-
-#include <sys/stat.h>
+#include <vector>
 
 #include "zenoh.hxx"
 
 namespace robo::bus {
+
+// An adapter listens on this TCP port, on every interface, unless ROBO_ZENOH_LISTEN says otherwise.
+constexpr uint16_t ROBO_DEFAULT_PORT = 7447;
 
 inline std::string env_or(const char* name, const std::string& fallback) {
     const char* v = std::getenv(name);
@@ -68,10 +79,30 @@ inline std::string json_endpoints(const std::string& csv) {
     return out + "]";
 }
 
-inline zenoh::Config config_from_env() {
+inline std::vector<std::string> split_endpoints(const std::string& csv) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start <= csv.size()) {
+        size_t comma = csv.find(',', start);
+        if (comma == std::string::npos) comma = csv.size();
+        if (comma > start) out.push_back(csv.substr(start, comma - start));
+        start = comma + 1;
+    }
+    return out;
+}
+
+inline std::string any_address_endpoint(uint16_t port) { return "tcp/[::]:" + std::to_string(port); }
+
+// What an adapter listens on: ROBO_ZENOH_LISTEN when set, else every interface on the default port.
+inline std::string adapter_listen(const char* env_listen) {
+    if (env_listen && *env_listen) return env_listen;
+    return any_address_endpoint(ROBO_DEFAULT_PORT);
+}
+
+// config_from_env with the listen endpoints given (comma-separated; empty = Zenoh's default).
+inline zenoh::Config config_with_listen(const std::string& listen) {
     zenoh::Config cfg = zenoh::Config::create_default();
     cfg.insert_json5("mode", json_string(env_or("ROBO_ZENOH_MODE", "peer")));
-    const std::string listen = env_or("ROBO_ZENOH_LISTEN", "");
     if (!listen.empty()) cfg.insert_json5("listen/endpoints", json_endpoints(listen));
     const std::string connect = env_or("ROBO_ZENOH_CONNECT", "");
     if (!connect.empty()) cfg.insert_json5("connect/endpoints", json_endpoints(connect));
@@ -81,8 +112,123 @@ inline zenoh::Config config_from_env() {
     return cfg;
 }
 
+inline zenoh::Config config_from_env() { return config_with_listen(env_or("ROBO_ZENOH_LISTEN", "")); }
+
 inline zenoh::Session open_session_from_env() {
     return zenoh::Session::open(config_from_env());
+}
+
+// A free TCP port on every interface, or 0. Another process may take it before Zenoh binds it.
+inline uint16_t pick_free_port() {
+    const int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    sockaddr_in6 a{};
+    a.sin6_family = AF_INET6;
+    a.sin6_addr = in6addr_any;
+    socklen_t len = sizeof a;
+    uint16_t port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 &&
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0) {
+        port = ntohs(a.sin6_port);
+    }
+    ::close(fd);
+    return port;
+}
+
+struct AdapterSession {
+    zenoh::Session session;
+    std::string listen;   // comma-separated endpoints it listens on
+};
+
+// An adapter's session (docs/interfaces.md section 1): it listens on ROBO_ZENOH_LISTEN, else on
+// tcp/[::]:ROBO_DEFAULT_PORT. If that port is taken (another adapter on this machine), it warns on
+// stderr and listens on a free port instead; multicast scouting still finds it.
+inline AdapterSession open_adapter_session() {
+    const char* env_listen = std::getenv("ROBO_ZENOH_LISTEN");
+    const std::string listen = adapter_listen(env_listen);
+    if (env_listen && *env_listen) return {zenoh::Session::open(config_with_listen(listen)), listen};
+    try {
+        return {zenoh::Session::open(config_with_listen(listen)), listen};
+    } catch (const std::exception& e) {
+        std::fprintf(stderr,
+                     "warning: cannot listen on %s (%s); is another adapter running on this machine? "
+                     "Listening on a free port instead: consoles must find this one on the local "
+                     "network or by its Info endpoints.\n",
+                     listen.c_str(), e.what());
+    }
+    for (int attempt = 0;; ++attempt) {
+        const std::string fallback = any_address_endpoint(pick_free_port());
+        try {
+            return {zenoh::Session::open(config_with_listen(fallback)), fallback};
+        } catch (const std::exception&) {
+            if (attempt == 4) throw;
+        }
+    }
+}
+
+// The host part of "proto/host:port" without IPv6 brackets, and the port; false if it has neither.
+inline bool split_endpoint(const std::string& ep, std::string& proto, std::string& host, std::string& port) {
+    const size_t slash = ep.find('/');
+    if (slash == std::string::npos) return false;
+    proto = ep.substr(0, slash);
+    std::string rest = ep.substr(slash + 1);
+    rest = rest.substr(0, rest.find_first_of("?#"));
+    const size_t colon = rest.rfind(':');
+    if (colon == std::string::npos || colon + 1 == rest.size()) return false;
+    host = rest.substr(0, colon);
+    port = rest.substr(colon + 1);
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+    return true;
+}
+
+// Where peers can reach the endpoints listened on: an any-address endpoint becomes one per address
+// (loopback when there are none); concrete endpoints are kept as they are.
+inline std::vector<std::string> advertised_endpoints(const std::string& listen_csv,
+                                                     const std::vector<std::string>& addresses) {
+    std::vector<std::string> out;
+    auto add = [&](const std::string& e) {
+        for (const auto& o : out) {
+            if (o == e) return;
+        }
+        out.push_back(e);
+    };
+    for (const auto& ep : split_endpoints(listen_csv)) {
+        std::string proto, host, port;
+        if (split_endpoint(ep, proto, host, port) && (host == "::" || host == "0.0.0.0" || host.empty())) {
+            if (addresses.empty()) add(proto + "/127.0.0.1:" + port);
+            for (const auto& a : addresses) add(proto + "/" + a + ":" + port);
+        } else {
+            add(ep);
+        }
+    }
+    return out;
+}
+
+// This machine's non-loopback IPv4 addresses, interfaces that are up only.
+inline std::vector<std::string> local_ipv4_addresses() {
+    std::vector<std::string> out;
+    ifaddrs* list = nullptr;
+    if (::getifaddrs(&list) != 0) return out;
+    for (ifaddrs* i = list; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        char buf[INET_ADDRSTRLEN] = {};
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(i->ifa_addr);
+        if (::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof buf)) {
+            std::string a = buf;
+            bool seen = false;
+            for (const auto& o : out) seen = seen || o == a;
+            if (!seen) out.push_back(a);
+        }
+    }
+    ::freeifaddrs(list);
+    return out;
+}
+
+inline std::string host_name() {
+    char buf[256] = {};
+    if (::gethostname(buf, sizeof buf - 1) != 0) return "";
+    return buf;
 }
 
 inline zenoh::Session::PublisherOptions publisher_options(const std::string& topic) {

@@ -37,10 +37,39 @@ console recorded an internal error (it stopped and released first).
 - **Events.** Robot Events, control changes, Stops and session Notes in source-time order, filterable by
   severity and text; a line to add a Note to the session.
 - **Setup.** Bind a game controller, see its sticks and buttons live, change its mapping, deadzone and the
-  max-speed scale; the keyboard map; bus details. A banner states that input is not sent to the robot
+  max-speed scale; the keyboard map; the robot connection (below). A banner states that input is not sent to the robot
   while this tab is showing (see Driving). The game-controller box says *No game controller detected.* when
   nothing is attached, and shows an amber notice when a controller is attached that the console cannot
   read (see Game controller).
+
+## Robot connection
+
+The Setup tab's **Robot connection** box shows where the console's bus leads and lets the operator point
+it at another host.
+
+- **Attached to**: the robot's own `Info.hostname` and `Info.endpoints` (where its adapter listens), and
+  how this console reached it: *direct: tcp/<host>:<port>* or *found on the local network (multicast)*.
+  With no `Info` or `State` from the robot for 3 s it reads *not attached — no data from <robot id>*
+  (amber), and with a direct endpoint *no robot answered at <endpoint>*.
+- **Robot host**: a hostname (`rover.local`), an IPv4 address or a bracketed IPv6 address, each
+  optionally with `:port` (default 7447, the adapter's port), or a full endpoint `tcp/host:port`. Empty
+  means *find it on the local network*. Anything else (spaces, an unbracketed IPv6 address, a bad port)
+  is refused with a message under the field and nothing changes. **Connect** (or Return) applies it;
+  **Use local network** clears it. The value is saved per robot (`robot_host`) when applied.
+- Applying: a console that holds control first sends Stop, then RELEASE (control is never carried
+  across); the bus session is closed and a new one opened to the endpoint, with every subscription
+  restored, off the GUI thread; the window drops the old robot's state at once (the state badge reads
+  NO DATA, cameras close) and takes the new robot's when it answers. Messages from the old session are
+  discarded even if already queued. A host that does not resolve or does not answer does not block the
+  window: Zenoh keeps retrying in the background and the box says *no robot answered*.
+- At startup the field shows, in order of precedence: the launcher's `ROBO_ZENOH_CONNECT` for a
+  simulated run, marked *(set by the launcher for this run)*; the saved host; or nothing (multicast).
+  Changing it during a simulated run reconnects for this run and saves the value.
+- Namespace, robot id, controller id and label are listed below it.
+
+Typing in the field never drives the robot (the Setup tab sends no input, and a text field takes the
+keys); Esc still stops. On a real run the launcher gives the logger the saved host at launch; a host
+changed later in the window does not move the logger.
 
 ## Driving
 

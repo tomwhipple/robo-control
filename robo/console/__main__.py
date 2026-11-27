@@ -36,6 +36,8 @@ def main(argv: list[str] | None = None) -> int:
 
     from robo import bus as busmod
     from robo.console import theme
+    from robo.console.connection import LOCAL, startup_connection
+    from robo.console.settings import Settings
     from robo.console.window import ConsoleWindow
     from robo.controller import RobotDescription
 
@@ -49,9 +51,16 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("robo-control")
     app.setApplicationDisplayName(f"{description.name} — robo-control")
     theme.apply(app)
-    bus = busmod.Bus()
+    settings = Settings(description.id)
+    startup = startup_connection(settings)
+    try:
+        bus = busmod.Bus(connect=startup.connect, scouting=startup.scouting)
+    except Exception as err:  # a saved host Zenoh rejects: fall back to the environment
+        startup.note = f"saved robot host '{startup.text}' not used: {err}"
+        startup.source, startup.text = LOCAL, ""
+        bus = busmod.Bus()
     label = args.label or f"console {getpass.getuser()}@{socket.gethostname().split('.')[0]}"
-    win = ConsoleWindow(description, bus, label=label)
+    win = ConsoleWindow(description, bus, label=label, settings=settings, startup=startup)
 
     def on_crash() -> None:
         win.controller.stop("console crash", wait=True)

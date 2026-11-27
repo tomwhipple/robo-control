@@ -100,6 +100,23 @@ class Run:
                 proc.kill()
 
 
+def logger_env(env: dict[str, str], robot_id: str) -> dict[str, str]:
+    """A real run's logger reaches the robot the way the console will at startup: by the robot host
+    saved in the console's settings, unless the environment already names an endpoint."""
+    from robo.console.settings import Settings
+    from robo.endpoints import robot_endpoint
+
+    if env.get("ROBO_ZENOH_CONNECT"):
+        return env
+    try:
+        endpoint = robot_endpoint(str(Settings(robot_id).get("robot_host") or ""))
+    except ValueError:
+        return env
+    if not endpoint:
+        return env
+    return dict(env, ROBO_ZENOH_CONNECT=endpoint, ROBO_ZENOH_SCOUTING="0")
+
+
 def port_open(port: int) -> bool:
     with socket.socket() as s:
         s.settimeout(0.2)
@@ -170,7 +187,8 @@ def main(argv: list[str] | None = None) -> int:
                     run.wait_for(f"{name} (bus endpoint)", lambda: port_open(bus_port))
             env = connect
         if not args.no_logger:
-            run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []), env, CHECKOUT)
+            run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []),
+                      env if args.sim else logger_env(env, description["id"]), CHECKOUT)
         if args.no_console:
             print(f"{description['name']}: running without a console; logs in {run.run_dir}", flush=True)
             while True:

@@ -14,6 +14,7 @@ import math
 import queue
 import random
 import signal
+import socket
 import threading
 import time
 from dataclasses import dataclass
@@ -94,6 +95,7 @@ class FakeAdapter:
         world: World | None = None,
         range_cm: float = 250.0,
         pack_v: float = 11.8,
+        hostname: str | None = None,
     ) -> None:
         if not isinstance(description, RobotDescription):
             description = RobotDescription.load(description)
@@ -102,6 +104,8 @@ class FakeAdapter:
         self.bus = bus or busmod.Bus()
         self._own_bus = bus is None
         self.simulated = simulated
+        self.hostname = hostname if hostname is not None else socket.gethostname()
+        self.endpoints = busmod.advertised_endpoints(getattr(self.bus, "listen", []))
         self.cameras = dict(cameras or {})
         self.lease_timeout_s = lease_timeout_s
         self.world = world
@@ -382,7 +386,8 @@ class FakeAdapter:
 
     def _publish_info(self) -> None:
         info = pb.Info(robot_id=self.robot_id, kind=self.d.kind, firmware_version="fake-fw 2.0",
-                       adapter_version="fake-adapter 1", description_commit="fake", simulated=self.simulated)
+                       adapter_version="fake-adapter 1", description_commit="fake", simulated=self.simulated,
+                       hostname=self.hostname, endpoints=self.endpoints)
         info.cameras.update(self.cameras)
         info.limits.update({"pwm_max": str(int(self.pwm_max)), "standoff_cm": str(int(self.standoff_cm)),
                             "min_mv": str(int(self.min_pack_v * 1000)), "timeout_ms": str(int(CMD_TIMEOUT_S * 1000))})

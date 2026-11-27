@@ -1,15 +1,13 @@
-"""Setup tab: game-controller binding, live view and mapping; the keyboard map; bus details."""
+"""Setup tab: game-controller binding, live view and mapping; the keyboard map; the robot connection."""
 from __future__ import annotations
-
-import os
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout,
                              QHeaderView, QLabel, QListWidget, QListWidgetItem, QPushButton, QSlider, QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
-from robo import bus as busmod
 from robo.console import theme
+from robo.console.connection import RobotConnectionBox
 from robo.console.gamepad import (AXES, BUTTONS, DEFAULT_LABELS, LABEL_SETS, PadMapping, axis_labels,
                                   button_labels)
 from robo.console.pad_binding import PadBinding
@@ -37,7 +35,8 @@ class SetupTab(QWidget):
 
     def __init__(self, binding: PadBinding, mapping: PadMapping, max_speed: float, controller: Controller,
                  parent: QWidget | None = None, *, layout: str = DEFAULT_LAYOUT, labels: str = DEFAULT_LABELS,
-                 usb_scanner: UsbScanner | None = None) -> None:
+                 usb_scanner: UsbScanner | None = None, host_text: str = "", host_launcher_set: bool = False,
+                 host_note: str = "") -> None:
         super().__init__(parent)
         self.binding, self.mapping, self.controller = binding, mapping, controller
         self._pad_keys: list[str] = []
@@ -180,7 +179,7 @@ class SetupTab(QWidget):
         form.addRow("", reset)
         lay.addWidget(mp, 5)
 
-        # -- keyboard and bus ----------------------------------------------------------------------
+        # -- robot connection and keyboard ---------------------------------------------------------
         right = QVBoxLayout()
         right.setSpacing(12)
         kb = QGroupBox("KEYBOARD")
@@ -204,25 +203,12 @@ class SetupTab(QWidget):
         kl.addWidget(table)
         kl.addWidget(_caption("Motion keys drive only while held and while this window is active. Typing in a "
                               "text field never drives the robot."))
-        right.addWidget(kb)
 
-        bus = QGroupBox("BUS")
-        bl = QFormLayout(bus)
-        bl.setVerticalSpacing(6)
-        env = os.environ
-        rows = [("Namespace", busmod.namespace()), ("Robot id", controller.robot_id),
-                ("Mode", env.get("ROBO_ZENOH_MODE", "peer")),
-                ("Listen", env.get("ROBO_ZENOH_LISTEN", "") or "—"),
-                ("Connect", env.get("ROBO_ZENOH_CONNECT", "") or "—"),
-                ("Scouting", "off" if env.get("ROBO_ZENOH_SCOUTING", "1") == "0" else "multicast"),
-                ("Controller id", controller.id), ("Label", f"{controller.label} ({role_name(controller.role)})")]
-        for k, v in rows:
-            lab = QLabel(v)
-            lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            lab.setFont(theme.mono_font(11))
-            lab.setWordWrap(True)
-            bl.addRow(k, lab)
-        right.addWidget(bus)
+        self.connection = RobotConnectionBox(controller.robot_id, controller.id,
+                                             f"{controller.label} ({role_name(controller.role)})",
+                                             text=host_text, launcher_set=host_launcher_set, note=host_note)
+        right.addWidget(self.connection)
+        right.addWidget(kb)
         right.addStretch(1)
         lay.addLayout(right, 5)
 

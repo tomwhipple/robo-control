@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include "robo/bus_env.hpp"
 
@@ -35,6 +36,28 @@ int main() {
     CHECK(json_endpoints(",tcp/a:1,,tcp/b:2,") == "[\"tcp/a:1\",\"tcp/b:2\"]");
     CHECK(json_string("a\"b\\c") == "\"a\\\"b\\\\c\"");
     CHECK(now_ns() > UINT64_C(1700000000) * 1000000000u);
+
+    CHECK(ROBO_DEFAULT_PORT == 7447);
+    CHECK(adapter_listen(nullptr) == "tcp/[::]:7447");
+    CHECK(adapter_listen("") == "tcp/[::]:7447");
+    CHECK(adapter_listen("tcp/127.0.0.1:5000") == "tcp/127.0.0.1:5000");
+    CHECK(split_endpoints(",tcp/a:1,,tcp/b:2,") == (std::vector<std::string>{"tcp/a:1", "tcp/b:2"}));
+    {
+        std::string proto, host, port;
+        CHECK(split_endpoint("tcp/[::]:7447", proto, host, port) && proto == "tcp" && host == "::" &&
+              port == "7447");
+        CHECK(split_endpoint("tcp/10.0.0.2:9?x=1", proto, host, port) && host == "10.0.0.2" && port == "9");
+        CHECK(!split_endpoint("tcp/nohost", proto, host, port));
+    }
+    const std::vector<std::string> addrs{"192.168.2.31", "10.0.0.2"};
+    CHECK(advertised_endpoints("tcp/[::]:7447", addrs) ==
+          (std::vector<std::string>{"tcp/192.168.2.31:7447", "tcp/10.0.0.2:7447"}));
+    CHECK(advertised_endpoints("tcp/0.0.0.0:7447", {}) == (std::vector<std::string>{"tcp/127.0.0.1:7447"}));
+    CHECK(advertised_endpoints("tcp/127.0.0.1:5000,tcp/[::]:6000", {"10.0.0.2"}) ==
+          (std::vector<std::string>{"tcp/127.0.0.1:5000", "tcp/10.0.0.2:6000"}));
+    CHECK(!host_name().empty());
+    for (const auto& a : local_ipv4_addresses()) CHECK(a != "127.0.0.1" && !a.empty());
+    CHECK(pick_free_port() != 0);
 
     ::setenv("ROBO_ZENOH_MODE", "peer", 1);
     ::setenv("ROBO_ZENOH_LISTEN", "tcp/127.0.0.1:0", 1);

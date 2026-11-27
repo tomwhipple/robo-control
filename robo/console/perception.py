@@ -152,3 +152,15 @@ class PerceptionPane(QWidget):
     def close_streams(self) -> None:
         for v in self.views.values():
             v.close_stream()
+
+    def clear_cameras(self) -> None:
+        """Drop every camera; the next set_cameras() opens its streams afresh."""
+        self.close_streams()
+        for v in self.views.values():
+            v.hide()
+            v.deleteLater()
+        self.views, self.urls = {}, {}
+        self.main_combo.blockSignals(True)
+        self.main_combo.clear()
+        self.main_combo.blockSignals(False)
+        self._arrange()

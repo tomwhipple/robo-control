@@ -27,6 +27,7 @@ class Wire:
         self.description = RobotDescription.load(description)
         self._adapter_kw = adapter_kw
         self.buses: list[busmod.Bus] = []
+        self.extra: list[FakeAdapter] = []
 
     def start(self) -> "Wire":
         mp = self.mp
@@ -49,6 +50,22 @@ class Wire:
         self.adapter = FakeAdapter(self.description, self.adapter_bus, **self._adapter_kw).start()
         return self
 
+    def another_adapter(self, **adapter_kw) -> tuple[FakeAdapter, str]:
+        """A second fake adapter, same namespace and robot id, listening on its own loopback endpoint
+        that nothing connects to: (adapter, endpoint)."""
+        for attempt in range(5):
+            endpoint = f"tcp/127.0.0.1:{free_port()}"
+            try:
+                b = busmod.Bus(connect=[], scouting=False, listen=[endpoint])
+                break
+            except Exception:
+                if attempt == 4:
+                    raise
+        self.buses.append(b)
+        adapter = FakeAdapter(self.description, b, **adapter_kw).start()
+        self.extra.append(adapter)
+        return adapter, endpoint
+
     def env(self) -> dict[str, str]:
         return {"ROBO_NS": self.ns, "ROBO_ZENOH_SCOUTING": "0", "ROBO_ZENOH_CONNECT": self.endpoint,
                 "ROBO_ZENOH_LISTEN": "tcp/127.0.0.1:0"}
@@ -60,6 +77,8 @@ class Wire:
 
     def close(self) -> None:
         self.adapter.close()
+        for a in self.extra:
+            a.close()
         for b in self.buses:
             try:
                 b.close()
