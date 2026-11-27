@@ -13,7 +13,7 @@ help:
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/'
 
 $(VENV)/.stamp: requirements.txt
-	uv venv -q --python 3.14 $(VENV)
+	test -x $(PY) || uv venv -q --python 3.14 $(VENV)
 	uv pip install -q --python $(PY) -r requirements.txt
 	touch $@
 venv: $(VENV)/.stamp ## create or refresh the Python environment
