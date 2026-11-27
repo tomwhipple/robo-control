@@ -58,7 +58,7 @@ side and the bus on the other, and it is the only thing that does.
 | `cmd/intent` | controller → adapter    | The robot's high-level command (biped: vx, vy, wz, crouch…; rover: v, ω, pan) with sequence number                |
 | `cmd/stop`   | anyone → adapter        | Stop; never needs control                                                                                         |
 | `control`    | adapter → all           | Who holds control, their role (human, agent), since when                                                          |
-| `cli`        | controller ↔ adapter    | Biped only: the ESP32's text command line, relayed and logged (Q4)                                                        |
+| `cli`        | controller ↔ adapter    | Biped only, for now: the ESP32's text command line, relayed and logged                                                        |
 
 `session` carries the logger's state (recording, idle, absent). `lab/…` carries external-camera
 announcements and tag poses.
@@ -314,7 +314,7 @@ Phase 0 (S1–S3)
 
 S1 needs only existing recordings. Phases 3, 4 and 5 can overlap.
 
-## 9. Decisions and open questions
+## 9. Decisions
 
 Decided (Tom, 2026-11-26 and -27):
 
@@ -342,18 +342,9 @@ Decided (Tom, 2026-11-26 and -27):
 - History in a separate Rerun window is fine, especially at first.
 - The console expects robot codebases in adjacent directories; `make run-console` triggers a dependent
   build when needed.
+- The biped's firmware command line is relayed through the console for now (biped only, Phase 5,
+  holder of control only, logged in the session; calibration and register writes stay in the biped's
+  own tools). It is a stopgap: the intended end state is structured commands on the bus for what the
+  relay carries today, starting with tracks once the firmware has a track player (#297).
 
-Open:
-
-- **Q4. The firmware command line.** This is the text command line inside the biped's ESP32 firmware
-  (`pose`, `move`, `home`, `track`, `torque`, …). It runs on the microcontroller, not on a Pi, and is
-  reached today over the USB tether or over Wi-Fi (UDP 4213, authenticated, refused while armed) with
-  `tools/wcli.py` from the laptop or lab server. It matters because the biped's hardware walking is
-  currently `track` commands sent this way (#297), which the link protocol and so the console cannot
-  express. "Passing it through" means: a pane in the biped's console window where a line is typed, the
-  biped's adapter relays it to the firmware and returns the reply, and both are logged in the session
-  beside the telemetry. The firmware keeps its own rules about which commands it accepts and when.
-  Once the Pi is fitted, the adapter on the Pi does the relaying; the command line itself stays in the
-  firmware. The rover needs none of this: its four serial commands are all covered by bus topics.
-  Proposed: biped only, in Phase 5, holder of control only; calibration and register writes stay in
-  the biped's own tools. Nothing before Phase 5 depends on the answer.
+No questions are open.
