@@ -4,6 +4,18 @@
 [requirements.md](requirements.md); how it is being built is [plan.md](plan.md); the contracts between
 its parts are [docs/interfaces.md](docs/interfaces.md).*
 
+## Workflow and status
+
+The repo is [tomwhipple/robo-control](https://github.com/tomwhipple/robo-control). **Status lives in
+its GitHub issues**: what is being worked on, what is planned, what is open. Each issue says enough for
+someone else to pick it up cold: the goal, what is done (commits linked), what is next, what blocks it.
+Update the issue when its status changes; everything in progress or planned has one. The plan
+([plan.md](plan.md)) holds the design and the order of work, not the status.
+
+A meaningful change goes on a branch and is pushed; small ones (a typo, a doc touch-up) go straight to
+`main`. Work on a robot's own repo that the console depends on is tracked here when the console is its
+acceptance test.
+
 ## The main checkout always launches
 
 `make run-console ROBOT=rover SIM=1` in the main checkout must always work: it is what the owner runs.
