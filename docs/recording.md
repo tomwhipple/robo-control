@@ -51,7 +51,10 @@ recording, is printed to stderr, written to the manifest, and announced as a `No
 
 - `make history` opens the newest session; `python -m robo.logger.to_rerun --session DIR`
   converts one and opens the Rerun viewer; `--save out.rrd` writes the file only; `--live` streams the
-  bus into a viewer (`--window-s` sets the plot window; `--no-raw` drops the per-message text lines).
+  bus into a viewer (`--no-raw` drops the per-message text lines). Every plot and the state timeline show the same window
+  relative to the viewer's time cursor on `source_time` (`--window-s`, default 30 s of history before the
+  cursor; a recorded session also shows a sixth of that after it), with their x axes linked to the global
+  time. In `--live` the time panel is set to follow the newest data, so the plots scroll by themselves.
 - The console's History tab lists a robot's sessions and launches the same commands.
 - In Python: `robo.logger.reader.iter_messages(dir)` yields `(key, log_time, publish_time, message)` in
   time order; `list_sessions(dir)` summarises a directory.

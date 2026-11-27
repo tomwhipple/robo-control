@@ -41,6 +41,7 @@ SRC, LOG = "source_time", "log_time"
 COMMANDED, APPLIED, MEASURED = (31, 119, 180), (255, 127, 14), (44, 160, 44)
 SEVERITY = {pb.SEVERITY_ERROR: "ERROR", pb.SEVERITY_WARNING: "WARN"}
 FLUSH_ROWS = 50_000
+DEFAULT_WINDOW_S = 30.0
 
 
 def ep(*parts: str) -> str:
@@ -224,16 +225,35 @@ class Converter:
               f"deadline misses {m.deadline_misses}")
 
 
-def _plot(origin: str, name: str, window: rrb.VisibleTimeRange | None) -> rrb.TimeSeriesView:
-    return rrb.TimeSeriesView(origin=origin, name=name, time_ranges=window,
+def _plot(origin: str, name: str, window: Window) -> rrb.TimeSeriesView:
+    return rrb.TimeSeriesView(origin=origin, name=name, time_ranges=window.visible(), axis_x=window.axis(),
                               plot_legend=rrb.PlotLegend(corner=rrb.Corner2D.LeftTop))
 
 
-def build_blueprint(shape: Shape, window_s: float | None = None, raw_messages: bool = True) -> rrb.Blueprint:
-    window = None
-    if window_s:
-        window = rrb.VisibleTimeRange(SRC, start=rrb.TimeRangeBoundary.cursor_relative(seconds=-window_s),
-                                      end=rrb.TimeRangeBoundary.cursor_relative(seconds=0))
+@dataclass(frozen=True)
+class Window:
+    """The time window every plot shows, relative to the viewer's time cursor."""
+    before_s: float = DEFAULT_WINDOW_S
+    after_s: float = 0.0
+
+    def _range(self) -> tuple[rrb.TimeRangeBoundary, rrb.TimeRangeBoundary]:
+        return (rrb.TimeRangeBoundary.cursor_relative(seconds=-self.before_s),
+                rrb.TimeRangeBoundary.cursor_relative(seconds=self.after_s))
+
+    def visible(self) -> rrb.VisibleTimeRange:
+        start, end = self._range()
+        return rrb.VisibleTimeRange(SRC, start=start, end=end)
+
+    def axis(self) -> rrb.TimeAxis:
+        start, end = self._range()
+        return rrb.TimeAxis(link=rrb.components.LinkAxis.LinkToGlobal,
+                            view_range=rr.TimeRange(start=start, end=end))
+
+
+def build_blueprint(shape: Shape, window_s: float = DEFAULT_WINDOW_S, raw_messages: bool = True,
+                    live: bool = False) -> rrb.Blueprint:
+    """`live` keeps the cursor at the newest data; a recorded session shows a little of what follows the cursor."""
+    window = Window(window_s, 0.0 if live else window_s / 6)
     tabs = []
     for rid in sorted(shape):
         s = shape[rid]
@@ -244,8 +264,8 @@ def build_blueprint(shape: Shape, window_s: float | None = None, raw_messages: b
         plots += [_plot(ep(*base, "sensors", x), f"sensor {x}", window) for x in sorted(s.sensors)]
         plots += [_plot(ep(*base, "health", h), h, window) for h in ("pack_v", "loop_time_ms", "link_age_ms")]
         timelines = rrb.StateTimelineView(
-            origin="/", name="mode, flags, control, actuator activity", time_ranges=window,
-            contents=[ep(*base, "status") + "/**", ep(*base, "active") + "/**"])
+            origin="/", name="mode, flags, control, actuator activity", time_ranges=window.visible(),
+            time_view=window.axis(), contents=[ep(*base, "status") + "/**", ep(*base, "active") + "/**"])
         messages: list[rrb.View] = [rrb.TextLogView(
             origin="/", name="events, stops, control, notes",
             contents=[ep(*base, "log"), ep("session", "log")])]
@@ -261,7 +281,8 @@ def build_blueprint(shape: Shape, window_s: float | None = None, raw_messages: b
     body: rrb.Container | rrb.View = tabs[0] if len(tabs) == 1 else rrb.Tabs(*tabs)
     if not tabs:
         body = rrb.TextLogView(origin="/session", name="waiting for robots")
-    return rrb.Blueprint(body, rrb.TimePanel(timeline=SRC, expanded=True), rrb.SelectionPanel(state="collapsed"))
+    return rrb.Blueprint(body, rrb.TimePanel(timeline=SRC, expanded=True,
+                        **({"play_state": rrb.components.PlayState.Following} if live else {})), rrb.SelectionPanel(state="collapsed"))
 
 
 def convert_session(path: str | Path, raw_messages: bool = True) -> tuple[Shape, int]:
@@ -296,7 +317,7 @@ def resolve_session(arg: str) -> Path:
     raise FileNotFoundError(f"not a session directory (no bus.mcap): {p}")
 
 
-def session_to_rrd(session: Path, out: Path, window_s: float | None, raw_messages: bool) -> int:
+def session_to_rrd(session: Path, out: Path, window_s: float, raw_messages: bool) -> int:
     rr.init(APP_ID, recording_id=session.name if session.is_dir() else session.stem, spawn=False)
     rr.save(out)
     shape, n = convert_session(session, raw_messages)
@@ -306,7 +327,7 @@ def session_to_rrd(session: Path, out: Path, window_s: float | None, raw_message
     return n
 
 
-def run_live(window_s: float | None, raw_messages: bool, viewer: str | None = None) -> int:
+def run_live(window_s: float, raw_messages: bool, viewer: str | None = None) -> int:
     exe = viewer or rerun_executable()
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -345,7 +366,7 @@ def run_live(window_s: float | None, raw_messages: bool, viewer: str | None = No
                 em.flush()
                 last_flush = now
             if dirty and now - last_bp > (0.5 if not sent_bp else 3.0):
-                rr.send_blueprint(build_blueprint(shape, window_s, raw_messages))
+                rr.send_blueprint(build_blueprint(shape, window_s, raw_messages, live=True))
                 sent_bp, dirty, last_bp = True, False, now
     finally:
         b.close()
@@ -360,14 +381,14 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--session", help="session directory (or .mcap file) to open in the Rerun viewer")
     g.add_argument("--live", action="store_true", help="open the viewer and stream the live bus until killed")
     ap.add_argument("--save", metavar="OUT.rrd", help="with --session: write an .rrd instead of opening the viewer")
-    ap.add_argument("--window-s", type=float, default=None, help="plot window around the cursor in seconds "
-                    "(default: whole session; live: 60)")
+    ap.add_argument("--window-s", type=float, default=DEFAULT_WINDOW_S,
+                    help="seconds of history every plot shows before the time cursor (default: %(default)s)")
     ap.add_argument("--no-raw", action="store_true", help="do not log every message as a text line")
     a = ap.parse_args(argv)
     raw = not a.no_raw
     try:
         if a.live:
-            return run_live(a.window_s if a.window_s is not None else 60.0, raw)
+            return run_live(a.window_s, raw)
         session = resolve_session(a.session)
         if a.save:
             n = session_to_rrd(session, Path(a.save), a.window_s, raw)

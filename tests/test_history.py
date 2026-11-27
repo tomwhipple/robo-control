@@ -100,3 +100,35 @@ def test_history_tab_lists_sessions_and_shows_status(qtbot, monkeypatch, session
     tab.shutdown()
     first.wait(10)
     tab.close(); own.close(); pub.close()
+
+
+def _views(container):
+    for v in container.contents:
+        if hasattr(v, "class_identifier"):
+            yield v
+        else:
+            yield from _views(v)
+
+
+def test_blueprint_plots_share_one_cursor_relative_window():
+    from robo.logger import to_rerun as tr
+    shape = {"rover": tr.RobotShape({"a": False, "b": True}, {"s"}, {"linear"})}
+
+    def windows(live):
+        bp = tr.build_blueprint(shape, 20.0, live=live)
+        views = [v for v in _views(bp.root_container) if "TimeAxis" in v.properties]
+        series = [v for v in views if v.class_identifier == "TimeSeries"]
+        assert len(series) == 2 + 1 + 1 + 3 and len(views) == len(series) + 1  # plots and the state timeline
+        ranges = {str(v.properties["VisibleTimeRanges"]) for v in views}
+        axes = {str(v.properties["TimeAxis"]) for v in views}
+        assert len(ranges) == 1 and len(axes) == 1
+        return bp, ranges.pop(), axes.pop()
+
+    live_bp, live_range, live_axis = windows(True)
+    rec_bp, rec_range, rec_axis = windows(False)
+    assert "link=[2]" in live_axis and "link=[2]" in rec_axis  # LinkAxis.LinkToGlobal
+    assert "'start': -20000000000" in live_range and "'end': 0," in live_range
+    assert "'end': 0," not in rec_range  # a recorded session also shows what follows the cursor
+    assert live_bp.time_panel.timeline == tr.SRC == rec_bp.time_panel.timeline
+    assert str(live_bp.time_panel.play_state) == "Following"
+    assert rec_bp.time_panel.play_state is None
