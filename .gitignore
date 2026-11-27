@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+.venv/
+build/
+sessions/
+*.mcap
+*.mp4
+*.mov
+*.gif
+*.rrd
