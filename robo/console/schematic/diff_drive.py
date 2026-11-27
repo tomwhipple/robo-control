@@ -3,12 +3,19 @@
 Geometry keys (metres; x forward of the body centre; all optional): body_radius_m, wheel_radius_m,
 wheel_width_m, track_m, wheel_x_m, caster_x_m, mast_x_m, mast_fov_deg, range_sensor_x_m, range_fov_deg,
 range_max_cm, standoff_cm, pan_zero_deg (the pan angle that looks straight ahead), pan_positive
-("left" or "right"). Wheels are the actuators left_wheel and right_wheel, the mast is `pan`, the range
-sensor is `range` (docs/interfaces.md §5).
+("left" or "right"), range_on ("pan" when the range sensor rides on the mast and turns with it; then
+range_sensor_x_m is how far its face is ahead of the pan axis). Wheels are the actuators left_wheel and
+right_wheel, the mast is `pan`, the range sensor is `range` (docs/interfaces.md §5).
+
+With the range sensor on the mast, the schematic keeps the last return seen at each pan angle and draws
+them where they are in the robot's frame, so panning builds a picture of what is around the robot. A
+return fades with age and is dropped after RETURN_KEEP_S; all of them go when a wheel turns, because
+nothing here knows how far the robot then moved.
 """
 from __future__ import annotations
 
 import math
+import time
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QFont, QPainter, QPainterPath, QPen
@@ -19,6 +26,12 @@ from robo.console import theme
 from robo.console.schematic import register
 from robo.console.schematic.generic import draw_bar, draw_legend
 from robo.controller import RobotDescription
+
+
+RETURN_FADE_S = 60.0     # a return is at full strength when new and faintest from this age on
+RETURN_KEEP_S = 300.0
+VIEW_STEPS_CM = (50, 100, 200, 400, 800, 1600)   # the range the display zooms to, and its ring spacing
+RING_STEP_CM = {50: 10, 100: 25, 200: 50, 400: 100, 800: 200, 1600: 400}
 
 
 def _font(px: int, bold: bool = False) -> QFont:
@@ -47,7 +60,10 @@ class DiffDriveSchematic(QWidget):
                      if description.actuator("pan") else None)
         sensor = description.sensor("range")
         self.rs = ({"sensor": "range", "x_m": float(g.get("range_sensor_x_m", radius)), "y_m": 0.0,
-                    "fov_deg": float(g.get("range_fov_deg", 15))} if sensor else None)
+                    "fov_deg": float(g.get("range_fov_deg", 15)),
+                    "on_pan": g.get("range_on") == "pan" and self.mast is not None} if sensor else None)
+        self.returns: dict[int, tuple[float, float]] = {}   # pan angle (whole degrees) -> (cm, time seen)
+        self.clock = time.monotonic
         self.range_max = float(g.get("range_max_cm") or (sensor.max if sensor else 400.0))
         self.warn_below = sensor.warn_below if sensor else None
         self.standoff = g.get("standoff_cm", self.warn_below)
@@ -57,7 +73,37 @@ class DiffDriveSchematic(QWidget):
 
     def show_state(self, state: pb.State | None) -> None:
         self.state = state
+        self._note_return()
         self.update()
+
+    def _note_return(self) -> None:
+        if not self.rs or not self.rs["on_pan"] or self.state is None:
+            return
+        now = self.clock()
+        if any(abs(a.applied) > 0.5 for a in self.state.actuators if a.name in ("left_wheel", "right_wheel")):
+            self.returns.clear()
+            return
+        pan, reading = self._act(self.mast["actuator"]), self._sensor(self.rs["sensor"])
+        if pan is None or reading is None:
+            return
+        key = round(pan.applied)
+        if reading.valid:
+            self.returns[key] = (reading.value, now)
+        else:
+            self.returns.pop(key, None)     # nothing there now
+        for k in [k for k, (_, t) in self.returns.items() if now - t > RETURN_KEEP_S]:
+            del self.returns[k]
+
+    def returns_xy(self) -> list[tuple[float, float, float]]:
+        """The kept returns as (x forward, y left, age) in metres and seconds, in the robot's frame."""
+        if not self.rs or not self.rs["on_pan"]:
+            return []
+        now, m = self.clock(), self.mast
+        out = []
+        for deg, (cm, t) in self.returns.items():
+            ang, dist = self._pan_angle(deg), self.rs["x_m"] + cm / 100.0
+            out.append((m["x_m"] + math.cos(ang) * dist, m["y_m"] + math.sin(ang) * dist, now - t))
+        return out
 
     # -- helpers -----------------------------------------------------------------------------------
     def _act(self, name: str) -> pb.Actuator | None:
@@ -88,7 +134,7 @@ class DiffDriveSchematic(QWidget):
         def pt(x_m: float, y_m: float) -> QPointF:
             return QPointF(cx - y_m * ppm, cy - x_m * ppm)
 
-        self._draw_range(p, pt, top=44.0)
+        self._draw_range(p, pt, top=44.0, width=w)
         self._draw_chassis(p, pt, d_px, cx, cy)
         self._draw_pan(p, pt, d_px)
         self._draw_wheel_bars(p, ppm, d_px, cx, cy, w)
@@ -186,17 +232,42 @@ class DiffDriveSchematic(QWidget):
         r = max(5.0, m.get("diameter_m", 0.03) * self.d_ppm(d_px) / 2)
         p.drawEllipse(origin, r, r)
 
-    def _draw_range(self, p: QPainter, pt, top: float) -> None:
+    def _draw_range(self, p: QPainter, pt, top: float, width: float) -> None:
         if not self.rs:
             return
-        origin = pt(self.rs.get("x_m", self.diameter / 2), self.rs.get("y_m", 0))
-        length = origin.y() - top - 6
+        on_pan = self.rs["on_pan"]
+        reading = self._sensor(self.rs.get("sensor", "range"))
+        if on_pan:
+            # The fan turns with the mast and covers every angle the pan can reach.
+            origin = pt(self.mast["x_m"], self.mast["y_m"])
+            spec, a = self.d.actuator(self.mast["actuator"]), self._act(self.mast["actuator"])
+            ends = sorted(self._pan_angle(v) for v in ((spec.min, spec.max) if spec else (-90.0, 90.0)))
+            lo, hi = max(ends[0], -math.pi / 2), min(ends[1], math.pi / 2)
+            aim = self._pan_angle(a.applied) if a is not None else 0.0
+            length = min(origin.y() - top - 6, width / 2 - 64)
+            offset_cm = self.rs["x_m"] * 100.0
+            need = max([50.0, float(self.standoff or 0)] + [cm for cm, _ in self.returns.values()]
+                       + ([reading.value] if reading is not None and reading.valid else []))
+            view = next((v for v in VIEW_STEPS_CM if v >= need and v <= self.range_max), self.range_max)
+            step = RING_STEP_CM.get(int(view), 100 if view <= 500 else 200)
+        else:
+            origin = pt(self.rs.get("x_m", self.diameter / 2), self.rs.get("y_m", 0))
+            lo, hi, aim, offset_cm = -math.radians(28), math.radians(28), 0.0, 0.0
+            length = origin.y() - top - 6
+            view = self.range_max
+            step = 100 if view <= 500 else 200
         if length < 40:
             return
-        scale = length / self.range_max
-        span = math.radians(28)
+        scale = length / (view + offset_cm)
         half = math.radians(float(self.rs.get("fov_deg", 15)) / 2)
         p.setFont(_font(10))
+
+        def at(angle: float, r: float) -> QPointF:
+            """A point r pixels from the origin, `angle` radians left of straight ahead."""
+            return QPointF(origin.x() - math.sin(angle) * r, origin.y() - math.cos(angle) * r)
+
+        def px(cm: float) -> float:
+            return (cm + offset_cm) * scale
 
         def arc(r: float, a0: float, a1: float) -> QPainterPath:
             path = QPainterPath()
@@ -205,50 +276,57 @@ class DiffDriveSchematic(QWidget):
             path.arcTo(rect, math.degrees(math.pi / 2 + a0), math.degrees(a1 - a0))
             return path
 
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        step = 100 if self.range_max <= 500 else 200
-        for cm in range(step, int(self.range_max) + 1, step):
-            p.setPen(QPen(theme.qc(theme.BORDER), 1))
-            p.drawPath(arc(cm * scale, -span, span))
-            p.setPen(theme.qc(theme.DIM))
-            pos = QPointF(origin.x() + math.sin(span) * cm * scale + 4, origin.y() - math.cos(span) * cm * scale)
-            p.drawText(pos, f"{cm / 100:g} m")
-        # field of view, faint
-        fov = QPainterPath(origin)
-        fov.lineTo(QPointF(origin.x() - math.sin(half) * length, origin.y() - math.cos(half) * length))
-        fov.lineTo(QPointF(origin.x() + math.sin(half) * length, origin.y() - math.cos(half) * length))
-        fov.closeSubpath()
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(theme.qc(theme.INFO, 18))
-        p.drawPath(fov)
+        def wedge(r: float, colour, alpha: int) -> None:
+            path = QPainterPath(origin)
+            path.lineTo(at(aim - half, r))
+            path.lineTo(at(aim + half, r))
+            path.closeSubpath()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.qc(colour, alpha))
+            p.drawPath(path)
 
-        reading = self._sensor(self.rs.get("sensor", "range"))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for cm in range(step, int(view) + 1, step):
+            p.setPen(QPen(theme.qc(theme.BORDER), 1))
+            p.drawPath(arc(px(cm), lo, hi))
+            p.setPen(theme.qc(theme.DIM))
+            pos = at(lo, px(cm))
+            p.drawText(QPointF(pos.x() + 4, pos.y() - 2), f"{cm} cm" if view <= 100 else f"{cm / 100:g} m")
+        wedge(length, theme.INFO, 18)      # field of view, faint
+
         blocked = bool(self.state and self.state.mode == "BLOCKED") or bool(
             self.state and "BLOCKED" in self.state.flags)
-        if self.standoff:
-            r = float(self.standoff) * scale
+        if self.standoff and float(self.standoff) <= view:
+            r = px(float(self.standoff))
             p.setPen(QPen(theme.qc(theme.BAD if blocked else theme.WARN), 1.5, Qt.PenStyle.DashLine))
-            p.drawPath(arc(r, -span, span))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(arc(r, lo, hi))
             p.setPen(theme.qc(theme.BAD if blocked else theme.WARN))
-            p.drawText(QPointF(origin.x() - math.sin(span) * r - 84, origin.y() - math.cos(span) * r + 4),
-                       f"stand-off {float(self.standoff):.0f} cm")
-        if reading is not None and reading.valid:
-            v = min(reading.value, self.range_max)
-            r = v * scale
-            colour = theme.BAD if blocked else (theme.WARN if self.warn_below and v < self.warn_below else theme.INFO)
-            beam = QPainterPath(origin)
-            beam.lineTo(QPointF(origin.x() - math.sin(half) * r, origin.y() - math.cos(half) * r))
-            beam.lineTo(QPointF(origin.x() + math.sin(half) * r, origin.y() - math.cos(half) * r))
-            beam.closeSubpath()
+            pos = at(lo * 0.62, r)
+            p.drawText(QPointF(pos.x() + 6, pos.y() - 3), f"stand-off {float(self.standoff):.0f} cm")
+
+        if on_pan:      # what has been seen at each pan angle, oldest first so the newest is on top
+            now = self.clock()
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(theme.qc(colour, 90))
-            p.drawPath(beam)
+            for deg, (cm, t) in sorted(self.returns.items(), key=lambda kv: kv[1][1]):
+                fresh = max(0.0, 1.0 - (now - t) / RETURN_FADE_S)
+                near = bool(self.warn_below and cm < self.warn_below)
+                p.setBrush(theme.qc(theme.WARN if near else theme.INFO, int(70 + 185 * fresh)))
+                p.drawEllipse(at(self._pan_angle(deg), px(min(cm, view))), 2.6, 2.6)
+
+        if reading is not None and reading.valid:
+            v = min(reading.value, view)
+            r = px(v)
+            colour = theme.BAD if blocked else (theme.WARN if self.warn_below and v < self.warn_below else theme.INFO)
+            wedge(r, colour, 90)
             p.setPen(QPen(theme.qc(colour), 4, cap=Qt.PenCapStyle.RoundCap))
-            p.drawPath(arc(r, -half * 1.8, half * 1.8))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(arc(r, aim - half * 1.8, aim + half * 1.8))
             p.setFont(_font(13, True))
             p.setPen(theme.qc(colour))
             text = f"{reading.value:.0f} cm" + ("  BLOCKED" if blocked else "")
-            p.drawText(QPointF(origin.x() + math.sin(half * 1.8) * r + 10, origin.y() - math.cos(half) * r + 5), text)
+            pos = at(aim - half * 1.8, r)
+            p.drawText(QPointF(pos.x() + 10, pos.y() + 5), text)
         elif reading is not None:
             p.setFont(_font(12, True))
             p.setPen(theme.qc(theme.MUTED))
