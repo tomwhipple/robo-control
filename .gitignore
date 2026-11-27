@@ -9,3 +9,4 @@ sessions/
 *.gif
 *.rrd
 crashes/
+.claude/worktrees/
