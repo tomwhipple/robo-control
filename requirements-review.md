@@ -4,6 +4,10 @@
 (biped: `robot` repo at 014e1385 and `origin/console/v2`; rover: `rover-cam` at bc807a5) and a survey of
 open-source tools. The plan that follows from it is [plan.md](plan.md).*
 
+*Status 2026-11-27: Tom's responses are inline as "TW:". They are folded into
+[requirements.md](requirements.md) and recorded in [plan.md](plan.md) §9; this file is kept as the
+record of the review.*
+
 Each item says what is missing or in conflict, why it matters for these robots, and a suggested wording
 or decision. Items marked **(better way)** propose changing something the document assumes.
 
@@ -100,6 +104,11 @@ duplicated without a requirement.
     message carries the time at the source (when the measurement was taken) and the logger adds the
     time of receipt. A message from an unsynchronised source is recorded and marked." State a target
     (for example: sources within 5 ms of each other on the lab network) so it can be tested. TW: Check ansible config for NTP... should be provided by the router or server.
+    *Checked 2026-11-27:* the ansible repo's `router-ntp.yml` makes the router the LAN's NTP server and
+    advertises it over DHCP. The lab server's chrony follows public pools instead, and nothing there
+    configures the server or the Pi. Whether the router play has been applied was not confirmed.
+    Correction to the above: the ATmega does have a clock of sorts (`millis()`), and the aLaMode has
+    a DS3234 RTC; see plan.md §2, Time.
 
 12. **Video timestamps: SHOULD is too weak for the stated use.** Showing a bus event beside the nearest
     frame needs a capture time per frame. The bench webcams have it (per-frame `.pts`, kernel stamps);
