@@ -1,0 +1,58 @@
+"""Test helper: a private bus namespace on a loopback TCP endpoint with a fake adapter listening on it."""
+from __future__ import annotations
+
+import socket
+import uuid
+from pathlib import Path
+
+from robo import bus as busmod
+from robo.controller import RobotDescription
+from robo.testing.fake_adapter import DEFAULT_DESCRIPTION, FakeAdapter
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Wire:
+    """Construct with pytest's monkeypatch; every Bus made after start() connects to the adapter."""
+
+    def __init__(self, monkeypatch, description: str | Path = DEFAULT_DESCRIPTION, **adapter_kw) -> None:
+        self.mp = monkeypatch
+        self.port = free_port()
+        self.ns = f"t_{uuid.uuid4().hex[:10]}"
+        self.endpoint = f"tcp/127.0.0.1:{self.port}"
+        self.description = RobotDescription.load(description)
+        self._adapter_kw = adapter_kw
+        self.buses: list[busmod.Bus] = []
+
+    def start(self) -> "Wire":
+        mp = self.mp
+        mp.setenv("ROBO_NS", self.ns)
+        mp.setenv("ROBO_ZENOH_SCOUTING", "0")
+        mp.delenv("ROBO_ZENOH_CONNECT", raising=False)
+        mp.setenv("ROBO_ZENOH_LISTEN", self.endpoint)
+        self.adapter_bus = busmod.Bus()
+        mp.delenv("ROBO_ZENOH_LISTEN")
+        mp.setenv("ROBO_ZENOH_CONNECT", self.endpoint)
+        self.adapter = FakeAdapter(self.description, self.adapter_bus, **self._adapter_kw).start()
+        return self
+
+    def env(self) -> dict[str, str]:
+        return {"ROBO_NS": self.ns, "ROBO_ZENOH_SCOUTING": "0", "ROBO_ZENOH_CONNECT": self.endpoint}
+
+    def bus(self) -> busmod.Bus:
+        b = busmod.Bus()
+        self.buses.append(b)
+        return b
+
+    def close(self) -> None:
+        self.adapter.close()
+        for b in self.buses:
+            try:
+                b.close()
+            except Exception:
+                pass
+        self.adapter_bus.close()

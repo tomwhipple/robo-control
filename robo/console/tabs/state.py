@@ -1,0 +1,140 @@
+"""Current-state tab: the schematic and the actuator/sensor tables on the left, Perception on the right."""
+from __future__ import annotations
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QSplitter, QTableWidget,
+                             QTableWidgetItem, QVBoxLayout, QWidget)
+
+import robo_v1_pb2 as pb
+from robo.console import schematic, theme
+from robo.console.perception import PerceptionPane
+from robo.controller import RobotDescription
+
+DASH = "—"
+
+
+def _table(headers: list[str], rows: int) -> QTableWidget:
+    t = QTableWidget(rows, len(headers))
+    t.setHorizontalHeaderLabels(headers)
+    t.verticalHeader().hide()
+    t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    t.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+    t.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    t.setShowGrid(False)
+    t.setAlternatingRowColors(True)
+    t.verticalHeader().setDefaultSectionSize(26)
+    hh = t.horizontalHeader()
+    hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+    hh.setMinimumSectionSize(64)
+    for r in range(rows):
+        for c in range(len(headers)):
+            item = QTableWidgetItem(DASH)
+            item.setTextAlignment((Qt.AlignmentFlag.AlignLeft if c == 0 else Qt.AlignmentFlag.AlignRight)
+                                  | Qt.AlignmentFlag.AlignVCenter)
+            t.setItem(r, c, item)
+    t.setFixedHeight(30 + 26 * rows + 4)
+    return t
+
+
+def _set(t: QTableWidget, r: int, c: int, text: str, colour: str | None = None) -> None:
+    item = t.item(r, c)
+    if item.text() != text:
+        item.setText(text)
+    if colour is not None and item.data(Qt.ItemDataRole.UserRole) != colour:
+        item.setData(Qt.ItemDataRole.UserRole, colour)
+        item.setForeground(theme.qc(colour))
+
+
+def _fmt(v: float, unit: str) -> str:
+    return f"{v:.2f}" if unit == "V" else f"{v:.0f}" if abs(v) >= 10 or unit in ("pwm", "deg", "cm") else f"{v:.2f}"
+
+
+class StateTab(QWidget):
+    def __init__(self, description: RobotDescription, layout_mode: str = "inset",
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.d = description
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(12)
+
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(10)
+        self.schematic = schematic.create(description)
+        ll.addWidget(self.schematic, 1)
+
+        tables = QHBoxLayout()
+        tables.setSpacing(10)
+        self.act_rows = {a.name: i for i, a in enumerate(description.actuators)}
+        self.actuators = _table(["Actuator", "Commanded", "Applied", "Measured", "Unit"], len(description.actuators))
+        for a, i in self.act_rows.items():
+            _set(self.actuators, i, 0, a)
+            _set(self.actuators, i, 4, self.d.actuator(a).unit or "")
+        self.sensor_rows = {s.name: i for i, s in enumerate(description.sensors)}
+        extra = ["loop time", "deadline misses", "firmware link"]
+        self.sensors = _table(["Sensor", "Value", "Unit"], len(description.sensors) + len(extra))
+        for s, i in self.sensor_rows.items():
+            _set(self.sensors, i, 0, s)
+            _set(self.sensors, i, 2, self.d.sensor(s).unit or "")
+        self.extra_rows = {name: len(description.sensors) + k for k, name in enumerate(extra)}
+        for name, i in self.extra_rows.items():
+            _set(self.sensors, i, 0, name, theme.MUTED)
+            _set(self.sensors, i, 2, "" if name == "deadline misses" else "ms")
+        tables.addWidget(self.actuators, 3, Qt.AlignmentFlag.AlignTop)
+        tables.addWidget(self.sensors, 2, Qt.AlignmentFlag.AlignTop)
+        ll.addLayout(tables)
+
+        self.perception = PerceptionPane(layout_mode=layout_mode)
+        split.addWidget(left)
+        split.addWidget(self.perception)
+        split.setStretchFactor(0, 11)
+        split.setStretchFactor(1, 10)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.addWidget(split)
+
+    def show_state(self, st: pb.State | None) -> None:
+        self.schematic.show_state(st)
+        if st is None:
+            return
+        for a in st.actuators:
+            i = self.act_rows.get(a.name)
+            if i is None:
+                continue
+            unit = self.d.actuator(a.name).unit
+            _set(self.actuators, i, 0, a.name, theme.TEXT if a.active else theme.MUTED)
+            _set(self.actuators, i, 1, _fmt(a.commanded, unit), theme.COMMANDED)
+            _set(self.actuators, i, 2, _fmt(a.applied, unit), theme.APPLIED if a.active else theme.TEXT)
+            _set(self.actuators, i, 3, _fmt(a.measured, unit) if a.has_measured else DASH)
+        for s in st.sensors:
+            i = self.sensor_rows.get(s.name)
+            if i is None:
+                continue
+            spec = self.d.sensor(s.name)
+            colour = theme.TEXT
+            if not s.valid:
+                colour = theme.MUTED
+            elif spec.warn_below is not None and s.value < spec.warn_below:
+                colour = theme.WARN
+            elif spec.warn_above is not None and s.value > spec.warn_above:
+                colour = theme.WARN
+            _set(self.sensors, i, 1, _fmt(s.value, spec.unit) if s.valid else "no reading", colour)
+        _set(self.sensors, self.extra_rows["loop time"], 1, f"{st.loop_time_ms:.2f}")
+        _set(self.sensors, self.extra_rows["deadline misses"], 1, str(st.deadline_misses),
+             theme.BAD if st.deadline_misses else theme.TEXT)
+        _set(self.sensors, self.extra_rows["firmware link"], 1, f"{st.firmware_link_age_ms:.0f}",
+             theme.WARN if st.firmware_link_age_ms > 200 else theme.TEXT)
+        rng = next((s for s in st.sensors if s.name == "range"), None)
+        if rng is not None:
+            spec = self.d.sensor("range")
+            blocked = "BLOCKED" in st.flags or st.mode == "BLOCKED"
+            if not rng.valid:
+                self.perception.set_overlay("RANGE  no echo", theme.MUTED)
+            else:
+                warn = spec and spec.warn_below is not None and rng.value < spec.warn_below
+                colour = theme.BAD if blocked else theme.WARN if warn else theme.TEXT
+                self.perception.set_overlay(f"RANGE  {rng.value:.0f} cm" + ("  ·  BLOCKED" if blocked else ""),
+                                            colour)

@@ -1,0 +1,225 @@
+"""Camera streams: an MJPEG-over-HTTP reader on a worker thread, and the widget that shows a stream."""
+from __future__ import annotations
+
+import threading
+import time
+import urllib.request
+
+from PyQt6.QtCore import QObject, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QFont, QImage, QPainter
+from PyQt6.QtWidgets import QSizePolicy, QWidget
+
+from robo.console import theme
+
+RECONNECT_S = 1.0
+READ_TIMEOUT_S = 3.0
+
+
+class MjpegReader(QObject):
+    """Reads multipart/x-mixed-replace JPEG frames, decodes them off the GUI thread, reconnects forever.
+
+    `frame(QImage, capture_time, rx_time)`: wall-clock seconds; capture_time comes from the part's
+    X-Timestamp header when the camera sends one, else it equals rx_time.
+    """
+
+    frame = pyqtSignal(QImage, float, float)
+    status = pyqtSignal(str)
+
+    def __init__(self, url: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.url = url
+        self._stop = threading.Event()
+        self._resp = None
+        self._thread = threading.Thread(target=self._run, name=f"mjpeg {url}", daemon=True)
+        self.frames = 0
+
+    def start(self) -> "MjpegReader":
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._stop.set()
+        resp = self._resp
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def _emit_status(self, text: str) -> None:
+        try:
+            self.status.emit(text)
+        except RuntimeError:
+            self._stop.set()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._emit_status("connecting")
+                self._resp = urllib.request.urlopen(self.url, timeout=READ_TIMEOUT_S)
+                ctype = self._resp.headers.get("Content-Type", "")
+                boundary = None
+                for part in ctype.split(";"):
+                    part = part.strip()
+                    if part.startswith("boundary="):
+                        boundary = part[len("boundary="):].strip('"')
+                self._emit_status("live")
+                self._read_parts(self._resp, boundary)
+            except Exception as err:
+                if self._stop.is_set():
+                    return
+                self._emit_status(f"no signal ({type(err).__name__}), retrying")
+            finally:
+                if self._resp is not None:
+                    try:
+                        self._resp.close()
+                    except Exception:
+                        pass
+                    self._resp = None
+            self._stop.wait(RECONNECT_S)
+
+    def _read_parts(self, resp, boundary: str | None) -> None:
+        marker = b"--" + boundary.encode() if boundary else None
+        while not self._stop.is_set():
+            line = resp.readline()
+            if not line:
+                raise ConnectionError("stream ended")
+            if marker is not None and not line.startswith(marker):
+                continue
+            headers: dict[str, str] = {}
+            while True:
+                h = resp.readline()
+                if not h:
+                    raise ConnectionError("stream ended")
+                h = h.strip()
+                if not h:
+                    break
+                k, _, v = h.decode("latin-1").partition(":")
+                headers[k.strip().lower()] = v.strip()
+            n = int(headers.get("content-length", "0") or 0)
+            data = resp.read(n) if n else self._read_until_eoi(resp)
+            rx = time.time()
+            try:
+                cap = float(headers["x-timestamp"])
+            except (KeyError, ValueError):
+                cap = rx
+            img = QImage.fromData(data, "JPEG")
+            if img.isNull():
+                continue
+            self.frames += 1
+            try:
+                self.frame.emit(img, cap, rx)
+            except RuntimeError:
+                return
+
+    @staticmethod
+    def _read_until_eoi(resp) -> bytes:
+        buf = bytearray()
+        while True:
+            chunk = resp.read(4096)
+            if not chunk:
+                raise ConnectionError("stream ended")
+            buf += chunk
+            end = buf.find(b"\xff\xd9")
+            if end >= 0:
+                return bytes(buf[: end + 2])
+
+
+class CameraView(QWidget):
+    """One stream, letterboxed, with name, frame age and an optional overlay line."""
+
+    def __init__(self, name: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.name = name
+        self.image: QImage | None = None
+        self.capture_t = 0.0
+        self.status = "no stream"
+        self.overlay = ""
+        self.overlay_colour = theme.TEXT
+        self.compact = False
+        self.align_top = False
+        self.reader: MjpegReader | None = None
+        self.url = ""
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumSize(160, 120)
+
+    def set_url(self, url: str) -> None:
+        if url == self.url:
+            return
+        if self.reader:
+            self.reader.close()
+            self.reader.deleteLater()
+        self.url = url
+        self.image = None
+        self.reader = MjpegReader(url, self)
+        self.reader.frame.connect(self._on_frame)
+        self.reader.status.connect(self._on_status)
+        self.reader.start()
+
+    def close_stream(self) -> None:
+        if self.reader:
+            self.reader.close()
+
+    def _on_frame(self, img: QImage, cap: float, _rx: float) -> None:
+        self.image, self.capture_t = img, cap
+        if self.isVisible():
+            self.update()
+
+    def _on_status(self, text: str) -> None:
+        self.status = text
+        if text != "live":
+            self.image = None
+        self.update()
+
+    def age_s(self) -> float | None:
+        return None if self.image is None else max(0.0, time.time() - self.capture_t)
+
+    def set_overlay(self, text: str, colour: str) -> None:
+        if (text, colour) != (self.overlay, self.overlay_colour):
+            self.overlay, self.overlay_colour = text, colour
+            self.update()
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        r = QRectF(self.rect())
+        p.fillRect(r, theme.qc("#0b0c0f"))
+        f = QFont()
+        box = r
+        if self.image is not None:
+            iw, ih = self.image.width(), self.image.height()
+            s = min(r.width() / iw, r.height() / ih)
+            y = r.y() if self.align_top else r.y() + (r.height() - ih * s) / 2
+            box = QRectF(r.x() + (r.width() - iw * s) / 2, y, iw * s, ih * s)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self.compact)
+            p.drawImage(box, self.image)
+        else:
+            f.setPixelSize(13)
+            p.setFont(f)
+            p.setPen(theme.qc(theme.MUTED))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, f"{self.name}\n{self.status}")
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        f.setPixelSize(11 if self.compact else 12)
+        f.setBold(True)
+        p.setFont(f)
+        self._tag(p, box.x() + 8, box.y() + 8, self.name.upper(), theme.TEXT, left=True)
+        age = self.age_s()
+        if age is not None:
+            colour = theme.OK if age < 0.3 else theme.WARN if age < 1.5 else theme.BAD
+            text = f"{age * 1000:.0f} ms" if age < 10 else f"{age:.0f} s"
+            self._tag(p, box.right() - 8, box.y() + 8, f"age {text}", colour, left=False)
+        if self.overlay:
+            f.setPixelSize(14 if not self.compact else 11)
+            p.setFont(f)
+            h = p.fontMetrics().height() + 6
+            self._tag(p, box.x() + 8, box.bottom() - 8 - h, self.overlay, self.overlay_colour, left=True)
+
+    @staticmethod
+    def _tag(p: QPainter, x: float, y: float, text: str, colour: str, left: bool) -> None:
+        fm = p.fontMetrics()
+        w, h = fm.horizontalAdvance(text) + 14, fm.height() + 6
+        rect = QRectF(x if left else x - w, y, w, h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.qc("#000000", 150))
+        p.drawRoundedRect(rect, 4, 4)
+        p.setPen(theme.qc(colour))
+        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)

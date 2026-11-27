@@ -1,0 +1,320 @@
+"""The console's safety rules, asserted on what the (fake) adapter receives on the bus."""
+import os
+import time
+
+import pytest
+from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtWidgets import QApplication, QWidget
+
+import robo_v1_pb2 as pb
+from robo import bus as busmod
+from robo.console.settings import Settings
+from robo.console.window import ConsoleWindow
+from robo.controller import Controller
+from robo.testing.fake_pad import FakePad, FakePadBackend
+from robo.testing.wire import Wire
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytestmark = pytest.mark.timeout(60)
+K = Qt.Key
+
+
+@pytest.fixture
+def wire(monkeypatch):
+    w = Wire(monkeypatch).start()
+    yield w
+    w.close()
+
+
+@pytest.fixture
+def console(qtbot, wire, tmp_path, monkeypatch):
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
+    pads = FakePadBackend()
+    win = ConsoleWindow(wire.description, wire.bus(), label="test console", pad_backend=pads,
+                        settings=Settings("rover", tmp_path / "cfg"))
+    win.pads = pads
+    win.show()
+    win.activateWindow()
+    qtbot.waitUntil(win.isActiveWindow, timeout=3000)
+    qtbot.waitUntil(lambda: win.controller.control_state is not None and win._state is not None, timeout=8000)
+    yield win
+    win.shutdown()
+    win.deleteLater()
+
+
+def mine(wire, win):
+    return [m for m in wire.adapter.messages("cmd/intent") if m.controller_id == win.controller.id]
+
+
+def stops(wire, win):
+    return [m for m in wire.adapter.messages("cmd/stop") if m.sender_id == win.controller.id]
+
+
+def take(qtbot, win):
+    win.take_control()
+    qtbot.waitUntil(lambda: win.controller.holds_control, timeout=3000)
+    qtbot.wait(120)
+
+
+def next_intent_after(qtbot, wire, win, seq):
+    """The first Intent the adapter received from this console with header.seq > seq."""
+    found = []
+
+    def got():
+        found[:] = [m for m in mine(wire, win) if m.header.seq > seq]
+        return bool(found)
+
+    qtbot.waitUntil(got, timeout=2000)
+    return min(found, key=lambda m: m.header.seq)
+
+
+def last_seq(win):
+    return win.controller.last_intent.header.seq if win.controller.last_intent else 0
+
+
+def test_no_intent_unless_holding_control(qtbot, wire, console):
+    qtbot.keyPress(console, K.Key_W)
+    qtbot.wait(600)
+    qtbot.keyRelease(console, K.Key_W)
+    assert mine(wire, console) == []
+    assert console.controller.intents_sent == 0
+
+
+def test_motion_key_held_drives_at_20hz_and_release_zeroes_next_tick(qtbot, wire, console):
+    take(qtbot, console)
+    qtbot.keyPress(console, K.Key_W)
+    qtbot.wait(1000)
+    moving = [m for m in mine(wire, console) if m.channels["linear"] > 0]
+    assert len(moving) >= 15, len(moving)
+    times = [m.header.source_time_ns / 1e9 for m in moving]
+    gaps = sorted(b - a for a, b in zip(times, times[1:]))
+    assert 0.035 < gaps[len(gaps) // 2] < 0.065, gaps     # median period ~50 ms
+    assert moving[-1].channels["linear"] == pytest.approx(0.6)   # max-speed scale
+    assert any(r.channels["linear"] > 0 for r in wire.adapter.relayed)
+    seq = last_seq(console)
+    qtbot.keyRelease(console, K.Key_W)
+    nxt = next_intent_after(qtbot, wire, console, seq)
+    assert nxt.channels["linear"] == 0 and nxt.channels["angular"] == 0
+
+
+def test_autorepeat_does_not_release(qtbot, wire, console):
+    take(qtbot, console)
+    qtbot.keyPress(console, K.Key_D)
+    for _ in range(5):   # auto-repeat arrives as release/press pairs flagged autoRepeat on some platforms
+        for t in (QEvent.Type.KeyRelease, QEvent.Type.KeyPress):
+            QApplication.sendEvent(console, QKeyEvent(t, K.Key_D, Qt.KeyboardModifier.NoModifier, "d", True))
+        qtbot.wait(60)
+    assert all(m.channels["angular"] < 0 for m in mine(wire, console)[-4:])
+    qtbot.keyRelease(console, K.Key_D)
+
+
+@pytest.mark.parametrize("how", ["other_window", "deactivate_event", "minimise"])
+def test_focus_loss_zeroes_motion_next_tick(qtbot, wire, console, how):
+    take(qtbot, console)
+    qtbot.keyPress(console, K.Key_A)
+    qtbot.waitUntil(lambda: any(m.channels["angular"] > 0 for m in mine(wire, console)), timeout=2000)
+    seq = last_seq(console)
+    if how == "other_window":
+        other = QWidget()
+        qtbot.addWidget(other)
+        other.show()
+        other.activateWindow()
+    elif how == "deactivate_event":
+        QApplication.sendEvent(console, QEvent(QEvent.Type.WindowDeactivate))
+    else:
+        console.showMinimized()
+    nxt = next_intent_after(qtbot, wire, console, seq)
+    assert nxt.channels["angular"] == 0
+    if how != "deactivate_event":
+        qtbot.wait(200)
+        assert all(m.channels["angular"] == 0 for m in mine(wire, console) if m.header.seq > nxt.header.seq)
+
+
+def bound_pad(qtbot, console) -> FakePad:
+    pad = console.pads.plug(FakePad("p1", "Test Pad"))
+    assert console.binding.bind(console.binding.pads()[0]) is None
+    qtbot.wait(100)
+    return pad
+
+
+def test_pad_motion_only_with_deadman(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    take(qtbot, console)
+    pad.move("lefty", -1.0)            # full forward
+    pad.move("rightx", -0.5)           # left turn
+    qtbot.wait(400)
+    assert all(m.channels["linear"] == 0 for m in mine(wire, console))
+    pad.press("rightshoulder")
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+    m = mine(wire, console)[-1]
+    assert m.channels["linear"] == pytest.approx(0.6)                    # scaled by max speed
+    assert m.channels["angular"] == pytest.approx((0.5 - 0.12) / 0.88 * 0.6, abs=1e-3)   # deadzone, scale
+    seq = last_seq(console)
+    pad.release("rightshoulder")
+    nxt = next_intent_after(qtbot, wire, console, seq)
+    assert nxt.channels["linear"] == 0 and nxt.channels["angular"] == 0
+
+
+def test_pad_unplug_zeroes_and_warns(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    take(qtbot, console)
+    pad.move("lefty", -1.0)
+    pad.press("rightshoulder", False)
+    qtbot.wait(120)
+    pad.press("rightshoulder")
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+    seq = last_seq(console)
+    console.pads.unplug("p1")
+    nxt = next_intent_after(qtbot, wire, console, seq)
+    assert nxt.channels["linear"] == 0
+    qtbot.waitUntil(console.pad_notice.isVisible, timeout=1000)
+    assert "unplugged" in console.pad_notice.label.text()
+
+
+def test_pad_stop_button_and_take(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    pad.press("start")
+    qtbot.waitUntil(lambda: console.controller.holds_control, timeout=3000)
+    pad.press("b")
+    qtbot.waitUntil(lambda: len(stops(wire, console)) == 3, timeout=2000)
+
+
+@pytest.mark.parametrize("how", ["button", "space", "escape"])
+def test_stop_sent_three_times_without_holding_control(qtbot, wire, console, how):
+    assert not console.controller.holds_control
+    if how == "button":
+        qtbot.mouseClick(console.bar.stop, Qt.MouseButton.LeftButton)
+    else:
+        qtbot.keyClick(console, K.Key_Space if how == "space" else K.Key_Escape)
+    qtbot.waitUntil(lambda: len(stops(wire, console)) == 3, timeout=2000)
+    qtbot.wait(200)
+    assert len(stops(wire, console)) == 3
+    assert wire.adapter.stopped
+
+
+def test_after_stop_intents_dropped_until_take(qtbot, wire, console):
+    take(qtbot, console)
+    qtbot.keyPress(console, K.Key_W)
+    qtbot.waitUntil(lambda: any(r.channels["linear"] > 0 for r in wire.adapter.relayed), timeout=2000)
+    qtbot.keyClick(console, K.Key_Space)
+    qtbot.waitUntil(lambda: console.controller.stopped, timeout=2000)
+    qtbot.waitUntil(console.stop_notice.isVisible, timeout=1000)
+    assert "STOPPED" in console.stop_notice.label.text()
+    n = len(wire.adapter.relayed)
+    qtbot.wait(400)
+    assert len(wire.adapter.relayed) == n
+    assert wire.adapter.firmware[-1] == ("S",) or all(c[0] != "V" for c in wire.adapter.firmware[-3:])
+    qtbot.keyClick(console, K.Key_T)                  # W still held: re-take, but not re-armed
+    qtbot.waitUntil(lambda: not console.controller.stopped, timeout=2000)
+    qtbot.wait(300)
+    assert all(r.channels["linear"] == 0 for r in wire.adapter.relayed[n:])
+    assert not console.stop_notice.isVisible()
+    qtbot.keyRelease(console, K.Key_W)
+    qtbot.wait(120)
+    qtbot.keyPress(console, K.Key_W)
+    qtbot.waitUntil(lambda: any(r.channels["linear"] > 0 for r in wire.adapter.relayed[n:]), timeout=2000)
+    qtbot.keyRelease(console, K.Key_W)
+
+
+def test_human_preemption_stops_this_console(qtbot, wire, console):
+    take(qtbot, console)
+    other = Controller(wire.bus(), wire.description, label="second console")
+    other.take()
+    qtbot.waitUntil(lambda: not console.controller.holds_control, timeout=3000)
+    qtbot.wait(150)     # an Intent already in flight may land
+    n = len(mine(wire, console))
+    qtbot.wait(500)
+    assert len(mine(wire, console)) == n
+    assert wire.adapter.holder_id == other.id
+    qtbot.waitUntil(lambda: console.bar.holder.text() == "second console", timeout=2000)
+    assert console.preempt_notice.isVisible()
+
+
+def test_agent_cannot_take_from_console(qtbot, wire, console):
+    take(qtbot, console)
+    agent = Controller(wire.bus(), wire.description, role=pb.ROLE_AGENT, label="agent")
+    agent.take()
+    qtbot.waitUntil(lambda: any(e.code == "CONTROL_DENIED" for e in wire.adapter.events), timeout=3000)
+    assert wire.adapter.holder_id == console.controller.id
+    n = len(mine(wire, console))
+    qtbot.wait(300)
+    assert len(mine(wire, console)) > n
+    assert console.controller.holds_control
+
+
+def test_close_publishes_stop_then_release(qtbot, wire, console):
+    take(qtbot, console)
+    cid = console.controller.id
+    console.close()
+    qtbot.waitUntil(lambda: wire.adapter.holder_id == "", timeout=3000)
+    seq = [r.msg for r in wire.adapter.received
+           if (r.topic == "cmd/stop" and r.msg.sender_id == cid)
+           or (r.topic == "control/request" and r.msg.controller_id == cid)]
+    kinds = ["stop" if isinstance(m, pb.Stop) else m.action for m in seq]
+    # Stop and ControlRequest are different keys whose callbacks may run on different threads: only the
+    # first Stop, 100 ms ahead, reliably arrives before RELEASE (all three are sent before it).
+    release = kinds.index(pb.ControlRequest.ACTION_RELEASE)
+    assert "stop" in kinds[:release] and kinds.count("stop") == 3
+    assert wire.adapter.stopped
+
+
+def test_shift_full_scale_and_max_speed_slider(qtbot, wire, console):
+    take(qtbot, console)
+    qtbot.keyPress(console, K.Key_S, Qt.KeyboardModifier.ShiftModifier)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] == pytest.approx(-1.0), timeout=2000)
+    qtbot.keyRelease(console, K.Key_S, Qt.KeyboardModifier.ShiftModifier)
+    console.setup_tab.speed.setValue(30)
+    qtbot.keyPress(console, K.Key_S)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] == pytest.approx(-0.3), timeout=2000)
+    qtbot.keyRelease(console, K.Key_S)
+    assert console.settings.get("max_speed") == pytest.approx(0.3)
+
+
+def test_pan_setpoint_persists_across_ticks(qtbot, wire, console):
+    take(qtbot, console)
+    qtbot.keyClick(console, K.Key_Q)
+    qtbot.keyClick(console, K.Key_Q)
+    qtbot.wait(400)
+    pans = [m.channels["pan"] for m in mine(wire, console)[-6:]]
+    assert pans == [100.0] * 6
+    for _ in range(40):
+        qtbot.keyClick(console, K.Key_Q)
+    qtbot.wait(150)
+    assert mine(wire, console)[-1].channels["pan"] == 180.0      # clamped to the description
+
+
+def test_typing_in_the_note_field_never_drives(qtbot, wire, console):
+    notes = []
+    wire.adapter_bus.subscribe(busmod.session_key("note"), lambda k, m: notes.append(m))
+    take(qtbot, console)
+    console.tabs.setCurrentWidget(console.events_tab)
+    field = console.events_tab.note
+    field.setFocus()
+    qtbot.waitUntil(field.hasFocus, timeout=1000)
+    qtbot.keyClicks(field, "wasd went well ")
+    qtbot.keyPress(field, K.Key_W)
+    qtbot.wait(400)
+    qtbot.keyRelease(field, K.Key_W)
+    assert all(m.channels["linear"] == 0 and m.channels["angular"] == 0 for m in mine(wire, console))
+    assert stops(wire, console) == []            # Space typed a space, it did not stop
+    assert field.text() == "wasd went well w"
+    qtbot.keyClick(field, K.Key_Return)
+    qtbot.waitUntil(lambda: any(n.text == "wasd went well w" for n in notes), timeout=2000)
+    qtbot.keyClick(field, K.Key_Escape)          # Esc stops even while typing
+    qtbot.waitUntil(lambda: len(stops(wire, console)) == 3, timeout=2000)
+    qtbot.mouseClick(console.bar.stop, Qt.MouseButton.LeftButton)   # the button works with a focused field
+    qtbot.waitUntil(lambda: len(stops(wire, console)) == 6, timeout=2000)
+
+
+def test_safety_bar_shows_state(qtbot, wire, console):
+    qtbot.waitUntil(lambda: console.bar.mode.text() == "IDLE", timeout=2000)
+    qtbot.waitUntil(console.bar.sim.isVisible, timeout=3000)   # Info comes every 2 s
+    assert console.bar.pack.text() == "11.80 V"
+    assert console.bar.rec.text() == "NO LOGGER"
+    wire.adapter.set_range(40)
+    take(qtbot, console)
+    qtbot.keyPress(console, K.Key_W)
+    qtbot.waitUntil(lambda: console.bar.mode.text() == "BLOCKED", timeout=2000)
+    qtbot.keyRelease(console, K.Key_W)
+    assert all(a == 0 for a in wire.adapter.applied)

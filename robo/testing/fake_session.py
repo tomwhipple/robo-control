@@ -1,0 +1,71 @@
+"""The console against the fake adapter, on a private namespace and loopback endpoint (no robot repo needed).
+
+    python -m robo.testing.fake_session [--demo-agent] [--no-cameras] [-- <console arguments>]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+from robo import bus as busmod
+from robo.testing.fake_adapter import DEFAULT_DESCRIPTION, FakeAdapter, World
+from robo.testing.wire import free_port
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    console_args: list[str] = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, console_args = argv[:i], argv[i + 1:]
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--demo-agent", action="store_true", help="an agent drives the rover until you take control")
+    ap.add_argument("--no-cameras", action="store_true")
+    ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION))
+    args = ap.parse_args(argv)
+
+    endpoint = f"tcp/127.0.0.1:{free_port()}"
+    os.environ.setdefault("ROBO_NS", f"fake_{uuid.uuid4().hex[:8]}")
+    os.environ["ROBO_ZENOH_SCOUTING"] = "0"
+    os.environ.pop("ROBO_ZENOH_CONNECT", None)
+    os.environ["ROBO_ZENOH_LISTEN"] = endpoint
+    bus = busmod.Bus()
+    child_env = dict(os.environ, ROBO_ZENOH_CONNECT=endpoint)
+    child_env.pop("ROBO_ZENOH_LISTEN")
+    child_env["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(ROOT / "build" / "gen" / "py")])
+
+    adapter = FakeAdapter(args.description, bus, world=World())
+    sources = []
+    if not args.no_cameras:
+        from robo.testing.mjpeg_source import MjpegSource
+        from robo.testing.scenes import mast_painter, overview_painter
+        sources = [MjpegSource(mast_painter(adapter)).start(), MjpegSource(overview_painter(adapter)).start()]
+        adapter.cameras = {"mast": sources[0].url, "overview": sources[1].url}
+    adapter.start()
+    agent = None
+    if args.demo_agent:
+        from robo.testing.demo_agent import DemoAgent
+        agent = DemoAgent(bus, adapter.d).start()
+    try:
+        code = subprocess.call([sys.executable, "-m", "robo.console", "--robot", adapter.robot_id,
+                                "--description", args.description, *console_args], env=child_env, cwd=ROOT)
+    except KeyboardInterrupt:
+        code = 130
+    finally:
+        if agent:
+            agent.close()
+        adapter.close()
+        for s in sources:
+            s.close()
+        bus.close()
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

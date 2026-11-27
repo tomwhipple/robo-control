@@ -1,0 +1,116 @@
+"""A test-only MJPEG-over-HTTP source (multipart/x-mixed-replace) serving generated frames."""
+from __future__ import annotations
+
+import io
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable
+
+from PIL import Image, ImageDraw
+
+BOUNDARY = "robo-frame"
+
+Painter = Callable[[ImageDraw.ImageDraw, int, int, int], None]
+
+
+def test_pattern(name: str) -> Painter:
+    bars = [(192, 192, 192), (192, 192, 0), (0, 192, 192), (0, 192, 0), (192, 0, 192), (192, 0, 0), (0, 0, 192)]
+
+    def paint(d: ImageDraw.ImageDraw, w: int, h: int, n: int) -> None:
+        bw = w // len(bars)
+        for i, c in enumerate(bars):
+            d.rectangle([i * bw, 0, (i + 1) * bw, int(h * 0.66)], fill=c)
+        d.rectangle([0, int(h * 0.66), w, h], fill=(24, 24, 28))
+        x = (n * 6) % w
+        d.rectangle([x, int(h * 0.7), x + 40, int(h * 0.78)], fill=(240, 240, 240))
+        d.text((16, int(h * 0.84)), f"{name}  frame {n}  {time.strftime('%H:%M:%S')}", fill=(230, 230, 230))
+
+    return paint
+
+
+class MjpegSource:
+    """Serves frames from paint(draw, w, h, frame_no) at `fps` on 127.0.0.1:<port>/stream."""
+
+    def __init__(self, paint: Painter, port: int = 0, fps: float = 15.0, size: tuple[int, int] = (640, 480),
+                 quality: int = 80) -> None:
+        self.paint, self.fps, self.size, self.quality = paint, fps, size, quality
+        self._frame: bytes = b""
+        self._cond = threading.Condition()
+        self._n = 0
+        self._stop = threading.Event()
+        source = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={BOUNDARY}")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                seen = -1
+                try:
+                    while not source._stop.is_set():
+                        with source._cond:
+                            source._cond.wait_for(lambda: source._n != seen or source._stop.is_set(), 1.0)
+                            frame, seen, t = source._frame, source._n, source._t
+                        if not frame:
+                            continue
+                        self.wfile.write(
+                            f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n"
+                            f"X-Timestamp: {t:.6f}\r\n\r\n".encode())
+                        self.wfile.write(frame)
+                        self.wfile.write(b"\r\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        self._t = 0.0
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}/stream"
+        self._threads = [threading.Thread(target=self.server.serve_forever, daemon=True, name="mjpeg-http"),
+                         threading.Thread(target=self._render, daemon=True, name="mjpeg-render")]
+
+    def start(self) -> "MjpegSource":
+        for t in self._threads:
+            t.start()
+        return self
+
+    def _render(self) -> None:
+        img = Image.new("RGB", self.size)
+        draw = ImageDraw.Draw(img)
+        buf = io.BytesIO()
+        n = 0
+        period = 1.0 / self.fps
+        next_t = time.monotonic()
+        while not self._stop.is_set():
+            n += 1
+            self.paint(draw, self.size[0], self.size[1], n)
+            buf.seek(0)
+            buf.truncate()
+            img.save(buf, "JPEG", quality=self.quality)
+            with self._cond:
+                self._frame, self._n, self._t = buf.getvalue(), n, time.time()
+                self._cond.notify_all()
+            next_t += period
+            time.sleep(max(0.0, next_t - time.monotonic()))
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+if __name__ == "__main__":
+    src = MjpegSource(test_pattern("test")).start()
+    print(src.url, flush=True)
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        src.close()

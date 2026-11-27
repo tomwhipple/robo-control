@@ -1,0 +1,170 @@
+"""Controller rules (docs/interfaces.md §2) on the wire, against the fake adapter. No Qt."""
+import time
+
+import pytest
+
+import robo_v1_pb2 as pb
+from robo.controller import Controller, RobotDescription
+from robo.testing.fake_adapter import DEFAULT_DESCRIPTION
+from robo.testing.wire import Wire
+
+pytestmark = pytest.mark.timeout(30)
+
+
+@pytest.fixture
+def wire(monkeypatch):
+    w = Wire(monkeypatch).start()
+    yield w
+    w.close()
+
+
+def wait(pred, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return pred()
+
+
+def connected(wire, role=pb.ROLE_HUMAN, label="test") -> Controller:
+    c = Controller(wire.bus(), wire.description, role=role, label=label)
+    assert wait(lambda: c.control_state is not None and c.state is not None, 5), "no data from the adapter"
+    return c
+
+
+def take(c: Controller) -> None:
+    c.take()
+    assert wait(lambda: c.holds_control), "control not granted"
+
+
+def intents_from(wire, c):
+    return [m for m in wire.adapter.messages("cmd/intent") if m.controller_id == c.id]
+
+
+def run_ticks(c: Controller, seconds: float) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        c.tick()
+        time.sleep(0.05)
+
+
+def test_description_loads():
+    d = RobotDescription.load(DEFAULT_DESCRIPTION)
+    assert d.id == "rover" and d.kind == "diff_drive"
+    assert [c.name for c in d.motion_channels] == ["linear", "angular"]
+    assert [c.name for c in d.position_channels] == ["pan"]
+    assert d.power["min_v"] == 10.5 and d.power["max_v"] == 12.6
+    assert d.actuator("left_wheel").max == 150 and d.sensor("range").warn_below == 80
+
+
+def test_no_intent_without_control(wire):
+    c = connected(wire)
+    c.set_motion("linear", 1)
+    c.set_deadman(True)
+    for _ in range(10):
+        assert c.tick() is None
+        time.sleep(0.02)
+    time.sleep(0.2)
+    assert intents_from(wire, c) == []
+
+
+def test_motion_zero_unless_deadman_and_rearm(wire):
+    c = connected(wire)
+    c.set_motion("linear", 0.5)
+    c.set_deadman(True)          # held through the take: must not move until released once
+    take(c)
+    assert c.tick().channels["linear"] == 0
+    c.set_deadman(False)
+    assert c.tick().channels["linear"] == 0
+    c.set_deadman(True)
+    assert c.tick().channels["linear"] == pytest.approx(0.5)
+    assert wait(lambda: any(r.channels["linear"] == pytest.approx(0.5) for r in wire.adapter.relayed))
+
+
+def test_clamp_to_description(wire):
+    c = connected(wire)
+    take(c)
+    c.set_deadman(False)
+    c.tick()
+    c.set_motion("linear", 5)
+    c.set_motion("angular", -9)
+    c.set_position("pan", 500)
+    c.set_deadman(True)
+    m = c.tick()
+    assert m.channels["linear"] == 1.0 and m.channels["angular"] == -1.0 and m.channels["pan"] == 180
+    with pytest.raises(KeyError):
+        c.set_motion("pan", 1)
+
+
+def test_position_channel_holds_its_setpoint(wire):
+    c = connected(wire)
+    take(c)
+    assert "pan" not in c.tick().channels      # unset: the robot keeps its own value
+    c.set_position("pan", 120)
+    for _ in range(3):
+        assert c.tick().channels["pan"] == 120
+    c.nudge_position("pan", -5)
+    assert c.tick().channels["pan"] == 115
+
+
+def test_stop_three_times_without_event_loop(wire):
+    c = connected(wire)                          # does not hold control
+    t0 = time.monotonic()
+    c.stop("test")
+    assert time.monotonic() - t0 < 0.03          # does not block
+    assert wait(lambda: len([s for s in wire.adapter.messages("cmd/stop") if s.sender_id == c.id]) == 3)
+    stops = [r for r in wire.adapter.received if r.topic == "cmd/stop" and r.msg.sender_id == c.id]
+    gaps = [b.t - a.t for a, b in zip(stops, stops[1:])]
+    assert all(0.03 < g < 0.2 for g in gaps), gaps
+    assert wait(lambda: wire.adapter.stopped)
+
+
+def test_stop_latch_drops_intents_until_retake(wire):
+    c = connected(wire)
+    take(c)
+    c.set_deadman(False)
+    c.tick()
+    c.set_motion("linear", 0.4)
+    c.set_deadman(True)
+    c.tick()
+    assert wait(lambda: len(wire.adapter.relayed) > 0)
+    c.stop("test", wait=True)
+    assert wait(lambda: c.stopped)
+    n = len(wire.adapter.relayed)
+    run_ticks(c, 0.3)
+    assert len(wire.adapter.relayed) == n
+    take(c)
+    assert wait(lambda: not c.stopped)
+    assert c.tick().channels["linear"] == 0      # dead-man still held: not re-armed
+    c.set_deadman(False)
+    c.tick()
+    c.set_deadman(True)
+    assert c.tick().channels["linear"] == pytest.approx(0.4)
+    assert wait(lambda: len(wire.adapter.relayed) > n)
+
+
+def test_human_preempts_and_agent_is_denied(wire):
+    human = connected(wire, label="human console")
+    agent = connected(wire, role=pb.ROLE_AGENT, label="agent")
+    take(agent)
+    take(human)
+    assert wait(lambda: not agent.holds_control)
+    assert agent.tick() is None
+    agent.take()
+    assert wait(lambda: any(e.code == "CONTROL_DENIED" for e in wire.adapter.events))
+    time.sleep(0.2)
+    assert human.holds_control and wire.adapter.holder_id == human.id
+
+
+def test_shutdown_stops_then_releases(wire):
+    c = connected(wire)
+    take(c)
+    c.shutdown()
+    assert wait(lambda: wire.adapter.holder_id == "")
+    mine = [r.msg for r in wire.adapter.received
+            if (r.topic == "cmd/stop" and r.msg.sender_id == c.id)
+            or (r.topic == "control/request" and r.msg.controller_id == c.id)]
+    kinds = ["stop" if isinstance(m, pb.Stop) else m.action for m in mine]
+    assert kinds[0] == pb.ControlRequest.ACTION_TAKE and kinds.count("stop") == 3
+    assert kinds.index("stop") < kinds.index(pb.ControlRequest.ACTION_RELEASE)   # see test_console

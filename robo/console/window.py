@@ -1,0 +1,400 @@
+"""The console window: one robot, its safety bar, tabs, and the 20 Hz input/Intent loop on the GUI thread.
+
+The Intent tick runs on a QTimer in the GUI thread on purpose: if the GUI freezes, no Intent goes out
+and the firmware's own timeout stops the robot.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import time
+
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, QLineEdit, QMainWindow,
+                             QPlainTextEdit, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
+
+import robo_v1_pb2 as pb
+from robo import bus as busmod
+from robo.console import theme
+from robo.console.bridge import BusBridge
+from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
+from robo.console.inputs import InputMixer, KeyboardState
+from robo.console.pad_binding import PadBinding
+from robo.console.safety_bar import SafetyBar
+from robo.console.settings import Settings
+from robo.console.tabs.events import EventsTab
+from robo.console.tabs.setup import SetupTab
+from robo.console.tabs.state import StateTab
+from robo.console.widgets import Notice
+from robo.controller import INTENT_HZ, Controller, RobotDescription, role_name
+
+NO_DATA_S = 1.0
+NO_LOGGER_S = 3.0
+CONTROL_STALE_S = 1.5
+UI_REFRESH_MS = 100
+
+K = Qt.Key
+MOTION_KEYS = {K.Key_W: "forward", K.Key_Up: "forward", K.Key_S: "back", K.Key_Down: "back",
+               K.Key_A: "left", K.Key_Left: "left", K.Key_D: "right", K.Key_Right: "right"}
+TEXT_WIDGETS = (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)
+
+
+def is_text_entry(w: QWidget | None) -> bool:
+    if isinstance(w, TEXT_WIDGETS):
+        return not getattr(w, "isReadOnly", lambda: False)()
+    return isinstance(w, QComboBox) and w.isEditable()
+
+
+def _since(ns: int) -> str:
+    return dt.datetime.fromtimestamp(ns / 1e9).strftime("%H:%M:%S") if ns else ""
+
+
+class ConsoleWindow(QMainWindow):
+    crash_reported = pyqtSignal(dict)
+
+    def __init__(self, description: RobotDescription, bus: busmod.Bus, *, label: str = "console",
+                 pad_backend: PadBackend | None = None, settings: Settings | None = None,
+                 controller: Controller | None = None) -> None:
+        super().__init__()
+        self.d = description
+        self.bus = bus
+        self.settings = settings or Settings(description.id)
+        self.controller = controller or Controller(bus, description, role=pb.ROLE_HUMAN, label=label)
+        self.mapping = PadMapping.from_dict(self.settings.get("mapping", {}))
+        self.mixer = InputMixer(self.controller, float(self.settings.get("max_speed", 0.6)))
+        self.keyboard = KeyboardState()
+        self.binding = PadBinding(pad_backend if pad_backend is not None else open_backend(), self.settings,
+                                  description.id)
+        self.pad_reader = PadReader(self.mapping)
+        self.pad_snapshot = None
+        self.pad_deadman = False
+        self._pad_was_bound: str | None = None
+        self._state: pb.State | None = None
+        self._state_rx: float | None = None
+        self._info: pb.Info | None = None
+        self._session: pb.SessionState | None = None
+        self._session_rx: float | None = None
+        self._last_control: tuple | None = None
+        self._last_stop: tuple[str, str, float] | None = None
+        self._last_tick = time.monotonic()
+        self._closed = False
+        self.ticks = 0
+        self._refreshes = 0
+
+        self.setWindowTitle(f"{description.name} — robo-control")
+        self.resize(1440, 900)
+        self.setMinimumSize(1180, 760)
+        central = QWidget()
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+        self.bar = SafetyBar(description.name, description.id, description.kind)
+        lay.addWidget(self.bar)
+        self.stop_notice = Notice(theme.BAD, "TAKE CONTROL  (T)")
+        self.preempt_notice = Notice(theme.WARN, "TAKE CONTROL  (T)")
+        self.pad_notice = Notice(theme.WARN, dismissable=True)
+        self.crash_notice = Notice(theme.BAD, dismissable=True)
+        for n in (self.stop_notice, self.preempt_notice, self.pad_notice, self.crash_notice):
+            lay.addWidget(n)
+        self.stop_notice.action.connect(self.take_control)
+        self.preempt_notice.action.connect(self.take_control)
+
+        self.tabs = QTabWidget()
+        self.tabs.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tabs.tabBar().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.state_tab = StateTab(description, self.settings.get("camera_layout", "inset"))
+        self.state_tab.perception.layout_changed.connect(lambda m: self.settings.set("camera_layout", m))
+        self.tabs.addTab(self.state_tab, "Current state")
+        self.tabs.addTab(self._history_tab(), "History")
+        self.events_tab = EventsTab()
+        self.events_tab.note_requested.connect(self.add_note)
+        self.tabs.addTab(self.events_tab, "Events")
+        self.setup_tab = SetupTab(self.binding, self.mapping, self.mixer.max_speed, self.controller)
+        self.setup_tab.mapping_changed.connect(lambda: self.settings.set("mapping", self.mapping.to_dict()))
+        self.setup_tab.max_speed_changed.connect(self._set_max_speed)
+        self.tabs.addTab(self.setup_tab, "Setup")
+        lay.addWidget(self.tabs, 1)
+        self.setCentralWidget(central)
+
+        self.bar.stop_clicked.connect(lambda: self.stop("STOP button"))
+        self.bar.take_clicked.connect(self.take_control)
+        self.bar.release_clicked.connect(self.release_control)
+        self.crash_reported.connect(self._on_crash)
+
+        self.bridge = BusBridge(bus, description.id, self)
+        self.bridge.state.connect(self._on_state)
+        self.bridge.info.connect(self._on_info)
+        self.bridge.event.connect(self.events_tab.add_event)
+        self.bridge.control.connect(self._on_control)
+        self.bridge.stop.connect(self._on_stop)
+        self.bridge.session.connect(self._on_session)
+        self.bridge.note.connect(self.events_tab.add_note)
+
+        app = QApplication.instance()
+        app.installEventFilter(self)
+        app.focusChanged.connect(self._on_focus_changed)
+        app.applicationStateChanged.connect(self._on_app_state)
+
+        self.tick_timer = QTimer(self)
+        self.tick_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.tick_timer.timeout.connect(self.tick)
+        self.tick_timer.start(1000 // INTENT_HZ)
+        self.ui_timer = QTimer(self)
+        self.ui_timer.timeout.connect(self.refresh)
+        self.ui_timer.start(UI_REFRESH_MS)
+        self.refresh()
+        self.setup_tab.refresh_pads()
+
+    def _history_tab(self) -> QWidget:
+        try:
+            from robo.console.tabs.history import HistoryTab
+            return HistoryTab(self.d, self.bus)
+        except Exception as err:  # the History tab is optional; the console must still drive
+            lab = QLabel(f"History is not available in this build.\n\n{type(err).__name__}: {err}")
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lab.setStyleSheet(f"color:{theme.MUTED};")
+            lab.setWordWrap(True)
+            return lab
+
+    # -- commands ----------------------------------------------------------------------------------
+    def stop(self, reason: str) -> None:
+        self.controller.stop(reason)
+
+    def take_control(self) -> None:
+        self.controller.take()
+
+    def release_control(self) -> None:
+        self.controller.release()
+
+    def add_note(self, text: str) -> None:
+        self.bus.publish(busmod.session_key("note"), pb.Note(author=self.controller.label, text=text))
+
+    def _set_max_speed(self, v: float) -> None:
+        self.mixer.max_speed = v
+        self.settings.set("max_speed", v)
+
+    # -- the 20 Hz loop ----------------------------------------------------------------------------
+    def keyboard_active(self) -> bool:
+        return (self.isActiveWindow() and not self.isMinimized()
+                and not is_text_entry(QApplication.focusWidget()))
+
+    def tick(self) -> None:
+        now = time.monotonic()
+        dt_s, self._last_tick = now - self._last_tick, now
+        snap = self.binding.poll()
+        self.pad_snapshot = snap
+        if self.binding.bound is not None:
+            self._pad_was_bound = self.binding.bound.name
+            self.pad_notice.hide()
+        elif self.binding.unplugged and self._pad_was_bound:
+            self.pad_notice.show_text(f"Game controller “{self._pad_was_bound}” unplugged — "
+                                      "dead-man released, motion zeroed. Plug it back in to resume.")
+            self._pad_was_bound = None
+        cmd = self.pad_reader.command(snap) if snap is not None else None
+        if snap is None:
+            self.pad_reader.reset()
+        self.pad_deadman = bool(cmd and cmd.deadman)
+        if cmd and cmd.stop:
+            self.stop("game controller STOP")
+        if cmd and cmd.take:
+            self.take_control()
+        self.mixer.apply(self.keyboard, self.keyboard_active(), cmd, dt_s)
+        self.controller.tick(now)
+        self.ticks += 1
+        self.setup_tab.show_snapshot(snap)
+
+    # -- keyboard ----------------------------------------------------------------------------------
+    def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
+        t = ev.type()
+        if t in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and isinstance(obj, QWidget) \
+                and obj.window() is self:
+            return self._key(ev, t == QEvent.Type.KeyPress)
+        if obj is self and t in (QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
+            self.keyboard.clear()
+        return False
+
+    def _key(self, ev: QKeyEvent, down: bool) -> bool:
+        key = ev.key()
+        mods = ev.modifiers()
+        self.keyboard.shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        typing = is_text_entry(QApplication.focusWidget())
+        if key == K.Key_Escape:
+            if down and not ev.isAutoRepeat():
+                self.stop("Esc key")
+            return True
+        if typing:
+            if not down and key in MOTION_KEYS:
+                self.keyboard.release(MOTION_KEYS[key])
+            return False
+        if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier
+                   | Qt.KeyboardModifier.AltModifier):
+            return False
+        if key == K.Key_Space:
+            if down and not ev.isAutoRepeat():
+                self.stop("Space key")
+            return True
+        if key in MOTION_KEYS:
+            if not ev.isAutoRepeat():
+                (self.keyboard.press if down else self.keyboard.release)(MOTION_KEYS[key])
+            return True
+        if key in (K.Key_Q, K.Key_E):
+            if down:
+                self.mixer.nudge_aim(1 if key == K.Key_Q else -1)
+            return True
+        if key == K.Key_T:
+            if down and not ev.isAutoRepeat():
+                self.take_control()
+            return True
+        if key == K.Key_R:
+            if down and not ev.isAutoRepeat():
+                self.release_control()
+            return True
+        return False
+
+    def _on_focus_changed(self, _old: QWidget | None, new: QWidget | None) -> None:
+        if is_text_entry(new):
+            self.keyboard.clear()
+
+    def _on_app_state(self, state: Qt.ApplicationState) -> None:
+        if state != Qt.ApplicationState.ApplicationActive:
+            self.keyboard.clear()
+
+    def changeEvent(self, ev: QEvent) -> None:
+        if ev.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange):
+            if not self.isActiveWindow() or self.isMinimized():
+                self.keyboard.clear()
+        super().changeEvent(ev)
+
+    # -- bus ---------------------------------------------------------------------------------------
+    def _on_state(self, st: pb.State) -> None:
+        self._state, self._state_rx = st, time.monotonic()
+        self.state_tab.show_state(st)
+
+    def _on_info(self, info: pb.Info) -> None:
+        self._info = info
+        self.bar.set_simulated(info.simulated)
+        self.state_tab.perception.set_cameras(dict(info.cameras))
+
+    def _on_session(self, s: pb.SessionState) -> None:
+        self._session, self._session_rx = s, time.monotonic()
+
+    def _who(self, cs: pb.ControlState) -> str:
+        if cs.holder_id == self.controller.id:
+            return "this console"
+        return f"{cs.holder_label or cs.holder_id} ({role_name(cs.holder_role)})"
+
+    def _on_control(self, cs: pb.ControlState) -> None:
+        key = (cs.holder_id, cs.stopped)
+        prev = self._last_control
+        self._last_control = key
+        if prev == key:
+            return
+        if prev is None:
+            prev = ("", False)
+        if prev[0] != cs.holder_id:
+            if cs.holder_id:
+                self.events_tab.add_control(cs, f"{self._who(cs)} holds control")
+            else:
+                self.events_tab.add_control(cs, "control is free")
+        if prev[1] != cs.stopped:
+            self.events_tab.add_control(cs, "stop latched: intents are dropped until control is taken"
+                                        if cs.stopped else "stop cleared", 2 if cs.stopped else 1)
+        self.refresh()
+
+    def _on_stop(self, stop: pb.Stop) -> None:
+        now = time.monotonic()
+        last = self._last_stop
+        if last and last[0] == stop.sender_id and last[1] == stop.reason and now - last[2] < 0.5:
+            return
+        self._last_stop = (stop.sender_id, stop.reason, now)
+        self.events_tab.add_stop(stop, stop.sender_id == self.controller.id)
+
+    def _on_crash(self, record: dict) -> None:
+        where = record.get("function", "?")
+        self.crash_notice.show_text(
+            f"Internal error recorded: {record.get('type', 'Exception')} in {where}. Control was stopped and "
+            f"released. Record: {record.get('path', '')}")
+        hdr = pb.Header(source_time_ns=busmod.now_ns())
+        self.events_tab.add(hdr, 3, "console", "CRASH", f"{record.get('type')}: {record.get('message', '')}")
+
+    # -- the 10 Hz display refresh -----------------------------------------------------------------
+    def refresh(self) -> None:
+        now = time.monotonic()
+        c = self.controller
+        st_age = None if self._state_rx is None else now - self._state_rx
+        fresh = st_age is not None and st_age < NO_DATA_S
+        st = self._state
+        self.bar.set_mode(st.mode if (st and fresh) else None)
+        if not fresh:
+            self.state_tab.schematic.show_state(None)
+        self.bar.set_link(st_age)
+        lo, hi = float(self.d.power.get("min_v", 0)), float(self.d.power.get("max_v", 0))
+        self.bar.set_pack(st.pack_v if st and fresh else None, lo, hi, self.d.power.get("nominal_v"))
+        self.bar.set_flags(list(st.flags) if st and fresh else [])
+
+        cs = c.control_state
+        cs_age = c.control_age_s(now)
+        holding = c.holds_control
+        if cs is None or cs_age is None or cs_age > CONTROL_STALE_S:
+            self.bar.set_control("Unknown", "no control state from the robot", theme.MUTED, False)
+        elif not cs.holder_id:
+            self.bar.set_control("Free", "nobody holds control", theme.MUTED, False)
+        elif cs.holder_id == c.id:
+            self.bar.set_control("You", f"{role_name(c.role)} · since {_since(cs.held_since_ns)}", theme.OK,
+                                 holding)
+        else:
+            colour = theme.WARN
+            self.bar.set_control(cs.holder_label or cs.holder_id,
+                                 f"{role_name(cs.holder_role)} · since {_since(cs.held_since_ns)}", colour, False)
+        if cs is not None and cs.stopped:
+            self.stop_notice.show_text("STOPPED — take control to resume")
+        else:
+            self.stop_notice.hide()
+        if c.wants_control and cs is not None and cs.holder_id and cs.holder_id != c.id:
+            self.preempt_notice.show_text(f"Control was taken by {self._who(cs)}. This window is not driving.")
+        else:
+            self.preempt_notice.hide()
+
+        bound = self.binding.bound
+        if bound is not None:
+            held = self.pad_deadman
+            self.bar.set_pad(bound.name if len(bound.name) <= 26 else bound.name[:25] + "…",
+                             "dead-man HELD" if held else "dead-man released",
+                             theme.OK if held else theme.TEXT)
+        elif self.binding.unplugged:
+            self.bar.set_pad("UNPLUGGED", self.binding.wanted_name or "", theme.BAD)
+        else:
+            self.bar.set_pad("none bound", "keyboard only · Setup tab", theme.MUTED)
+
+        s_age = None if self._session_rx is None else now - self._session_rx
+        if s_age is None or s_age > NO_LOGGER_S:
+            self.bar.set_recording("NO LOGGER", theme.WARN, False)
+        elif self._session.recording:
+            self.bar.set_recording("● REC", theme.BAD, True)
+        else:
+            self.bar.set_recording("idle — not recording", theme.MUTED, False)
+        self.state_tab.perception.tick()
+        self._refreshes += 1
+        if self.tabs.currentWidget() is self.setup_tab and self._refreshes % 5 == 0:
+            self.setup_tab.refresh_pads()
+
+    # -- shutdown ----------------------------------------------------------------------------------
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.tick_timer.stop()
+        self.ui_timer.stop()
+        try:
+            self.controller.shutdown("console closed")
+        finally:
+            self.bridge.close()
+            self.binding.close()
+            self.state_tab.perception.close_streams()
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+
+    def closeEvent(self, ev) -> None:
+        self.shutdown()
+        super().closeEvent(ev)

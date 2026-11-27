@@ -40,7 +40,7 @@ class HistoryTab(QWidget):
         self.path_label = QLabel(f"Sessions directory: {self.sessions_dir}")
         self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.error = QLabel()
-        self.error.setStyleSheet("color: #b00020")
+        self.error.setStyleSheet("color: #e5484d")
         self.error.setWordWrap(True)
         self.error.hide()
         self.table = QTableWidget(0, len(HEADERS))
@@ -88,7 +88,7 @@ class HistoryTab(QWidget):
     def _render_status(self) -> None:
         s = self._last_state
         if s is None or time.monotonic() - self._last_state_at > LOGGER_ABSENT_S:
-            text, color = "No logger: nothing is being recorded", "#b00020"
+            text, color = "No logger: nothing is being recorded", "#e5484d"
         elif s.recording:
             text, color = f"Recording {s.session_id}: {s.messages} messages, {s.bytes / 1024:.0f} KiB", "#1b5e20"
         else:

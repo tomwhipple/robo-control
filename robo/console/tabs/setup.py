@@ -1,0 +1,315 @@
+"""Setup tab: game-controller binding, live view and mapping; the keyboard map; bus details."""
+from __future__ import annotations
+
+import os
+
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout,
+                             QHeaderView, QLabel, QListWidget, QListWidgetItem, QPushButton, QSlider, QTableWidget,
+                             QTableWidgetItem, QVBoxLayout, QWidget)
+
+from robo import bus as busmod
+from robo.console import theme
+from robo.console.gamepad import AXES, AXIS_LABELS, BUTTON_LABELS, BUTTONS, PadMapping
+from robo.console.pad_binding import PadBinding
+from robo.console.pad_view import PadView
+from robo.controller import Controller, role_name
+
+KEYS = [("W / ↑", "forward"), ("S / ↓", "back"), ("A / ←", "turn left"), ("D / →", "turn right"),
+        ("Shift (held)", "full speed instead of the max-speed scale"), ("Q / E", "pan left / right, 5° a press"),
+        ("Space / Esc", "STOP (Esc also while typing)"), ("T", "take control"), ("R", "release control")]
+
+
+def _caption(text: str) -> QLabel:
+    lab = QLabel(text)
+    lab.setStyleSheet(f"color:{theme.MUTED}; font-size:11px;")
+    lab.setWordWrap(True)
+    return lab
+
+
+class SetupTab(QWidget):
+    mapping_changed = pyqtSignal()
+    max_speed_changed = pyqtSignal(float)
+
+    def __init__(self, binding: PadBinding, mapping: PadMapping, max_speed: float, controller: Controller,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.binding, self.mapping, self.controller = binding, mapping, controller
+        self._pad_keys: list[str] = []
+        self._loading = False
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 4, 10, 10)
+        lay.setSpacing(12)
+
+        # -- pads ----------------------------------------------------------------------------------
+        pads = QGroupBox("GAME CONTROLLER")
+        pl = QVBoxLayout(pads)
+        pl.setSpacing(8)
+        pl.addWidget(_caption("Bind a pad to this window to drive with it. A pad bound to another console "
+                              "is shown as in use and cannot be bound here."))
+        self.pad_list = QListWidget()
+        self.pad_list.setFixedHeight(96)
+        self.pad_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.pad_list.currentRowChanged.connect(lambda _r: self._update_buttons())
+        pl.addWidget(self.pad_list)
+        row = QHBoxLayout()
+        self.bind_btn = QPushButton("Bind to this window")
+        self.unbind_btn = QPushButton("Unbind")
+        for b in (self.bind_btn, self.unbind_btn):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            row.addWidget(b)
+        row.addStretch(1)
+        self.bind_btn.clicked.connect(self._bind)
+        self.unbind_btn.clicked.connect(self._unbind)
+        pl.addLayout(row)
+        self.bind_msg = _caption("")
+        pl.addWidget(self.bind_msg)
+        self.pad_view = PadView()
+        pl.addWidget(self.pad_view)
+        self.axes_label = QLabel()
+        self.axes_label.setFont(theme.mono_font(11))
+        self.axes_label.setStyleSheet(f"color:{theme.MUTED};")
+        pl.addWidget(self.axes_label)
+        pl.addStretch(1)
+        lay.addWidget(pads, 5)
+
+        # -- mapping -------------------------------------------------------------------------------
+        mp = QGroupBox("PAD MAPPING")
+        form = QFormLayout(mp)
+        form.setVerticalSpacing(8)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self.combos: dict[str, QComboBox] = {}
+
+        def combo(field: str, options: list[str], labels: dict[str, str]) -> QComboBox:
+            c = QComboBox()
+            c.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            for o in options:
+                c.addItem(labels.get(o, o), o)
+            c.currentIndexChanged.connect(lambda _i, f=field, cb=c: self._set(f, cb.currentData()))
+            self.combos[field] = c
+            return c
+
+        self.layout_combo = QComboBox()
+        self.layout_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.layout_combo.addItems(["Two sticks", "Single stick (left)"])
+        self.layout_combo.currentIndexChanged.connect(lambda i: self._set("single_stick", i == 1))
+        form.addRow("Driving", self.layout_combo)
+        form.addRow("Dead-man (hold)", combo("deadman", BUTTONS, BUTTON_LABELS))
+        lin = QHBoxLayout()
+        lin.addWidget(combo("linear", AXES, AXIS_LABELS), 1)
+        self.lin_inv = QCheckBox("invert")
+        self.lin_inv.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.lin_inv.toggled.connect(lambda v: self._set("linear_invert", v))
+        lin.addWidget(self.lin_inv)
+        form.addRow("Forward", lin)
+        ang = QHBoxLayout()
+        ang.addWidget(combo("angular", AXES, AXIS_LABELS), 1)
+        self.ang_inv = QCheckBox("invert")
+        self.ang_inv.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.ang_inv.toggled.connect(lambda v: self._set("angular_invert", v))
+        ang.addWidget(self.ang_inv)
+        form.addRow("Turn", ang)
+        form.addRow("Pan left", combo("pan_left", BUTTONS, BUTTON_LABELS))
+        form.addRow("Pan right", combo("pan_right", BUTTONS, BUTTON_LABELS))
+        form.addRow("Pan (single stick)", combo("pan_axis", AXES, AXIS_LABELS))
+        form.addRow("STOP", combo("stop", BUTTONS, BUTTON_LABELS))
+        form.addRow("Take control", combo("take", BUTTONS, BUTTON_LABELS))
+        dz = QHBoxLayout()
+        self.deadzone = QSlider(Qt.Orientation.Horizontal)
+        self.deadzone.setRange(0, 40)
+        self.deadzone.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.dz_label = QLabel()
+        self.dz_label.setMinimumWidth(40)
+        self.deadzone.valueChanged.connect(self._deadzone)
+        dz.addWidget(self.deadzone, 1)
+        dz.addWidget(self.dz_label)
+        form.addRow("Stick deadzone", dz)
+        sp = QHBoxLayout()
+        self.speed = QSlider(Qt.Orientation.Horizontal)
+        self.speed.setRange(10, 100)
+        self.speed.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.speed_label = QLabel()
+        self.speed_label.setMinimumWidth(40)
+        self.speed.valueChanged.connect(self._speed)
+        sp.addWidget(self.speed, 1)
+        sp.addWidget(self.speed_label)
+        form.addRow("Max speed", sp)
+        form.addRow("", _caption("Max speed scales the motion channels for the pad and the keys "
+                                 "(Shift with a key gives full speed). Motion from the pad needs the dead-man held."))
+        reset = QPushButton("Restore defaults")
+        reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        reset.clicked.connect(self._defaults)
+        form.addRow("", reset)
+        lay.addWidget(mp, 5)
+
+        # -- keyboard and bus ----------------------------------------------------------------------
+        right = QVBoxLayout()
+        right.setSpacing(12)
+        kb = QGroupBox("KEYBOARD")
+        kl = QVBoxLayout(kb)
+        table = QTableWidget(len(KEYS), 2)
+        table.horizontalHeader().hide()
+        table.verticalHeader().hide()
+        table.setShowGrid(False)
+        table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setDefaultSectionSize(25)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setStretchLastSection(True)
+        for r, (k, what) in enumerate(KEYS):
+            a = QTableWidgetItem(k)
+            a.setFont(theme.mono_font(12))
+            table.setItem(r, 0, a)
+            table.setItem(r, 1, QTableWidgetItem(what))
+        table.setFixedHeight(25 * len(KEYS) + 6)
+        kl.addWidget(table)
+        kl.addWidget(_caption("Motion keys drive only while held and while this window is active. Typing in a "
+                              "text field never drives the robot."))
+        right.addWidget(kb)
+
+        bus = QGroupBox("BUS")
+        bl = QFormLayout(bus)
+        bl.setVerticalSpacing(6)
+        env = os.environ
+        rows = [("Namespace", busmod.namespace()), ("Robot id", controller.robot_id),
+                ("Mode", env.get("ROBO_ZENOH_MODE", "peer")),
+                ("Listen", env.get("ROBO_ZENOH_LISTEN", "") or "—"),
+                ("Connect", env.get("ROBO_ZENOH_CONNECT", "") or "—"),
+                ("Scouting", "off" if env.get("ROBO_ZENOH_SCOUTING", "1") == "0" else "multicast"),
+                ("Controller id", controller.id), ("Label", f"{controller.label} ({role_name(controller.role)})")]
+        for k, v in rows:
+            lab = QLabel(v)
+            lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            lab.setFont(theme.mono_font(11))
+            lab.setWordWrap(True)
+            bl.addRow(k, lab)
+        right.addWidget(bus)
+        right.addStretch(1)
+        lay.addLayout(right, 5)
+
+        self._load(mapping, max_speed)
+
+    # -- mapping -----------------------------------------------------------------------------------
+    def _load(self, m: PadMapping, max_speed: float) -> None:
+        self._loading = True
+        for field, c in self.combos.items():
+            i = c.findData(getattr(m, field))
+            if i >= 0:
+                c.setCurrentIndex(i)
+        self.layout_combo.setCurrentIndex(1 if m.single_stick else 0)
+        self.lin_inv.setChecked(m.linear_invert)
+        self.ang_inv.setChecked(m.angular_invert)
+        self.deadzone.setValue(round(m.deadzone * 100))
+        self.speed.setValue(round(max_speed * 100))
+        self._deadzone(self.deadzone.value())
+        self._speed(self.speed.value())
+        self._loading = False
+        self._sync_enabled()
+        self._highlight()
+
+    def _set(self, field: str, value) -> None:
+        if getattr(self, "_loading", False):
+            return
+        setattr(self.mapping, field, value)
+        self._sync_enabled()
+        self._highlight()
+        self.mapping_changed.emit()
+
+    def _sync_enabled(self) -> None:
+        single = self.mapping.single_stick
+        for f in ("linear", "angular", "pan_left", "pan_right"):
+            self.combos[f].setEnabled(not single)
+        self.lin_inv.setEnabled(not single)
+        self.ang_inv.setEnabled(not single)
+        self.combos["pan_axis"].setEnabled(single)
+
+    def _highlight(self) -> None:
+        m = self.mapping
+        self.pad_view.highlight = {m.deadman: theme.OK, m.stop: theme.BAD, m.take: theme.INFO}
+        if not m.single_stick:
+            self.pad_view.highlight.update({m.pan_left: theme.COMMANDED, m.pan_right: theme.COMMANDED})
+        self.pad_view.update()
+
+    def _deadzone(self, v: int) -> None:
+        self.dz_label.setText(f"{v / 100:.2f}")
+        self._set("deadzone", v / 100)
+
+    def _speed(self, v: int) -> None:
+        self.speed_label.setText(f"{v}%")
+        if not getattr(self, "_loading", False):
+            self.max_speed_changed.emit(v / 100)
+
+    def _defaults(self) -> None:
+        d = PadMapping()
+        for f in d.__dataclass_fields__:
+            setattr(self.mapping, f, getattr(d, f))
+        self._load(self.mapping, 0.6)
+        self.mapping_changed.emit()
+        self.max_speed_changed.emit(0.6)
+
+    # -- pads --------------------------------------------------------------------------------------
+    def refresh_pads(self) -> None:
+        pads = self.binding.pads()
+        keys = [p.key for p in pads]
+        bound = self.binding.bound
+        texts = []
+        for p in pads:
+            if bound and p.key == bound.key:
+                status = "bound to this window"
+            else:
+                other = self.binding.in_use_elsewhere(p)
+                status = f"in use by the {other} console" if other else "available"
+            texts.append(f"{p.name}   —   {status}" + ("" if p.mapped else "   (unknown layout: Xbox order assumed)"))
+        current = [self.pad_list.item(i).text() for i in range(self.pad_list.count())]
+        if keys != self._pad_keys or texts != current or not current:
+            row = self.pad_list.currentRow()
+            self.pad_list.clear()
+            for p, t in zip(pads, texts):
+                item = QListWidgetItem(t)
+                if bound and p.key == bound.key:
+                    item.setForeground(theme.qc(theme.OK))
+                self.pad_list.addItem(item)
+            if not pads:
+                item = QListWidgetItem("No game controllers detected")
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.pad_list.addItem(item)
+            self._pad_keys = keys
+            if 0 <= row < len(pads):
+                self.pad_list.setCurrentRow(row)
+            elif bound and bound.key in keys:
+                self.pad_list.setCurrentRow(keys.index(bound.key))
+        self._update_buttons()
+
+    def _selected(self):
+        row = self.pad_list.currentRow()
+        pads = self.binding.pads()
+        return pads[row] if 0 <= row < len(pads) and row < len(self._pad_keys) else None
+
+    def _update_buttons(self) -> None:
+        sel = self._selected()
+        bound = self.binding.bound
+        self.bind_btn.setEnabled(sel is not None and not (bound and sel.key == bound.key))
+        self.unbind_btn.setEnabled(bound is not None or self.binding.wanted_name is not None)
+
+    def _bind(self) -> None:
+        sel = self._selected()
+        if sel is None:
+            return
+        err = self.binding.bind(sel)
+        self.bind_msg.setText(err or f"{sel.name} is bound to this window.")
+        self.refresh_pads()
+
+    def _unbind(self) -> None:
+        self.binding.unbind()
+        self.bind_msg.setText("No pad bound: this window is driven by the keyboard only.")
+        self.refresh_pads()
+
+    def show_snapshot(self, snap) -> None:
+        if not self.isVisible():
+            return
+        self.pad_view.show_snapshot(snap)
+        if snap is None:
+            self.axes_label.setText("")
+            return
+        self.axes_label.setText("  ".join(f"{k} {v:+.2f}" for k, v in snap.axes.items()))

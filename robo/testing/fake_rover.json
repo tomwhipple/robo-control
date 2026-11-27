@@ -1,0 +1,46 @@
+{
+  "id": "rover",
+  "name": "Rover",
+  "kind": "diff_drive",
+  "repo_dir": "rover-cam",
+  "intent_channels": [
+    {"name": "linear", "min": -1, "max": 1, "default": 0, "hold": false, "label": "forward"},
+    {"name": "angular", "min": -1, "max": 1, "default": 0, "hold": false, "label": "turn (+ = left)"},
+    {"name": "pan", "min": 0, "max": 180, "default": 90, "hold": true, "unit": "deg", "label": "camera pan"}
+  ],
+  "actuators": [
+    {"name": "left_wheel", "unit": "pwm", "min": -150, "max": 150, "label": "left wheel"},
+    {"name": "right_wheel", "unit": "pwm", "min": -150, "max": 150, "label": "right wheel"},
+    {"name": "pan", "unit": "deg", "min": 0, "max": 180, "label": "camera pan"}
+  ],
+  "sensors": [
+    {"name": "range", "unit": "cm", "min": 0, "max": 400, "warn_below": 80, "label": "front range"},
+    {"name": "pack", "unit": "V", "min": 9, "max": 12.6, "warn_below": 10.5, "label": "pack"}
+  ],
+  "power": {"cells": 3, "nominal_v": 11.1, "min_v": 10.5, "max_v": 12.6},
+  "geometry": {
+    "measured": false,
+    "body_radius_m": 0.10,
+    "wheel_radius_m": 0.033,
+    "wheel_width_m": 0.026,
+    "track_m": 0.17,
+    "wheel_x_m": 0.0,
+    "caster_x_m": -0.075,
+    "mast_x_m": 0.055,
+    "mast_fov_deg": 62,
+    "range_sensor_x_m": 0.10,
+    "range_fov_deg": 15,
+    "range_max_cm": 400,
+    "standoff_cm": 80,
+    "pan_zero_deg": 90,
+    "pan_positive": "left"
+  },
+  "model": "sim/rover.xml",
+  "launch": {
+    "sim": [
+      {"name": "adapter", "bus": "listen",
+       "cmd": ["{python}", "-m", "robo.testing.fake_adapter", "--robot-id", "{robot_id}", "--cameras"]}
+    ],
+    "real": []
+  }
+}

@@ -1,0 +1,154 @@
+"""The Perception pane: the robot's cameras (one large, one inset or stacked) with the range overlaid."""
+from __future__ import annotations
+
+from PyQt6.QtCore import QRect, Qt, pyqtSignal
+from PyQt6.QtWidgets import (QButtonGroup, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget)
+
+from robo.console import theme
+from robo.console.camera import CameraView
+
+LAYOUTS = ("inset", "stacked", "single")
+
+
+class CameraStage(QWidget):
+    """Places the main and secondary views by layout mode."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.main: CameraView | None = None
+        self.second: CameraView | None = None
+        self.mode = "inset"
+        self.placeholder = QLabel("No cameras announced by the robot", self)
+        self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.placeholder.setStyleSheet(f"color:{theme.MUTED}; background:#0b0c0f; border-radius:6px;")
+
+    def set_views(self, main: CameraView | None, second: CameraView | None) -> None:
+        for v in self.findChildren(CameraView):
+            if v not in (main, second):
+                v.hide()
+        self.main, self.second = main, second
+        self._place()
+
+    def set_mode(self, mode: str) -> None:
+        self.mode = mode
+        self._place()
+
+    def resizeEvent(self, _ev) -> None:
+        self._place()
+
+    def _place(self) -> None:
+        r = self.rect()
+        self.placeholder.setGeometry(r)
+        self.placeholder.setVisible(self.main is None)
+        if self.main is None:
+            return
+        self.main.compact = False
+        self.main.align_top = self.mode == "inset" and self.second is not None
+        self.main.show()
+        second = self.second
+        if second is None or self.mode == "single":
+            self.main.setGeometry(r)
+            if second:
+                second.hide()
+            return
+        second.show()
+        if self.mode == "stacked":
+            gap = 8
+            h = (r.height() - gap) // 2
+            self.main.setGeometry(QRect(r.x(), r.y(), r.width(), h))
+            second.setGeometry(QRect(r.x(), r.y() + h + gap, r.width(), r.height() - h - gap))
+            second.compact = False
+            second.align_top = False
+        else:
+            self.main.setGeometry(r)
+            w = max(160, int(r.width() * 0.34))
+            h = int(w * 3 / 4)
+            second.setGeometry(QRect(r.right() - w - 10, r.bottom() - h - 10, w, h))
+            second.compact = True
+            second.raise_()
+
+
+class PerceptionPane(QWidget):
+    layout_changed = pyqtSignal(str)
+
+    def __init__(self, parent: QWidget | None = None, layout_mode: str = "inset") -> None:
+        super().__init__(parent)
+        self.views: dict[str, CameraView] = {}
+        self.urls: dict[str, str] = {}
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        title = QLabel("PERCEPTION")
+        title.setObjectName("caption")
+        head.addWidget(title)
+        head.addStretch(1)
+        head.addWidget(QLabel("Main"))
+        self.main_combo = QComboBox()
+        self.main_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.main_combo.setMinimumWidth(110)
+        self.main_combo.currentTextChanged.connect(lambda _t: self._arrange())
+        head.addWidget(self.main_combo)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        for mode in LAYOUTS:
+            b = QPushButton(mode.capitalize())
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setProperty("mode", mode)
+            b.setChecked(mode == layout_mode)
+            self.group.addButton(b)
+            head.addWidget(b)
+        self.group.buttonClicked.connect(self._on_mode)
+        lay.addLayout(head)
+        self.stage = CameraStage()
+        self.stage.mode = layout_mode if layout_mode in LAYOUTS else "inset"
+        lay.addWidget(self.stage, 1)
+
+    def _on_mode(self, button: QPushButton) -> None:
+        mode = button.property("mode")
+        self.stage.set_mode(mode)
+        self.layout_changed.emit(mode)
+
+    def set_cameras(self, cameras: dict[str, str]) -> None:
+        if cameras == self.urls:
+            return
+        self.urls = dict(cameras)
+        for name, url in cameras.items():
+            view = self.views.get(name)
+            if view is None:
+                view = self.views[name] = CameraView(name, self.stage)
+            view.set_url(url)
+        names = sorted(cameras, key=lambda n: (n != "mast", n))
+        current = self.main_combo.currentText()
+        self.main_combo.blockSignals(True)
+        self.main_combo.clear()
+        self.main_combo.addItems(names)
+        if current in names:
+            self.main_combo.setCurrentText(current)
+        self.main_combo.blockSignals(False)
+        self._arrange()
+
+    def _arrange(self) -> None:
+        names = [self.main_combo.itemText(i) for i in range(self.main_combo.count())]
+        main = self.main_combo.currentText() or (names[0] if names else "")
+        others = [n for n in names if n != main]
+        self.stage.set_views(self.views.get(main), self.views.get(others[0]) if others else None)
+
+    def set_overlay(self, text: str, colour: str) -> None:
+        if self.stage.main:
+            self.stage.main.set_overlay(text, colour)
+        for v in self.views.values():
+            if v is not self.stage.main:
+                v.set_overlay("", theme.TEXT)
+
+    def tick(self) -> None:
+        """Repaint stalled views so their frame age keeps counting; live ones repaint per frame."""
+        for v in self.views.values():
+            age = v.age_s()
+            if v.isVisible() and (age is None or age > 0.2):
+                v.update()
+
+    def close_streams(self) -> None:
+        for v in self.views.values():
+            v.close_stream()
