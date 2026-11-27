@@ -25,3 +25,5 @@ proto: $(GEN_PY)/robo_v1_pb2.py ## generate the Python message classes
 
 clean: ## remove build/
 	rm -rf $(BUILD)
+
+-include mk/*.mk
