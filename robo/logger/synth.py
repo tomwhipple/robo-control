@@ -52,13 +52,13 @@ def write_demo_session(directory: str | Path, robot: str = "rover", seconds: flo
         blocked = 6.0 < s < 7.0
         left = (lin - ang) * 150
         right = (lin + ang) * 150
-        put("cmd/intent", pb.Intent(controller_id="console", channels={"linear": lin, "angular": ang, "pan": 90.0}), t)
+        put("cmd/intent", pb.Intent(controller_id="console", channels={"linear": lin, "angular": ang, "pan": 0.0}), t)
         put("state", pb.State(
             mode="BLOCKED" if blocked else ("MOVING" if abs(lin) > 0.01 else "IDLE"),
             actuators=[
                 pb.Actuator(name="left_wheel", commanded=left, applied=0 if blocked else left * 0.95, active=abs(left) > 1),
                 pb.Actuator(name="right_wheel", commanded=right, applied=0 if blocked else right * 0.95, active=abs(right) > 1),
-                pb.Actuator(name="pan", commanded=90.0, applied=90.0, measured=90.0 + math.sin(s), has_measured=True, active=False)],
+                pb.Actuator(name="pan", commanded=0.0, applied=0.0, measured=math.sin(s), has_measured=True, active=False)],
             sensors=[pb.Sensor(name="range", value=60 + 40 * math.sin(s * 0.7), valid=True),
                      pb.Sensor(name="pack", value=11800 - 20 * s, valid=True)],
             pack_v=11.8 - 0.02 * s, flags=["BLOCKED"] if blocked else [],

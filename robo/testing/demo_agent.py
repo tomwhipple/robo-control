@@ -44,7 +44,7 @@ class DemoAgent:
             self.c.set_motion("angular", ang)
             self.c.set_deadman(True)
             if self.c.description.channel("pan"):
-                self.c.set_position("pan", 90 + 45 * math.sin((now - t0) * 0.5))
+                self.c.set_position("pan", 45 * math.sin((now - t0) * 0.5))
             if not self.c.armed:
                 self.c.set_deadman(False)
             self.c.tick(now)

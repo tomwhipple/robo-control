@@ -22,7 +22,7 @@ def mast_painter(adapter: "FakeAdapter"):
         d.rectangle([0, top, w, bottom], fill=(176, 160, 132))
         d.rectangle([0, bottom, w, h], fill=(92, 80, 66))
         for i in range(0, w, 64):
-            x = (i - (adapter.pan_applied - 90) * 6) % (w + 64) - 32
+            x = (i - adapter.pan_applied * 6) % (w + 64) - 32
             d.line([x, top, x, bottom], fill=(150, 136, 110), width=3)
         for k in range(1, 6):
             y = bottom + (h - bottom) * (k / 6) ** 1.6

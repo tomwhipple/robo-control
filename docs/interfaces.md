@@ -143,9 +143,9 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
   "intent_channels": [              // what Intent.channels may carry
     {"name": "linear",  "min": -1, "max": 1, "default": 0, "hold": false, "label": "forward"},
     {"name": "angular", "min": -1, "max": 1, "default": 0, "hold": false, "label": "turn (+ = left)"},
-    {"name": "pan",     "min": 0, "max": 180, "default": 90, "hold": true, "unit": "deg"}
+    {"name": "pan",     "min": -90, "max": 90, "default": 0, "hold": true, "unit": "deg"}
   ],
-  "home": {"pan": 90},              // HOME: each position-like channel's value; motion channels are 0
+  "home": {"pan": 0},              // HOME: each position-like channel's value; motion channels are 0
   "actuators": [ {"name": "left_wheel", "unit": "pwm", "min": -150, "max": 150}, ... ],
   "sensors":   [ {"name": "range", "unit": "cm", "min": 0, "max": 400, "warn_below": 80}, ... ],
   "power":     {"nominal_v": 11.1, "min_v": 10.5, "max_v": 12.6},
@@ -176,8 +176,8 @@ Pi → firmware:
 | Payload | Meaning |
 |---|---|
 | `V <left> <right> <seq>` | Drive: PWM −255…255 per side, sign = direction. Valid for `CMD_TIMEOUT_MS = 300`; without a newer `V` the motors stop. |
-| `P <deg>` | Pan target, 0…180: 90 straight ahead, above 90 to the left. The firmware clamps it to the pan's edges. |
-| `S` | Stop now. |
+| `P <deg>` | Pan target, -90…90: 0 straight ahead, positive to the left. The firmware clamps it to the pan's edges (±75) and moves there at 62.5 deg/s. |
+| `S` | Stop now: the motors stop and the pan stays where it is. |
 | `?` | Request the hello line. |
 
 Firmware → Pi:
@@ -185,7 +185,7 @@ Firmware → Pi:
 | Payload | Meaning |
 |---|---|
 | `H rover <version> pwm_max=<n> standoff_cm=<n> min_mv=<n> timeout_ms=<n>` | Hello: at boot and on `?`. |
-| `T <ms> <mv> <cm> <left> <right> <pan> <flags> <loop_us> <seq>` | State, every 50 ms: `millis()`, pack mV, range cm (999 = no echo), PWM applied per side after limits, pan degrees, flags, longest loop in the last period in µs, `seq` of the last `V` accepted. |
+| `T <ms> <mv> <cm> <left> <right> <pan> <flags> <loop_us> <seq>` | State, every 50 ms: `millis()`, pack mV, range cm (999 = no echo), PWM applied per side after limits, pan degrees (where the pan is, not its target), flags, longest loop in the last period in µs, `seq` of the last `V` accepted. |
 | `E <code> <text…>` | A command was refused or malformed. |
 
 Flags (bit mask): 1 `MOVING`, 2 `BLOCKED` (forward refused by the stand-off), 4 `LOW_PACK`,
@@ -229,12 +229,12 @@ size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the
 - A firmware flag appearing produces one `Event`.
 - `Event` `READY` once a subscriber is listening on the event topic (or 10 s after start), and
   `SHUTDOWN` when the adapter is stopping; its text says when the host itself is shutting down.
-- HOME: motors stopped and the pan at its home angle (`--home pan=<deg>`, default 90; the launch
-  recipe passes the description's `home`). An accepted `Home` sends `S`, then `P <home>` (remembered as
-  the pan last sent, so an `Intent` carrying the home pan sends no `P`); `HOMED` follows on the first
-  `T` line with both sides' applied PWM 0 and the pan at home. `State.at_home` is that same test on the
-  latest `T` line. The `T` line's pan is the servo's target, so `HOMED` means the pan was commanded
-  home, not that the servo has finished moving there.
+- HOME: motors stopped and the pan at its home angle (`--home pan=<deg>`, -90…90, default 0 = straight
+  ahead; the launch recipe passes the description's `home`). An accepted `Home` sends `S`, which stops
+  the motors and halts the pan, then `P <home>` (remembered as the pan last sent, so an `Intent`
+  carrying the home pan sends no `P`). `HOMED` follows on the first `T` line with both sides' applied
+  PWM 0 and the pan at home; the `T` line reports where the pan is, so the pan has arrived (from an
+  edge it takes about 1.2 s). `State.at_home` is that same test on the latest `T` line.
 
 ## 6. Cameras
 

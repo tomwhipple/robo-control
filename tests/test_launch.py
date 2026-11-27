@@ -171,9 +171,9 @@ def test_home(stack):
     d.take()
     wait_until(lambda: seen.get("control") and seen["control"].holder_id == d.id, 5, "control")
     start = pose(run_dir)
-    d.channels.update(linear=0.4, pan=150.0)
+    d.channels.update(linear=0.4, pan=60.0)
     d.start()
-    wait_until(lambda: pose(run_dir)["x"] - start["x"] > 0.15 and pose(run_dir)["pan_deg"] > 140, 10,
+    wait_until(lambda: pose(run_dir)["x"] - start["x"] > 0.15 and pose(run_dir)["pan_deg"] > 50, 10,
                "driving with the pan turned")
     assert not seen["state"].at_home
     d.stop_stream()
@@ -181,9 +181,9 @@ def test_home(stack):
     wait_until(lambda: any(e.code == "HOMED" for e in events), 5, "HOMED")
     assert [e.code for e in events if e.code.startswith("HOME")] == ["HOME", "HOMED"]
     wait_until(lambda: seen["state"].at_home, 2, "State.at_home")
-    wait_until(lambda: abs(pose(run_dir)["pan_deg"] - 90) < 2, 5, "the pan back at 90")
+    wait_until(lambda: abs(pose(run_dir)["pan_deg"]) < 2, 5, "the pan back at 0")
     p = pose(run_dir)
-    assert p["left_pwm"] == 0 and p["right_pwm"] == 0 and p["pan_cmd"] == 90
+    assert p["left_pwm"] == 0 and p["right_pwm"] == 0 and p["pan_cmd"] == 0
     time.sleep(0.5)
     p2 = pose(run_dir)
     assert abs(p2["x"] - p["x"]) < 0.005 and abs(p2["wheel_l"]) < 0.5 and abs(p2["wheel_r"]) < 0.5, (p, p2)

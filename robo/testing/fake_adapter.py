@@ -1,7 +1,8 @@
 """A test double of a robot adapter on the bus (docs/interfaces.md §2, §5) for a diff-drive robot.
 
 It applies the adapter-side control rules, fakes the firmware (PWM limit, stand-off, 300 ms command
-timeout, low pack) and publishes State/Info/ControlState/Event, recording everything it received and
+timeout, low pack; a pan that moves to its target at 62.5 deg/s, stops at its edges and halts on S) and
+publishes State/Info/ControlState/Event, recording everything it received and
 every command it "sent to the firmware" so tests can assert behaviour on the wire. The real rules live
 in core/ (C++); this is only a stand-in for tests and manual console runs:
 
@@ -33,7 +34,8 @@ CONTROL_PERIOD_S = 0.5
 INFO_PERIOD_S = 2.0
 NO_ECHO_CM = 999
 RAMP_PWM_PER_S = 900.0
-PAN_DEG_PER_S = 150.0
+PAN_DEG_PER_S = 62.5
+PAN_EDGE_DEG = 75.0    # the rover firmware's pan edges, either side of straight ahead
 HOME_TIMEOUT_S = 3.0
 
 
@@ -123,7 +125,7 @@ class FakeAdapter:
         self.track_m = float(g.get("track_m", 0.17))
         pan = description.channel("pan")
         self._has_pan = pan is not None
-        self.home_pan = description.home.get("pan", 90.0)
+        self.home_pan = description.home.get("pan", 0.0)
 
         # Everything below is owned by the worker thread; tests read it after waiting.
         self.received: list[Received] = []
@@ -148,8 +150,9 @@ class FakeAdapter:
         self._cmd_t = 0.0
         self._target = [0.0, 0.0]
         self.applied = [0.0, 0.0]
-        self.pan_cmd = pan.default if pan else 90.0
+        self.pan_cmd = pan.default if pan else 0.0
         self.pan_applied = self.pan_cmd
+        self.pan_sent: float | None = None
         self.flags: set[str] = set()
 
         self._inbox: queue.Queue = queue.Queue()
@@ -241,12 +244,15 @@ class FakeAdapter:
         if cmd[0] == "S":
             self._cmd = [0.0, 0.0]
             self._target = [0.0, 0.0]
+            self.pan_cmd = self.pan_applied   # S halts the pan where it is
+            self.pan_sent = None
         elif cmd[0] == "V":
             self._cmd = [float(cmd[1]), float(cmd[2])]
             self._cmd_t = time.monotonic()
             self.flags.discard("CMD_TIMEOUT")
         elif cmd[0] == "P":
-            self.pan_cmd = float(cmd[1])
+            self.pan_sent = float(cmd[1])
+            self.pan_cmd = max(-PAN_EDGE_DEG, min(PAN_EDGE_DEG, self.pan_sent))
 
     def _who(self, controller_id: str, role: int, label: str) -> str:
         return f"{label or controller_id} ({role_name(role)})"
@@ -352,7 +358,7 @@ class FakeAdapter:
         if peak > self.pwm_max:
             left, right = left * self.pwm_max / peak, right * self.pwm_max / peak
         self._fw("V", round(left), round(right), msg.header.seq)
-        if self._has_pan and values["pan"] != self.pan_cmd:
+        if self._has_pan and values["pan"] != self.pan_sent:
             self._fw("P", round(values["pan"]))
 
     # -- fake firmware -----------------------------------------------------------------------------

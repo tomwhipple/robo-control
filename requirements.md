@@ -37,7 +37,7 @@ Firmware accepts commands at up to three levels. The console MUST cover the firs
 
 - A robot MUST stop safely when commands stop arriving, with the timeout enforced in firmware. No bus component may generate or sustain a command stream on a controller's behalf.
 - STOP MUST be accepted from any participant at any time and MUST NOT depend on holding control.
-- Every robot MUST define a HOME state: a known, safe initial state it can be commanded to from anywhere in its normal range (the rover: motors stopped, camera pan centred; the biped: its home pose). HOME is a motion command: unlike STOP it MUST be accepted only from the controller holding control, and not while a stop is latched.
+- Every robot MUST define a HOME state: a known, safe initial state it can be commanded to from anywhere in its normal range (the rover: motors stopped, camera pan at 0, straight ahead; the biped: its home pose). HOME is a motion command: unlike STOP it MUST be accepted only from the controller holding control, and not while a stop is latched.
 - Limits (speed, range of motion, stand-off, low battery) MUST be enforced in firmware, so nothing on the bus can override them.
 - At most one controller commands a robot at a time. Control is taken explicitly and its holder is published. A human always pre-empts an agent.
 - An agent MAY drive without a human holding a dead-man and without a command console running; that a human can pre-empt is enough.

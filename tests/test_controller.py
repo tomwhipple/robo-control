@@ -56,7 +56,7 @@ def test_description_loads():
     assert [c.name for c in d.position_channels] == ["pan"]
     assert d.power["min_v"] == 10.5 and d.power["max_v"] == 12.6
     assert d.actuator("left_wheel").max == 150 and d.sensor("range").warn_below == 80
-    assert d.home == {"pan": 90}
+    assert d.home == {"pan": 0}
 
 
 def test_description_home():
@@ -74,10 +74,10 @@ def test_description_home():
 def test_launch_expands_home_from_the_description(tmp_path):
     from robo.launch import Run
     run = Run(tmp_path)
-    assert run.expand("pan={home:pan}", {}, {"pan": 90.0}) == "pan=90"
-    assert run.expand("{home:pan}", {}, {"pan": 12.5}) == "12.5"
+    assert run.expand("pan={home:pan}", {}, {"pan": 0.0}) == "pan=0"
+    assert run.expand("{home:pan}", {}, {"pan": -12.5}) == "-12.5"
     with pytest.raises(RuntimeError):
-        run.expand("{home:tilt}", {}, {"pan": 90.0})
+        run.expand("{home:tilt}", {}, {"pan": 0.0})
 
 
 def test_no_intent_without_control(wire):
@@ -114,7 +114,7 @@ def test_clamp_to_description(wire):
     c.set_position("pan", 500)
     c.set_deadman(True)
     m = c.tick()
-    assert m.channels["linear"] == 1.0 and m.channels["angular"] == -1.0 and m.channels["pan"] == 180
+    assert m.channels["linear"] == 1.0 and m.channels["angular"] == -1.0 and m.channels["pan"] == 90
     with pytest.raises(KeyError):
         c.set_motion("pan", 1)
 
@@ -123,11 +123,11 @@ def test_position_channel_holds_its_setpoint(wire):
     c = connected(wire)
     take(c)
     assert "pan" not in c.tick().channels      # unset: the robot keeps its own value
-    c.set_position("pan", 120)
+    c.set_position("pan", 30)
     for _ in range(3):
-        assert c.tick().channels["pan"] == 120
+        assert c.tick().channels["pan"] == 30
     c.nudge_position("pan", -5)
-    assert c.tick().channels["pan"] == 115
+    assert c.tick().channels["pan"] == 25
 
 
 def test_stop_three_times_without_event_loop(wire):
@@ -197,14 +197,14 @@ def test_home_resets_positions_and_disarms(wire):
     take(c)
     c.set_deadman(False)
     c.tick()
-    c.set_position("pan", 140)
+    c.set_position("pan", 50)
     c.set_motion("linear", 0.4)
     c.set_deadman(True)
     assert c.tick().channels["linear"] == pytest.approx(0.4)
-    assert wait(lambda: wire.adapter.pan_cmd == 140)
+    assert wait(lambda: wire.adapter.pan_cmd == 50)
     assert c.home()
     m = c.tick()                                  # the dead-man is still held
-    assert m.channels["pan"] == 90 and m.channels["linear"] == 0 and m.channels["angular"] == 0
+    assert m.channels["pan"] == 0 and m.channels["linear"] == 0 and m.channels["angular"] == 0
     assert wait(lambda: any(e.code == "HOMED" for e in wire.adapter.events))
     assert wait(lambda: c.at_home)
     c.set_motion("linear", 0.4)
@@ -213,14 +213,14 @@ def test_home_resets_positions_and_disarms(wire):
     c.tick()
     c.set_deadman(True)
     m = c.tick()
-    assert m.channels["linear"] == pytest.approx(0.4) and m.channels["pan"] == 90
+    assert m.channels["linear"] == pytest.approx(0.4) and m.channels["pan"] == 0
 
 
 def test_at_home_follows_state(wire):
     c = connected(wire)
     assert wait(lambda: c.at_home), "the fake starts stopped with the pan centred"
     take(c)
-    c.set_position("pan", 140)
+    c.set_position("pan", 50)
     c.tick()
     assert wait(lambda: not c.at_home)
     assert c.home()

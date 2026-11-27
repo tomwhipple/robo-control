@@ -18,7 +18,7 @@ Always visible above the tabs:
 | Flags | active `State.flags` |
 | Game controller | the pad bound to this window and whether its dead-man is held; **UNPLUGGED** if it went away |
 | Recording | **REC**, *idle — not recording*, or **NO LOGGER** after 3 s without a `SessionState` (nothing is blocked) |
-| HOME | sends `Home` ([interfaces.md](interfaces.md) §2): motion stops and every position channel returns to its home value (the rover: wheels stopped, pan centred). Teal, smaller than STOP and to its left. Enabled only while this window holds control and no stop is latched; its tooltip says why when it is not |
+| HOME | sends `Home` ([interfaces.md](interfaces.md) §2): motion stops and every position channel returns to its home value (the rover: wheels stopped, pan at 0, straight ahead). Teal, smaller than STOP and to its left. Enabled only while this window holds control and no stop is latched; its tooltip says why when it is not |
 | STOP | sends `Stop` (three times, 50 ms apart) whether or not this window holds control; the largest control, right-most |
 
 Strips below the bar: **STOPPED — take control to resume** while a stop is latched; a warning when another
