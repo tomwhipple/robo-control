@@ -144,3 +144,16 @@ with generated camera streams; `DEMO=1` adds an agent that drives until you take
 
 Crash records go to `crashes/` in the checkout; once the repo has a GitHub remote, a new fingerprint is
 filed as an issue with `gh` (`robo/crash.py`).
+
+## External cameras
+
+`make run-cameras` opens a second window showing cameras that belong to the lab, not to one robot: one
+tile per camera, with its name and the age of its newest frame. A camera is an MJPEG-over-HTTP stream.
+The list is `cameras.json` in the settings directory:
+
+```json
+{"cameras": {"bench": "http://HOST:PORT/NAME"}}
+```
+
+`make run-cameras ARGS="--camera bench=http://HOST:PORT/NAME --save"` adds one and saves it. The window
+only views; it does not record and sends nothing to a robot.
