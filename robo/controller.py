@@ -74,6 +74,8 @@ class RobotDescription:
     sensors: list[SensorSpec]
     power: dict[str, float]
     geometry: dict[str, Any]
+    # HOME: each position channel's home value (motion channels are zero at home by definition).
+    home: dict[str, float] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
     path: Path | None = None
 
@@ -90,15 +92,21 @@ class RobotDescription:
             names = klass.__dataclass_fields__.keys()
             return klass(**{k: v for k, v in item.items() if k in names})
 
+        channels = [pick(Channel, c) for c in d.get("intent_channels", [])]
+        home = d.get("home", {})
+        unknown = set(home) - {c.name for c in channels if c.hold}
+        if unknown:
+            raise ValueError(f"home names channels that are not position channels: {sorted(unknown)}")
         return cls(
             id=d["id"],
             name=d.get("name", d["id"]),
             kind=d.get("kind", ""),
-            channels=[pick(Channel, c) for c in d.get("intent_channels", [])],
+            channels=channels,
             actuators=[pick(ActuatorSpec, a) for a in d.get("actuators", [])],
             sensors=[pick(SensorSpec, s) for s in d.get("sensors", [])],
             power=dict(d.get("power", {})),
             geometry=dict(d.get("geometry", {})),
+            home={c.name: c.clamp(home.get(c.name, c.default)) for c in channels if c.hold},
             raw=d,
         )
 
@@ -151,7 +159,8 @@ class Controller:
         self.id = controller_id or new_controller_id(role)
         self._clock = clock
         self._keys = {t: busmod.robot_key(self.robot_id, t)
-                      for t in ("cmd/intent", "cmd/stop", "control/request", "control/state", "state", "info")}
+                      for t in ("cmd/intent", "cmd/stop", "cmd/home", "control/request", "control/state", "state",
+                                "info")}
         self._lock = threading.RLock()
         self._motion = {c.name: 0.0 for c in description.motion_channels}
         self._positions: dict[str, float | None] = {c.name: None for c in description.position_channels}
@@ -169,6 +178,7 @@ class Controller:
         self.last_intent: pb.Intent | None = None
         self.intents_sent = 0
         self.stops_sent = 0
+        self.homes_sent = 0
         self._listeners: list[Callable[[str, Any], None]] = []
         self._min_generation = 0
         if subscribe:
@@ -249,6 +259,18 @@ class Controller:
     @property
     def state(self) -> pb.State | None:
         return self._state
+
+    @property
+    def at_home(self) -> bool:
+        """The last State says the robot is in its HOME state."""
+        s = self._state
+        return bool(s and s.at_home)
+
+    @property
+    def can_home(self) -> bool:
+        """HOME is a motion command: only while holding control and with no stop latched."""
+        with self._lock:
+            return self._holds() and not self.stopped
 
     @property
     def info(self) -> pb.Info | None:
@@ -374,6 +396,22 @@ class Controller:
             repeats()
         else:
             threading.Thread(target=repeats, name="stop-repeat", daemon=True).start()
+
+    def home(self) -> bool:
+        """Publish Home if this controller holds control and no stop is latched; False (nothing sent)
+        otherwise. Every position setpoint becomes its home value, so the next Intents carry home, and
+        motion is disarmed as after a take or a stop."""
+        with self._lock:
+            if not self.can_home:
+                return False
+            self._armed = False
+            for k in self._motion:
+                self._motion[k] = 0.0
+            for c in self.description.position_channels:
+                self._positions[c.name] = self.description.home.get(c.name, c.default)
+        self.bus.publish(self._keys["cmd/home"], pb.Home(controller_id=self.id))
+        self.homes_sent += 1
+        return True
 
     def shutdown(self, reason: str = "controller shutdown") -> None:
         """Stop, then release control."""

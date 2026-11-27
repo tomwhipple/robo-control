@@ -56,8 +56,14 @@ class Run:
             self.ports[name] = free_port()
         return self.ports[name]
 
-    def expand(self, text: str, subst: dict[str, str]) -> str:
+    def expand(self, text: str, subst: dict[str, str], home: dict[str, float] | None = None) -> str:
         text = re.sub(r"\{port:(\w+)\}", lambda m: str(self.port(m.group(1))), text)
+        def home_value(m: re.Match) -> str:
+            if m.group(1) not in (home or {}):
+                raise RuntimeError(f"{m.group(0)}: the description has no position channel {m.group(1)!r}")
+            return f"{home[m.group(1)]:g}"
+
+        text = re.sub(r"\{home:(\w+)\}", home_value, text)
         for k, v in subst.items():
             text = text.replace("{" + k + "}", v)
         return text
@@ -152,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.exit(f"`make robo-control` failed in {repo}")
     description_path = repo / "robo" / "robot.json"
     description = json.loads(description_path.read_text())
+    from robo.controller import RobotDescription
+    home = RobotDescription.from_dict(description).home
 
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join([str(CHECKOUT), str(CHECKOUT / "build" / "gen" / "py")])
@@ -178,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
             listen = dict(env, ROBO_ZENOH_LISTEN=f"tcp/127.0.0.1:{bus_port}")
             for spec in description["launch"]["sim"]:
                 name = spec["name"]
-                cmd = [run.expand(c, subst) for c in spec["cmd"]] + extra.get(name, [])
+                cmd = [run.expand(c, subst, home) for c in spec["cmd"]] + extra.get(name, [])
                 run.start(name, cmd, listen if spec.get("bus") == "listen" else connect, repo)
                 if "ready_file" in spec:
                     path = Path(run.expand(spec["ready_file"], subst))

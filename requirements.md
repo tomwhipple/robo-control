@@ -37,6 +37,7 @@ Firmware accepts commands at up to three levels. The console MUST cover the firs
 
 - A robot MUST stop safely when commands stop arriving, with the timeout enforced in firmware. No bus component may generate or sustain a command stream on a controller's behalf.
 - STOP MUST be accepted from any participant at any time and MUST NOT depend on holding control.
+- Every robot MUST define a HOME state: a known, safe initial state it can be commanded to from anywhere in its normal range (the rover: motors stopped, camera pan centred; the biped: its home pose). HOME is a motion command: unlike STOP it MUST be accepted only from the controller holding control, and not while a stop is latched.
 - Limits (speed, range of motion, stand-off, low battery) MUST be enforced in firmware, so nothing on the bus can override them.
 - At most one controller commands a robot at a time. Control is taken explicitly and its holder is published. A human always pre-empts an agent.
 - An agent MAY drive without a human holding a dead-man and without a command console running; that a human can pre-empt is enough.
@@ -68,7 +69,7 @@ A publisher/subscriber model is desirable.
 ### Identity and description
 
 - Every topic is namespaced by robot, and a console can discover the robots present.
-- Each robot has a description: joints and actuators with limits, sensors, cameras, command channels and their ranges, states, and a model for display. It is derived from CAD, kept in the robot's git repository, and set up once. The robot reports which commit it was built from.
+- Each robot has a description: joints and actuators with limits, sensors, cameras, command channels and their ranges, its HOME state, states, and a model for display. It is derived from CAD, kept in the robot's git repository, and set up once. The robot reports which commit it was built from.
 - Message schemas are kept in git. Every recording carries its schemas and the commit they came from, so it stays readable after messages change.
 
 ### Time
@@ -143,7 +144,7 @@ The console MUST always launch from the main checkout. It expects the robot code
 
 Windows: 1 per robot. Optional window for external cameras
 
-Always visible: robot state, stop, who holds control, link age, battery, faults, and whether recording is running.
+Always visible: robot state, stop, home, who holds control, link age, battery, faults, and whether recording is running. The console MUST offer HOME beside STOP, as a distinct action, and show when the robot is at home.
 
 A game controller is bound to one window explicitly, and the window shows which controller drives it.
 

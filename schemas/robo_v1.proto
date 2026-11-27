@@ -62,6 +62,7 @@ message State {
   uint32 deadline_misses = 8;
   float firmware_link_age_ms = 9;  // since the adapter last heard the firmware
   uint64 last_intent_seq = 10;     // seq of the last Intent relayed
+  bool at_home = 11;               // the robot is in its HOME state (docs/interfaces.md section 2)
 }
 
 enum Severity {
@@ -75,7 +76,7 @@ enum Severity {
 message Event {
   Header header = 1;
   Severity severity = 2;
-  string code = 3;   // stable, e.g. "CONTROL_TAKEN", "CONTROL_DENIED", "STOP", "BLOCKED", "FIRMWARE_ERROR"
+  string code = 3;   // stable, e.g. "CONTROL_TAKEN", "CONTROL_DENIED", "STOP", "HOME", "BLOCKED", "FIRMWARE_ERROR"
   string text = 4;
 }
 
@@ -91,6 +92,12 @@ message Stop {
   Header header = 1;
   string sender_id = 2;
   string reason = 3;
+}
+
+// robot/<id>/cmd/home: take the robot to its HOME state. Only from the controller holding control.
+message Home {
+  Header header = 1;
+  string controller_id = 2;
 }
 
 // robot/<id>/control/request

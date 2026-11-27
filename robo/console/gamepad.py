@@ -217,6 +217,7 @@ class PadMapping:
     pan_right: str = "dpright"
     stop: str = "b"
     take: str = "start"
+    home: str = "y"
     deadzone: float = 0.12
     pan_rate: float = 90.0          # deg/s (channel units/s) while a pan button is held
 
@@ -237,6 +238,7 @@ class PadCommand:
     pan_rate: float = 0.0   # channel units per second, + = towards the channel's max
     stop: bool = False      # rising edge
     take: bool = False      # rising edge
+    home: bool = False      # rising edge
     held: dict[str, bool] = field(default_factory=dict)
 
 
@@ -247,7 +249,7 @@ def _dz(v: float, deadzone: float) -> float:
 
 
 class PadReader:
-    """Turns snapshots into commands, with edge detection for STOP and TAKE."""
+    """Turns snapshots into commands, with edge detection for STOP, TAKE and HOME."""
 
     def __init__(self, mapping: PadMapping) -> None:
         self.mapping = mapping
@@ -262,13 +264,14 @@ class PadReader:
             return PadCommand()
         m = self.mapping
         b, a = snap.buttons, snap.axes
-        stop_now, take_now = b.get(m.stop, False), b.get(m.take, False)
+        stop_now, take_now, home_now = b.get(m.stop, False), b.get(m.take, False), b.get(m.home, False)
         cmd = PadCommand(
             deadman=b.get(m.deadman, False),
             stop=stop_now and not self._prev.get("stop", False),
             take=take_now and not self._prev.get("take", False),
+            home=home_now and not self._prev.get("home", False),
         )
-        self._prev = {"stop": stop_now, "take": take_now}
+        self._prev = {"stop": stop_now, "take": take_now, "home": home_now}
         if m.single_stick:
             fwd, turn = -a.get("lefty", 0.0), -a.get("leftx", 0.0)
         else:

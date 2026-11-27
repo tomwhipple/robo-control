@@ -170,6 +170,8 @@ class Converter:
         elif topic == "cmd/stop":
             level = "WARN"
             e.text(ep("robots", rid or "", "log"), src, log_ns, f"STOP from {msg.sender_id}: {msg.reason}", level)
+        elif topic == "cmd/home":
+            e.text(ep("robots", rid or "", "log"), src, log_ns, f"HOME from {msg.controller_id}")
         elif topic == "control/request":
             name = pb.ControlRequest.Action.Name(msg.action).removeprefix("ACTION_")
             e.text(ep("robots", rid or "", "log"), src, log_ns, f"control {name} by {msg.controller_id} ({msg.label})")

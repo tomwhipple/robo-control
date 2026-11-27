@@ -1,8 +1,8 @@
-"""The always-visible bar: robot, state, control, link, pack, flags, game controller, recording, STOP."""
+"""The always-visible bar: robot, state, control, link, pack, flags, game controller, recording, HOME, STOP."""
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from robo.console import theme
 from robo.console.widgets import Cell, LevelBar, Pill, set_css
@@ -16,6 +16,7 @@ def _value_label(size: int = 15, bold: bool = True) -> QLabel:
 
 class SafetyBar(QFrame):
     stop_clicked = pyqtSignal()
+    home_clicked = pyqtSignal()
     take_clicked = pyqtSignal()
     release_clicked = pyqtSignal()
 
@@ -48,7 +49,17 @@ class SafetyBar(QFrame):
         state = Cell("State")
         self.mode = Pill("NO DATA", theme.BAD, size=14)
         self.mode.setMinimumWidth(96)
-        state.body.addWidget(self.mode)
+        scol = QVBoxLayout()
+        scol.setSpacing(3)
+        scol.addWidget(self.mode)
+        self.at_home = Pill("AT HOME", theme.HOME, size=10)
+        self.at_home.setToolTip("The robot is in its home state")
+        keep = self.at_home.sizePolicy()
+        keep.setRetainSizeWhenHidden(True)
+        self.at_home.setSizePolicy(keep)
+        self.at_home.hide()
+        scol.addWidget(self.at_home, 0, Qt.AlignmentFlag.AlignLeft)
+        state.body.addLayout(scol)
         lay.addWidget(state)
 
         control = Cell("Control")
@@ -66,7 +77,7 @@ class SafetyBar(QFrame):
         self.take.setMinimumWidth(130)
         self.take.clicked.connect(self._take_or_release)
         control.body.addWidget(self.take)
-        control.setMinimumWidth(330)
+        control.setMinimumWidth(316)
         lay.addWidget(control)
 
         link = Cell("Link")
@@ -91,7 +102,7 @@ class SafetyBar(QFrame):
         flags.body.addLayout(self.flags_row)
         self._flags: tuple[str, ...] | None = None
         self.flags_cell = flags
-        flags.setMinimumWidth(120)
+        flags.setMinimumWidth(108)
         lay.addWidget(flags)
 
         pad = Cell("Game controller")
@@ -111,11 +122,20 @@ class SafetyBar(QFrame):
         lay.addWidget(rec)
 
         lay.addStretch(1)
+        self.home = QPushButton("HOME")
+        self.home.setObjectName("home")
+        self.home.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.home.setMinimumSize(78, 44)
+        self.home.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.home.clicked.connect(self.home_clicked)
+        self.home.setEnabled(False)
+        lay.addWidget(self.home, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addSpacing(14)
         self.stop = QPushButton("STOP")
         self.stop.setObjectName("stop")
         self.stop.setToolTip("Stop the robot (Space or Esc). Works without holding control.")
         self.stop.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.stop.setMinimumSize(150, 64)
+        self.stop.setMinimumSize(144, 64)
         self.stop.clicked.connect(self.stop_clicked)
         lay.addWidget(self.stop)
         self._holding = False
@@ -143,6 +163,14 @@ class SafetyBar(QFrame):
             self.take.setObjectName("" if holding else "take")
             self.take.style().unpolish(self.take)
             self.take.style().polish(self.take)
+
+    def set_home(self, enabled: bool, tooltip: str, at_home: bool) -> None:
+        if self.home.isEnabled() != enabled:
+            self.home.setEnabled(enabled)
+        if self.home.toolTip() != tooltip:
+            self.home.setToolTip(tooltip)
+        if self.at_home.isHidden() == at_home:
+            self.at_home.setVisible(at_home)
 
     def set_link(self, age_s: float | None) -> None:
         if age_s is None:

@@ -8,6 +8,7 @@
     {"name": "angular", "min": -1, "max": 1, "default": 0, "hold": false, "label": "turn (+ = left)"},
     {"name": "pan", "min": 0, "max": 180, "default": 90, "hold": true, "unit": "deg", "label": "camera pan"}
   ],
+  "home": {"pan": 90},
   "actuators": [
     {"name": "left_wheel", "unit": "pwm", "min": -150, "max": 150, "label": "left wheel"},
     {"name": "right_wheel", "unit": "pwm", "min": -150, "max": 150, "label": "right wheel"},

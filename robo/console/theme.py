@@ -19,6 +19,7 @@ COMMANDED = "#5ad1ff"   # commanded values: outline / ghost
 APPLIED = "#3ec46d"     # applied values: filled
 IDLE_FILL = "#4b5263"
 SIM = "#a78bfa"
+HOME = "#2dd4bf"        # the HOME command and the at-home indicator
 
 MODE_COLOURS = {"IDLE": "#64748b", "MOVING": OK, "BLOCKED": WARN, "LOW_PACK": BAD, "NO_LINK": BAD,
                 "NO DATA": BAD}
@@ -50,6 +51,11 @@ QFrame#safetybar QPushButton#stop {{ background: #c81e1e; border: 2px solid #ff6
                    font-size: 22px; font-weight: 800; letter-spacing: 2px; }}
 QFrame#safetybar QPushButton#stop:hover {{ background: #e02424; }}
 QFrame#safetybar QPushButton#stop:pressed {{ background: #9b1c1c; }}
+QFrame#safetybar QPushButton#home {{ background: #16302d; border: 2px solid {HOME}; border-radius: 8px; color: {HOME};
+                   font-size: 15px; font-weight: 800; letter-spacing: 1px; padding: 4px 10px; }}
+QFrame#safetybar QPushButton#home:hover {{ background: #1c3f3a; }}
+QFrame#safetybar QPushButton#home:pressed {{ background: #0f2421; }}
+QFrame#safetybar QPushButton#home:disabled {{ background: {PANEL_2}; border-color: {BORDER}; color: {DIM}; }}
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ background: {PANEL_2}; border: 1px solid {BORDER};
               border-radius: 5px; padding: 5px 8px; selection-background-color: {INFO}; }}
 QLineEdit:focus, QComboBox:focus {{ border-color: {INFO}; }}

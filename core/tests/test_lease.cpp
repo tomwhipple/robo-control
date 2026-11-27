@@ -5,6 +5,7 @@
 #include "robo/control_lease.hpp"
 
 using robo::ControlLease;
+using robo::HomeResult;
 using robo::IntentResult;
 using robo::ReleaseResult;
 using robo::Role;
@@ -258,6 +259,86 @@ static void test_preempted_holder_loses_relay() {
     CHECK(l.holder_id() == "human");
 }
 
+static void test_home_from_holder() {
+    ControlLease l;
+    l.take("c", H, "console", 0);
+    const uint64_t v = l.version();
+    auto r = l.accept_home("c", 100);
+    CHECK(r.result == HomeResult::Accept);
+    CHECK(!r.expired);
+    CHECK(l.last_heartbeat_ms() == 100);
+    CHECK(l.version() == v);  // nothing visible changed
+    CHECK(l.dropped() == 0);
+    CHECK(l.held() && l.holder_id() == "c");
+}
+
+static void test_home_from_agent_holder() {
+    ControlLease l;
+    l.take("a", A, "agent", 0);
+    CHECK(l.accept_home("a", 10).result == HomeResult::Accept);
+}
+
+static void test_home_denied_when_free_or_not_holder() {
+    ControlLease l;
+    CHECK(l.accept_home("c", 0).result == HomeResult::DenyNotHolder);  // free
+    CHECK(l.accept_home("", 0).result == HomeResult::DenyNotHolder);
+    CHECK(!l.held());
+    l.take("c", H, "console", 0);
+    CHECK(l.accept_home("x", 10).result == HomeResult::DenyNotHolder);
+    CHECK(l.accept_home("", 20).result == HomeResult::DenyNotHolder);
+    CHECK(l.holder_id() == "c");
+    CHECK(l.dropped() == 0);
+    // A non-holder's Home is not the holder's heartbeat.
+    for (int64_t t = 100; t < robo::LEASE_TIMEOUT_MS; t += 100) l.accept_home("x", t);
+    CHECK(l.tick(robo::LEASE_TIMEOUT_MS));
+    // A preempted holder's Home is denied.
+    ControlLease p;
+    p.take("agent", A, "agent", 0);
+    p.take("human", H, "console", 10);
+    CHECK(p.accept_home("agent", 20).result == HomeResult::DenyNotHolder);
+    CHECK(p.accept_home("human", 30).result == HomeResult::Accept);
+}
+
+static void test_home_denied_while_stopped() {
+    ControlLease l;
+    l.take("c", H, "console", 0);
+    l.stop(10);
+    const uint64_t v = l.version();
+    auto r = l.accept_home("c", 1000);
+    CHECK(r.result == HomeResult::DenyStopped);
+    CHECK(l.stopped());
+    CHECK(l.version() == v);
+    // Still the holder's heartbeat.
+    CHECK(l.last_heartbeat_ms() == 1000);
+    CHECK(!l.tick(1000 + robo::LEASE_TIMEOUT_MS - 1));
+    // A stop latched while free denies too; a granted take clears it.
+    ControlLease f;
+    f.stop(0);
+    CHECK(f.accept_home("c", 5).result == HomeResult::DenyNotHolder);
+    f.take("c", H, "console", 10);
+    CHECK(f.accept_home("c", 20).result == HomeResult::Accept);
+    l.take("c", H, "console", 1100);
+    CHECK(l.accept_home("c", 1150).result == HomeResult::Accept);
+}
+
+static void test_home_and_expiry() {
+    ControlLease l;
+    l.take("c", H, "console", 0);
+    // Home alone keeps the lease alive.
+    for (int64_t t = 2000; t <= 10000; t += 2000) {
+        CHECK(l.accept_home("c", t).result == HomeResult::Accept);
+        CHECK(!l.tick(t + robo::LEASE_TIMEOUT_MS - 1));
+    }
+    CHECK(l.held());
+    // A Home after the deadline reports the expiry and is denied.
+    auto late = l.accept_home("c", 10000 + robo::LEASE_TIMEOUT_MS);
+    CHECK(late.expired);
+    CHECK(late.result == HomeResult::DenyNotHolder);
+    CHECK(!l.held());
+    CHECK(l.expired_holder() == "c");
+    CHECK(!l.accept_home("c", 10000 + robo::LEASE_TIMEOUT_MS + 1).expired);  // expires once
+}
+
 static void test_custom_timeout() {
     ControlLease l(100);
     CHECK(l.timeout_ms() == 100);
@@ -300,6 +381,11 @@ int main() {
     test_stop_survives_release_and_expiry();
     test_release();
     test_preempted_holder_loses_relay();
+    test_home_from_holder();
+    test_home_from_agent_holder();
+    test_home_denied_when_free_or_not_holder();
+    test_home_denied_while_stopped();
+    test_home_and_expiry();
     test_custom_timeout();
     test_negative_and_large_times();
     test_role_names();

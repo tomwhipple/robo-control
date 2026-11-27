@@ -155,3 +155,35 @@ def test_drive_stop_and_standoff(stack):
     assert final["x"] < 2.5 - 0.6, f"stopped too close to the wall: x={final['x']:.2f}"
     assert 0 < final["range_cm"] < 90
     d2.stop_stream()
+
+
+def test_home(stack):
+    b, run_dir = stack
+    seen: dict = {}
+    events: list = []
+    b.subscribe(bus.robot_key("rover", "state"), lambda k, m: seen.__setitem__("state", m))
+    b.subscribe(bus.robot_key("rover", "control/state"), lambda k, m: seen.__setitem__("control", m))
+    b.subscribe(bus.robot_key("rover", "event"), lambda k, m: events.append(m))
+    wait_until(lambda: seen.get("state") and seen["state"].mode == "IDLE", 15, "an IDLE State")
+    assert seen["state"].at_home, "the twin starts stopped with the pan centred"
+
+    d = Driver(b)
+    d.take()
+    wait_until(lambda: seen.get("control") and seen["control"].holder_id == d.id, 5, "control")
+    start = pose(run_dir)
+    d.channels.update(linear=0.4, pan=150.0)
+    d.start()
+    wait_until(lambda: pose(run_dir)["x"] - start["x"] > 0.15 and pose(run_dir)["pan_deg"] > 140, 10,
+               "driving with the pan turned")
+    assert not seen["state"].at_home
+    d.stop_stream()
+    b.publish(bus.robot_key("rover", "cmd/home"), pb.Home(controller_id=d.id))
+    wait_until(lambda: any(e.code == "HOMED" for e in events), 5, "HOMED")
+    assert [e.code for e in events if e.code.startswith("HOME")] == ["HOME", "HOMED"]
+    wait_until(lambda: seen["state"].at_home, 2, "State.at_home")
+    wait_until(lambda: abs(pose(run_dir)["pan_deg"] - 90) < 2, 5, "the pan back at 90")
+    p = pose(run_dir)
+    assert p["left_pwm"] == 0 and p["right_pwm"] == 0 and p["pan_cmd"] == 90
+    time.sleep(0.5)
+    p2 = pose(run_dir)
+    assert abs(p2["x"] - p["x"]) < 0.005 and abs(p2["wheel_l"]) < 0.5 and abs(p2["wheel_r"]) < 0.5, (p, p2)

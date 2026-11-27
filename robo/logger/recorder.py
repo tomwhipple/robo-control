@@ -176,7 +176,7 @@ class Recorder:
             return msg.mode not in IDLE_MODES or any(a.active for a in msg.actuators)
         if topic == "session/note":
             return msg.author != LOGGER_AUTHOR
-        return topic in ("cmd/stop", "control/request", "event")
+        return topic in ("cmd/stop", "cmd/home", "control/request", "event")
 
     def _observe(self, e: _Entry) -> None:
         rid, topic = robo_bus.topic_of(e.key)

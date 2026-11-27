@@ -243,7 +243,7 @@ flight collector, and the rover's SSH CLI, each only after its replacement has b
    handling, the safety-bar design, the wire-level test approach, and `libbimo_console`'s rules.
 2. **Biped adapter.** Owns the link (UDP 4210/4211 now; the same framing over UART0 once on the Pi),
    ingests flight records (4220) in place of `flight_collector.py`, carries the Wi-Fi CLI as the `cli`
-   topic. It becomes the beacon's single recipient, which removes the reason for the three ad-hoc
+   topic, and maps `Home` to the link's existing HOME flag (the biped's home pose). It becomes the beacon's single recipient, which removes the reason for the three ad-hoc
    relays. In Python, on `link/protocol.py`.
 3. **The Pi (#87, #109).** It is to be connected soon. The adapter on the Pi over UART0, which the
    firmware already demuxes, answers #87's open Pi↔ESP32 link question without a new protocol, and the

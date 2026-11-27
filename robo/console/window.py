@@ -135,6 +135,7 @@ class ConsoleWindow(QMainWindow):
         self._on_tab_changed()
 
         self.bar.stop_clicked.connect(lambda: self.stop("STOP button"))
+        self.bar.home_clicked.connect(self.home)
         self.bar.take_clicked.connect(self.take_control)
         self.bar.release_clicked.connect(self.release_control)
         self.crash_reported.connect(self._on_crash)
@@ -180,6 +181,9 @@ class ConsoleWindow(QMainWindow):
 
     def take_control(self) -> None:
         self.controller.take()
+
+    def home(self) -> None:
+        self.controller.home()
 
     def release_control(self) -> None:
         self.controller.release()
@@ -280,6 +284,8 @@ class ConsoleWindow(QMainWindow):
             self.stop("game controller STOP")
         if cmd and cmd.take:
             self.take_control()
+        if cmd and cmd.home:
+            self.home()
         self.mixer.apply(self.keyboard, self.keyboard_active(), cmd, dt_s)
         self.controller.tick(now)
         self.ticks += 1
@@ -323,7 +329,7 @@ class ConsoleWindow(QMainWindow):
             if down:
                 self.mixer.nudge_aim(1 if key == K.Key_Q else -1)
             return True
-        if key in (K.Key_T, K.Key_R) and self.input_inhibited:
+        if key in (K.Key_T, K.Key_R, K.Key_H) and self.input_inhibited:
             return True
         if key == K.Key_T:
             if down and not ev.isAutoRepeat():
@@ -332,6 +338,10 @@ class ConsoleWindow(QMainWindow):
         if key == K.Key_R:
             if down and not ev.isAutoRepeat():
                 self.release_control()
+            return True
+        if key == K.Key_H:
+            if down and not ev.isAutoRepeat():
+                self.home()
             return True
         return False
 
@@ -430,6 +440,13 @@ class ConsoleWindow(QMainWindow):
             colour = theme.WARN
             self.bar.set_control(cs.holder_label or cs.holder_id,
                                  f"{role_name(cs.holder_role)} · since {_since(cs.held_since_ns)}", colour, False)
+        if not holding:
+            why = "Take control to home the robot (H)"
+        elif cs is not None and cs.stopped:
+            why = "A stop is latched: take control again to clear it, then HOME"
+        else:
+            why = "Take the robot to its home state (H): motion stops and positions return to home"
+        self.bar.set_home(c.can_home, why, bool(st and fresh and st.at_home))
         if cs is not None and cs.stopped:
             self.stop_notice.show_text("STOPPED — take control to resume")
         else:

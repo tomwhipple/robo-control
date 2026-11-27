@@ -34,6 +34,7 @@ INFO_PERIOD_S = 2.0
 NO_ECHO_CM = 999
 RAMP_PWM_PER_S = 900.0
 PAN_DEG_PER_S = 150.0
+HOME_TIMEOUT_S = 3.0
 
 
 @dataclass
@@ -111,7 +112,7 @@ class FakeAdapter:
         self.world = world
         self._keys = {t: busmod.robot_key(self.robot_id, t)
                       for t in ("info", "state", "event", "control/state", "control/request", "cmd/intent",
-                                "cmd/stop")}
+                                "cmd/stop", "cmd/home")}
         left = description.actuator("left_wheel")
         self.pwm_max = float(left.max) if left else 150.0
         g = description.geometry
@@ -122,6 +123,7 @@ class FakeAdapter:
         self.track_m = float(g.get("track_m", 0.17))
         pan = description.channel("pan")
         self._has_pan = pan is not None
+        self.home_pan = description.home.get("pan", 90.0)
 
         # Everything below is owned by the worker thread; tests read it after waiting.
         self.received: list[Received] = []
@@ -129,6 +131,8 @@ class FakeAdapter:
         self.firmware: list[tuple] = []
         self.events: list[pb.Event] = []
         self.dropped_intents = 0
+        self.dropped_while_homing = 0
+        self.homing_since: float | None = None
         self.holder_id = ""
         self.holder_role = pb.ROLE_UNSPECIFIED
         self.holder_label = ""
@@ -152,7 +156,7 @@ class FakeAdapter:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="fake-adapter", daemon=True)
         self._lock = threading.Lock()
-        for topic in ("control/request", "cmd/intent", "cmd/stop"):
+        for topic in ("control/request", "cmd/intent", "cmd/stop", "cmd/home"):
             self.bus.subscribe(self._keys[topic], lambda k, m: self._inbox.put((busmod.topic_of(k)[1], m)))
 
     # -- lifecycle ---------------------------------------------------------------------------------
@@ -209,13 +213,14 @@ class FakeAdapter:
                 with self._lock:
                     self.received.append(Received(time.monotonic(), topic, msg))
                 {"control/request": self._on_request, "cmd/intent": self._on_intent,
-                 "cmd/stop": self._on_stop}[topic](msg)
+                 "cmd/stop": self._on_stop, "cmd/home": self._on_home}[topic](msg)
             now = time.monotonic()
             if self.holder_id and now - self._heartbeat > self.lease_timeout_s:
                 self._expire()
             if now >= next_state:
                 self._firmware_step(now, now - last_step)
                 last_step = now
+                self._homing_step(now)
                 self._publish_state()
                 next_state = max(next_state + STATE_PERIOD_S, now)
             if now >= next_control:
@@ -290,6 +295,36 @@ class FakeAdapter:
             self._event(pb.SEVERITY_WARNING, "STOP", f"stop from {msg.sender_id}: {msg.reason}")
             self._publish_control()
 
+    def _on_home(self, msg: pb.Home) -> None:
+        if msg.controller_id != self.holder_id or not self.holder_id:
+            self._event(pb.SEVERITY_WARNING, "HOME_DENIED",
+                        f"{msg.controller_id or 'anonymous'}: does not hold control")
+            return
+        self._heartbeat = time.monotonic()
+        if self.stopped:
+            self._event(pb.SEVERITY_WARNING, "HOME_DENIED", f"{msg.controller_id}: a stop is latched")
+            return
+        self._fw("S")
+        if self._has_pan:
+            self._fw("P", round(self.home_pan))
+            self._channels["pan"] = self.home_pan
+        self.homing_since = time.monotonic()
+        self._event(pb.SEVERITY_INFO, "HOME", f"{msg.controller_id}: going home")
+
+    def _homing_step(self, now: float) -> None:
+        if self.homing_since is None:
+            return
+        if self.at_home():
+            self.homing_since = None
+            self._event(pb.SEVERITY_INFO, "HOMED", "at home")
+        elif now - self.homing_since >= HOME_TIMEOUT_S:
+            self.homing_since = None
+            self._event(pb.SEVERITY_WARNING, "HOME_TIMEOUT", f"not at home after {HOME_TIMEOUT_S:.0f} s")
+
+    def at_home(self) -> bool:
+        wheels = all(abs(a) < 0.5 for a in self.applied)
+        return wheels and (not self._has_pan or round(self.pan_applied) == round(self.home_pan))
+
     def _on_intent(self, msg: pb.Intent) -> None:
         if msg.controller_id != self.holder_id or not self.holder_id:
             self.dropped_intents += 1
@@ -297,6 +332,9 @@ class FakeAdapter:
         self._heartbeat = time.monotonic()
         if self.stopped:
             self.dropped_intents += 1
+            return
+        if self.homing_since is not None:
+            self.dropped_while_homing += 1
             return
         values: dict[str, float] = {}
         for ch in self.d.channels:
@@ -367,7 +405,8 @@ class FakeAdapter:
     def _publish_state(self) -> None:
         st = pb.State(mode=self.mode(), pack_v=self.pack_v, flags=sorted(self.flags),
                       loop_time_ms=1.1 + random.random() * 0.4, deadline_misses=0,
-                      firmware_link_age_ms=8 + random.random() * 30, last_intent_seq=self._last_intent_seq)
+                      firmware_link_age_ms=8 + random.random() * 30, last_intent_seq=self._last_intent_seq,
+                      at_home=self.at_home())
         for i, name in enumerate(("left_wheel", "right_wheel")):
             st.actuators.add(name=name, commanded=self._cmd[i], applied=round(self.applied[i]),
                              active=abs(self.applied[i]) > 0.5)

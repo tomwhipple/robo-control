@@ -18,6 +18,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/control/request` | `ControlRequest` | controllers | on demand, reliable |
 | `<ns>/robot/<id>/cmd/intent` | `Intent` | the controller holding control | 20 Hz, best effort, drop |
 | `<ns>/robot/<id>/cmd/stop` | `Stop` | anyone | on demand, reliable; sent 3 times 50 ms apart |
+| `<ns>/robot/<id>/cmd/home` | `Home` | the controller holding control | on demand, reliable |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 
@@ -83,6 +84,15 @@ by every adapter.
 - **Stop.** `Stop` from anyone: the adapter sends the firmware's stop at once, latches
   `ControlState.stopped`, and drops every `Intent` until the next granted `ACTION_TAKE` (the holder
   re-takes to resume). Event `STOP`.
+- **Home.** `Home` takes the robot to its HOME state: the motion channels to zero and every
+  position-like channel to its `home` value from the description (§3). It is a motion command: accepted
+  only when `controller_id` is the holder and no stop is latched; otherwise it is denied
+  (`HOME_DENIED`, with the reason) and nothing reaches the firmware. From the holder it counts as a
+  heartbeat, like an `Intent`, whether accepted or denied. An accepted `Home` is an `Event` `HOME`;
+  the adapter then reports `HOMED` once the robot is in its HOME state, or `HOME_TIMEOUT` if it is not
+  within `HOME_TIMEOUT_MS = 3000`. Until then it relays none of the holder's `Intent`s (they still
+  count as heartbeats), so a setpoint sent before the `Home` cannot fight it. `State.at_home` is true
+  whenever the robot is in its HOME state, whether or not a `Home` took it there.
 - **Release.** `ACTION_RELEASE` from the holder frees control and sends the firmware's stop.
 - **Dead-man.** The firmware stops by itself when commands stop arriving (rover: 300 ms). The adapter
   adds nothing to that; a controller that wants the robot to keep moving keeps sending.
@@ -96,6 +106,25 @@ interface:
   the next `Intent`.
 - Game controller: motion is non-zero only while the dead-man button is held.
 - Quit, crash or unhandled exception: publish `Stop`, then `ACTION_RELEASE`.
+- HOME (`Controller.home()`): only while holding control with no stop latched (otherwise nothing is
+  published). It publishes `Home`, sets every position channel's setpoint to its home value, so the
+  next `Intent`s carry home rather than the old setpoint, and disarms motion as a take or a stop does:
+  the dead-man must be let go once before motion resumes.
+
+Event codes (`Event.code`) from the adapter:
+
+| Code | Severity | When |
+|---|---|---|
+| `CONTROL_TAKEN`, `CONTROL_RELEASED` | info | control granted, released |
+| `CONTROL_DENIED` | warning | a take was refused |
+| `CONTROL_EXPIRED` | warning | the holder's heartbeat stopped |
+| `STOP` | warning | a stop was latched |
+| `HOME` | info | a `Home` was accepted |
+| `HOME_DENIED` | warning | a `Home` was refused: not the holder, or a stop is latched |
+| `HOMED` | info | the robot reached its HOME state after a `Home` |
+| `HOME_TIMEOUT` | warning | it did not within 3 s |
+
+Robot-specific codes (firmware flags, link and serial events) are listed with each adapter.
 
 ## 3. Robot repository
 
@@ -114,8 +143,9 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
   "intent_channels": [              // what Intent.channels may carry
     {"name": "linear",  "min": -1, "max": 1, "default": 0, "hold": false, "label": "forward"},
     {"name": "angular", "min": -1, "max": 1, "default": 0, "hold": false, "label": "turn (+ = left)"},
-    {"name": "pan",     "min": -90, "max": 90, "default": 0, "hold": true, "unit": "deg"}
+    {"name": "pan",     "min": 0, "max": 180, "default": 90, "hold": true, "unit": "deg"}
   ],
+  "home": {"pan": 90},              // HOME: each position-like channel's value; motion channels are 0
   "actuators": [ {"name": "left_wheel", "unit": "pwm", "min": -150, "max": 150}, ... ],
   "sensors":   [ {"name": "range", "unit": "cm", "min": 0, "max": 400, "warn_below": 80}, ... ],
   "power":     {"nominal_v": 11.1, "min_v": 10.5, "max_v": 12.6},
@@ -130,7 +160,10 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
 
 In `launch` commands, `{repo}` is the robot repo, `{python}` the console's interpreter, `{run_dir}` a
 per-run scratch directory, and `{port:<name>}` a free TCP port chosen per run (the same name gives the
-same port in every command).
+same port in every command), `{home:<channel>}` the channel's value in `home`.
+
+Every robot has a HOME state ([requirements](../requirements.md), Safety and authority), so every
+description has `home`. A position-like channel missing from it homes to its `default`.
 
 ## 4. Rover firmware serial protocol (v2)
 
@@ -143,7 +176,7 @@ Pi → firmware:
 | Payload | Meaning |
 |---|---|
 | `V <left> <right> <seq>` | Drive: PWM −255…255 per side, sign = direction. Valid for `CMD_TIMEOUT_MS = 300`; without a newer `V` the motors stop. |
-| `P <deg>` | Pan target, -90…90: 0 straight ahead, positive to the left. The firmware clamps it to the pan's edges and moves there at 62.5 deg/s. |
+| `P <deg>` | Pan target, 0…180: 90 straight ahead, above 90 to the left. The firmware clamps it to the pan's edges. |
 | `S` | Stop now. |
 | `?` | Request the hello line. |
 
@@ -196,6 +229,12 @@ size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the
 - A firmware flag appearing produces one `Event`.
 - `Event` `READY` once a subscriber is listening on the event topic (or 10 s after start), and
   `SHUTDOWN` when the adapter is stopping; its text says when the host itself is shutting down.
+- HOME: motors stopped and the pan at its home angle (`--home pan=<deg>`, default 90; the launch
+  recipe passes the description's `home`). An accepted `Home` sends `S`, then `P <home>` (remembered as
+  the pan last sent, so an `Intent` carrying the home pan sends no `P`); `HOMED` follows on the first
+  `T` line with both sides' applied PWM 0 and the pan at home. `State.at_home` is that same test on the
+  latest `T` line. The `T` line's pan is the servo's target, so `HOMED` means the pan was commanded
+  home, not that the servo has finished moving there.
 
 ## 6. Cameras
 

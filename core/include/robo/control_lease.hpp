@@ -36,6 +36,12 @@ enum class IntentResult {
     DropStopped,     // a Stop is latched
 };
 
+enum class HomeResult {
+    Accept,          // -> Event HOME; send the firmware's home
+    DenyNotHolder,   // no holder, or someone else holds control -> HOME_DENIED
+    DenyStopped,     // a Stop is latched -> HOME_DENIED
+};
+
 // Every operation first expires a lease that ran out by `now_ms`. When that happens, `expired`
 // is true: the adapter reports CONTROL_EXPIRED (and sends the firmware's stop) before acting on
 // `result`.
@@ -62,6 +68,10 @@ public:
     // An Intent from the holder is its heartbeat even while a Stop is latched; it is relayed only
     // when no Stop is latched.
     Outcome<IntentResult> accept_intent(const std::string& controller_id, int64_t now_ms);
+    // Home is a motion command: accepted only from the holder and only when no Stop is latched.
+    // From the holder it is a heartbeat like an Intent, accepted or not. Denials are not counted
+    // in dropped().
+    Outcome<HomeResult> accept_home(const std::string& controller_id, int64_t now_ms);
     // Call regularly; true when the lease expired at this call (-> CONTROL_EXPIRED, firmware stop).
     // A lease expires once `now_ms - last heartbeat >= timeout`.
     bool tick(int64_t now_ms);

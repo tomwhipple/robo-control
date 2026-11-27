@@ -11,14 +11,15 @@ Always visible above the tabs:
 | Item | Shows |
 |---|---|
 | Robot | name, id and kind; **SIM** when `Info.simulated` |
-| State | `State.mode` (green moving, grey idle, amber blocked, red low pack / no link); **NO DATA** after 1 s without a State |
+| State | `State.mode` (green moving, grey idle, amber blocked, red low pack / no link); **NO DATA** after 1 s without a State; **AT HOME** below it while `State.at_home` |
 | Control | who holds control (**You**, another console or an agent, or Free), role and since when; TAKE CONTROL / RELEASE |
 | Link | time since the last State: green < 250 ms, amber < 1 s, red beyond |
 | Pack | pack voltage and a bar from the description's `min_v` to `max_v`; red below `min_v` |
 | Flags | active `State.flags` |
 | Game controller | the pad bound to this window and whether its dead-man is held; **UNPLUGGED** if it went away |
 | Recording | **REC**, *idle — not recording*, or **NO LOGGER** after 3 s without a `SessionState` (nothing is blocked) |
-| STOP | sends `Stop` (three times, 50 ms apart) whether or not this window holds control |
+| HOME | sends `Home` ([interfaces.md](interfaces.md) §2): motion stops and every position channel returns to its home value (the rover: wheels stopped, pan centred). Teal, smaller than STOP and to its left. Enabled only while this window holds control and no stop is latched; its tooltip says why when it is not |
+| STOP | sends `Stop` (three times, 50 ms apart) whether or not this window holds control; the largest control, right-most |
 
 Strips below the bar: **STOPPED — take control to resume** while a stop is latched; a warning when another
 controller took control from this window; a warning when the bound pad is unplugged; a notice when the
@@ -78,15 +79,18 @@ nothing and the firmware's timeout stops the robot. Motion is zero unless a dead
 (only while the window is active and not while typing in a text field), or the pad's dead-man button.
 After taking control or a stop, motion stays zero until the dead-man has been let go once. Pan is a
 setpoint and keeps its value between presses. It moves only while this console holds control, so taking
-control never sends a pan angle built up beforehand. Closing the window, or an internal error, sends Stop and
-then releases control.
+control never sends a pan angle built up beforehand. HOME (button, `H`, or the pad's Home button) sets
+every position setpoint to its home value, so the Intents after it carry the home pan, and disarms motion
+as a take or a stop does: motion stays zero until the dead-man has been let go and pressed again. The
+Events tab shows the adapter's `HOME` and `HOMED` (or `HOME_DENIED`, `HOME_TIMEOUT`). Closing the window,
+or an internal error, sends Stop and then releases control.
 
 **While the Setup tab is showing, keyboard and pad input never reaches the robot.** The window sets an
 input inhibit on its `Controller` (`set_input_inhibited`, from the tab-changed signal): the Intent stream
 continues at 20 Hz if this window holds control, but every motion channel is zero and the pan setpoint
-does not change, so entering Setup zeroes motion on the next tick. Pad buttons mapped to STOP and TAKE
-CONTROL, and the keys T / R, do nothing (the pad view still lights them). The STOP button, Space and Esc,
-and the safety bar's TAKE CONTROL / RELEASE still work. Nothing arms while inhibited, so on leaving Setup
+does not change, so entering Setup zeroes motion on the next tick. Pad buttons mapped to STOP, TAKE
+CONTROL and Home, and the keys T / R / H, do nothing (the pad view still lights them). The STOP button,
+Space and Esc, and the safety bar's TAKE CONTROL / RELEASE and HOME still work. Nothing arms while inhibited, so on leaving Setup
 motion stays zero until the dead-man (pad) or motion key (keyboard) has been let go and pressed again. The
 safety bar's game-controller cell reads *testing — not driving*.
 
@@ -101,6 +105,7 @@ safety bar's game-controller cell reads *testing — not driving*.
 | Space | STOP (not while typing in a text field) |
 | Esc | STOP, always |
 | T / R | take / release control |
+| H | HOME (while holding control; not while typing in a text field) |
 
 ### Game controller (default mapping)
 
@@ -117,6 +122,7 @@ Nintendo pads; the pad keeps working when the window is not focused.
 | d-pad left / right | pan left / right |
 | east face button (B Xbox, A Nintendo, ○ PlayStation) | STOP |
 | start / menu / + | take control |
+| north face button (Y Xbox, X Nintendo, △ PlayStation) | HOME |
 
 The Setup tab draws the pad in one of two layouts (Xbox-style, the default, or PlayStation / Switch Pro
 style) with face-button letters from one of three label sets (Xbox, Nintendo, PlayStation); both are saved

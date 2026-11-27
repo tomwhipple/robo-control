@@ -102,6 +102,18 @@ Outcome<IntentResult> ControlLease::accept_intent(const std::string& controller_
     return out;
 }
 
+Outcome<HomeResult> ControlLease::accept_home(const std::string& controller_id, int64_t now_ms) {
+    Outcome<HomeResult> out{};
+    out.expired = tick(now_ms);
+    if (!held() || holder_id_ != controller_id) {
+        out.result = HomeResult::DenyNotHolder;
+        return out;
+    }
+    last_heartbeat_ms_ = now_ms;
+    out.result = stopped_ ? HomeResult::DenyStopped : HomeResult::Accept;
+    return out;
+}
+
 const char* to_string(Role role) {
     switch (role) {
         case Role::Human: return "human";

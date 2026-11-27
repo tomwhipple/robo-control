@@ -22,6 +22,7 @@ MESSAGE_TYPES: dict[str, type] = {
     "control/request": pb.ControlRequest,
     "cmd/intent": pb.Intent,
     "cmd/stop": pb.Stop,
+    "cmd/home": pb.Home,
     "session/state": pb.SessionState,
     "session/note": pb.Note,
 }

@@ -18,7 +18,8 @@ from robo.controller import Controller, role_name
 
 KEYS = [("W / ↑", "forward"), ("S / ↓", "back"), ("A / ←", "turn left"), ("D / →", "turn right"),
         ("Shift (held)", "full speed instead of the max-speed scale"), ("Q / E", "pan left / right, 5° a press"),
-        ("Space / Esc", "STOP (Esc also while typing)"), ("T", "take control"), ("R", "release control")]
+        ("Space / Esc", "STOP (Esc also while typing)"), ("T", "take control"), ("R", "release control"),
+        ("H", "HOME (needs control)")]
 
 
 def _caption(text: str) -> QLabel:
@@ -150,6 +151,7 @@ class SetupTab(QWidget):
         form.addRow("Pan right", combo("pan_right", BUTTONS, bl_))
         form.addRow("STOP", combo("stop", BUTTONS, bl_))
         form.addRow("Take control", combo("take", BUTTONS, bl_))
+        form.addRow("Home", combo("home", BUTTONS, bl_))
         dz = QHBoxLayout()
         self.deadzone = QSlider(Qt.Orientation.Horizontal)
         self.deadzone.setRange(0, 40)
@@ -251,8 +253,8 @@ class SetupTab(QWidget):
         v = self.pad_view
         v.highlight = {m.deadman: theme.OK, m.stop: theme.BAD, m.take: theme.INFO}
         v.role_names = {m.deadman: "dead-man", m.stop: "STOP", m.take: "take control"}
-        v.highlight.update({m.pan_left: theme.COMMANDED, m.pan_right: theme.COMMANDED})
-        v.role_names.update({m.pan_left: "pan", m.pan_right: "pan"})
+        v.highlight.update({m.pan_left: theme.COMMANDED, m.pan_right: theme.COMMANDED, m.home: theme.HOME})
+        v.role_names.update({m.pan_left: "pan", m.pan_right: "pan", m.home: "home"})
         v.update()
 
     def _look(self) -> None:

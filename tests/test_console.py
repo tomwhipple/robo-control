@@ -468,3 +468,130 @@ def test_setup_pan_does_not_change(qtbot, wire, console):
     pad.press("dpleft", False)
     new = [m for m in mine(wire, console) if m.header.seq > seq]
     assert new and all(m.channels["pan"] == pan for m in new)
+
+
+# -- HOME: a motion command, beside STOP -------------------------------------------------------------
+def homes(wire, win):
+    return [m for m in wire.adapter.messages("cmd/home") if m.controller_id == win.controller.id]
+
+
+def event_codes(win):
+    m = win.events_tab.model
+    return [m.item(r, 3).text() for r in range(m.rowCount())]
+
+
+def pan_to_140(qtbot, wire, win):
+    for _ in range(10):
+        qtbot.keyClick(win, K.Key_Q)                 # 5 degrees a press, from 90
+    qtbot.waitUntil(lambda: mine(wire, win)[-1].channels["pan"] == 140, timeout=2000)
+    qtbot.waitUntil(lambda: not win.controller.at_home, timeout=2000)
+
+
+def test_home_button_disabled_without_control(qtbot, wire, console):
+    qtbot.waitUntil(lambda: console.controller.at_home, timeout=2000)
+    qtbot.wait(150)
+    assert not console.bar.home.isEnabled()
+    assert "take control" in console.bar.home.toolTip().lower()
+    assert console.bar.at_home.isVisibleTo(console.bar)    # the fake starts stopped with the pan centred
+    qtbot.mouseClick(console.bar.home, Qt.MouseButton.LeftButton)
+    qtbot.keyClick(console, K.Key_H)
+    qtbot.wait(300)
+    assert homes(wire, console) == [] and console.controller.homes_sent == 0
+
+
+def test_home_button_returns_pan_and_needs_the_deadman_again(qtbot, wire, console):
+    take(qtbot, console)
+    qtbot.waitUntil(console.bar.home.isEnabled, timeout=1000)
+    pan_to_140(qtbot, wire, console)
+    qtbot.waitUntil(lambda: not console.bar.at_home.isVisibleTo(console.bar), timeout=1000)
+    qtbot.keyPress(console, K.Key_W)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+    seq = last_seq(console)
+    qtbot.mouseClick(console.bar.home, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: len(homes(wire, console)) == 1, timeout=2000)
+    after = next_intent_after(qtbot, wire, console, seq)
+    assert after.channels["pan"] == 90 and after.channels["linear"] == 0
+    qtbot.wait(400)                                       # W still held: not re-armed
+    later = [m for m in mine(wire, console) if m.header.seq > seq]
+    assert all(m.channels["pan"] == 90 and m.channels["linear"] == 0 for m in later)
+    assert len(homes(wire, console)) == 1
+    qtbot.waitUntil(lambda: console.bar.at_home.isVisibleTo(console.bar), timeout=3000)
+    qtbot.waitUntil(lambda: {"HOME", "HOMED"} <= set(event_codes(console)), timeout=2000)
+    assert wire.adapter.pan_applied == pytest.approx(90, abs=0.5)
+    qtbot.keyRelease(console, K.Key_W)
+    qtbot.wait(120)
+    qtbot.keyPress(console, K.Key_W)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+    qtbot.keyRelease(console, K.Key_W)
+
+
+def test_h_key_homes_but_not_while_typing_or_in_setup(qtbot, wire, console):
+    take(qtbot, console)
+    pan_to_140(qtbot, wire, console)
+    console.tabs.setCurrentWidget(console.events_tab)
+    field = console.events_tab.note
+    field.setFocus()
+    qtbot.waitUntil(field.hasFocus, timeout=1000)
+    qtbot.keyClick(field, K.Key_H)
+    assert field.text() == "h"
+    to_setup(qtbot, console)
+    qtbot.keyClick(console, K.Key_H)
+    qtbot.wait(300)
+    assert homes(wire, console) == []
+    assert mine(wire, console)[-1].channels["pan"] == 140
+    leave_setup(qtbot, console)
+    qtbot.keyClick(console, K.Key_H)
+    qtbot.waitUntil(lambda: len(homes(wire, console)) == 1, timeout=2000)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["pan"] == 90, timeout=2000)
+
+
+def test_home_button_works_in_setup(qtbot, wire, console):
+    take(qtbot, console)
+    to_setup(qtbot, console)
+    qtbot.mouseClick(console.bar.home, Qt.MouseButton.LeftButton)        # like TAKE / RELEASE
+    qtbot.waitUntil(lambda: len(homes(wire, console)) == 1, timeout=2000)
+
+
+def test_pad_home_button_and_ignored_in_setup(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    assert console.mapping.home == "y"
+    assert console.setup_tab.pad_view.role_names.get("y") == "home"
+    take(qtbot, console)
+    pan_to_140(qtbot, wire, console)
+    to_setup(qtbot, console)
+    pad.press("y")
+    qtbot.wait(300)
+    assert homes(wire, console) == []
+    assert console.setup_tab.pad_view.snap.buttons["y"]                 # still lit in the live view
+    pad.release("y")
+    leave_setup(qtbot, console)
+    pad.press("y")
+    qtbot.waitUntil(lambda: len(homes(wire, console)) == 1, timeout=2000)
+    qtbot.wait(300)                                                     # held: one edge, one Home
+    pad.release("y")
+    assert len(homes(wire, console)) == 1
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["pan"] == 90, timeout=2000)
+
+
+def test_home_after_stop_publishes_nothing(qtbot, wire, console):
+    take(qtbot, console)
+    qtbot.keyClick(console, K.Key_Space)
+    qtbot.waitUntil(lambda: console.controller.stopped, timeout=2000)
+    qtbot.waitUntil(lambda: not console.bar.home.isEnabled(), timeout=1000)
+    assert "stop" in console.bar.home.toolTip().lower()
+    qtbot.keyClick(console, K.Key_H)
+    qtbot.mouseClick(console.bar.home, Qt.MouseButton.LeftButton)
+    qtbot.wait(300)
+    assert homes(wire, console) == []
+    qtbot.keyClick(console, K.Key_T)
+    qtbot.waitUntil(console.bar.home.isEnabled, timeout=2000)
+
+
+def test_another_controllers_home_is_denied(qtbot, wire, console):
+    take(qtbot, console)
+    pan_to_140(qtbot, wire, console)
+    other = Controller(wire.bus(), wire.description, role=pb.ROLE_AGENT, label="agent")
+    other.bus.publish(busmod.robot_key("rover", "cmd/home"), pb.Home(controller_id=other.id))
+    qtbot.waitUntil(lambda: "HOME_DENIED" in event_codes(console), timeout=3000)
+    assert "HOME" not in event_codes(console)
+    assert wire.adapter.pan_cmd == 140 and console.controller.holds_control

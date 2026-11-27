@@ -56,6 +56,28 @@ def test_description_loads():
     assert [c.name for c in d.position_channels] == ["pan"]
     assert d.power["min_v"] == 10.5 and d.power["max_v"] == 12.6
     assert d.actuator("left_wheel").max == 150 and d.sensor("range").warn_below == 80
+    assert d.home == {"pan": 90}
+
+
+def test_description_home():
+    base = {"id": "r", "intent_channels": [
+        {"name": "linear", "min": -1, "max": 1},
+        {"name": "pan", "min": 0, "max": 180, "default": 90, "hold": True},
+        {"name": "tilt", "min": -30, "max": 30, "default": 5, "hold": True}]}
+    d = RobotDescription.from_dict(dict(base, home={"pan": 400}))
+    assert d.home == {"pan": 180, "tilt": 5}     # clamped; a channel not listed homes to its default
+    for bad in ({"linear": 0}, {"nope": 1}):
+        with pytest.raises(ValueError):
+            RobotDescription.from_dict(dict(base, home=bad))
+
+
+def test_launch_expands_home_from_the_description(tmp_path):
+    from robo.launch import Run
+    run = Run(tmp_path)
+    assert run.expand("pan={home:pan}", {}, {"pan": 90.0}) == "pan=90"
+    assert run.expand("{home:pan}", {}, {"pan": 12.5}) == "12.5"
+    with pytest.raises(RuntimeError):
+        run.expand("{home:tilt}", {}, {"pan": 90.0})
 
 
 def test_no_intent_without_control(wire):
@@ -142,6 +164,83 @@ def test_stop_latch_drops_intents_until_retake(wire):
     c.set_deadman(True)
     assert c.tick().channels["linear"] == pytest.approx(0.4)
     assert wait(lambda: len(wire.adapter.relayed) > n)
+
+
+def homes_from(wire, c):
+    return [m for m in wire.adapter.messages("cmd/home") if m.controller_id == c.id]
+
+
+def test_home_needs_control_and_no_stop(wire):
+    c = connected(wire)
+    assert not c.can_home
+    assert c.home() is False                     # not holding control
+    take(c)
+    assert c.can_home
+    assert c.home() is True
+    assert wait(lambda: len(homes_from(wire, c)) == 1)
+    assert wait(lambda: any(e.code == "HOME" for e in wire.adapter.events))
+    c.stop("test", wait=True)
+    assert wait(lambda: c.stopped)
+    assert not c.can_home and c.home() is False  # a stop is latched
+    take(c)
+    assert wait(lambda: not c.stopped)
+    assert c.home() is True
+    c.release()
+    assert wait(lambda: not c.holds_control)
+    assert c.home() is False
+    time.sleep(0.2)
+    assert len(homes_from(wire, c)) == 2 and c.homes_sent == 2
+
+
+def test_home_resets_positions_and_disarms(wire):
+    c = connected(wire)
+    take(c)
+    c.set_deadman(False)
+    c.tick()
+    c.set_position("pan", 140)
+    c.set_motion("linear", 0.4)
+    c.set_deadman(True)
+    assert c.tick().channels["linear"] == pytest.approx(0.4)
+    assert wait(lambda: wire.adapter.pan_cmd == 140)
+    assert c.home()
+    m = c.tick()                                  # the dead-man is still held
+    assert m.channels["pan"] == 90 and m.channels["linear"] == 0 and m.channels["angular"] == 0
+    assert wait(lambda: any(e.code == "HOMED" for e in wire.adapter.events))
+    assert wait(lambda: c.at_home)
+    c.set_motion("linear", 0.4)
+    assert c.tick().channels["linear"] == 0
+    c.set_deadman(False)
+    c.tick()
+    c.set_deadman(True)
+    m = c.tick()
+    assert m.channels["linear"] == pytest.approx(0.4) and m.channels["pan"] == 90
+
+
+def test_at_home_follows_state(wire):
+    c = connected(wire)
+    assert wait(lambda: c.at_home), "the fake starts stopped with the pan centred"
+    take(c)
+    c.set_position("pan", 140)
+    c.tick()
+    assert wait(lambda: not c.at_home)
+    assert c.home()
+    for _ in range(20):
+        c.tick()
+        time.sleep(0.05)
+    assert c.at_home
+    codes = [e.code for e in wire.adapter.events if e.code.startswith("HOME")]
+    assert codes == ["HOME", "HOMED"], codes
+
+
+def test_home_from_a_controller_without_control_is_denied_by_the_adapter(wire):
+    human = connected(wire, label="human console")
+    take(human)
+    agent = connected(wire, role=pb.ROLE_AGENT, label="agent")
+    assert agent.home() is False                 # the controller does not send it
+    agent.bus.publish(agent._keys["cmd/home"], pb.Home(controller_id=agent.id))   # a rogue one is denied
+    assert wait(lambda: any(e.code == "HOME_DENIED" for e in wire.adapter.events))
+    assert not any(e.code == "HOME" for e in wire.adapter.events)
+    assert wire.adapter.firmware.count(("S",)) == 0
 
 
 def test_human_preempts_and_agent_is_denied(wire):

@@ -31,6 +31,7 @@ int main() {
     CHECK(best_effort("cmd/intent"));
     CHECK(!best_effort("event"));
     CHECK(!best_effort("cmd/stop"));
+    CHECK(!best_effort("cmd/home"));
     CHECK(json_endpoints("") == "[]");
     CHECK(json_endpoints("tcp/127.0.0.1:7447") == "[\"tcp/127.0.0.1:7447\"]");
     CHECK(json_endpoints(",tcp/a:1,,tcp/b:2,") == "[\"tcp/a:1\",\"tcp/b:2\"]");
