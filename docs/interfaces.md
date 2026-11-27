@@ -33,8 +33,11 @@ Session configuration comes from the environment, the same in every language:
 | `ROBO_ZENOH_CONNECT` | comma-separated endpoints to connect to | unset |
 | `ROBO_ZENOH_SCOUTING` | `1` multicast scouting on, `0` off | `1` |
 
-A simulated run sets `ROBO_ZENOH_SCOUTING=0`, has the adapter listen on a loopback TCP endpoint and
-the others connect to it, so a simulation never appears on the lab network.
+Zenoh peers exchange data only over direct links; one peer does not relay for two others. On the lab
+network multicast scouting links every peer to every other. A simulated run sets
+`ROBO_ZENOH_SCOUTING=0` so it never appears on the lab network: the adapter listens on a known
+loopback TCP endpoint, every other process connects to it and listens on a loopback port of its own,
+and Zenoh's gossip (always on) tells them about each other so they link up directly.
 
 `Header.source_time_ns` is UTC. `Header.synced` is true only when the publisher knows its clock is
 synchronised (Linux: `timedatectl`/chrony report; macOS and anything unknown: false).

@@ -168,6 +168,8 @@ class SafetyBar(QFrame):
         self.pack_bar.setToolTip(f"{lo:.1f} V … {hi:.1f} V" + (f", nominal {nominal:.1f} V" if nominal else ""))
 
     def set_flags(self, flags: list[str]) -> None:
+        # MOVING is the state badge's job; this cell is for limits and faults.
+        flags = [f for f in flags if f != "MOVING"]
         key = tuple(flags)
         if key == self._flags:
             return

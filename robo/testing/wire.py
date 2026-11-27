@@ -33,15 +33,25 @@ class Wire:
         mp.setenv("ROBO_NS", self.ns)
         mp.setenv("ROBO_ZENOH_SCOUTING", "0")
         mp.delenv("ROBO_ZENOH_CONNECT", raising=False)
-        mp.setenv("ROBO_ZENOH_LISTEN", self.endpoint)
-        self.adapter_bus = busmod.Bus()
-        mp.delenv("ROBO_ZENOH_LISTEN")
+        for attempt in range(5):
+            mp.setenv("ROBO_ZENOH_LISTEN", self.endpoint)
+            try:
+                self.adapter_bus = busmod.Bus()
+                break
+            except Exception:
+                # The port picked by free_port() can be taken before Zenoh binds it.
+                if attempt == 4:
+                    raise
+                self.port = free_port()
+                self.endpoint = f"tcp/127.0.0.1:{self.port}"
+        mp.setenv("ROBO_ZENOH_LISTEN", "tcp/127.0.0.1:0")
         mp.setenv("ROBO_ZENOH_CONNECT", self.endpoint)
         self.adapter = FakeAdapter(self.description, self.adapter_bus, **self._adapter_kw).start()
         return self
 
     def env(self) -> dict[str, str]:
-        return {"ROBO_NS": self.ns, "ROBO_ZENOH_SCOUTING": "0", "ROBO_ZENOH_CONNECT": self.endpoint}
+        return {"ROBO_NS": self.ns, "ROBO_ZENOH_SCOUTING": "0", "ROBO_ZENOH_CONNECT": self.endpoint,
+                "ROBO_ZENOH_LISTEN": "tcp/127.0.0.1:0"}
 
     def bus(self) -> busmod.Bus:
         b = busmod.Bus()

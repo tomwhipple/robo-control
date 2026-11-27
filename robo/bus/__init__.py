@@ -71,8 +71,9 @@ def _config() -> zenoh.Config:
         if env.get(var):
             cfg.insert_json5(path, json.dumps([e for e in env[var].split(",") if e]))
     if env.get("ROBO_ZENOH_SCOUTING", "1") == "0":
+        # Gossip stays on: peers that share one known endpoint learn of each other through it and
+        # connect directly. Zenoh peers do not relay for one another.
         cfg.insert_json5("scouting/multicast/enabled", "false")
-        cfg.insert_json5("scouting/gossip/enabled", "false")
     return cfg
 
 

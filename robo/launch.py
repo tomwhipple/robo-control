@@ -156,7 +156,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.sim:
             bus_port = run.port("bus")
             env["ROBO_ZENOH_SCOUTING"] = "0"
-            connect = dict(env, ROBO_ZENOH_CONNECT=f"tcp/127.0.0.1:{bus_port}")
+            # Each process also listens on loopback so the others can reach it directly (peers do not relay).
+            connect = dict(env, ROBO_ZENOH_CONNECT=f"tcp/127.0.0.1:{bus_port}", ROBO_ZENOH_LISTEN="tcp/127.0.0.1:0")
             listen = dict(env, ROBO_ZENOH_LISTEN=f"tcp/127.0.0.1:{bus_port}")
             for spec in description["launch"]["sim"]:
                 name = spec["name"]

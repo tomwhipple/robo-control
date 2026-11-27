@@ -77,7 +77,6 @@ inline zenoh::Config config_from_env() {
     if (!connect.empty()) cfg.insert_json5("connect/endpoints", json_endpoints(connect));
     if (env_or("ROBO_ZENOH_SCOUTING", "1") == "0") {
         cfg.insert_json5("scouting/multicast/enabled", "false");
-        cfg.insert_json5("scouting/gossip/enabled", "false");
     }
     return cfg;
 }
