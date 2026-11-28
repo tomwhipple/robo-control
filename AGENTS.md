@@ -18,7 +18,7 @@ acceptance test.
 
 ## The main checkout always launches
 
-`make console` (the rover on its local simulation) in the main checkout must always work: it is what the owner runs.
+`make console ROBOT=rover` (the rover on its local simulation) and `make console` (the New Connection chooser) in the main checkout must always work: they are what the owner runs.
 
 - Work in a worktree (`.claude/worktrees/<task>`), never in the main checkout.
 - `main` moves only by fast-forward, and only after `make prepush` passes on the commit being merged.

@@ -5,8 +5,8 @@
 .DEFAULT_GOAL := help
 
 ##@ Variables
-## ROBOT=name   the robot console opens (console; default rover, the names in robots.json)
-## SIM=0|1      console: 1 (default) attaches to the robot's local simulation, 0 to the real robot
+## ROBOT=name   the robot console opens (a name in robots.json); none: the New Connection chooser
+## SIM=0|1      console ROBOT=...: 1 (default) starts the robot's local simulation, 0 the real robot
 ## ARGS="..."   more arguments for the program behind the target (console, cameras, console-fake, logger)
 ## DEMO=1       console-fake: add the demo agent
 ## SESSIONS=dir where logger writes and history reads session directories (default ~/robo-sessions)
@@ -21,7 +21,7 @@ VENV    ?= $(MAIN)/.venv
 PY      ?= $(VENV)/bin/python
 BUILD   := build
 GEN_PY  := $(BUILD)/gen/py
-ROBOT   ?= rover
+ROBOT   ?=
 SIM     ?= 1
 export PYTHONPATH := $(CURDIR):$(CURDIR)/$(GEN_PY)
 

@@ -67,7 +67,7 @@ announcements and tag poses.
 wheels with limits, sensors, cameras, command channels and ranges, state names, and the display model.
 The console loads it from the robot's checkout; the adapter publishes only which commit it was built
 from. Where the model is itself a build product (the biped's plant, generated from CAD into `build/`), the
-description names it and `make console` builds it (§4).
+description names it and `make console ROBOT=<id>` builds it (§4).
 
 **Authority.** One commander per robot, held as a lease that expires without renewal. Anyone may take a
 free lease; a human console takes it from an agent at any time. Stop is honoured from anyone. Limits
@@ -340,7 +340,7 @@ Decided (Tom, 2026-11-26 and -27):
   issues.
 - The console always launches from the main checkout.
 - History in a separate Rerun window is fine, especially at first.
-- The console expects robot codebases in adjacent directories; `make console` triggers a dependent
+- The console expects robot codebases in adjacent directories; `make console ROBOT=<id>` triggers a dependent
   build when needed.
 - The biped's firmware command line is relayed through the console for now (biped only, Phase 5,
   holder of control only, logged in the session; calibration and register writes stay in the biped's

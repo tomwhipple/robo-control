@@ -33,6 +33,7 @@ Session configuration comes from the environment, the same in every language:
 | `ROBO_ZENOH_LISTEN` | comma-separated endpoints to listen on | adapter: `tcp/[::]:7447`; others: Zenoh's default |
 | `ROBO_ZENOH_CONNECT` | comma-separated endpoints to connect to | unset |
 | `ROBO_ZENOH_SCOUTING` | `1` multicast scouting on, `0` off | `1` |
+| `ROBO_DISCOVERY` | `0` turns off the console's discovery session (below) | `1` |
 
 Zenoh peers exchange data only over direct links; one peer does not relay for two others. On the lab
 network multicast scouting links every peer to every other. A simulated run sets
@@ -52,17 +53,44 @@ endpoints it listens on with concrete addresses: an any-address listen endpoint 
 non-loopback IPv4 address of the machine (`tcp/192.168.2.31:7447`), or as loopback when the machine has
 none; a concrete endpoint is reported as it is.
 
-**How the console finds the robot.** At startup: `ROBO_ZENOH_CONNECT` if set (the launcher sets it
-for a simulated run); otherwise the robot host saved in the console's settings for that robot
-(`robot_host`: a hostname, IPv4 address or bracketed IPv6 address, optionally `:port`, default 7447, or
-a full endpoint `tcp/host:port`), connected to directly with multicast off; otherwise multicast
-scouting. The operator can change it in the Setup tab ([console.md](console.md)); the console then
-releases control, closes its bus session and opens one to the new endpoint (`Bus.reconnect`), keeping
-its subscriptions. The Setup tab's "Connect simulator" does the same to the robot's simulated stack, which
-the console starts if it is not running (`ROBO_SIM_ENDPOINT` names the one the launcher started); the
-simulator is in the console's own bus namespace and its endpoint is not saved. On a real run the launcher gives the logger the same saved
-host as `ROBO_ZENOH_CONNECT`; a host changed in a running console does not move the logger, which keeps
-recording what it reached at launch.
+**How a console window reaches its robot.** A console window is one connection for its whole life, and its
+bus session is the environment it was started with: `ROBO_NS`, and either multicast scouting or
+`ROBO_ZENOH_CONNECT` (scouting off) for a direct endpoint. Whoever starts the window sets it: the launcher
+(a simulated run: the adapter's loopback endpoint), or the New Connection dialog of another window
+([console.md](console.md)), which starts each window as a new process:
+
+| Entry | Process | Bus environment |
+|---|---|---|
+| a robot on the network | `python -m robo.console --robot <id> --description <robot.json>` | `ROBO_NS` = the robot's namespace, `ROBO_ZENOH_SCOUTING=1` |
+| a running simulator | the same | `ROBO_NS` = the simulator's, `ROBO_ZENOH_SCOUTING=0`, `ROBO_ZENOH_CONNECT` = its endpoint, `ROBO_ZENOH_LISTEN=tcp/127.0.0.1:0` |
+| a host typed by hand | the same | `ROBO_NS` = the console's, `ROBO_ZENOH_SCOUTING=0`, `ROBO_ZENOH_CONNECT` = the endpoint |
+| a new simulator | `python -m robo.launch --robot <id> --sim` | `ROBO_NS` = the console's |
+
+Every other `ROBO_ZENOH_*` of the window it was opened from is dropped; the rest of the environment passes
+through. A robot description is `robots.json`'s repo for the robot id (`ROBO_ROBOT_PATH_<ID>` overrides).
+Only entries in the opening console's own namespace can be opened, so a console from a development
+checkout cannot open what the main checkout drives.
+
+**Discovery.** The dialog finds robots with a Zenoh session of its own, separate from the one the window
+drives with (which may have scouting off): peer mode, multicast scouting on, no listen endpoint, subscribed
+to `*/robot/*/info` (every namespace), alive only while the dialog is open. It never declares a publisher.
+A robot is listed until 6 s after its last `Info`.
+
+**Simulator and console registry** (`robo/registry.py`). One JSON file per process in the settings directory
+(`ROBO_CONFIG_DIR`, default `~/.config/robo-control`), written atomically:
+
+- `sims/<pid>.json`, written by the launcher for a `--sim` run once the adapter's endpoint is open, removed
+  when it exits: `robot_id`, `name`, `namespace`, `endpoint` (the adapter's loopback endpoint), `pid` (the
+  launcher's), `run_dir`, `started` (Unix time), `description` (the robot.json the stack was started from).
+- `consoles/<pid>.json`, written by a console window when it shows, removed when it closes: `pid`, `ppid`,
+  `robot_id`, `namespace`, `connect`, `scouting`, `started`, and from the robot's `Info` once it answers
+  `hostname`, `endpoints`, `simulated`, `attached`.
+
+A reader deletes a record whose process is gone, and a simulator record whose endpoint no longer accepts a
+TCP connection. The simulator a launcher started stops when that launcher's console closes; a window another
+process opened on it keeps running and reads *not attached*.
+
+The logger of a real run reaches the robot by multicast, as the console does.
 
 `Header.source_time_ns` is UTC. `Header.synced` is true only when the publisher knows its clock is
 synchronised (Linux: `timedatectl`/chrony report; macOS and anything unknown: false).
@@ -137,7 +165,7 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
 
 - `robo/robot.json`: the robot description (below), committed.
 - `make robo-control`: builds everything the console needs from that repo (adapter, twin, model), only
-  if stale. Run by `make console`.
+  if stale. Run by `make console ROBOT=<id>` (and by the launcher a New simulator entry starts).
 
 ```jsonc
 {

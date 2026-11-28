@@ -1,8 +1,14 @@
 # Console
 
-One native window per robot (`python -m robo.console --robot <id> --description <robot.json>`; normally
-started by `make console`). The controller rules it follows are in [interfaces.md](interfaces.md) §2
-and live in `robo/controller.py`, which the agent interface uses too.
+One native window per connection, each its own process (`python -m robo.console --robot <id> --description
+<robot.json>`), started by `make console ROBOT=<id>` (its local simulation; `SIM=0` the real robot) or from
+another window's **New Connection…**. A window is attached to one robot for its whole life: its bus session
+comes from the environment it was started with ([interfaces.md](interfaces.md) §1). The controller rules it
+follows are in [interfaces.md](interfaces.md) §2 and live in `robo/controller.py`, which the agent interface
+uses too.
+
+`python -m robo.console` with no robot (and `make console` with no `ROBOT`) opens the New Connection dialog
+first; choosing an entry opens that window and the chooser exits once it is up; Cancel exits (0).
 
 Every console window (and the external-cameras window) carries the robot-head icon
 (`robo/console/assets/icon.svg`). On macOS they also run as the application **Robo Control** in the menu
@@ -33,7 +39,13 @@ Always visible above the tabs:
 
 Strips below the bar: **STOPPED — take control to resume** while a stop is latched; a warning when another
 controller took control from this window; a warning when the bound pad is unplugged; a notice when the
-console recorded an internal error (it stopped and released first).
+console recorded an internal error (it stopped and released first); the progress, or the failure and its
+reason, of a window this one is opening after its New Connection dialog was closed.
+
+## Menu
+
+**File** (the native menu bar on macOS): **New Connection…** (⌘N; Ctrl+N elsewhere) and **Close Window**
+(⌘W). ⌘N works from every tab and in text fields, as everywhere on the platform; it is never a driving key.
 
 ## Tabs
 
@@ -57,53 +69,47 @@ console recorded an internal error (it stopped and released first).
 
 ## Robot connection
 
-The Setup tab's **Robot connection** box shows where the console's bus leads and lets the operator point
-it at another host.
+The Setup tab's **Robot connection** box shows what this window is attached to. Nothing in it changes the
+connection: another robot or a simulator opens in a new window (**New Connection…**, below it).
 
-- **Attached to**: the robot's own `Info.hostname` and `Info.endpoints` (where its adapter listens), and
-  how this console reached it: *direct: tcp/<host>:<port>* or *found on the local network (multicast)*.
-  With no `Info` or `State` from the robot for 3 s it reads *not attached — no data from <robot id>*
-  (amber), and with a direct endpoint *no robot answered at <endpoint>*.
-- **Robot host**: a hostname (`rover.local`), an IPv4 address or a bracketed IPv6 address, each
-  optionally with `:port` (default 7447, the adapter's port), or a full endpoint `tcp/host:port`. Empty
-  means *find it on the local network*. Anything else (spaces, an unbracketed IPv6 address, a bad port)
-  is refused with a message under the field and nothing changes. **Connect** (or Return) applies it;
-  **Use local network** clears it. The value is saved per robot (`robot_host`) when applied.
-- Applying: a console that holds control first sends Stop, then RELEASE (control is never carried
-  across); the bus session is closed and a new one opened to the endpoint, with every subscription
-  restored, off the GUI thread; the window drops the old robot's state at once (the state badge reads
-  NO DATA, cameras close) and takes the new robot's when it answers. Messages from the old session are
-  discarded even if already queued. A host that does not resolve or does not answer does not block the
-  window: Zenoh keeps retrying in the background and the box says *no robot answered*.
-- At startup the field shows, in order of precedence: the launcher's `ROBO_ZENOH_CONNECT` for a
-  simulated run, marked *(set by the launcher for this run)*; the saved host; or nothing (multicast).
-  Changing it during a simulated run reconnects for this run and saves the value.
-- **Connect simulator** attaches the console to the robot's simulated twin with one click. It starts the
-  stack `python -m robo.launch --sim` starts (the twin and adapter the description lists under
-  `launch.sim`), in this console's own bus namespace, on a free loopback port and with a scratch
-  directory of its own, unless one is already running: a console the launcher started with `--sim`
-  uses that one (named in `ROBO_SIM_ENDPOINT`), and a simulator this console started earlier is reused,
-  never started twice (the launcher's is trusted only while something still listens there; otherwise the
-  console starts its own). The click acts at once: a console that holds or wants control sends Stop, then
-  RELEASE, to the robot it is on, and until the switch is over **TAKE CONTROL** and **HOME** (button, key
-  and pad) do nothing, and a strip on every tab reads *Switching to the simulator…*. Starting takes
-  seconds and runs off the GUI thread; the button reads *Starting simulator…* (all connect buttons off).
-  Once the simulator is up, attaching is a robot host change as above: a new bus session to the
-  simulator's endpoint; control is never carried across and is taken again by the operator. The saved
-  `robot_host` is not
-  touched (the simulator's port is per run), so **Connect** with the saved host, or **Use local
-  network**, goes back to the real robot. While a robot reporting `Info.simulated` is attached,
-  **Attached to** reads *SIMULATOR · <host>* and the button reads *Simulator connected* and is off. If the stack fails
-  to start, or the attach fails, the box says why and a strip says the console is still on the robot it
-  was on, released (TAKE CONTROL works again). The simulator stops when the
-  console closes, first thing after Stop and RELEASE; on Linux its processes also die with the console if
-  it is killed (macOS has no equivalent, so a killed console can leave its simulator running there). The logger is not moved (it keeps
-  recording what it reached at launch), so a simulator the console started is not recorded.
+- **Attached to**: the robot's own `Info.hostname` and `Info.endpoints` (where its adapter listens), led by
+  *SIMULATOR ·* when `Info.simulated`, and how this window reached it: *direct: tcp/<host>:<port>* or
+  *found on the local network (multicast)*. With no `Info` or `State` from the robot for 3 s it reads
+  *not attached — no data from <robot id>* (amber), and with a direct endpoint *no robot answered at
+  <endpoint>*. A window on a simulator another window started reads so once that simulator stops.
 - Namespace, robot id, controller id and label are listed below it.
 
-Typing in the field never drives the robot (the Setup tab sends no input, and a text field takes the
-keys); Esc still stops. On a real run the launcher gives the logger the saved host at launch; a host
-changed later in the window does not move the logger.
+## New Connection
+
+**New Connection…** (menu, ⌘N, or the Setup tab's button) opens one dialog per window listing everything this
+machine could attach a console window to, refreshed while it is open:
+
+| Group | Lists | Opens |
+|---|---|---|
+| Robots on the network | each robot whose `Info` a separate discovery session hears (name, id, kind, `Info.hostname` and address; *simulated* if `Info.simulated`); gone 6 s after its last `Info` | a console with multicast scouting on, in the robot's namespace |
+| Running simulators | each simulated stack a launcher started on this machine and that still answers (robot, start time, whether a window is attached) | a console on that simulator's endpoint and namespace |
+| New simulator | **+ New simulator: <Robot>** for each robot in `robots.json` whose repo is present and whose description has `launch.sim` | the launcher, `python -m robo.launch --robot <id> --sim`: it builds if stale, starts the stack and its own console window, and stops the stack when that window closes |
+| Other | the hosts opened by hand before, newest first, and **Other host…**: a hostname (`rover.local`), an IPv4 address or a bracketed IPv6 address, each optionally with `:port` (default 7447, the adapter's port), or a full endpoint `tcp/host:port`, plus the robot description to use | a console connected to that endpoint, multicast off |
+
+An entry already open in a console window on this machine says *open in this window* or *open in another
+window*; opening it gives a second, observing window (control hand-over follows the usual rules: a new window
+never takes control by itself). An entry that cannot be opened stays listed, greyed, with the reason (a
+robot or simulator in another bus namespace than this console's, a robot without a description here). A
+hand-typed host that does not parse is refused with a message and **Open** stays off.
+
+**Open** (the default button; Enter, or a double-click) starts the new window as a new process, detached from
+this one, so closing this window does not close it; this window keeps its robot, its control and its
+input. The dialog says *Opening…* (*Starting … building if needed, then the stack…* for a new simulator)
+and closes once the new window is up; if the process exits first it shows why (the end of its output) and
+stays open. Closed while a window is still opening, the progress and any failure move to a strip in this
+window. A start that fails leaves nothing running.
+
+The dialog is not modal: while it is open this window keeps sending its Intents at 20 Hz if it holds control,
+and its STOP button and keys work. Opening it sends nothing to the robot; motion keys are released because
+the window loses focus (a bound pad keeps driving, as whenever the window is not focused). In the dialog,
+**Esc is STOP** for this window's robot, as everywhere in the console, and also closes the dialog; Space
+outside the host field is STOP too. **Cancel** (or ⌘W) closes the dialog without stopping. Opened at startup
+with no window (no robot chosen yet), Esc cancels.
 
 ## Driving
 
@@ -139,7 +145,8 @@ safety bar's game-controller cell reads *testing — not driving*.
 | Shift (held) | full speed instead of the max-speed scale |
 | Q / E | pan left / right, 5° a press |
 | Space | STOP (not while typing in a text field) |
-| Esc | STOP, always |
+| Esc | STOP, always (in the New Connection dialog too, which it also closes) |
+| ⌘N (Ctrl+N) | New Connection… |
 | T / R | take / release control |
 | H | HOME (while holding control; not while typing in a text field) |
 
@@ -180,7 +187,8 @@ pass a deadzone (default 0.12) and are scaled by max speed (default 60 %).
 ## Without a robot
 
 `make console-fake [DEMO=1]` opens the console against a fake rover (`robo/testing/fake_adapter.py`)
-with generated camera streams; `DEMO=1` adds an agent that drives until you take control.
+with generated camera streams; `DEMO=1` adds an agent that drives until you take control. From any window,
+New Connection → **+ New simulator** starts the robot's simulated twin in a window of its own.
 `make console-shots` writes screenshots of the tabs to `build/console-shots/`.
 
 Crash records go to `crashes/` in the checkout; once the repo has a GitHub remote, a new fingerprint is

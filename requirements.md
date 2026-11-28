@@ -127,6 +127,8 @@ Each robot is assumed to have dedicated processing capability such as a Raspberr
 
 - Multiple command consoles (1 per robot) MUST be supported on a single laptop in separate windows, connecting game controller as required.
 
+- A console window is one connection for its whole life. What a new window connects to is chosen when it is created, never by re-pointing a window attached to a robot.
+
 ### Agent interface
 
 - Gives an AI agent the robot's state, camera frames and high-level commands, under the rules in Safety and authority.
@@ -142,7 +144,9 @@ The console is written in Python. Every unhandled exception MUST be caught and l
 
 The console MUST always launch from the main checkout. It expects the robot codebases in adjacent directories, and its launch command builds what it needs from them.
 
-Windows: 1 per robot. Optional window for external cameras
+Windows: 1 per robot, each a separate process. Optional window for external cameras
+
+New Connection (⌘N, and a button in Setup) lists everything the laptop could attach a window to — robots found on the network, simulators running on the laptop, a new simulator for each robot that has one, and a host typed by hand — and opens the choice in a new window. The window it was opened from keeps its robot: opening the dialog or a new window sends nothing to that robot, and STOP keeps working while the dialog is open. Started without a robot, the console opens this chooser first.
 
 Always visible: robot state, stop, home, who holds control, link age, battery, faults, and whether recording is running. The console MUST offer HOME beside STOP, as a distinct action, and show when the robot is at home.
 
@@ -157,7 +161,7 @@ Tabs:
 
 # Testing
 
-The console MUST be testable without hardware: an operator drives each robot's simulated twin with the game controller, and automated tests check the console's safety rules on the wire against the twin. The operator can start the twin and attach the console to it from the Setup tab, without restarting the console.
+The console MUST be testable without hardware: an operator drives each robot's simulated twin with the game controller, and automated tests check the console's safety rules on the wire against the twin. The operator can start the twin from any console window (New Connection → New simulator); it opens in a window of its own.
 
 # Prerequisites
 
