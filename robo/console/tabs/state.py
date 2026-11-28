@@ -11,6 +11,7 @@ from robo.console.perception import PerceptionPane
 from robo.controller import RobotDescription
 
 DASH = "—"
+_WIDEST = ("no reading", "-0000.00", DASH)
 
 
 def _table(headers: list[str], rows: int) -> QTableWidget:
@@ -24,9 +25,15 @@ def _table(headers: list[str], rows: int) -> QTableWidget:
     t.setAlternatingRowColors(True)
     t.verticalHeader().setDefaultSectionSize(26)
     hh = t.horizontalHeader()
-    hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    hh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
     hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
     hh.setMinimumSectionSize(64)
+    # Value columns are sized once for their widest content, so a reading flipping between a number and
+    # "no reading" never moves the column headers.
+    fm = t.fontMetrics()
+    widest = max(fm.horizontalAdvance(s) for s in _WIDEST)
+    for c in range(1, len(headers)):
+        t.setColumnWidth(c, max(64, widest + 24, hh.fontMetrics().horizontalAdvance(headers[c]) + 24))
     for r in range(rows):
         for c in range(len(headers)):
             item = QTableWidgetItem(DASH)
