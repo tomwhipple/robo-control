@@ -4,6 +4,13 @@ One native window per robot (`python -m robo.console --robot <id> --description 
 started by `make run-console`). The controller rules it follows are in [interfaces.md](interfaces.md) §2
 and live in `robo/controller.py`, which the agent interface uses too.
 
+The icon and the name ("Robo Control") on every console window come from
+`robo.console.branding` (icon() and apply()); the application icon is the Dock and
+Cmd-Tab icon on macOS. `robo.console.branding.icon()` renders `icon.svg` at any
+requested size:
+
+![The console icon at 256, 128, 64, 32 and 16 px](img/app-icon.png)
+
 ## Safety bar
 
 Always visible above the tabs:
