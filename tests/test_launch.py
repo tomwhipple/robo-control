@@ -187,3 +187,72 @@ def test_home(stack):
     time.sleep(0.5)
     p2 = pose(run_dir)
     assert abs(p2["x"] - p["x"]) < 0.005 and abs(p2["wheel_l"]) < 0.5 and abs(p2["wheel_r"]) < 0.5, (p, p2)
+
+
+def test_connect_simulator_starts_the_stack_in_the_consoles_namespace(qtbot, tmp_path, monkeypatch):
+    """The Setup tab's button on a console with no simulator: starts the twin and adapter, attaches, and
+    the console then drives the twin (asserted on the twin's pose, and the Stop on the wire)."""
+    from PyQt6.QtCore import Qt
+
+    from robo.console import connection as conn
+    from robo.console.settings import Settings
+    from robo.console.simulator import Simulator
+    from robo.console.usb_scan import UsbScanner
+    from robo.console.window import ConsoleWindow
+    from robo.controller import RobotDescription
+    from robo.testing.fake_pad import FakePadBackend
+
+    ns = "t_consim_" + uuid.uuid4().hex[:8]
+    monkeypatch.setenv("ROBO_NS", ns)
+    monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.delenv("ROBO_ZENOH_CONNECT", raising=False)
+    monkeypatch.delenv("ROBO_SIM_ENDPOINT", raising=False)
+    monkeypatch.setenv("ROBO_ZENOH_LISTEN", "tcp/127.0.0.1:0")
+    desc_path = ROVER / "robo" / "robot.json"
+    sim = Simulator(desc_path, "rover", extra={"twin": ["--no-render"]})
+    b = bus.Bus(connect=[], scouting=False)
+    win = ConsoleWindow(RobotDescription.load(desc_path), b, label="test console", pad_backend=FakePadBackend(),
+                        settings=Settings("rover", tmp_path / "cfg"), usb_scanner=UsbScanner(enabled=False),
+                        simulator=sim)
+    stops: list = []
+    try:
+        win.show()
+        box = win.setup_tab.connection
+        assert box.sim_btn.text() == conn.SIM_CONNECT and sim.endpoint is None
+        qtbot.mouseClick(box.sim_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: box.sim_btn.text() == conn.SIM_CONNECTED, timeout=150_000)
+        assert win.bus.connect == [sim.endpoint] and win.settings.get(conn.HOST_KEY) is None
+        assert box.attached.text().startswith("SIMULATOR")
+        run_dir = sim.run_dir
+        win.bus.subscribe(bus.robot_key("rover", "cmd/stop"), lambda k, m: stops.append(m))
+        qtbot.waitUntil(lambda: win._state is not None and win._state.mode == "IDLE", timeout=15_000)
+
+        win.tabs.setCurrentWidget(win.state_tab)
+        win.activateWindow()
+        win.setFocus()
+        qtbot.waitUntil(win.keyboard_active, timeout=3000)
+        win.take_control()
+        qtbot.waitUntil(lambda: win.controller.holds_control, timeout=5000)
+        start = pose(run_dir)
+
+        qtbot.waitUntil(lambda: win.controller.armed, timeout=3000)   # motion is neutral once after a take
+
+        def forward() -> bool:
+            win.keyboard.press("forward")   # held: an offscreen app can report inactive and clear keys
+            return pose(run_dir)["x"] - start["x"] > 0.1
+
+        qtbot.waitUntil(forward, timeout=15_000)
+        assert stops == []
+        win.keyboard.release("forward")
+        qtbot.keyClick(win, Qt.Key.Key_Escape)
+        qtbot.waitUntil(lambda: any(s.sender_id == win.controller.id for s in stops), timeout=5000)
+        qtbot.wait(1500)
+        x = pose(run_dir)["x"]
+        qtbot.wait(500)
+        assert abs(pose(run_dir)["x"] - x) < 0.005, "still moving after Stop"
+    finally:
+        win.shutdown()
+        win.deleteLater()
+        b.close()
+    assert sim.endpoint is None and all(p.poll() is not None for _, p in sim._run.procs)  # stopped with the console

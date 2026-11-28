@@ -20,6 +20,7 @@ from robo.endpoints import ROBO_DEFAULT_PORT, robot_endpoint
 
 HOST_KEY = "robot_host"
 NOT_ATTACHED_S = 3.0
+SIM_CONNECT, SIM_STARTING, SIM_CONNECTED = "Connect simulator", "Starting simulator…", "Simulator connected"
 
 LAUNCHER, SAVED, LOCAL = "launcher", "saved", "local"
 
@@ -74,6 +75,7 @@ class RobotConnectionBox(QGroupBox):
     """
 
     apply_requested = pyqtSignal(str)
+    simulator_requested = pyqtSignal()
 
     def __init__(self, robot_id: str, controller_id: str, label: str, *, text: str = "",
                  launcher_set: bool = False, note: str = "", parent: QWidget | None = None) -> None:
@@ -81,6 +83,8 @@ class RobotConnectionBox(QGroupBox):
         self.robot_id = robot_id
         self._launcher_set = launcher_set
         self._busy = False
+        self._starting_sim = False
+        self._sim_attached = False
         form = QFormLayout(self)
         form.setVerticalSpacing(6)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
@@ -109,13 +113,22 @@ class RobotConnectionBox(QGroupBox):
         row = QHBoxLayout()
         self.connect_btn = QPushButton("Connect")
         self.local_btn = QPushButton("Use local network")
+        self.sim_btn = QPushButton(SIM_CONNECT)
+        self.sim_btn.setToolTip("Start the simulated robot (if it is not running) and attach to it. "
+                                "Control is released first; it is not carried over.")
         for b in (self.connect_btn, self.local_btn):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             row.addWidget(b)
         row.addStretch(1)
         self.connect_btn.clicked.connect(self._apply)
         self.local_btn.clicked.connect(self._clear)
+        self.sim_btn.clicked.connect(self._connect_simulator)
         form.addRow("", row)
+        self.sim_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        sim_row = QHBoxLayout()
+        sim_row.addWidget(self.sim_btn)
+        sim_row.addStretch(1)
+        form.addRow("Simulator", sim_row)
         self.message = QLabel()
         self.message.setWordWrap(True)
         form.addRow("", self.message)
@@ -155,19 +168,41 @@ class RobotConnectionBox(QGroupBox):
         self.field.clear()
         self._apply()
 
+    def _connect_simulator(self) -> None:
+        if self._busy or self._sim_attached:
+            return
+        self._launcher_set = False
+        self._say("starting the simulator…", theme.INFO)
+        self.simulator_requested.emit()
+
     # -- from the window ---------------------------------------------------------------------------
-    def set_busy(self, busy: bool) -> None:
+    def set_busy(self, busy: bool, *, starting_simulator: bool = False) -> None:
         self._busy = busy
+        self._starting_sim = busy and starting_simulator
         self.connect_btn.setEnabled(not busy)
         self.local_btn.setEnabled(not busy)
+        self._show_sim_button()
+
+    def _show_sim_button(self) -> None:
+        if self._sim_attached:
+            self.sim_btn.setText(SIM_CONNECTED)
+        else:
+            self.sim_btn.setText(SIM_STARTING if self._starting_sim else SIM_CONNECT)
+        self.sim_btn.setEnabled(not self._busy and not self._sim_attached)
 
     def set_failed(self, error: str) -> None:
         self._say(f"could not open the bus: {error}", theme.BAD)
+
+    def set_failed_simulator(self, error: str) -> None:
+        self._say(f"could not start the simulator: {error}", theme.BAD)
 
     def show_attachment(self, info: pb.Info | None, data_age_s: float | None, since_apply_s: float,
                         connect: list[str], scouting: bool) -> None:
         """data_age_s: since the last Info or State from the robot (None: none since attaching)."""
         target = ", ".join(connect)
+        attached_now = data_age_s is not None and data_age_s < NOT_ATTACHED_S
+        self._sim_attached = bool(attached_now and info is not None and info.simulated)
+        self._show_sim_button()
         if self._busy:
             self.attached.setText(f"connecting to {target}…" if target else "switching to the local network…")
             self.attached.setStyleSheet(f"color:{theme.INFO};")
@@ -180,6 +215,8 @@ class RobotConnectionBox(QGroupBox):
                 where = f"{self.robot_id} (its adapter does not say which host it is on)"
             else:
                 where = f"{self.robot_id} (waiting for its Info)"
+            if info is not None and info.simulated:
+                where = "SIMULATOR · " + where
             self.attached.setText(where)
             self.attached.setStyleSheet(f"color:{theme.OK};")
         elif since_apply_s < NOT_ATTACHED_S and data_age_s is None:
@@ -203,6 +240,6 @@ class RobotConnectionBox(QGroupBox):
         else:
             self.via.setText("no robot host and multicast off")
             self.via.setStyleSheet(f"color:{theme.WARN};")
-        if self.message.text().startswith(("connecting to", "searching the local")) and not self._busy \
+        if self.message.text().startswith(("connecting to", "searching the local", "starting the simulator")) and not self._busy \
                 and (attached or since_apply_s >= NOT_ATTACHED_S):
             self._say("", theme.MUTED)

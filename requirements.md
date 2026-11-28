@@ -157,7 +157,7 @@ Tabs:
 
 # Testing
 
-The console MUST be testable without hardware: an operator drives each robot's simulated twin with the game controller, and automated tests check the console's safety rules on the wire against the twin.
+The console MUST be testable without hardware: an operator drives each robot's simulated twin with the game controller, and automated tests check the console's safety rules on the wire against the twin. The operator can start the twin and attach the console to it from the Setup tab, without restarting the console.
 
 # Prerequisites
 

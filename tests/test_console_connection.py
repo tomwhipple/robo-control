@@ -207,3 +207,162 @@ def test_launcher_gives_a_real_runs_logger_the_saved_host(tmp_path, monkeypatch)
     env = logger_env({"A": "1"}, "rover")
     assert env["ROBO_ZENOH_CONNECT"] == "tcp/192.168.2.31:7447" and env["ROBO_ZENOH_SCOUTING"] == "0"
     assert logger_env({"ROBO_ZENOH_CONNECT": "tcp/x:1"}, "rover") == {"ROBO_ZENOH_CONNECT": "tcp/x:1"}
+
+
+# -- Connect simulator ---------------------------------------------------------------------------------
+class StubSimulator:
+    """Stands in for the simulated stack: "starts" by handing out the endpoint of a fake simulated adapter."""
+
+    def __init__(self, endpoint: str, delay_s: float = 0.0, error: str = "") -> None:
+        self.endpoint_, self.delay_s, self.error = endpoint, delay_s, error
+        self.starts = 0
+        self.stopped = False
+        self.running = False
+
+    @property
+    def endpoint(self):
+        return self.endpoint_ if self.running else None
+
+    def start(self) -> str:
+        import time
+        self.starts += 1
+        time.sleep(self.delay_s)
+        if self.error:
+            raise RuntimeError(self.error)
+        self.running = True
+        return self.endpoint_
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+@pytest.fixture
+def real_robot_wire(monkeypatch):
+    w = Wire(monkeypatch, hostname="real-robot", simulated=False).start()
+    yield w
+    w.close()
+
+
+def make_console(qtbot, wire, tmp_path, monkeypatch, simulator):
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
+    win = ConsoleWindow(wire.description, wire.bus(), label="test console", pad_backend=FakePadBackend(),
+                        settings=Settings("rover", tmp_path / "cfg"), usb_scanner=UsbScanner(enabled=False),
+                        simulator=simulator)
+    win.show()
+    win.activateWindow()
+    qtbot.waitUntil(win.isActiveWindow, timeout=3000)
+    qtbot.waitUntil(lambda: win.controller.control_state is not None and win._state is not None, timeout=8000)
+    return win
+
+
+def test_connect_simulator_releases_control_first_then_attaches_without_saving(
+        qtbot, real_robot_wire, tmp_path, monkeypatch):
+    wire = real_robot_wire
+    sim_adapter, sim_endpoint = wire.another_adapter(hostname="sim-host", simulated=True, pack_v=12.3)
+    stub = StubSimulator(sim_endpoint, delay_s=0.5)
+    win = make_console(qtbot, wire, tmp_path, monkeypatch, stub)
+    try:
+        real = wire.adapter
+        win.settings.set(conn.HOST_KEY, "rover.local")
+        b = box(win)
+        win.tabs.setCurrentWidget(win.setup_tab)
+        assert b.sim_btn.text() == conn.SIM_CONNECT and b.sim_btn.isEnabled()
+        qtbot.waitUntil(lambda: "real-robot" in b.attached.text(), timeout=4000)
+        assert "SIMULATOR" not in b.attached.text()
+
+        win.take_control()
+        qtbot.waitUntil(lambda: win.controller.holds_control, timeout=3000)
+        qtbot.waitUntil(lambda: len(from_me(real, win, "cmd/intent")) > 3, timeout=2000)
+        qtbot.mouseClick(b.sim_btn, Qt.MouseButton.LeftButton)
+
+        # While the stack starts the window stays on the robot it has, and the button says so.
+        assert b.sim_btn.text() == conn.SIM_STARTING and not b.sim_btn.isEnabled()
+        assert win.controller.holds_control and win.bus.generation == 0
+        qtbot.mouseClick(b.sim_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: win.bus.generation == 1, timeout=8000)
+        assert stub.starts == 1
+
+        # The robot got Stop, then RELEASE, before the switch; the simulator never heard of this console's control.
+        qtbot.waitUntil(lambda: real.holder_id == "", timeout=3000)
+        kinds = [("stop" if r.topic == "cmd/stop" else r.msg.action) for r in real.received
+                 if r.topic in ("cmd/stop", "control/request")
+                 and (getattr(r.msg, "sender_id", "") == win.controller.id
+                      or getattr(r.msg, "controller_id", "") == win.controller.id)]
+        assert "stop" in kinds[:kinds.index(pb.ControlRequest.ACTION_RELEASE)] and real.stopped
+
+        qtbot.waitUntil(lambda: "sim-host" in b.attached.text(), timeout=6000)
+        assert b.attached.text().startswith("SIMULATOR")
+        assert b.via.text() == f"direct: {sim_endpoint}"
+        assert b.sim_btn.text() == conn.SIM_CONNECTED and not b.sim_btn.isEnabled()
+        qtbot.waitUntil(lambda: win.bar.pack.text() == "12.30 V", timeout=2000)
+        assert win.settings.get(conn.HOST_KEY) == "rover.local"    # the real host is still the saved one
+        assert b.field.text() == wire.endpoint                     # what the console was started with
+
+        n_real = len(from_me(real, win, "cmd/intent"))
+        qtbot.wait(800)
+        assert not win.controller.wants_control and not win.controller.holds_control
+        assert from_me(sim_adapter, win, "cmd/intent") == []
+        assert from_me(sim_adapter, win, "control/request") == []
+        assert len(from_me(real, win, "cmd/intent")) == n_real
+        assert sim_adapter.holder_id == ""
+
+        # Taking control works as always, now on the simulator.
+        win.take_control()
+        qtbot.waitUntil(lambda: sim_adapter.holder_id == win.controller.id, timeout=3000)
+        qtbot.waitUntil(lambda: len(from_me(sim_adapter, win, "cmd/intent")) > 3, timeout=2000)
+        assert real.holder_id == ""
+    finally:
+        win.shutdown()
+        win.deleteLater()
+    assert stub.stopped
+
+
+def test_connect_simulator_reuses_a_running_simulator_and_is_off_when_connected(
+        qtbot, real_robot_wire, tmp_path, monkeypatch):
+    wire = real_robot_wire
+    _sim_adapter, sim_endpoint = wire.another_adapter(hostname="sim-host", simulated=True)
+    stub = StubSimulator(sim_endpoint)
+    win = make_console(qtbot, wire, tmp_path, monkeypatch, stub)
+    try:
+        b = box(win)
+        qtbot.mouseClick(b.sim_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: b.sim_btn.text() == conn.SIM_CONNECTED, timeout=8000)
+        assert win.bus.connect == [sim_endpoint]
+        # Back to the robot, then the button again: the same simulator, not a second start.
+        apply(qtbot, win, wire.endpoint)
+        qtbot.waitUntil(lambda: "real-robot" in b.attached.text() and b.sim_btn.isEnabled(), timeout=8000)
+        assert b.sim_btn.text() == conn.SIM_CONNECT
+        qtbot.mouseClick(b.sim_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: b.sim_btn.text() == conn.SIM_CONNECTED, timeout=8000)
+        assert win.bus.connect == [sim_endpoint]
+        assert stub.starts == 2 and win.bus.generation == 3        # start() hands back the running endpoint
+    finally:
+        win.shutdown()
+        win.deleteLater()
+
+
+def test_connect_simulator_failure_changes_nothing(qtbot, real_robot_wire, tmp_path, monkeypatch):
+    wire = real_robot_wire
+    stub = StubSimulator("tcp/127.0.0.1:1", error="adapter exited with code 1:\nno such port")
+    win = make_console(qtbot, wire, tmp_path, monkeypatch, stub)
+    try:
+        b = box(win)
+        win.take_control()
+        qtbot.waitUntil(lambda: win.controller.holds_control, timeout=3000)
+        qtbot.mouseClick(b.sim_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: b.message.text().startswith("could not start the simulator"), timeout=4000)
+        assert "adapter exited" in b.message.text()
+        assert b.sim_btn.isEnabled() and b.sim_btn.text() == conn.SIM_CONNECT
+        qtbot.wait(500)
+        assert win.bus.generation == 0 and win.controller.holds_control      # nothing was released
+        assert from_me(wire.adapter, win, "cmd/stop") == []
+        assert wire.adapter.holder_id == win.controller.id
+    finally:
+        win.shutdown()
+        win.deleteLater()
+
+
+def test_a_launcher_simulator_reads_as_connected(qtbot, wire, console):
+    # The Wire's fake adapter is simulated: the console it launched is already on a simulator.
+    qtbot.waitUntil(lambda: box(console).attached.text().startswith("SIMULATOR"), timeout=4000)
+    assert box(console).sim_btn.text() == conn.SIM_CONNECTED and not box(console).sim_btn.isEnabled()

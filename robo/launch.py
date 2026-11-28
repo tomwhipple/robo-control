@@ -81,6 +81,10 @@ class Run:
             return ""
         return "\n".join(text.splitlines()[-lines:])
 
+    def dead(self) -> bool:
+        """True when any process of the run has exited."""
+        return any(proc.poll() is not None for _, proc in self.procs)
+
     def check_alive(self) -> None:
         for name, proc in self.procs:
             if proc.poll() is not None:
@@ -123,6 +127,43 @@ def logger_env(env: dict[str, str], robot_id: str) -> dict[str, str]:
     return dict(env, ROBO_ZENOH_CONNECT=endpoint, ROBO_ZENOH_SCOUTING="0")
 
 
+def stack_env(env: dict[str, str]) -> dict[str, str]:
+    """The environment a process of the stack runs in: the checkout and the generated protobuf code on
+    its path."""
+    out = dict(env)
+    out["PYTHONPATH"] = os.pathsep.join([str(CHECKOUT), str(CHECKOUT / "build" / "gen" / "py")])
+    return out
+
+
+def start_sim(run: Run, description: dict, repo: Path, env: dict[str, str], subst: dict[str, str],
+              home: dict[str, float], extra: dict[str, list[str]] | None = None,
+              *, stopped=lambda: False) -> dict[str, str]:
+    """Start the processes the description's `launch.sim` lists (the twin, then the adapter, which
+    listens on a free loopback port). Returns the environment that reaches that bus: scouting off,
+    ROBO_ZENOH_CONNECT the adapter's endpoint, ROBO_SIM_ENDPOINT the same, for whoever started in it.
+    `env` carries the bus namespace. `stopped()` true abandons the start (raises RuntimeError)."""
+    extra = extra or {}
+    bus_port = run.port("bus")
+    env = dict(env, ROBO_ZENOH_SCOUTING="0")
+    # Each process also listens on loopback so the others can reach it directly (peers do not relay).
+    endpoint = f"tcp/127.0.0.1:{bus_port}"
+    connect = dict(env, ROBO_ZENOH_CONNECT=endpoint, ROBO_ZENOH_LISTEN="tcp/127.0.0.1:0",
+                   ROBO_SIM_ENDPOINT=endpoint)
+    listen = dict(env, ROBO_ZENOH_LISTEN=endpoint)
+    for spec in description["launch"]["sim"]:
+        if stopped():
+            raise RuntimeError("the simulator start was cancelled")
+        name = spec["name"]
+        cmd = [run.expand(c, subst, home) for c in spec["cmd"]] + extra.get(name, [])
+        run.start(name, cmd, listen if spec.get("bus") == "listen" else connect, repo)
+        if "ready_file" in spec:
+            path = Path(run.expand(spec["ready_file"], subst))
+            run.wait_for(f"{name} ({path.name})", path.exists)
+        if spec.get("bus") == "listen":
+            run.wait_for(f"{name} (bus endpoint)", lambda: port_open(bus_port))
+    return connect
+
+
 def port_open(port: int) -> bool:
     with socket.socket() as s:
         s.settimeout(0.2)
@@ -161,8 +202,7 @@ def main(argv: list[str] | None = None) -> int:
     from robo.controller import RobotDescription
     home = RobotDescription.from_dict(description).home
 
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join([str(CHECKOUT), str(CHECKOUT / "build" / "gen" / "py")])
+    env = stack_env(dict(os.environ))
     if CHECKOUT != main_checkout() and "ROBO_NS" not in env:
         # A development checkout must not command a robot the main checkout is driving.
         env["ROBO_NS"] = "robo_dev_" + re.sub(r"\W", "_", CHECKOUT.name)
@@ -179,21 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     code = 1
     try:
         if args.sim:
-            bus_port = run.port("bus")
-            env["ROBO_ZENOH_SCOUTING"] = "0"
-            # Each process also listens on loopback so the others can reach it directly (peers do not relay).
-            connect = dict(env, ROBO_ZENOH_CONNECT=f"tcp/127.0.0.1:{bus_port}", ROBO_ZENOH_LISTEN="tcp/127.0.0.1:0")
-            listen = dict(env, ROBO_ZENOH_LISTEN=f"tcp/127.0.0.1:{bus_port}")
-            for spec in description["launch"]["sim"]:
-                name = spec["name"]
-                cmd = [run.expand(c, subst, home) for c in spec["cmd"]] + extra.get(name, [])
-                run.start(name, cmd, listen if spec.get("bus") == "listen" else connect, repo)
-                if "ready_file" in spec:
-                    path = Path(run.expand(spec["ready_file"], subst))
-                    run.wait_for(f"{name} ({path.name})", path.exists)
-                if spec.get("bus") == "listen":
-                    run.wait_for(f"{name} (bus endpoint)", lambda: port_open(bus_port))
-            env = connect
+            env = start_sim(run, description, repo, env, subst, home, extra)
         if not args.no_logger:
             run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []),
                       env if args.sim else logger_env(env, description["id"]), CHECKOUT)

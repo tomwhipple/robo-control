@@ -58,8 +58,10 @@ for a simulated run); otherwise the robot host saved in the console's settings f
 a full endpoint `tcp/host:port`), connected to directly with multicast off; otherwise multicast
 scouting. The operator can change it in the Setup tab ([console.md](console.md)); the console then
 releases control, closes its bus session and opens one to the new endpoint (`Bus.reconnect`), keeping
-its subscriptions. On a real run the launcher gives the logger the same saved host as
-`ROBO_ZENOH_CONNECT`; a host changed in a running console does not move the logger, which keeps
+its subscriptions. The Setup tab's "Connect simulator" does the same to the robot's simulated stack, which
+the console starts if it is not running (`ROBO_SIM_ENDPOINT` names the one the launcher started); the
+simulator is in the console's own bus namespace and its endpoint is not saved. On a real run the launcher gives the logger the same saved
+host as `ROBO_ZENOH_CONNECT`; a host changed in a running console does not move the logger, which keeps
 recording what it reached at launch.
 
 `Header.source_time_ns` is UTC. `Header.synced` is true only when the publisher knows its clock is

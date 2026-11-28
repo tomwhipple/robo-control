@@ -18,6 +18,7 @@ import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo.console import theme
 from robo.console import connection as conn
+from robo.console.simulator import Simulator
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
 from robo.console.inputs import InputMixer, KeyboardState
@@ -55,11 +56,12 @@ def _since(ns: int) -> str:
 class ConsoleWindow(QMainWindow):
     crash_reported = pyqtSignal(dict)
     reconnected = pyqtSignal(str)   # "" on success, else the error
+    simulator_ready = pyqtSignal(str, str)   # (endpoint, "") once a simulator runs, else ("", the error)
 
     def __init__(self, description: RobotDescription, bus: busmod.Bus, *, label: str = "console",
                  pad_backend: PadBackend | None = None, settings: Settings | None = None,
                  controller: Controller | None = None, usb_scanner: UsbScanner | None = None,
-                 startup: conn.StartupConnection | None = None) -> None:
+                 startup: conn.StartupConnection | None = None, simulator: Simulator | None = None) -> None:
         super().__init__()
         self.d = description
         self.bus = bus
@@ -79,6 +81,8 @@ class ConsoleWindow(QMainWindow):
         self._info: pb.Info | None = None
         self._info_rx: float | None = None
         self._reconnecting = False
+        self._starting_sim = False
+        self.simulator = simulator
         self._attach_t = time.monotonic()
         self._session: pb.SessionState | None = None
         self._session_rx: float | None = None
@@ -125,6 +129,8 @@ class ConsoleWindow(QMainWindow):
                                   host_note=startup.note)
         self.setup_tab.connection.apply_requested.connect(self.apply_robot_host)
         self.reconnected.connect(self._on_reconnected)
+        self.setup_tab.connection.simulator_requested.connect(self.connect_simulator)
+        self.simulator_ready.connect(self._on_simulator_ready)
         self.setup_tab.look_changed.connect(self._set_pad_look)
         self.setup_tab.mapping_changed.connect(lambda: self.settings.set("mapping", self.mapping.to_dict()))
         self.setup_tab.max_speed_changed.connect(self._set_max_speed)
@@ -188,7 +194,43 @@ class ConsoleWindow(QMainWindow):
     def release_control(self) -> None:
         self.controller.release()
 
-    def apply_robot_host(self, text: str) -> None:
+    def connect_simulator(self) -> None:
+        """Attach to the simulated robot, starting it first if it is not running. The stack is the one
+        `--sim` starts, in this console's bus namespace; starting takes seconds, so it runs on a thread
+        and the console keeps its current robot (and control of it) until the simulator is up. The
+        attach is then a robot host change: Stop and RELEASE first, control never carried across. The
+        saved robot host is left alone."""
+        if self._reconnecting or self._starting_sim or self._closed or self.simulator is None:
+            return
+        self._starting_sim = True
+        self.setup_tab.connection.set_busy(True, starting_simulator=True)
+        sim = self.simulator
+
+        def work() -> None:
+            try:
+                endpoint, err = sim.start(), ""
+            except Exception as e:
+                endpoint, err = "", str(e) or type(e).__name__
+            try:
+                self.simulator_ready.emit(endpoint, err)
+            except RuntimeError:  # the window is gone
+                pass
+
+        threading.Thread(target=work, name="simulator-start", daemon=True).start()
+
+    def _on_simulator_ready(self, endpoint: str, err: str) -> None:
+        self._starting_sim = False
+        self.setup_tab.connection.set_busy(False)
+        if self._closed:
+            return
+        if err:
+            self.setup_tab.connection.set_failed_simulator(err)
+            return
+        if self.bus.connect == [endpoint]:
+            return
+        self.apply_robot_host(endpoint, save=False)
+
+    def apply_robot_host(self, text: str, *, save: bool = True) -> None:
         """Point the bus at another robot host ("" = find it on the local network), saved per robot.
 
         Control is never carried across: a console holding it sends Stop, then RELEASE, first. The
@@ -200,7 +242,8 @@ class ConsoleWindow(QMainWindow):
         endpoint = busmod.robot_endpoint(text)
         if self.controller.wants_control or self.controller.holds_control:
             self.controller.shutdown("console switching robot host")
-        self.settings.set(conn.HOST_KEY, text or None)
+        if save:
+            self.settings.set(conn.HOST_KEY, text or None)
         self._reconnecting = True
         self.setup_tab.connection.set_busy(True)
         self.bridge.expect_generation(self.bus.generation + 1)
@@ -494,6 +537,8 @@ class ConsoleWindow(QMainWindow):
         try:
             self.controller.shutdown("console closed")
         finally:
+            if self.simulator is not None:
+                self.simulator.stop()
             self.bridge.close()
             self.binding.close()
             self.setup_tab.usb.close()

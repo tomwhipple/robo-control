@@ -38,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     from robo.console import branding, theme
     from robo.console.connection import LOCAL, startup_connection
     from robo.console.settings import Settings
+    from robo.console.simulator import Simulator
     from robo.console.window import ConsoleWindow
     from robo.controller import RobotDescription
 
@@ -61,7 +62,8 @@ def main(argv: list[str] | None = None) -> int:
         startup.source, startup.text = LOCAL, ""
         bus = busmod.Bus()
     label = args.label or f"console {getpass.getuser()}@{socket.gethostname().split('.')[0]}"
-    win = ConsoleWindow(description, bus, label=label, settings=settings, startup=startup)
+    win = ConsoleWindow(description, bus, label=label, settings=settings, startup=startup,
+                        simulator=Simulator(args.description, description.id))
 
     def on_crash() -> None:
         win.controller.stop("console crash", wait=True)

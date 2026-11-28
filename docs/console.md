@@ -68,6 +68,21 @@ it at another host.
 - At startup the field shows, in order of precedence: the launcher's `ROBO_ZENOH_CONNECT` for a
   simulated run, marked *(set by the launcher for this run)*; the saved host; or nothing (multicast).
   Changing it during a simulated run reconnects for this run and saves the value.
+- **Connect simulator** attaches the console to the robot's simulated twin with one click. It starts the
+  stack `python -m robo.launch --sim` starts (the twin and adapter the description lists under
+  `launch.sim`), in this console's own bus namespace, on a free loopback port and with a scratch
+  directory of its own, unless one is already running: a console the launcher started with `--sim`
+  uses that one (named in `ROBO_SIM_ENDPOINT`), and a simulator this console started earlier is reused,
+  never started twice. Starting takes seconds and runs off the GUI thread; the button reads *Starting
+  simulator…* (all connect buttons off) and the window stays on the robot it has, control included. Once
+  the simulator is up, attaching is a robot host change as above: Stop, then RELEASE, then a new bus
+  session to the simulator's endpoint; control is never carried across. The saved `robot_host` is not
+  touched (the simulator's port is per run), so **Connect** with the saved host, or **Use local
+  network**, goes back to the real robot. While a robot reporting `Info.simulated` is attached,
+  **Attached to** reads *SIMULATOR · <host>* and the button reads *Simulator connected* and is off. If the stack fails
+  to start the box says *could not start the simulator: <the failing process's log>* and nothing
+  changes. The simulator stops when the console closes. The logger is not moved (it keeps
+  recording what it reached at launch), so a simulator the console started is not recorded.
 - Namespace, robot id, controller id and label are listed below it.
 
 Typing in the field never drives the robot (the Setup tab sends no input, and a text field takes the
