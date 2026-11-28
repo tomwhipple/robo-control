@@ -1,0 +1,213 @@
+"""Run the wander behaviour against the rover's simulated stack and record what happened.
+
+The real stack, as `make console ROBOT=rover` starts it minus the window: the MuJoCo twin with the
+firmware core, and roverd, started by robo.launch on a private namespace with scouting off and a
+private registry. The wander process finds the simulator through that registry, exactly as
+`make wander` does. The twin's pose file is sampled at 10 Hz; notes, events and control state are read
+off the bus.
+
+    python -m robo.testing.wander_sim --start -2.0 2.0 135 --for 60 --png /tmp/path.png
+
+Used by tests/test_wander_sim.py, and by hand for robustness runs (`--wander-arg`, `--twin-arg`).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import robo_v1_pb2 as pb
+from robo import bus as busmod
+from robo import launch, registry
+from robo.testing.room import Room, path_length, plot
+from robo.testing.wire import free_port
+
+
+@dataclass
+class WanderRun:
+    start: tuple[float, float, float]
+    run_dir: Path
+    exit_code: int | None = None
+    output: str = ""
+    path: list[tuple[float, float, float, float]] = field(default_factory=list)   # t, x, y, yaw_deg
+    wall: list[float] = field(default_factory=list)                              # time.time() of each
+    notes: list[tuple[float, str]] = field(default_factory=list)
+    events: list[tuple[float, str, str]] = field(default_factory=list)
+    summary: dict[str, Any] = field(default_factory=dict)
+    final_state: pb.State | None = None
+    final_control: pb.ControlState | None = None
+    controller_id: str = ""
+
+    def count_notes(self, prefix: str) -> int:
+        return sum(1 for _, n in self.notes if n.startswith(prefix))
+
+    def count_events(self, code: str) -> int:
+        return sum(1 for _, c, _ in self.events if c == code)
+
+    def metrics(self, room: Room) -> dict[str, Any]:
+        xy = [(x, y) for _, x, y, _ in self.path]
+        per: dict[str, float] = {}
+        for x, y in xy:
+            for name, gap in room.clearances(x, y).items():
+                per[name] = min(per.get(name, 1e9), gap)
+        visible = {b.name for b in room.obstacles if room.visible(b)}
+        seen = {k: v for k, v in per.items() if k in visible}
+        hidden = {k: v for k, v in per.items() if k not in visible}
+        vis_name = min(seen, key=seen.get) if seen else ""
+        return {
+            "path_m": path_length(xy),
+            "min_clearance_m": seen.get(vis_name, float("nan")), "nearest": vis_name,
+            "min_clearance_hidden_m": min(hidden.values()) if hidden else float("nan"),
+            "quadrants": sorted({room.quadrant(x, y) for x, y in xy} - {""}),
+            "states": {s: self.count_notes(s + ":") for s in ("SCAN", "TURN", "CRUISE", "ESCAPE", "WAIT")},
+            "blocked_events": self.count_events("BLOCKED"),
+        }
+
+
+def _wait(cond: Callable[[], Any], timeout: float, what: str, proc: subprocess.Popen | None = None) -> Any:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = cond()
+        if value:
+            return value
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"the launcher exited ({proc.returncode}) while waiting for {what}")
+        time.sleep(0.05)
+    raise RuntimeError(f"timed out waiting for {what}")
+
+
+def read_pose(run_dir: Path) -> dict | None:
+    for _ in range(10):
+        try:
+            return json.loads((run_dir / "pose.json").read_text())
+        except (OSError, ValueError):
+            time.sleep(0.01)
+    return None
+
+
+def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wander_args: list[str] = (),
+        twin_args: list[str] = (), build: bool = False,
+        during: Callable[[busmod.Bus, str, float, "WanderRun"], None] | None = None) -> WanderRun:
+    """Start the stack at `start` (x, y, yaw_deg), run the wander for `duration` s, return the record.
+    `during(bus, namespace, elapsed_s, record)` is called about 10 times a second while it runs."""
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cfg = run_dir / "cfg"
+    ns = "t_wander_" + uuid.uuid4().hex[:8]
+    port = free_port()
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("ROBO_ZENOH_")}
+    env = launch.stack_env(dict(clean, ROBO_NS=ns, ROBO_CONFIG_DIR=str(cfg), QT_QPA_PLATFORM="offscreen"))
+    twin = ["--no-render", "--start", *(f"{v:g}" for v in start), *twin_args]
+    cmd = [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--no-console", "--no-logger",
+           "--bus-port", str(port), "--run-dir", str(run_dir), "--extra", "twin=" + " ".join(twin)]
+    if not build:
+        cmd.append("--no-build")
+    rec = WanderRun(start=start, run_dir=run_dir)
+    launcher = subprocess.Popen(cmd, env=env, cwd=launch.CHECKOUT, stdout=open(run_dir / "launch.out", "w"),
+                                stderr=subprocess.STDOUT)
+    b = None
+    wander = None
+    try:
+        _wait(lambda: (run_dir / "pose.json").exists(), 120, "the twin", launcher)
+        [sim] = _wait(lambda: registry.running_sims(cfg), 60, "the simulator record", launcher)
+        b = busmod.Bus(connect=[sim.endpoint], scouting=False, listen=["tcp/127.0.0.1:0"])
+        t0 = time.monotonic()
+        last: dict[str, Any] = {}
+        b.subscribe(f"{ns}/session/note",
+                    lambda k, m: rec.notes.append((time.monotonic() - t0, m.text)) if m.author == "wander" else None)
+        b.subscribe(f"{ns}/robot/rover/event",
+                    lambda k, m: rec.events.append((time.monotonic() - t0, m.code, m.text)))
+        b.subscribe(f"{ns}/robot/rover/state", lambda k, m: last.__setitem__("state", m))
+        b.subscribe(f"{ns}/robot/rover/control/state", lambda k, m: last.__setitem__("control", m))
+        _wait(lambda: last.get("state") is not None and last["state"].mode == "IDLE", 30, "an IDLE State")
+        summary = run_dir / "summary.json"
+        wenv = launch.stack_env(dict(clean, ROBO_CONFIG_DIR=str(cfg)))
+        wenv.pop("ROBO_NS", None)
+        wander = subprocess.Popen(
+            [sys.executable, "-m", "robo.autonomy.wander", "--robot", "rover", "--for", f"{duration:g}",
+             "--summary", str(summary), "--trace", str(run_dir / "trace.jsonl"), *wander_args],
+            env=wenv, cwd=launch.CHECKOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        out: list[str] = []
+        reader = threading.Thread(target=lambda: out.extend(wander.stdout), daemon=True)
+        reader.start()
+        t0 = time.monotonic()
+        deadline = t0 + duration + 45
+        while wander.poll() is None and time.monotonic() < deadline:
+            p = read_pose(run_dir)
+            if p is not None:
+                rec.path.append((time.monotonic() - t0, p["x"], p["y"], p["yaw_deg"]))
+                rec.wall.append(time.time())
+            if during is not None:
+                during(b, ns, time.monotonic() - t0, rec)
+            c = last.get("control")
+            if c is not None and c.holder_label == "wander":
+                rec.controller_id = c.holder_id
+            time.sleep(0.1)
+        if wander.poll() is None:
+            wander.send_signal(signal.SIGTERM)
+            wander.wait(15)
+        reader.join(5)
+        rec.exit_code = wander.returncode
+        rec.output = "".join(out)
+        time.sleep(0.6)                        # one more State and ControlState after the release
+        rec.final_state, rec.final_control = last.get("state"), last.get("control")
+        if summary.exists():
+            rec.summary = json.loads(summary.read_text())
+        (run_dir / "path.json").write_text(json.dumps([[w, *p] for w, p in zip(rec.wall, rec.path)]))
+        return rec
+    finally:
+        if wander is not None and wander.poll() is None:
+            wander.kill()
+        if b is not None:
+            b.close()
+        launcher.send_signal(signal.SIGINT)
+        try:
+            launcher.wait(20)
+        except subprocess.TimeoutExpired:
+            launcher.kill()
+
+
+def report(rec: WanderRun, room: Room, png: Path | None, title: str) -> dict[str, Any]:
+    m = rec.metrics(room)
+    if png is not None:
+        lines = [f"start ({rec.start[0]:+.2f}, {rec.start[1]:+.2f}) yaw {rec.start[2]:+.0f} deg",
+                 f"path {m['path_m']:.2f} m in {rec.path[-1][0] if rec.path else 0:.0f} s",
+                 f"min clearance {m['min_clearance_m'] * 100:.0f} cm ({m['nearest']})",
+                 f"below-sensor crate: {m['min_clearance_hidden_m'] * 100:.0f} cm",
+                 f"quadrants {' '.join(m['quadrants'])}",
+                 "states entered: " + ", ".join(f"{k} {v}" for k, v in m["states"].items() if v),
+                 f"BLOCKED events {m['blocked_events']}", f"exit code {rec.exit_code}"]
+        plot(room, [(x, y, yaw) for _, x, y, yaw in rec.path], png, title, lines)
+    return m
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Run the wander behaviour in the rover's simulation and report.")
+    ap.add_argument("--start", nargs=3, type=float, default=[0, 0, 0], metavar=("X", "Y", "YAW_DEG"))
+    ap.add_argument("--for", dest="duration", type=float, default=60)
+    ap.add_argument("--run-dir", type=Path, default=None)
+    ap.add_argument("--png", type=Path)
+    ap.add_argument("--wander-arg", action="append", default=[], help="an argument for the wander (repeat)")
+    ap.add_argument("--twin-arg", action="append", default=[], help="an argument for the twin (repeat)")
+    args = ap.parse_args(argv)
+    import tempfile
+    run_dir = args.run_dir or Path(tempfile.mkdtemp(prefix="wander-sim-"))
+    rec = run(tuple(args.start), args.duration, run_dir, wander_args=args.wander_arg, twin_args=args.twin_arg)
+    room = Room.from_model(launch.robot_repo("rover") / "sim" / "rover.xml")
+    m = report(rec, room, args.png, f"wander from {tuple(args.start)}")
+    print(rec.output)
+    print(json.dumps(m, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

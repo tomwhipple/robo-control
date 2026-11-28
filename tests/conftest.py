@@ -43,3 +43,8 @@ def pytest_collection_modifyitems(config, items):
         group = XDIST_GROUPS.get(item.module.__name__.rsplit(".", 1)[-1])
         if group:
             item.add_marker(pytest.mark.xdist_group(group))
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "wander_sim: slow; the wander behaviour in the real simulated stack "
+                                       "(make wander-test, which make prepush runs)")

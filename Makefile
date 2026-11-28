@@ -11,6 +11,7 @@
 ## DEMO=1       console-fake: add the demo agent
 ## SESSIONS=dir where logger writes and history reads session directories (default ~/robo-sessions)
 ## PYTEST_WORKERS=n  pytest-xdist workers for pytest, console-test, launch-test (default 8, a capped count; 0 = one process)
+## WANDER_PLOTS=dir wander-test: keep a PNG of each simulated path there
 ## PREPUSH_SERIAL=1  prepush: run the gates one at a time, not side by side
 ## PY=path      the Python interpreter (default: the main checkout's .venv)
 ## VENV=dir     the virtual environment venv creates (default: the main checkout's .venv)
@@ -25,4 +26,4 @@ ROBOT   ?=
 SIM     ?= 1
 export PYTHONPATH := $(CURDIR):$(CURDIR)/$(GEN_PY)
 
-include mk/run.mk mk/console.mk mk/logger.mk mk/build.mk mk/core.mk mk/test.mk mk/issues.mk mk/housekeeping.mk
+include mk/run.mk mk/console.mk mk/autonomy.mk mk/logger.mk mk/build.mk mk/core.mk mk/test.mk mk/issues.mk mk/housekeeping.mk
