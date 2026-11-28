@@ -5,7 +5,7 @@
 open-source tools. The plan that follows from it is [plan.md](plan.md).*
 
 *Status 2026-11-27: Tom's responses are inline as "TW:". They are folded into
-[requirements.md](requirements.md) and recorded in [plan.md](plan.md) §9; this file is kept as the
+[requirements.md](requirements.md) and recorded in [plan.md](plan.md) §10; this file is kept as the
 record of the review.*
 
 Each item says what is missing or in conflict, why it matters for these robots, and a suggested wording

@@ -314,7 +314,46 @@ Phase 0 (S1–S3)
 
 S1 needs only existing recordings. Phases 3, 4 and 5 can overlap.
 
-## 9. Decisions
+## 9. Planned restructure: `robo-core`
+
+Decided in outline (Tom, 2026-11-28); to be done at a time when nothing else is in flight in any of
+the three repos, as one change.
+
+**Why.** A robot's code must not depend on the console's repo: the console and lab backend are a
+separate concern. Today the rover's adapter builds against two things that live here (the message
+schemas and the control core), and the biped's adapter would do the same. Shared perception and sensor
+processing (mostly optimized C++ on libraries such as OpenCV), used by the robots and by the lab
+machine, needs a home as well.
+
+**Layout.**
+
+| Repo | Holds | Depends on |
+|---|---|---|
+| `robo-core` (new) | the bus contract (`schemas/`, the control lease and bus helpers in `core/`); shared C++ perception and sensor processing | nothing of ours |
+| each robot repo | firmware, adapter, simulated twin, description | `robo-core` |
+| `robo-control` | console, logger, lab-side tools, agent interface | `robo-core`; robots only through their descriptions |
+
+**How it is consumed.** A git submodule in each robot repo and in this one, so every build is against a
+pinned commit and a fresh clone is complete. `make generated` checks the submodule out, including in a
+worktree.
+
+**Rules that go with pinning.** The schemas are a wire contract, and two repos can pin different
+commits. Schema changes are additive only (new fields; none renumbered or repurposed). Each adapter
+reports the `robo-core` commit it was built with in `Info`, and the console warns when it differs from
+its own.
+
+**Order of work.**
+
+1. A quiet moment: no open branches or running sessions in the three repos; the nightly pipeline held.
+2. Create `robo-core`; move `schemas/` and `core/` into it with their history and tests; give it the
+   standard make targets and gates.
+3. Add the submodule to the rover and to this repo; point the rover's adapter build and this repo's
+   build at it; remove `schemas/` and `core/` here.
+4. All gates in all three repos; then merge the three together.
+5. The biped adapter (§6) is built after this, on `robo-core` only. When the console drives the biped,
+   the biped's own GUI console and its fetched GUI library go away.
+
+## 10. Decisions
 
 Decided (Tom, 2026-11-26 and -27):
 
