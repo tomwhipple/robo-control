@@ -203,6 +203,7 @@ def test_new_simulator_from_the_dialog_then_a_second_console_on_it(qtbot, tmp_pa
     monkeypatch.setenv("ROBO_NS", ns)
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setenv("ROBO_CRASH_DIR", str(tmp_path / "crashes"))
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))   # this test's registry, and its children's
     for var in ("ROBO_ZENOH_CONNECT", "ROBO_ZENOH_LISTEN", "ROBO_ZENOH_SCOUTING"):
         monkeypatch.delenv(var, raising=False)
     children: list[nc.Spawned] = []
@@ -213,7 +214,8 @@ def test_new_simulator_from_the_dialog_then_a_second_console_on_it(qtbot, tmp_pa
 
     def dialog() -> nc.NewConnectionDialog:
         d = nc.NewConnectionDialog(None, spawner=spawner,
-                                   launcher_extra=["--no-logger", "--extra", "twin=--no-render"])
+                                   launcher_extra=["--no-logger", "--extra", "twin=--no-render",
+                                                   "--bus-port", str(free_port())])
         qtbot.addWidget(d)
         d.show()
         return d

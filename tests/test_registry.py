@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from robo import registry
+from robo.testing.wire import free_port
 
 ROOT = Path(__file__).resolve().parent.parent
 pytestmark = pytest.mark.timeout(60)
@@ -24,7 +25,7 @@ def sim(pid: int, endpoint: str, robot_id: str = "rover") -> registry.SimRecord:
 def listener():
     """An endpoint that accepts connections, as an adapter's does."""
     s = socket.socket()
-    s.bind(("127.0.0.1", 0))
+    s.bind(("127.0.0.1", free_port()))
     s.listen()
     done = threading.Event()
 
@@ -45,9 +46,7 @@ def listener():
 
 
 def dead_endpoint() -> str:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return f"tcp/127.0.0.1:{s.getsockname()[1]}"
+    return f"tcp/127.0.0.1:{free_port()}"     # this worker's slice: no other test listens there
 
 
 def dead_pid() -> int:
@@ -115,6 +114,7 @@ def test_consoles_are_listed_while_their_process_lives(tmp_path):
 WRITER = """
 import os, sys, time
 from robo import registry
+from robo.testing.wire import free_port
 base, endpoint, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
 rec = registry.SimRecord("rover", "Rover", "t_ns", endpoint, os.getpid(), "/tmp", time.time(), "/x")
 for i in range(n):                       # rewrite the record over and over while others read

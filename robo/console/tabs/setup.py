@@ -19,7 +19,7 @@ from robo.console.usb_scan import EMPTY_TEXT, UsbDevice, UsbScanner, pad_hint
 from robo.controller import Controller, role_name
 
 KEYS = [("W / ↑", "forward"), ("S / ↓", "back"), ("A / ←", "turn left"), ("D / →", "turn right"),
-        ("Shift (held)", "full speed instead of the max-speed scale"), ("Q / E", "pan left / right, 5° a press"),
+        ("Shift", "full speed while held"), ("Q / E", "pan left / right, 5° a press"),
         ("Space / Esc", "STOP (Esc also while typing)"), ("T", "take control"), ("R", "release control"),
         ("H", "HOME (needs control)"),
         ("⌘N" if sys.platform == "darwin" else "Ctrl+N", "New Connection…")]

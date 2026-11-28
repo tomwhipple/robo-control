@@ -19,7 +19,7 @@ from robo.console.usb_scan import UsbScanner
 from robo.console.window import ConsoleWindow
 from robo.robots import known_robots
 from robo.testing.fake_pad import FakePad, FakePadBackend
-from robo.testing.wire import Wire
+from robo.testing.wire import Wire, free_port
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytestmark = pytest.mark.timeout(90)
@@ -99,7 +99,7 @@ def robots(tmp_path):
 @pytest.fixture
 def listener():
     s = socket.socket()
-    s.bind(("127.0.0.1", 0))
+    s.bind(("127.0.0.1", free_port()))
     s.listen()
     yield f"tcp/127.0.0.1:{s.getsockname()[1]}", s
     s.close()
