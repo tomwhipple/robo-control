@@ -67,4 +67,4 @@ No "was X, now Y" in a design document. History is in git.
 | `make host` | the C++ control lease, under ASan/UBSan |
 | `make robots-test` | each robot repo's own tests (firmware logic, adapter, twin) |
 | `make launch-test` | the simulated stack starts, a test controller drives the twin, everything exits cleanly |
-| `make wander-test` | the wander behaviour drives the rover's simulated stack from four start poses without touching what its sensor can see ([docs/autonomy.md](docs/autonomy.md)); `make pytest` leaves these slow tests out |
+| `make wander-test` | the wander behaviour drives the rover's simulated stack from five start poses without touching what its sensor can see ([docs/autonomy.md](docs/autonomy.md)); `make pytest` leaves these slow tests out |

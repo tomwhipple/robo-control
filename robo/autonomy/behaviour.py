@@ -46,6 +46,7 @@ class Setpoint:
     angular: float = 0.0
     pan: float | None = None    # None: leave the pan where it was told to be
     status: str = ""            # what the behaviour is doing; the runner narrates every change
+    finished: str | None = None  # the behaviour cannot go on: why (the runner ends the run, not a success)
 
 
 class Behaviour:

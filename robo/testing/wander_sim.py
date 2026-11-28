@@ -170,7 +170,9 @@ def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wa
             wander.kill()
         if b is not None:
             b.close()
-        launcher.send_signal(signal.SIGINT)
+        # SIGTERM, not SIGINT: a process started from a non-interactive shell's background job inherits
+        # SIGINT ignored, the launcher would never see it, and its twin and roverd would outlive it.
+        launcher.send_signal(signal.SIGTERM)
         try:
             launcher.wait(20)
         except subprocess.TimeoutExpired:

@@ -32,7 +32,9 @@ POSES = {
     "centre": ((0.0, 0.0, 0.0), []),
     "facing-wall-1m": ((1.5, 0.3, 0.0), []),           # the east wall 1 m ahead of the body's centre
     "corner": ((-2.1, 2.1, 135.0), []),                # nose into the north-west corner, walls 0.4 m away
-    "one-sided-head": ((-2.1, 2.1, 135.0), ["--pan-min=-15"]),   # the real rover's head: -15..+70 deg
+    # The real rover's head today: a cable stops it at about -16 deg, so -15..+70.
+    "one-sided-head": ((-2.1, 2.1, 135.0), ["--pan-min=-15"]),
+    "one-sided-head-facing-wall": ((1.5, 0.3, 0.0), ["--pan-min=-15"]),
 }
 
 
@@ -67,7 +69,8 @@ def test_wander_in_the_twin(pose, tmp_path):
     if plots:
         (Path(plots) / f"wander_path_{pose}.json").write_text(json.dumps(m, indent=1))
 
-    assert rec.exit_code == 0, rec.output
+    assert rec.exit_code == 0, rec.output           # 6 would be "no way out found"
+    assert not rec.summary["behaviour"]["gave_up"], rec.summary
     assert len(rec.path) > 10 * DURATION_S * 0.8, "the pose file was not sampled through the run"
     # Never touches what the sensor can see: walls, the crates above the beam, the box.
     assert m["min_clearance_m"] >= MARGIN_M, (m, rec.output)

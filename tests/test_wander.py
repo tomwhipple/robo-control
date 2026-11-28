@@ -348,7 +348,7 @@ def test_choose_prefers_a_wide_opening_over_one_long_ray():
     w = wd.Wander()
     # A single long ray at -23 between near readings, a wide opening on the left.
     results = [(-70, 90), (-47, 90), (-23, 390), (0, 90), (23, 260), (47, 270), (70, 250)]
-    assert w.window(results)[2] == (-23, 390.0)      # passable on its own: the 90s are off the corridor
+    assert w.window(results)[2] == (-23, 375.0)      # passable (390 less the hysteresis): the 90s are off the corridor
     assert w.choose(results)[0] == 47
     assert w.choose([(a, 100) for a, _ in results]) is None          # boxed in
 
@@ -370,7 +370,7 @@ def test_scan_angles_follow_an_asymmetric_head():
     assert w.cruise_arc == (-15.0, 20.0) and w.blind_side == -1
 
 
-def test_nothing_open_where_the_head_can_look_turns_the_body_toward_the_blind_side():
+def test_nothing_open_where_the_head_can_look_turns_the_body_toward_the_side_it_sees():
     w = wd.Wander(wd.WanderConfig(settle_s=0, sample_s=0))
     w.attach((-15.0, 70.0))
     w.start(0.0)
@@ -379,7 +379,9 @@ def test_nothing_open_where_the_head_can_look_turns_the_body_toward_the_blind_si
         sp = w.step(obs(t, 90, pan))
         pan = sp.pan if sp.pan is not None else pan
         t += 0.05
-    assert w.state == wd.TURN and w._side == -1 and "the side the head cannot see" in w.status
+    # Turning left (the side the head sees) brings the blind right side into view; turning right would
+    # drive into what nothing has seen.
+    assert w.state == wd.TURN and w._side == 1 and "brings the blind side into view" in w.status
 
 
 def test_cruise_stops_for_a_near_return_before_the_stand_off():
@@ -405,6 +407,120 @@ def test_driving_with_no_return_coming_nearer_is_stuck():
     w._start_cruise(0.0, [], "CRUISE: test")
     t = 0.0
     while w.state == wd.CRUISE and t < 10:
-        w.step(obs(t, 250, round(20 * math.sin(2 * t))))     # the head sweeping, nothing coming nearer
+        w.step(obs(t, 150, round(20 * math.sin(2 * t))))     # the head sweeping, nothing coming nearer
         t += 0.05
     assert w.state == wd.ESCAPE and w.escapes["stuck"] == 1 and 5 <= t <= 5.5
+
+
+def test_far_returns_that_do_not_come_nearer_are_not_evidence_of_stuck():
+    w = wd.Wander()
+    w._start_cruise(0.0, [], "CRUISE: test")
+    t = 0.0
+    while t < 9.5:              # under the CRUISE time limit
+        w.step(obs(t, 300, round(20 * math.sin(2 * t))))
+        t += 0.05
+    assert w.state == wd.CRUISE
+
+
+# -- SCAN and CRUISE agree; no livelock -----------------------------------------------------------
+def simulate(w, picture, seconds, *, pan_range=None, hook=None):
+    """A rover that turns but never moves: picture(bearing_deg, t) is the range at a world bearing.
+    The head moves at 62.5 deg/s toward its target; angular 0.45 turns 45 deg/s. Returns the
+    state changes [(t, state, status)]."""
+    if pan_range:
+        w.attach(pan_range)
+    t, pan, target, yaw = 0.0, 0.0, 0.0, 0.0
+    changes = []
+    w.start(t)
+    while t < seconds and not w.finished:
+        r = picture(yaw + pan, t)
+        if hook:
+            r = hook(w, t, pan, r)
+        sp = w.step(obs(t, r, round(pan)))
+        if not changes or changes[-1][2] != w.status:
+            changes.append((t, w.state, w.status))
+        if sp.pan is not None:
+            target = sp.pan
+        pan += max(-3.125, min(3.125, target - pan))
+        yaw += sp.angular * 100 * 0.05
+        t += 0.05
+    return changes
+
+
+def instant_stops(changes):
+    """CRUISEs that the stop rule ended within 1 s: SCAN chose what CRUISE would not drive."""
+    return [(t0, s1) for (t0, st0, _), (t1, st1, s1) in zip(changes, changes[1:])
+            if st0 == wd.CRUISE and st1 == wd.SCAN and t1 - t0 < 1.0
+            and ("in the way" in s1 or "stand-off" in s1)]
+
+
+@pytest.mark.parametrize("pan_range", [(-70.0, 70.0), (-15.0, 70.0)])
+def test_the_reported_livelock_picture(pan_range):
+    """The prepush failure: the head limited to -15..+70, a wall close on the right. SCAN judged a
+    heading near straight ahead drivable without the -15 deg return that CRUISE's sweep then stopped
+    on, over and over without moving."""
+    def picture(bearing, t):       # in the corner: 85 cm on the right, 120 cm from +20 deg left
+        return 85 if bearing <= -12 else 120 if bearing >= 20 else 300
+
+    w = wd.Wander()
+    changes = simulate(w, picture, 60, pan_range=pan_range)
+    assert instant_stops(changes) == [], changes
+    assert w.entries[wd.CRUISE] >= 1
+
+
+@pytest.mark.parametrize("pan_range", [(-70.0, 70.0), (-15.0, 70.0), (-15.0, 40.0)])
+def test_whatever_scan_chooses_straight_ahead_cruise_drives(pan_range):
+    """One rule for both: on random pictures, a straight-ahead choice never stops CRUISE at once."""
+    import random
+    rng = random.Random(7)
+    for _ in range(300):
+        w = wd.Wander()
+        w.attach(pan_range)
+        results = [(a, rng.choice([60, 90, 100, 120, 160, 250, 400])) for a in w.scan_angles(0.0)]
+        best = w.choose(results)
+        if best is None or best[0] != 0.0:
+            continue
+        lo, hi = w.cruise_arc
+        w._start_cruise(0.0, [(a, r) for a, r in results if lo - 1 <= a <= hi + 1], "CRUISE: test")
+        for a, r in results:
+            if lo <= a <= hi:
+                w.step(obs(0.05, r, a))
+        assert w.state == wd.CRUISE, (pan_range, results, w.status)
+
+
+def test_no_progress_turns_the_body_then_gives_up():
+    """A picture SCAN finds open but CRUISE keeps stopping on (something appears whenever it drives):
+    after stall_cycles short cruises it turns to look elsewhere; after stall_turns of those it ends
+    the run with a reason instead of looping."""
+    def picture(bearing, t):
+        return 300
+
+    def hook(w, t, pan, r):
+        driving = w.state == wd.CRUISE and w._drive_start is not None and t - w._drive_start > 0.5
+        return 100 if driving else r
+
+    w = wd.Wander(wd.WanderConfig(pivot_max_s=3))
+    changes = simulate(w, picture, 600, hook=hook)
+    statuses = [s for _, _, s in changes]
+    assert sum(s.startswith("TURN: no progress") for s in statuses) == 3, statuses
+    assert w.finished and w.finished.startswith("no way out found")
+    assert w.summary()["gave_up"] == w.finished and w.summary()["cruises_that_drove"] == 0
+    assert statuses[-1].startswith("STUCK: no way out found")
+    sp = w.step(obs(1000, 300, 0))
+    assert sp.finished == w.finished and sp.linear == 0 and sp.angular == 0
+
+
+def test_a_behaviour_that_gives_up_ends_the_run_with_home_and_release(wire):
+    class GiveUp(Drive):
+        n = 0
+
+        def step(self, obs):
+            self.n += 1
+            return Setpoint(0.3, 0, None, status="DRIVE: test",
+                            finished="no way out found: test" if self.n > 30 else None)
+
+    run = Run(wire, GiveUp(), "--for", "30")
+    assert run.join() == rn.EXIT_NO_PROGRESS
+    assert wait(lambda: len(requests(wire, run.id, pb.ControlRequest.ACTION_RELEASE)) == 1)
+    assert [m.controller_id for m in wire.adapter.messages("cmd/home")] == [run.id]
+    assert "gave up: no way out found: test" in run.r.reason

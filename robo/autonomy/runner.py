@@ -50,6 +50,7 @@ EXIT_TARGET = 2          # no target, or a target it must not drive
 EXIT_INTERRUPTED = 3     # pre-empted, lease lost, or STOP
 EXIT_UNHEALTHY = 4       # stale State / NO_LINK / LOW_PACK / unknown mode for too long
 EXIT_NO_CONTROL = 5      # control was held, or the take was refused
+EXIT_NO_PROGRESS = 6     # the behaviour gave up: it found no way to make progress
 
 REAL_BANNER = """\
 ************************************************************************
@@ -325,6 +326,8 @@ class Runner:
                 if sp.status and sp.status != status:
                     status = sp.status
                     self.say(sp.status)
+                if sp.finished:
+                    return self._finish(EXIT_NO_PROGRESS, f"the behaviour gave up: {sp.finished}")
                 self._command(sp.linear, sp.angular, sp.pan, now)
             next_tick += period
             delay = next_tick - self.clock()
