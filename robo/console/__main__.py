@@ -35,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     from PyQt6.QtWidgets import QApplication
 
     from robo import bus as busmod
-    from robo.console import theme
+    from robo.console import branding, theme
     from robo.console.connection import LOCAL, startup_connection
     from robo.console.settings import Settings
     from robo.console.window import ConsoleWindow
@@ -47,8 +47,9 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         description.id = args.robot
 
+    branding.set_process_name()
     app = QApplication(sys.argv[:1])
-    app.setApplicationName("robo-control")
+    branding.apply(app)
     app.setApplicationDisplayName(f"{description.name} — robo-control")
     theme.apply(app)
     settings = Settings(description.id)

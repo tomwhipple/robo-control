@@ -111,10 +111,13 @@ def main(argv: list[str] | None = None) -> int:
     from PyQt6.QtWidgets import QApplication
 
     from robo import crash
-    from robo.console import theme
+    from robo.console import branding, theme
 
     crash.install("cameras")
+    branding.set_process_name()
     app = QApplication(sys.argv[:1])
+    branding.apply(app)
+    app.setApplicationDisplayName("Robo Control — cameras")
     theme.apply(app)
     win = build_window(cameras)
     w, _, h = args.size.partition("x")
