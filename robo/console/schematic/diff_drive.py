@@ -71,6 +71,11 @@ class DiffDriveSchematic(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(420, 340)
 
+    def standoff_label(self) -> str:
+        """What the dashed arc is: the distance inside which the firmware refuses to drive forward.
+        Static text, so it neither flickers nor changes width; the arc turns red while it is blocking."""
+        return f"forward stops inside {float(self.standoff):.0f} cm"
+
     def show_state(self, state: pb.State | None) -> None:
         self.state = state
         self._note_return()
@@ -303,7 +308,7 @@ class DiffDriveSchematic(QWidget):
             p.drawPath(arc(r, lo, hi))
             p.setPen(theme.qc(theme.BAD if blocked else theme.WARN))
             pos = at(lo * 0.62, r)
-            p.drawText(QPointF(pos.x() + 6, pos.y() - 3), f"stand-off {float(self.standoff):.0f} cm")
+            p.drawText(QPointF(pos.x() + 6, pos.y() - 3), self.standoff_label())
 
         if on_pan:      # what has been seen at each pan angle, oldest first so the newest is on top
             now = self.clock()

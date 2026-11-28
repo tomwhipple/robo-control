@@ -29,7 +29,7 @@ console recorded an internal error (it stopped and released first).
 
 - **Current state.** A schematic drawn from the description's `geometry` (for `diff_drive`: chassis,
   wheels with commanded (dashed outline) and applied (filled) bars, pan direction as a cone with the
-  commanded direction dashed, the range beam with the stand-off arc, red when blocked; where the range sensor rides on the mast
+  commanded direction dashed, the range beam with the stand-off arc (labelled "forward stops inside N cm"), red when blocked; where the range sensor rides on the mast
   (`"range_on": "pan"`), the beam turns with the pan and the last return seen at each pan angle is drawn
   where it is in the robot's frame, fading over a minute and cleared when a wheel turns); a table of every
   actuator (commanded / applied / measured) and sensor, loop time and deadline misses. Right: the robot's

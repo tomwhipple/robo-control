@@ -84,3 +84,10 @@ def test_it_paints(qtbot, geometry):
         assert not w.grab().isNull()
     w.show_state(None)
     assert not w.grab().isNull()
+
+
+def test_the_standoff_label_says_what_it_does(sch):
+    text = sch.standoff_label()
+    assert text == "forward stops inside 80 cm"
+    sch.show_state(state(0, 40))             # the label does not change while the stand-off is acting
+    assert sch.standoff_label() == text
