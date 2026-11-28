@@ -37,6 +37,7 @@ RAMP_PWM_PER_S = 900.0
 PAN_DEG_PER_S = 62.5
 PAN_EDGE_DEG = 75.0    # the rover firmware's pan edges, either side of straight ahead
 HOME_TIMEOUT_S = 3.0
+COMMAND_TOPICS = ("control/request", "cmd/intent", "cmd/stop", "cmd/home")
 
 
 @dataclass
@@ -159,8 +160,11 @@ class FakeAdapter:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="fake-adapter", daemon=True)
         self._lock = threading.Lock()
-        for topic in ("control/request", "cmd/intent", "cmd/stop", "cmd/home"):
-            self.bus.subscribe(self._keys[topic], lambda k, m: self._inbox.put((busmod.topic_of(k)[1], m)))
+        # One subscription for every command topic, not one per topic: zenoh-python runs each
+        # subscriber's callback on a thread of its own, so with one per topic a Stop and a
+        # ControlRequest sent back to back could be handled in either order. One subscriber's samples
+        # arrive in the order they came off the wire, as they do in the real adapter.
+        self.bus.subscribe(busmod.robot_key(self.robot_id, "**"), self._on_sample)
 
     # -- lifecycle ---------------------------------------------------------------------------------
     def start(self) -> "FakeAdapter":
@@ -199,6 +203,11 @@ class FakeAdapter:
         return pred()
 
     # -- worker ------------------------------------------------------------------------------------
+    def _on_sample(self, key: str, msg: Any) -> None:
+        topic = busmod.topic_of(key)[1]
+        if topic in COMMAND_TOPICS:     # the robot's own State, Info, Events and ControlState come back too
+            self._inbox.put((topic, msg))
+
     def _run(self) -> None:
         now = time.monotonic()
         next_state = now

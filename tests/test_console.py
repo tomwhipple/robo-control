@@ -190,7 +190,7 @@ def test_pad_stick_deflected_at_retake_after_stop_waits_for_neutral_once(qtbot, 
     qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
     qtbot.keyClick(console, K.Key_Space)
     qtbot.waitUntil(lambda: console.controller.stopped, timeout=2000)
-    qtbot.wait(300)                    # the Stop repeats have all arrived
+    qtbot.waitUntil(lambda: len(stops(wire, console)) == 3, timeout=2000)   # the Stop repeats have arrived
     qtbot.keyClick(console, K.Key_T)
     qtbot.waitUntil(lambda: not console.controller.stopped, timeout=2000)
     n = last_seq(console)
@@ -372,10 +372,7 @@ def test_close_publishes_stop_then_release(qtbot, wire, console):
            if (r.topic == "cmd/stop" and r.msg.sender_id == cid)
            or (r.topic == "control/request" and r.msg.controller_id == cid)]
     kinds = ["stop" if isinstance(m, pb.Stop) else m.action for m in seq]
-    # Stop and ControlRequest are different keys whose callbacks may run on different threads: only the
-    # first Stop, 100 ms ahead, reliably arrives before RELEASE (all three are sent before it).
-    release = kinds.index(pb.ControlRequest.ACTION_RELEASE)
-    assert "stop" in kinds[:release] and kinds.count("stop") == 3
+    assert kinds == [pb.ControlRequest.ACTION_TAKE, "stop", "stop", "stop", pb.ControlRequest.ACTION_RELEASE]
     assert wire.adapter.stopped
 
 

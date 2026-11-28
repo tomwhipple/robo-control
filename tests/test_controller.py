@@ -182,14 +182,16 @@ def test_home_needs_control_and_no_stop(wire):
     c.stop("test", wait=True)
     assert wait(lambda: c.stopped)
     assert not c.can_home and c.home() is False  # a stop is latched
+    # The adapter has all three Stops before the re-take: the first one's ControlState is enough for
+    # c.stopped, and a Stop the adapter handles after the take latches the stop again.
+    assert wait(lambda: len([s for s in wire.adapter.messages("cmd/stop") if s.sender_id == c.id]) == 3)
     take(c)
     assert wait(lambda: not c.stopped)
     assert c.home() is True
     c.release()
     assert wait(lambda: not c.holds_control)
     assert c.home() is False
-    time.sleep(0.2)
-    assert len(homes_from(wire, c)) == 2 and c.homes_sent == 2
+    assert wait(lambda: len(homes_from(wire, c)) == 2) and c.homes_sent == 2
 
 
 def test_home_resets_positions_and_disarms(wire):
