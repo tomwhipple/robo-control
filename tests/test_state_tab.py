@@ -30,3 +30,16 @@ def test_column_headers_do_not_move_when_range_flips_between_a_number_and_no_ech
         qtbot.wait(20)
         seen.append(_geometry(tab))
     assert all(g == seen[0] for g in seen[1:])
+
+
+def test_no_name_is_elided_at_the_default_size(qtbot):
+    tab = StateTab(description())
+    qtbot.addWidget(tab)
+    tab.resize(1200, 700)
+    tab.show()
+    qtbot.wait(50)
+    for t in (tab.actuators, tab.sensors):
+        fm = t.fontMetrics()
+        for r in range(t.rowCount()):
+            text = t.item(r, 0).text()
+            assert fm.horizontalAdvance(text) + 8 <= t.columnWidth(0), text

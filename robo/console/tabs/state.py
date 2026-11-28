@@ -14,7 +14,7 @@ DASH = "—"
 _WIDEST = ("no reading", "-0000.00", DASH)
 
 
-def _table(headers: list[str], rows: int) -> QTableWidget:
+def _table(headers: list[str], rows: int, names: list[str] = ()) -> QTableWidget:
     t = QTableWidget(rows, len(headers))
     t.setHorizontalHeaderLabels(headers)
     t.verticalHeader().hide()
@@ -27,13 +27,19 @@ def _table(headers: list[str], rows: int) -> QTableWidget:
     hh = t.horizontalHeader()
     hh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
     hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-    hh.setMinimumSectionSize(64)
+    hh.setMinimumSectionSize(40)
     # Value columns are sized once for their widest content, so a reading flipping between a number and
     # "no reading" never moves the column headers.
     fm = t.fontMetrics()
     widest = max(fm.horizontalAdvance(s) for s in _WIDEST)
+    total = 0
     for c in range(1, len(headers)):
-        t.setColumnWidth(c, max(64, widest + 24, hh.fontMetrics().horizontalAdvance(headers[c]) + 24))
+        w = max(widest, hh.fontMetrics().horizontalAdvance(headers[c])) + 20
+        t.setColumnWidth(c, w)
+        total += w
+    # The name column never elides the longest name: the table is never narrower than that plus the rest.
+    name_w = max([fm.horizontalAdvance(n) for n in [headers[0], *names]]) + 24
+    t.setMinimumWidth(total + name_w + 2 * t.frameWidth())
     for r in range(rows):
         for c in range(len(headers)):
             item = QTableWidgetItem(DASH)
@@ -76,13 +82,15 @@ class StateTab(QWidget):
         tables = QHBoxLayout()
         tables.setSpacing(10)
         self.act_rows = {a.name: i for i, a in enumerate(description.actuators)}
-        self.actuators = _table(["Actuator", "Commanded", "Applied", "Measured", "Unit"], len(description.actuators))
+        self.actuators = _table(["Actuator", "Commanded", "Applied", "Measured", "Unit"], len(description.actuators),
+                               [a.name for a in description.actuators])
         for a, i in self.act_rows.items():
             _set(self.actuators, i, 0, a)
             _set(self.actuators, i, 4, self.d.actuator(a).unit or "")
         self.sensor_rows = {s.name: i for i, s in enumerate(description.sensors)}
         extra = ["loop time", "deadline misses", "firmware link"]
-        self.sensors = _table(["Sensor", "Value", "Unit"], len(description.sensors) + len(extra))
+        self.sensors = _table(["Sensor", "Value", "Unit"], len(description.sensors) + len(extra),
+                              [s.name for s in description.sensors] + extra)
         for s, i in self.sensor_rows.items():
             _set(self.sensors, i, 0, s)
             _set(self.sensors, i, 2, self.d.sensor(s).unit or "")
