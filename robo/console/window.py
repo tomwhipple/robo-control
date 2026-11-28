@@ -6,22 +6,21 @@ and the firmware's own timeout stops the robot.
 from __future__ import annotations
 
 import datetime as dt
-import threading
 import time
+from typing import Callable
 
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtGui import QAction, QKeyEvent, QKeySequence
 from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, QLineEdit, QMainWindow,
                              QPlainTextEdit, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo.console import theme
-from robo.console import connection as conn
-from robo.console.simulator import Simulator
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
 from robo.console.inputs import InputMixer, KeyboardState
+from robo.console.new_connection import FAILED, OPEN, NewConnectionDialog, Opening
 from robo.console.pad_binding import PadBinding
 from robo.console.safety_bar import SafetyBar
 from robo.console.settings import Settings
@@ -49,19 +48,23 @@ def is_text_entry(w: QWidget | None) -> bool:
     return isinstance(w, QComboBox) and w.isEditable()
 
 
+def default_new_connection(win: "ConsoleWindow") -> NewConnectionDialog:
+    return NewConnectionDialog(win, stop=win.stop, robot_name=win.d.name)
+
+
 def _since(ns: int) -> str:
     return dt.datetime.fromtimestamp(ns / 1e9).strftime("%H:%M:%S") if ns else ""
 
 
 class ConsoleWindow(QMainWindow):
     crash_reported = pyqtSignal(dict)
-    reconnected = pyqtSignal(str)   # "" on success, else the error
-    simulator_ready = pyqtSignal(str, str)   # (endpoint, "") once a simulator runs, else ("", the error)
+    # (hostname, endpoints, simulated, attached) from the robot's Info, on change
+    attachment_changed = pyqtSignal(object)
 
     def __init__(self, description: RobotDescription, bus: busmod.Bus, *, label: str = "console",
                  pad_backend: PadBackend | None = None, settings: Settings | None = None,
                  controller: Controller | None = None, usb_scanner: UsbScanner | None = None,
-                 startup: conn.StartupConnection | None = None, simulator: Simulator | None = None) -> None:
+                 new_connection: Callable[["ConsoleWindow"], NewConnectionDialog] | None = None) -> None:
         super().__init__()
         self.d = description
         self.bus = bus
@@ -80,13 +83,11 @@ class ConsoleWindow(QMainWindow):
         self._state_rx: float | None = None
         self._info: pb.Info | None = None
         self._info_rx: float | None = None
-        self._reconnecting = False
-        self._starting_sim = False
-        self._leaving = ""
-        self._switching_sim = False   # from the click until the simulator is attached or the start failed
-        self._sim_thread: threading.Thread | None = None
-        self.simulator = simulator
-        self._attach_t = time.monotonic()
+        self._started_t = time.monotonic()
+        self._attachment: tuple | None = None
+        self._new_connection = new_connection or default_new_connection
+        self.new_connection_dialog: NewConnectionDialog | None = None
+        self.openings: list[Opening] = []
         self._session: pb.SessionState | None = None
         self._session_rx: float | None = None
         self._last_control: tuple | None = None
@@ -109,10 +110,10 @@ class ConsoleWindow(QMainWindow):
         self.preempt_notice = Notice(theme.WARN, "TAKE CONTROL  (T)")
         self.pad_notice = Notice(theme.WARN, dismissable=True)
         self.crash_notice = Notice(theme.BAD, dismissable=True)
-        self.switch_notice = Notice(theme.INFO)                 # on every tab while a simulator switch is pending
-        self.switch_failed_notice = Notice(theme.WARN, dismissable=True)
-        for n in (self.switch_notice, self.switch_failed_notice, self.stop_notice, self.preempt_notice,
-                  self.pad_notice, self.crash_notice):
+        self.open_notice = Notice(theme.INFO)          # a window being opened from a closed New Connection dialog
+        self.open_failed_notice = Notice(theme.WARN, dismissable=True)
+        for n in (self.stop_notice, self.preempt_notice, self.pad_notice, self.crash_notice, self.open_notice,
+                  self.open_failed_notice):
             lay.addWidget(n)
         self.stop_notice.action.connect(self.take_control)
         self.preempt_notice.action.connect(self.take_control)
@@ -127,22 +128,17 @@ class ConsoleWindow(QMainWindow):
         self.events_tab = EventsTab()
         self.events_tab.note_requested.connect(self.add_note)
         self.tabs.addTab(self.events_tab, "Events")
-        startup = startup or conn.describe_bus(bus)
         self.setup_tab = SetupTab(self.binding, self.mapping, self.mixer.max_speed, self.controller,
                                   layout=self.settings.get("pad_layout", "xbox"),
-                                  labels=self.settings.get("pad_labels", "xbox"), usb_scanner=usb_scanner,
-                                  host_text=startup.text, host_launcher_set=startup.source == conn.LAUNCHER,
-                                  host_note=startup.note)
-        self.setup_tab.connection.apply_requested.connect(self.apply_robot_host)
-        self.reconnected.connect(self._on_reconnected)
-        self.setup_tab.connection.simulator_requested.connect(self.connect_simulator)
-        self.simulator_ready.connect(self._on_simulator_ready)
+                                  labels=self.settings.get("pad_labels", "xbox"), usb_scanner=usb_scanner)
+        self.setup_tab.connection.new_connection_requested.connect(self.open_new_connection)
         self.setup_tab.look_changed.connect(self._set_pad_look)
         self.setup_tab.mapping_changed.connect(lambda: self.settings.set("mapping", self.mapping.to_dict()))
         self.setup_tab.max_speed_changed.connect(self._set_max_speed)
         self.tabs.addTab(self.setup_tab, "Setup")
         lay.addWidget(self.tabs, 1)
         self.setCentralWidget(central)
+        self._build_menu()
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self._on_tab_changed()
 
@@ -192,7 +188,7 @@ class ConsoleWindow(QMainWindow):
         self.controller.stop(reason)
 
     def take_control(self) -> None:
-        self.controller.take()      # a no-op while suspended for a simulator switch
+        self.controller.take()
 
     def home(self) -> None:
         self.controller.home()
@@ -200,117 +196,56 @@ class ConsoleWindow(QMainWindow):
     def release_control(self) -> None:
         self.controller.release()
 
-    def connect_simulator(self) -> None:
-        """Attach to the simulated robot, starting it first if it is not running. The stack is the one
-        `--sim` starts, in this console's bus namespace.
+    # -- new connection ----------------------------------------------------------------------------
+    def _build_menu(self) -> None:
+        menu = self.menuBar().addMenu("&File")
+        self.new_connection_action = QAction("New Connection…", self)
+        self.new_connection_action.setShortcut(QKeySequence(QKeySequence.StandardKey.New))
+        self.new_connection_action.triggered.connect(self.open_new_connection)
+        menu.addAction(self.new_connection_action)
+        menu.addSeparator()
+        self.close_action = QAction("Close Window", self)
+        self.close_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Close))
+        self.close_action.triggered.connect(self.close)
+        menu.addAction(self.close_action)
 
-        At the click this console Stops and RELEASEs the robot it has, and refuses TAKE and HOME until the
-        switch is over (a strip on every tab says so): starting takes seconds, and control of the old robot
-        must not be taken while the operator expects the simulator. The start runs on a thread; the attach
-        is then a robot host change (control is never carried across). The saved robot host is left alone.
-        If the start fails the console stays released on the old robot and says so."""
-        if self._reconnecting or self._starting_sim or self._closed or self.simulator is None:
-            return
-        self._starting_sim = self._switching_sim = True
-        self._leaving = (self._info.hostname if self._info and self._info.hostname else self.d.id)
-        self.controller.set_suspended(True)    # TAKE and HOME refuse until the switch is over
-        self.switch_failed_notice.hide()
-        self.switch_notice.show_text("Switching to the simulator… control is released and TAKE CONTROL / "
-                                     "HOME are off until it is attached")
-        if self.controller.wants_control or self.controller.holds_control:
-            self.controller.shutdown("console switching to the simulator")
-        self.setup_tab.connection.set_busy(True, starting_simulator=True)
-        sim = self.simulator
-
-        def work() -> None:
-            try:
-                endpoint, err = sim.start(), ""
-            except Exception as e:
-                endpoint, err = "", str(e) or type(e).__name__
-            try:
-                self.simulator_ready.emit(endpoint, err)
-            except RuntimeError:  # the window is gone
-                pass
-
-        self._sim_thread = threading.Thread(target=work, name="simulator-start", daemon=True)
-        self._sim_thread.start()
-
-    def _on_simulator_ready(self, endpoint: str, err: str) -> None:
-        self._starting_sim = False
-        self.setup_tab.connection.set_busy(False)
+    def open_new_connection(self) -> None:
+        """Show the New Connection dialog (one per window). It is modeless and sends nothing to this
+        window's robot: the 20 Hz tick, STOP, and control stay as they were."""
         if self._closed:
             return
-        if err or self.bus.connect == [endpoint]:
-            self._end_switch()
-            if err:
-                self.setup_tab.connection.set_failed_simulator(err)
-                self._say_still_on(f"Could not start the simulator ({err.splitlines()[0] if err else ''})")
-            return
-        self.apply_robot_host(endpoint, save=False)
+        dlg = self.new_connection_dialog
+        if dlg is None:
+            dlg = self.new_connection_dialog = self._new_connection(self)
+            dlg.handoff.connect(self._track_opening)
+            dlg.finished.connect(self._on_new_connection_closed)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
-    def _end_switch(self) -> None:
-        self._switching_sim = False
-        self.controller.set_suspended(False)
-        self.switch_notice.hide()
+    def _on_new_connection_closed(self, _result: int) -> None:
+        dlg, self.new_connection_dialog = self.new_connection_dialog, None
+        if dlg is not None:
+            dlg.deleteLater()
 
-    def _say_still_on(self, what: str) -> None:
-        self.switch_failed_notice.show_text(
-            f"{what} — still on {self._leaving}, control released; TAKE CONTROL to carry on with it")
+    def _track_opening(self, opening: Opening) -> None:
+        """A window still opening when its dialog closed: progress and failure show in a strip here."""
+        opening.setParent(self)
+        self.openings.append(opening)
+        opening.changed.connect(lambda o=opening: self._show_opening(o))
+        self._show_opening(opening)
 
-    def apply_robot_host(self, text: str, *, save: bool = True) -> None:
-        """Point the bus at another robot host ("" = find it on the local network), saved per robot.
-
-        Control is never carried across: a console holding it sends Stop, then RELEASE, first. The
-        session swap runs on a thread (zenoh.open blocks for about half a second); messages from the old
-        session are dropped from here on.
-        """
-        if self._reconnecting or self._closed:
-            return
-        endpoint = busmod.robot_endpoint(text)
-        if self.controller.wants_control or self.controller.holds_control:
-            self.controller.shutdown("console switching robot host")
-        if save:
-            self.settings.set(conn.HOST_KEY, text or None)
-        self._reconnecting = True
-        self.setup_tab.connection.set_busy(True)
-        self.bridge.expect_generation(self.bus.generation + 1)
-        self.controller.forget_robot(self.bus.generation + 1)
-        self._forget_robot()
-
-        def work() -> None:
-            try:
-                self.bus.reconnect([endpoint] if endpoint else None)
-                err = ""
-            except Exception as e:  # an endpoint Zenoh rejects; the old session is kept
-                err = f"{type(e).__name__}: {e}"
-            try:
-                self.reconnected.emit(err)
-            except RuntimeError:  # the window is gone
-                pass
-
-        threading.Thread(target=work, name="bus-reconnect", daemon=True).start()
-
-    def _on_reconnected(self, err: str) -> None:
-        self._reconnecting = False
-        was_switching = self._switching_sim
-        self._end_switch()
-        self._attach_t = time.monotonic()
-        self.setup_tab.connection.set_busy(False)
-        if err:
-            self.bridge.expect_generation(self.bus.generation)
-            self.controller.forget_robot(self.bus.generation)
-            self.setup_tab.connection.set_failed(err)
-            if was_switching:
-                self._say_still_on("Could not attach to the simulator")
-        self.refresh()
-
-    def _forget_robot(self) -> None:
-        self._state = self._state_rx = None
-        self._info = self._info_rx = None
-        self._last_control = None
-        self.bar.set_simulated(False)
-        self.state_tab.clear()
-        self.state_tab.perception.clear_cameras()
+    def _show_opening(self, o: Opening) -> None:
+        if o.state == FAILED:
+            self.open_notice.hide()
+            self.open_failed_notice.show_text(o.text)
+        elif o.state == OPEN:
+            self.open_notice.show_text(o.text)
+            QTimer.singleShot(4000, self.open_notice.hide)
+        else:
+            self.open_notice.show_text(o.text)
+        if o.state in (FAILED, OPEN) and o in self.openings:
+            self.openings.remove(o)
 
     def add_note(self, text: str) -> None:
         self.bus.publish(busmod.session_key("note"), pb.Note(author=self.controller.label, text=text))
@@ -552,8 +487,14 @@ class ConsoleWindow(QMainWindow):
             self.bar.set_recording("idle — not recording", theme.MUTED, False)
         self.state_tab.perception.tick()
         rx = [t for t in (self._state_rx, self._info_rx) if t is not None]
-        self.setup_tab.connection.show_attachment(self._info, now - max(rx) if rx else None,
-                                                  now - self._attach_t, self.bus.connect, self.bus.scouting)
+        age = now - max(rx) if rx else None
+        self.setup_tab.connection.show_attachment(self._info, age, now - self._started_t, self.bus.connect,
+                                                  self.bus.scouting)
+        i = self._info
+        attachment = (i.hostname if i else "", tuple(i.endpoints) if i else (), bool(i and i.simulated), fresh)
+        if attachment != self._attachment:
+            self._attachment = attachment
+            self.attachment_changed.emit(attachment)
         self._refreshes += 1
         if self.tabs.currentWidget() is self.setup_tab and self._refreshes % 5 == 0:
             self.setup_tab.refresh_pads()
@@ -568,10 +509,8 @@ class ConsoleWindow(QMainWindow):
         try:
             self.controller.shutdown("console closed")
         finally:
-            if self.simulator is not None:
-                self.simulator.stop()
-                if self._sim_thread is not None:
-                    self._sim_thread.join(3.0)
+            if self.new_connection_dialog is not None:
+                self.new_connection_dialog.reject()
             self.bridge.close()
             self.binding.close()
             self.setup_tab.usb.close()

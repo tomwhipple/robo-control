@@ -1,7 +1,11 @@
-"""Open one robot's console window.
+"""Open one robot's console window, or with no robot the New Connection dialog to choose one.
 
     python -m robo.console --robot rover --description PATH [--screenshot OUT.png --screenshot-after S]
-                           [--exit-after S] [--tab state|history|events|setup]
+                           [--exit-after S] [--tab state|history|events|setup] [--new-connection]
+    python -m robo.console [--screenshot OUT.png --screenshot-after S] [--exit-after S]
+
+A window's bus session comes from its environment (ROBO_NS, ROBO_ZENOH_*), set by whoever started it: the
+launcher, or the New Connection dialog of another window.
 """
 from __future__ import annotations
 
@@ -11,34 +15,83 @@ import os
 import signal
 import socket
 import sys
+import time
 from pathlib import Path
 
 TABS = {"state": 0, "history": 1, "events": 2, "setup": 3}
 
 
+def _app(title: str):
+    from PyQt6.QtWidgets import QApplication
+
+    from robo.console import branding, theme
+    app = QApplication(sys.argv[:1])
+    branding.apply(app)
+    app.setApplicationDisplayName(title)
+    theme.apply(app)
+    return app
+
+
+def _timers(widget, args, close) -> None:
+    from PyQt6.QtCore import QTimer
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: QTimer.singleShot(0, close))
+    if args.screenshot:
+        out = Path(args.screenshot)
+
+        def grab() -> None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            widget.grab().save(str(out))
+            print(f"screenshot: {out}", flush=True)
+
+        QTimer.singleShot(int(args.screenshot_after * 1000), grab)
+    if args.exit_after is not None:
+        QTimer.singleShot(int(args.exit_after * 1000), close)
+
+
+def choose(args) -> int:
+    """No robot given: the New Connection dialog alone. Opening an entry starts its window and exits once
+    that window is up; Cancel exits."""
+    from robo import crash
+    crash.install("console")
+    from robo.console.new_connection import NewConnectionDialog
+
+    app = _app("New Connection — robo-control")
+    dlg = NewConnectionDialog(None)
+    dlg.finished.connect(lambda _r: app.quit())
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+    _timers(dlg, args, dlg.reject)
+    app.exec()
+    crash.uninstall()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m robo.console", description="One robot's console window.")
-    ap.add_argument("--robot", required=True, help="robot id on the bus")
-    ap.add_argument("--description", required=True, help="the robot's robo/robot.json")
+    ap.add_argument("--robot", help="robot id on the bus (none: choose in the New Connection dialog)")
+    ap.add_argument("--description", help="the robot's robo/robot.json")
     ap.add_argument("--label", default=None, help="how other participants see this console")
     ap.add_argument("--screenshot", default=None, help="grab the window to this PNG")
     ap.add_argument("--screenshot-after", type=float, default=3.0)
     ap.add_argument("--exit-after", type=float, default=None, help="close the window after this many seconds")
     ap.add_argument("--tab", choices=sorted(TABS), default="state")
     ap.add_argument("--size", default="1440x900")
+    ap.add_argument("--new-connection", action="store_true", help="open the New Connection dialog at start")
     args = ap.parse_args(argv)
+    if bool(args.robot) != bool(args.description):
+        ap.error("--robot and --description go together")
+    if not args.robot:
+        return choose(args)
 
     from robo import crash
     crash.install("console", robot_id=args.robot)
 
-    from PyQt6.QtCore import QTimer
-    from PyQt6.QtWidgets import QApplication
-
     from robo import bus as busmod
-    from robo.console import branding, theme
-    from robo.console.connection import LOCAL, startup_connection
+    from robo import registry
     from robo.console.settings import Settings
-    from robo.console.simulator import Simulator
     from robo.console.window import ConsoleWindow
     from robo.controller import RobotDescription
 
@@ -48,21 +101,10 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         description.id = args.robot
 
-    app = QApplication(sys.argv[:1])
-    branding.apply(app)
-    app.setApplicationDisplayName(f"{description.name} — robo-control")
-    theme.apply(app)
-    settings = Settings(description.id)
-    startup = startup_connection(settings)
-    try:
-        bus = busmod.Bus(connect=startup.connect, scouting=startup.scouting)
-    except Exception as err:  # a saved host Zenoh rejects: fall back to the environment
-        startup.note = f"saved robot host '{startup.text}' not used: {err}"
-        startup.source, startup.text = LOCAL, ""
-        bus = busmod.Bus()
+    app = _app(f"{description.name} — robo-control")
+    bus = busmod.Bus()
     label = args.label or f"console {getpass.getuser()}@{socket.gethostname().split('.')[0]}"
-    win = ConsoleWindow(description, bus, label=label, settings=settings, startup=startup,
-                        simulator=Simulator(args.description, description.id))
+    win = ConsoleWindow(description, bus, label=label, settings=Settings(description.id))
 
     def on_crash() -> None:
         win.controller.stop("console crash", wait=True)
@@ -78,22 +120,31 @@ def main(argv: list[str] | None = None) -> int:
     win.raise_()
     win.activateWindow()
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: QTimer.singleShot(0, win.close))
+    # This machine's console registry: what the New Connection dialog marks as already open.
+    record = registry.ConsoleRecord(pid=os.getpid(), ppid=os.getppid(), robot_id=description.id,
+                                    namespace=busmod.namespace(), connect=list(bus.connect), scouting=bus.scouting,
+                                    started=time.time())
 
-    if args.screenshot:
-        out = Path(args.screenshot)
+    def attached(a: tuple) -> None:
+        record.hostname, record.endpoints, record.simulated, record.attached = a[0], list(a[1]), a[2], a[3]
+        try:
+            registry.write(registry.CONSOLES, record)
+        except OSError:
+            pass
 
-        def grab() -> None:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            win.grab().save(str(out))
-            print(f"screenshot: {out}", flush=True)
+    try:
+        registry.write(registry.CONSOLES, record)
+    except OSError:
+        pass
+    win.attachment_changed.connect(attached)
+    if args.new_connection:
+        win.open_new_connection()
+    _timers(win, args, win.close)
 
-        QTimer.singleShot(int(args.screenshot_after * 1000), grab)
-    if args.exit_after is not None:
-        QTimer.singleShot(int(args.exit_after * 1000), win.close)
-
-    code = app.exec()
+    try:
+        code = app.exec()
+    finally:
+        registry.remove(record.path)
     win.shutdown()
     bus.close()
     crash.uninstall()

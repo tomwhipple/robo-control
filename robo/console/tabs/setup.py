@@ -1,6 +1,8 @@
 """Setup tab: game-controller binding, live view and mapping; the keyboard map; the robot connection."""
 from __future__ import annotations
 
+import sys
+
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout,
                              QHeaderView, QLabel, QListWidget, QListWidgetItem, QPushButton, QSlider, QTableWidget,
@@ -19,7 +21,8 @@ from robo.controller import Controller, role_name
 KEYS = [("W / ↑", "forward"), ("S / ↓", "back"), ("A / ←", "turn left"), ("D / →", "turn right"),
         ("Shift (held)", "full speed instead of the max-speed scale"), ("Q / E", "pan left / right, 5° a press"),
         ("Space / Esc", "STOP (Esc also while typing)"), ("T", "take control"), ("R", "release control"),
-        ("H", "HOME (needs control)")]
+        ("H", "HOME (needs control)"),
+        ("⌘N" if sys.platform == "darwin" else "Ctrl+N", "New Connection (opens a new window)")]
 
 
 def _caption(text: str) -> QLabel:
@@ -36,8 +39,7 @@ class SetupTab(QWidget):
 
     def __init__(self, binding: PadBinding, mapping: PadMapping, max_speed: float, controller: Controller,
                  parent: QWidget | None = None, *, layout: str = DEFAULT_LAYOUT, labels: str = DEFAULT_LABELS,
-                 usb_scanner: UsbScanner | None = None, host_text: str = "", host_launcher_set: bool = False,
-                 host_note: str = "") -> None:
+                 usb_scanner: UsbScanner | None = None) -> None:
         super().__init__(parent)
         self.binding, self.mapping, self.controller = binding, mapping, controller
         self._pad_keys: list[str] = []
@@ -205,8 +207,7 @@ class SetupTab(QWidget):
                               "text field never drives the robot."))
 
         self.connection = RobotConnectionBox(controller.robot_id, controller.id,
-                                             f"{controller.label} ({role_name(controller.role)})",
-                                             text=host_text, launcher_set=host_launcher_set, note=host_note)
+                                             f"{controller.label} ({role_name(controller.role)})")
         right.addWidget(self.connection)
         right.addWidget(kb)
         right.addStretch(1)

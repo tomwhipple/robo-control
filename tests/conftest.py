@@ -1,6 +1,7 @@
 """pytest wiring for tests/ (`make pytest` runs them under pytest-xdist: PYTEST_WORKERS).
 
-Nothing a test does may reach the owner's real settings, crash records, recordings or temp files:
+Nothing a test does may reach the owner's real settings (nor the simulator and console registries kept
+there, robo/registry.py), crash records, recordings or temp files:
 the defaults below point them at a directory of this process, and a test that wants its own sets
 them itself (tmp_path). Ports come from robo.testing.wire.free_port, which draws from a slice of
 its own per xdist worker.
@@ -15,6 +16,8 @@ os.environ.setdefault("ROBO_CONFIG_DIR", os.path.join(_scratch, "config"))
 os.environ.setdefault("ROBO_CRASH_DIR", os.path.join(_scratch, "crashes"))
 os.environ.setdefault("ROBO_SESSIONS_DIR", os.path.join(_scratch, "sessions"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# The New Connection dialog's multicast discovery stays off the network: tests reach fake adapters by endpoint.
+os.environ["ROBO_DISCOVERY"] = "0"
 tempfile.tempdir = os.path.join(_scratch, "tmp")
 os.makedirs(tempfile.tempdir, exist_ok=True)
 os.environ["TMPDIR"] = tempfile.tempdir

@@ -6,6 +6,9 @@ import os
 from pathlib import Path
 from typing import Any
 
+# Keys no longer used, dropped from the file at the next save.
+RETIRED = ("robot_host",)
+
 
 def config_dir() -> Path:
     return Path(os.environ.get("ROBO_CONFIG_DIR", Path.home() / ".config" / "robo-control"))
@@ -18,6 +21,8 @@ class Settings:
             self.data: dict[str, Any] = json.loads(self.path.read_text())
         except (OSError, ValueError):
             self.data = {}
+        for key in RETIRED:
+            self.data.pop(key, None)
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.data.get(key, default)
