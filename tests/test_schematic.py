@@ -91,3 +91,14 @@ def test_the_standoff_label_says_what_it_does(sch):
     assert text == "forward stops inside 80 cm"
     sch.show_state(state(0, 40))             # the label does not change while the stand-off is acting
     assert sch.standoff_label() == text
+
+
+def test_the_standoff_legend_is_drawn_and_the_arc_has_no_text(sch, monkeypatch):
+    from PyQt6.QtGui import QPainter
+    texts = []
+    orig = QPainter.drawText
+    monkeypatch.setattr(QPainter, "drawText", lambda self, *a: (texts.append(a[-1]), orig(self, *a))[1])
+    sch.resize(800, 600)
+    sch.show_state(state(0, 40))
+    sch.grab()
+    assert texts.count(sch.standoff_label()) == 1       # once, in the legend row, not at the arc

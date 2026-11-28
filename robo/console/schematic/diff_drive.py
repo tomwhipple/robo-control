@@ -76,6 +76,21 @@ class DiffDriveSchematic(QWidget):
         Static text, so it neither flickers nor changes width; the arc turns red while it is blocking."""
         return f"forward stops inside {float(self.standoff):.0f} cm"
 
+    def _draw_standoff_legend(self, p: QPainter, x: float, y: float) -> None:
+        """A legend entry beside "applied"/"commanded": a dashed swatch like the arc, then its meaning."""
+        if not (self.rs and self.standoff):
+            return
+        blocked = bool(self.state and self.state.mode == "BLOCKED") or bool(
+            self.state and "BLOCKED" in self.state.flags)
+        colour = theme.qc(theme.BAD if blocked else theme.WARN)
+        p.save()
+        p.setFont(_font(11))
+        p.setPen(QPen(colour, 1.5, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(x, y + 5), QPointF(x + 14, y + 5))
+        p.setPen(colour)
+        p.drawText(QPointF(x + 20, y + 10), self.standoff_label())
+        p.restore()
+
     def show_state(self, state: pb.State | None) -> None:
         self.state = state
         self._note_return()
@@ -131,6 +146,7 @@ class DiffDriveSchematic(QWidget):
         w, h = self.width(), self.height()
         p.fillRect(self.rect(), theme.qc(theme.PANEL))
         draw_legend(p, 16, 14)
+        self._draw_standoff_legend(p, 200, 14)
 
         d_px = max(90.0, min(w * 0.24, h * 0.30))
         ppm = d_px / self.diameter
@@ -306,9 +322,6 @@ class DiffDriveSchematic(QWidget):
             p.setPen(QPen(theme.qc(theme.BAD if blocked else theme.WARN), 1.5, Qt.PenStyle.DashLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(arc(r, lo, hi))
-            p.setPen(theme.qc(theme.BAD if blocked else theme.WARN))
-            pos = at(lo * 0.62, r)
-            p.drawText(QPointF(pos.x() + 6, pos.y() - 3), self.standoff_label())
 
         if on_pan:      # what has been seen at each pan angle, oldest first so the newest is on top
             now = self.clock()
