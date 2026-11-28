@@ -78,9 +78,10 @@ avoidance.
 | ESCAPE | Reverses at `--speed` for 1.5 s. Reversing is blind (no rear sensor), so it does so at most once in 15 s; a second ESCAPE within that goes straight to the scan. | → SCAN. |
 
 **Stuck.** While cruising, returns in the way are compared bin by bin (and by sweep direction, since
-the servo's lag depends on it) between the first and last 2 s of a 5 s window. Driving forward
-brings them nearer; pushing against something the sensor cannot see, or slewing on it, does not (the
-median change stays under 8 cm). With nothing in the way within reach there is no evidence either
+the servo's lag depends on it) between the first and last 2 s of a 5 s window; both must be real
+returns, not no-echo. Driving forward brings them nearer; pushing against something the sensor
+cannot see, or slewing on it, does not (the median change stays under 8 cm). A `--speed` below what
+moves the rover on its floor looks the same, and ends in the same ESCAPE. With nothing in the way within reach there is no evidence either
 way, and only 15 s of that counts. After a stuck ESCAPE the next scan does not choose straight ahead,
 and the turn must first see something near before an open reading can end it.
 

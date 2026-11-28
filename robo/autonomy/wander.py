@@ -504,7 +504,10 @@ class Wander(Behaviour):
                 old.setdefault(key, []).append(r)
             elif tr >= t - 2.0:
                 new.setdefault(key, []).append(r)
-        common = [k for k in old if k in new and (ahead(k, min(old[k])) or ahead(k, min(new[k])))]
+        # Both ends must be real returns: a reading that flickers to no-echo at the edge of the sensor's
+        # reach is not evidence of anything.
+        common = [k for k in old if k in new
+                  and ahead(k, statistics.median(old[k])) and ahead(k, statistics.median(new[k]))]
         if common:
             changes = [statistics.median(old[k]) - statistics.median(new[k]) for k in common]
             return statistics.median(changes) < c.stuck_cm
