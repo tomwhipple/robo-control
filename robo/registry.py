@@ -8,7 +8,8 @@ Two kinds of record, one JSON file per process in the settings directory (ROBO_C
 - `consoles/<pid>.json`: an open console window, written when the window shows and removed when it closes.
 
 Files are written atomically. A reader deletes a record whose process is gone, and a simulator record whose
-endpoint no longer answers: a launcher that was killed cannot remove its own. No Qt, no bus.
+endpoint refuses connections: a launcher that was killed cannot remove its own. An endpoint that does not
+answer in time is skipped, not deleted (a busy adapter is not a dead one). No Qt, no bus.
 """
 from __future__ import annotations
 
@@ -118,27 +119,31 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def listening(endpoint: str, timeout_s: float = 0.3) -> bool:
-    """True when something accepts TCP connections at a tcp/host:port endpoint."""
+def listening(endpoint: str, timeout_s: float = 0.3) -> bool | None:
+    """True when something accepts TCP connections at a tcp/host:port endpoint, False when nothing listens
+    there (refused, or not a TCP endpoint), None when it did not answer within timeout_s."""
     parts = _listen_host_port(endpoint)
     if not parts or parts[0] != "tcp":
         return False
     try:
         with socket.create_connection((parts[1], int(parts[2])), timeout=timeout_s):
             return True
+    except (socket.timeout, TimeoutError):
+        return None
     except OSError:
         return False
 
 
 def running_sims(base: Path | None = None, *, alive: Callable[[int], bool] = pid_alive,
-                 answering: Callable[[str], bool] = listening) -> list[SimRecord]:
+                 answering: Callable[[str], bool | None] = listening) -> list[SimRecord]:
     """The simulators that are running: their launcher is alive and their endpoint answers. Stale records
-    are deleted."""
+    are deleted; one whose endpoint did not answer in time is left out but kept."""
     out = []
     for rec in read(SIMS, SimRecord, base):
-        if alive(rec.pid) and answering(rec.endpoint):
+        state = answering(rec.endpoint) if alive(rec.pid) else False
+        if state:
             out.append(rec)
-        else:
+        elif state is False:
             remove(rec.path)
     return out
 

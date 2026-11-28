@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,10 +22,25 @@ def sim(pid: int, endpoint: str, robot_id: str = "rover") -> registry.SimRecord:
 
 @pytest.fixture
 def listener():
+    """An endpoint that accepts connections, as an adapter's does."""
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     s.listen()
+    done = threading.Event()
+
+    def accept() -> None:
+        s.settimeout(0.2)
+        while not done.is_set():
+            try:
+                s.accept()[0].close()
+            except OSError:
+                pass
+
+    t = threading.Thread(target=accept, daemon=True)
+    t.start()
     yield f"tcp/127.0.0.1:{s.getsockname()[1]}"
+    done.set()
+    t.join(2)
     s.close()
 
 
@@ -67,6 +83,12 @@ def test_a_record_whose_launcher_is_gone_is_stale_and_deleted(tmp_path, listener
 def test_a_record_whose_endpoint_does_not_answer_is_stale_and_deleted(tmp_path):
     path = registry.write(registry.SIMS, sim(os.getpid(), dead_endpoint()), tmp_path)
     assert registry.running_sims(tmp_path) == [] and not path.exists()
+
+
+def test_an_endpoint_that_does_not_answer_in_time_is_left_out_but_kept(tmp_path):
+    path = registry.write(registry.SIMS, sim(os.getpid(), "tcp/127.0.0.1:1"), tmp_path)
+    assert registry.running_sims(tmp_path, answering=lambda e: None) == [] and path.exists()
+    assert len(registry.running_sims(tmp_path, answering=lambda e: True)) == 1
 
 
 def test_unreadable_and_foreign_files_are_skipped(tmp_path, listener):

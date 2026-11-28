@@ -111,15 +111,6 @@ class StateTab(QWidget):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.addWidget(split)
 
-    def clear(self) -> None:
-        """Forget the robot's last State (the console attached to another robot)."""
-        self.schematic.show_state(None)
-        for i in self.act_rows.values():
-            for c in (1, 2, 3):
-                _set(self.actuators, i, c, DASH, theme.MUTED)
-        for i in list(self.sensor_rows.values()) + list(self.extra_rows.values()):
-            _set(self.sensors, i, 1, DASH, theme.MUTED)
-
     def show_state(self, st: pb.State | None) -> None:
         self.schematic.show_state(st)
         if st is None:
