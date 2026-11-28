@@ -5,6 +5,7 @@ this is the one place that sets it. On macOS the application icon is also the Do
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -23,9 +24,9 @@ def set_process_name(name: str = APP_NAME) -> None:
 
     The menu-bar title is read from the main bundle's Info dictionary, which for a script is the Python
     interpreter's. Rewriting CFBundleName in memory renames it with no dependency. Best effort: any
-    failure leaves the default name. No-op elsewhere.
+    failure leaves the default name. No-op elsewhere or when ROBO_NO_BUNDLE_RENAME is set.
     """
-    if sys.platform != "darwin":
+    if sys.platform != "darwin" or os.environ.get("ROBO_NO_BUNDLE_RENAME"):
         return
     try:
         import ctypes
@@ -36,22 +37,25 @@ def set_process_name(name: str = APP_NAME) -> None:
         objc.objc_getClass.argtypes = [ctypes.c_char_p]
         objc.sel_registerName.restype = ctypes.c_void_p
         objc.sel_registerName.argtypes = [ctypes.c_char_p]
-        send = objc.objc_msgSend
-        send.restype = ctypes.c_void_p
-        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        addr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+        vp = ctypes.c_void_p
 
-        def msg(obj, sel, *args):
-            send.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_void_p] * len(args)
-            return send(obj, objc.sel_registerName(sel), *args)
+        def msg(restype, obj, sel, *args):
+            # a fresh prototype per call signature; objc_msgSend's own argtypes are never touched
+            proto = ctypes.CFUNCTYPE(restype, vp, vp, *([vp] * len(args)))
+            return proto(addr)(obj, objc.sel_registerName(sel), *args)
 
         def nsstr(text: str):
-            return msg(objc.objc_getClass(b"NSString"), b"stringWithUTF8String:", text.encode())
+            return msg(vp, objc.objc_getClass(b"NSString"), b"stringWithUTF8String:", text.encode())
 
-        bundle = msg(objc.objc_getClass(b"NSBundle"), b"mainBundle")
-        info = msg(bundle, b"infoDictionary")  # the live dictionary; a mutable NSDictionary in practice
-        if info:
+        bundle = msg(vp, objc.objc_getClass(b"NSBundle"), b"mainBundle")
+        info = msg(vp, bundle, b"infoDictionary")
+        # An immutable dictionary (e.g. a python with no Info.plist) would raise an Objective-C
+        # exception, which aborts the process; only write when it can be written.
+        if info and msg(ctypes.c_bool, info, b"respondsToSelector:",
+                        objc.sel_registerName(b"setObject:forKey:")):
             for key in ("CFBundleName", "CFBundleDisplayName"):
-                msg(info, b"setObject:forKey:", nsstr(name), nsstr(key))
+                msg(vp, info, b"setObject:forKey:", nsstr(name), nsstr(key))
     except Exception:  # cosmetic only; never stop the console from starting
         pass
 
