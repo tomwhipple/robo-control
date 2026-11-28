@@ -256,3 +256,115 @@ def test_connect_simulator_starts_the_stack_in_the_consoles_namespace(qtbot, tmp
         win.deleteLater()
         b.close()
     assert sim.endpoint is None and all(p.poll() is not None for _, p in sim._run.procs)  # stopped with the console
+
+
+def _desc_and_env(tmp_path, monkeypatch):
+    ns = "t_consim_" + uuid.uuid4().hex[:8]
+    monkeypatch.setenv("ROBO_NS", ns)
+    monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.delenv("ROBO_ZENOH_CONNECT", raising=False)
+    monkeypatch.delenv("ROBO_SIM_ENDPOINT", raising=False)
+    monkeypatch.setenv("ROBO_ZENOH_LISTEN", "tcp/127.0.0.1:0")
+    return ROVER / "robo" / "robot.json"
+
+
+def _children(pids_of: list[int]) -> list[int]:
+    alive = []
+    for pid in pids_of:
+        try:
+            os.kill(pid, 0)
+            if "Z" not in Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]:
+                alive.append(pid)
+        except (OSError, FileNotFoundError):
+            pass
+    return alive
+
+
+def test_closing_during_the_start_leaves_no_child_processes(tmp_path, monkeypatch):
+    from robo.console.simulator import Simulator
+
+    desc_path = _desc_and_env(tmp_path, monkeypatch)
+    sim = Simulator(desc_path, "rover", extra={"twin": ["--no-render"]})
+    result: list = []
+    t = threading.Thread(target=lambda: result.append(_try(sim.start)), daemon=True)
+    t.start()
+    wait_until(lambda: sim._run is not None and sim._run.procs, 60, "the first process")
+    pids = [p.pid for _, p in sim._run.procs]
+    sim.stop()
+    t.join(30)
+    assert not t.is_alive() and isinstance(result[0], RuntimeError)
+    pids += [p.pid for _, p in sim._run.procs]
+    wait_until(lambda: not _children(pids), 10, "the children to be gone")
+
+
+def _try(fn):
+    try:
+        return fn()
+    except Exception as e:
+        return e
+
+
+def test_the_stack_dies_with_a_killed_console(tmp_path, monkeypatch):
+    """The console is SIGKILLed with no shutdown(): the simulator's processes still go (Linux)."""
+    if not sys.platform.startswith("linux"):
+        pytest.skip("parent-death signal is Linux only")
+    desc_path = _desc_and_env(tmp_path, monkeypatch)
+    out = tmp_path / "pids.txt"
+    code = (f"import sys, time; from robo.console.simulator import Simulator; "
+            f"s = Simulator(sys.argv[1], 'rover', extra={{'twin': ['--no-render']}}); s.start(); "
+            f"open(sys.argv[2], 'w').write(' '.join(str(p.pid) for _, p in s._run.procs)); time.sleep(600)")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(launch.CHECKOUT), str(launch.CHECKOUT / "build" / "gen" / "py")]))
+    proc = subprocess.Popen([sys.executable, "-c", code, str(desc_path), str(out)], env=env, cwd=launch.CHECKOUT)
+    try:
+        wait_until(lambda: out.exists() and out.read_text().strip(), 120, "the stack")
+        pids = [int(p) for p in out.read_text().split()]
+        assert _children(pids) == pids
+        proc.kill()
+        proc.wait(10)
+        wait_until(lambda: not _children(pids), 10, "the stack to die with its console")
+    finally:
+        proc.kill()
+
+
+def test_a_dead_launcher_simulator_is_not_trusted(tmp_path, monkeypatch):
+    from robo.console.simulator import Simulator
+
+    desc_path = _desc_and_env(tmp_path, monkeypatch)
+    dead = f"tcp/127.0.0.1:{free_port()}"
+    sim = Simulator(desc_path, "rover", extra={"twin": ["--no-render"]}, existing=dead)
+    assert sim.endpoint is None
+    try:
+        endpoint = sim.start()
+        assert endpoint != dead and sim.run_dir is not None
+    finally:
+        sim.stop()
+
+
+def test_the_launcher_names_its_simulator_and_the_button_reuses_it(stack, tmp_path, monkeypatch):
+    """`--sim` sets ROBO_SIM_ENDPOINT; a Simulator that reads it hands that stack back and starts nothing."""
+    from robo.console.simulator import Simulator
+
+    b, run_dir = stack
+    endpoint = os.environ["ROBO_ZENOH_CONNECT"]
+    monkeypatch.setenv("ROBO_SIM_ENDPOINT", endpoint)     # what the launcher puts in the console's environment
+    sim = Simulator(ROVER / "robo" / "robot.json", "rover")
+    assert sim.endpoint == endpoint and sim.start() == endpoint and sim.run_dir is None
+    sim.stop()
+
+
+def test_launcher_env_carries_sim_endpoint(tmp_path, monkeypatch):
+    from robo import launch as L
+
+    class FakeRun(L.Run):
+        def start(self, name, cmd, env, cwd):
+            self.seen = getattr(self, "seen", {}) | {name: env}
+            return type("P", (), {"poll": lambda s: None})()
+
+    run = FakeRun(tmp_path)
+    desc = {"launch": {"sim": [{"name": "twin", "cmd": ["x"]}, {"name": "adapter", "bus": "listen", "cmd": ["y"]}]}}
+    monkeypatch.setattr(L, "port_open", lambda port: True)
+    env = L.start_sim(run, desc, tmp_path, {}, {}, {})
+    port = run.ports["bus"]
+    assert env["ROBO_SIM_ENDPOINT"] == env["ROBO_ZENOH_CONNECT"] == f"tcp/127.0.0.1:{port}"
+    assert run.seen["twin"]["ROBO_SIM_ENDPOINT"] == env["ROBO_SIM_ENDPOINT"]

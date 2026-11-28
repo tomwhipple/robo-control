@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -46,10 +47,21 @@ def free_port() -> int:
 
 
 class Run:
-    def __init__(self, run_dir: Path) -> None:
+    def __init__(self, run_dir: Path, *, die_with_parent: bool = False) -> None:
         self.run_dir = run_dir
         self.procs: list[tuple[str, subprocess.Popen]] = []
         self.ports: dict[str, int] = {}
+        self.closed = False          # stop_all() has begun: start() refuses from then on
+        self._lock = threading.Lock()
+        # Linux: children get SIGTERM when the thread that started them exits (the console's
+        # simulator-spawner thread lives as long as the console), so they never outlive a console that
+        # was killed. macOS has no equivalent; a killed console can leave its simulator running there.
+        self._preexec = None
+        if die_with_parent and sys.platform.startswith("linux"):
+            import ctypes
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            sigterm = int(signal.SIGTERM)
+            self._preexec = lambda: libc.prctl(1, sigterm)   # PR_SET_PDEATHSIG, in the child before exec
 
     def port(self, name: str) -> int:
         if name not in self.ports:
@@ -69,9 +81,13 @@ class Run:
         return text
 
     def start(self, name: str, cmd: list[str], env: dict[str, str], cwd: Path) -> subprocess.Popen:
-        log = open(self.run_dir / f"{name}.log", "wb")
-        proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
-        self.procs.append((name, proc))
+        with self._lock:
+            if self.closed:
+                raise RuntimeError(f"not starting {name}: the run is stopping")
+            log = open(self.run_dir / f"{name}.log", "wb")
+            proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                                    preexec_fn=self._preexec)
+            self.procs.append((name, proc))
         return proc
 
     def log_tail(self, name: str, lines: int = 25) -> str:
@@ -98,12 +114,15 @@ class Run:
                 raise RuntimeError(f"timed out waiting for {what}")
             time.sleep(0.05)
 
-    def stop_all(self) -> None:
-        for _, proc in reversed(self.procs):
+    def stop_all(self, timeout_s: float = 5.0) -> None:
+        with self._lock:
+            self.closed = True
+            procs = list(self.procs)
+        for _, proc in reversed(procs):
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
-        deadline = time.monotonic() + 5
-        for _, proc in reversed(self.procs):
+        deadline = time.monotonic() + timeout_s
+        for _, proc in reversed(procs):
             try:
                 proc.wait(max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:

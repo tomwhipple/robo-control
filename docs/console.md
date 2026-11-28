@@ -73,15 +73,21 @@ it at another host.
   `launch.sim`), in this console's own bus namespace, on a free loopback port and with a scratch
   directory of its own, unless one is already running: a console the launcher started with `--sim`
   uses that one (named in `ROBO_SIM_ENDPOINT`), and a simulator this console started earlier is reused,
-  never started twice. Starting takes seconds and runs off the GUI thread; the button reads *Starting
-  simulator…* (all connect buttons off) and the window stays on the robot it has, control included. Once
-  the simulator is up, attaching is a robot host change as above: Stop, then RELEASE, then a new bus
-  session to the simulator's endpoint; control is never carried across. The saved `robot_host` is not
+  never started twice (the launcher's is trusted only while something still listens there; otherwise the
+  console starts its own). The click acts at once: a console that holds or wants control sends Stop, then
+  RELEASE, to the robot it is on, and until the switch is over **TAKE CONTROL** and **HOME** (button, key
+  and pad) do nothing, and a strip on every tab reads *Switching to the simulator…*. Starting takes
+  seconds and runs off the GUI thread; the button reads *Starting simulator…* (all connect buttons off).
+  Once the simulator is up, attaching is a robot host change as above: a new bus session to the
+  simulator's endpoint; control is never carried across and is taken again by the operator. The saved
+  `robot_host` is not
   touched (the simulator's port is per run), so **Connect** with the saved host, or **Use local
   network**, goes back to the real robot. While a robot reporting `Info.simulated` is attached,
   **Attached to** reads *SIMULATOR · <host>* and the button reads *Simulator connected* and is off. If the stack fails
-  to start the box says *could not start the simulator: <the failing process's log>* and nothing
-  changes. The simulator stops when the console closes. The logger is not moved (it keeps
+  to start the box says *could not start the simulator: <the failing process's log>* and a strip says the
+  console stays released on the robot it was on (TAKE CONTROL works again). The simulator stops when the
+  console closes, first thing after Stop and RELEASE; on Linux its processes also die with the console if
+  it is killed (macOS has no equivalent, so a killed console can leave its simulator running there). The logger is not moved (it keeps
   recording what it reached at launch), so a simulator the console started is not recorded.
 - Namespace, robot id, controller id and label are listed below it.
 
