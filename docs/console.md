@@ -192,8 +192,10 @@ with generated camera streams; `DEMO=1` adds an agent that drives until you take
 New Connection → **+ New simulator** starts the robot's simulated twin in a window of its own.
 `make console-shots` writes screenshots of the tabs to `build/console-shots/`.
 
-Crash records go to `crashes/` in the checkout; once the repo has a GitHub remote, a new fingerprint is
-filed as an issue with `gh` (`robo/crash.py`).
+Crash records go to `crashes/` in the checkout (`robo/crash.py`). A new fingerprint is filed as a GitHub
+issue with `gh`, but only for a crash in published code: a clean checkout of a commit that is on the
+remote's default branch. A crash in a development worktree, with uncommitted changes, or in a copy of
+the code stays a local record.
 
 ## External cameras
 

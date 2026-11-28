@@ -278,14 +278,29 @@ def _load_index(directory: Path) -> dict:
         return {"fingerprints": {}, "processed": []}
 
 
+def published(repo: Path, commit: str) -> bool:
+    """True when `commit` is clean and on the remote's default branch: code other people run."""
+    if not commit or commit == "unknown" or commit.endswith("-dirty"):
+        return False
+    refs = [_git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"),
+            "refs/remotes/origin/main", "refs/remotes/origin/master"]
+    for ref in refs:
+        if ref and subprocess.run(["git", "merge-base", "--is-ancestor", commit, ref], cwd=repo,
+                                  capture_output=True).returncode == 0:
+            return True
+    return False
+
+
 def file_new_crashes(directory: Path | None = None, repo: Path = CHECKOUT, gh: str = "gh") -> dict:
     """File a GitHub issue per new fingerprint; count (and comment on) known ones.
 
-    Without a GitHub remote it does nothing and the records stay queued.
+    Without a GitHub remote it does nothing and the records stay queued. A crash from code that is
+    not on the remote's default branch (a development worktree, uncommitted changes, a scratch copy)
+    is never filed: its record stays in the directory and is marked skipped.
     """
     directory = directory or crash_dir()
     records = sorted(directory.glob(RECORD_GLOB)) if directory.exists() else []
-    summary = {"filed": 0, "counted": 0, "queued": 0, "remote": None}
+    summary = {"filed": 0, "counted": 0, "queued": 0, "skipped": 0, "remote": None}
     with _file_lock:
         index = _load_index(directory)
         pending = [p for p in records if p.name not in index["processed"]]
@@ -299,6 +314,11 @@ def file_new_crashes(directory: Path | None = None, repo: Path = CHECKOUT, gh: s
                 record = json.loads(path.read_text())
             except (OSError, ValueError):
                 index["processed"].append(path.name)
+                continue
+            if not published(repo, record.get("commit", "")):
+                index["processed"].append(path.name)
+                summary["queued"] -= 1
+                summary["skipped"] += 1
                 continue
             fp = record["fingerprint"]
             known = index["fingerprints"].get(fp)

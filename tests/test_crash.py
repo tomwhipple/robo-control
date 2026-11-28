@@ -176,11 +176,21 @@ def make_repo(path: Path, remote: str | None) -> Path:
     return path
 
 
-def write_records(directory: Path, n: int) -> None:
+def publish_a_commit(repo: Path) -> str:
+    """A commit in `repo` that is on its remote's default branch; returns the hash."""
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "c"], check=True)
+    head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", head], check=True)
+    return head
+
+
+def write_records(directory: Path, n: int, commit: str = "unknown") -> None:
     for i in range(n):
         info = raise_from(SRC_A, f"{Path.home()}/code/robo-control/robo/thing.py")
         rec = crash.build_record(*info)
         rec["time"] = f"2026-11-27T10:00:0{i}"
+        rec["commit"] = commit
         crash.write_record(rec, directory)
 
 
@@ -198,11 +208,12 @@ def test_no_github_remote_is_a_noop(tmp_path, fake_gh):
 def test_files_new_fingerprint_once_then_counts(tmp_path, fake_gh):
     gh, log = fake_gh
     repo = make_repo(tmp_path / "repo", "git@github.com:example/robo-control.git")
+    head = publish_a_commit(repo)
     d = tmp_path / "crashes"
-    write_records(d, 1)
+    write_records(d, 1, head)
     s1 = crash.file_new_crashes(d, repo, gh=str(gh))
     assert s1["filed"] == 1 and s1["queued"] == 0
-    write_records(d, 1)
+    write_records(d, 1, head)
     s2 = crash.file_new_crashes(d, repo, gh=str(gh))
     assert s2["filed"] == 0 and s2["counted"] == 1
     assert crash.file_new_crashes(d, repo, gh=str(gh))["queued"] == 0     # nothing re-filed
@@ -215,6 +226,27 @@ def test_files_new_fingerprint_once_then_counts(tmp_path, fake_gh):
     index = json.loads((d / crash.INDEX).read_text())
     (entry,) = index["fingerprints"].values()
     assert entry["count"] == 2 and entry["issue"].endswith("/issues/7")
+
+
+@pytest.mark.parametrize("kind", ["unknown", "dirty", "unpushed"])
+def test_a_crash_from_unpublished_code_is_never_filed(tmp_path, fake_gh, kind):
+    """A development worktree, uncommitted changes or a scratch copy must not open a public issue."""
+    gh, log = fake_gh
+    repo = make_repo(tmp_path / "repo", "git@github.com:example/robo-control.git")
+    head = publish_a_commit(repo)
+    if kind == "unpushed":
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "local only"], check=True)
+        commit = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    else:
+        commit = {"unknown": "unknown", "dirty": head + "-dirty"}[kind]
+    d = tmp_path / "crashes"
+    write_records(d, 2, commit)
+    summary = crash.file_new_crashes(d, repo, gh=str(gh))
+    assert summary["filed"] == 0 and summary["skipped"] == 2 and summary["queued"] == 0
+    assert not log.exists()
+    assert len(list(d.glob(crash.RECORD_GLOB))) == 2      # the records stay on disk
+    assert crash.file_new_crashes(d, repo, gh=str(gh))["skipped"] == 0   # and are not looked at again
 
 
 def test_filing_runs_in_the_background(tmp_path, fake_gh):
