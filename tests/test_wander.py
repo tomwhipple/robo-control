@@ -346,11 +346,10 @@ def test_a_lone_dropout_is_ignored_and_a_lasting_one_is_far():
 
 def test_choose_prefers_a_wide_opening_over_one_long_ray():
     w = wd.Wander()
-    # A single long ray at -23 between near readings, a wide opening on the left (each heading counts
-    # as open as the nearest reading across the +-35 deg CRUISE will sweep around it).
+    # A single long ray at -23 between near readings, a wide opening on the left.
     results = [(-70, 90), (-47, 90), (-23, 390), (0, 90), (23, 260), (47, 270), (70, 250)]
-    assert w.window(results)[2] == (-23, 90)
-    assert w.choose(results) == (47, 250)
+    assert w.window(results)[2] == (-23, 390.0)      # passable on its own: the 90s are off the corridor
+    assert w.choose(results)[0] == 47
     assert w.choose([(a, 100) for a, _ in results]) is None          # boxed in
 
 
@@ -368,7 +367,7 @@ def test_scan_angles_follow_an_asymmetric_head():
     w.attach((-15.0, 70.0))
     angles = w.scan_angles(0.0)
     assert angles[0] == -15 and angles[-1] == 70 and all(b - a <= 24 for a, b in zip(angles, angles[1:]))
-    assert w.cruise_arc == (-15.0, 30.0) and w.blind_side == -1
+    assert w.cruise_arc == (-15.0, 20.0) and w.blind_side == -1
 
 
 def test_nothing_open_where_the_head_can_look_turns_the_body_toward_the_blind_side():
@@ -389,7 +388,7 @@ def test_cruise_stops_for_a_near_return_before_the_stand_off():
     sp = w.step(obs(0.05, 300, 0.0))
     assert sp.linear > 0
     w.step(obs(0.10, 105, 10.0))
-    assert w.state == wd.SCAN and w.status.startswith("SCAN: blocked ahead at 105 cm")
+    assert w.state == wd.SCAN and w.status == "SCAN: 105 cm at +10 deg, in the way"
 
 
 def test_the_firmware_stand_off_while_cruising_means_escape():
@@ -406,6 +405,6 @@ def test_driving_with_no_return_coming_nearer_is_stuck():
     w._start_cruise(0.0, [], "CRUISE: test")
     t = 0.0
     while w.state == wd.CRUISE and t < 10:
-        w.step(obs(t, 250, round(30 * math.sin(2 * t))))     # the head sweeping, nothing coming nearer
+        w.step(obs(t, 250, round(20 * math.sin(2 * t))))     # the head sweeping, nothing coming nearer
         t += 0.05
     assert w.state == wd.ESCAPE and w.escapes["stuck"] == 1 and 5 <= t <= 5.5

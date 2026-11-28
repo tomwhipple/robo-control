@@ -32,14 +32,18 @@ class WanderConfig:
     speed: float = 0.35          # cruise and reverse command (linear, -1..1)
     turn: float = 0.45           # pivot command (angular), raised toward turn_max when no rotation shows
     turn_max: float = 0.55
-    # Distances are sensor readings, cm. The firmware refuses forward motion below 80.
-    stop_cm: float = 110.0       # CRUISE ends when a fresh return in the forward arc is nearer
+    # Distances are cm. A return is "in the way" when it lies inside the corridor the body sweeps
+    # driving straight on (corridor_cm either side of the centre line); its distance along the heading
+    # is what counts then. Any return the swept head sees nearer than backstop_cm counts too: the
+    # firmware refuses forward motion below 80 cm whatever direction the head points.
+    corridor_cm: float = 30.0    # body radius 10 + margin (it does not drive dead straight)
+    backstop_cm: float = 95.0
+    stop_cm: float = 110.0       # CRUISE ends when something in the way is nearer than this
     slow_cm: float = 180.0       # ... and slows from here down to stop_cm
     slow_floor: float = 0.85     # the slowest cruise, as a fraction of speed (below it the motors stall)
-    clear_cm: float = 150.0      # a heading is open when every reading across the arc around it is farther
-    check_cm: float = 120.0      # TURN: the readings either side must be farther than this
+    clear_cm: float = 150.0      # a heading is open when nothing in its way is nearer than this
     far_cm: float = 400.0        # what a consistent no-echo counts as (the sensor's reach)
-    cruise_arc_deg: float = 30.0  # CRUISE sweeps this either side, within the head's range
+    cruise_arc_deg: float = 20.0  # CRUISE sweeps this either side, within the head's range
     scan_step_deg: float = 24.0
     settle_s: float = 0.2        # after the pan reports arrival: the report is open-loop, the servo lags
     sample_s: float = 0.2        # then the median of the readings over this long (about 5)
@@ -51,6 +55,7 @@ class WanderConfig:
     stuck_s: float = 5.0         # CRUISE: no return got nearer in this long while driving = stuck
     stuck_cm: float = 8.0
     escape_s: float = 1.5        # ESCAPE: how long to reverse (blind: there is no rear sensor)
+    reverse_gap_s: float = 15.0  # ... and not again within this long
     dropout_s: float = 0.15      # a no-echo counts as "far" only after it has lasted this long
     tie_cm: float = 20.0         # SCAN: openings this close in size are a tie
     blind_deg: float = 45.0      # a side the head reaches less than this far is the blind side
@@ -144,15 +149,17 @@ class Wander(Behaviour):
         self._pivot_s = 0.0
         self._effort = self.cfg.turn
         self._spin_ref: tuple[float, float] | None = None
-        self._forward = 0.0
         self._target_cm = self.cfg.clear_cm
         self._pan_ok_since: float | None = None
         self._dip_needed = False
+        self._reverse = False
+        self._last_reverse = -1e9
         self._avoid_ahead = False   # after a stuck ESCAPE: something unseen is straight ahead
         # CRUISE
         self._bins: dict[int, deque[tuple[float, float]]] = {}
         self._history: list[tuple[float, tuple[int, int], float]] = []
         self._sweep_target = 0.0
+        self._end_since = None
         self._prev_pan: float | None = None
         self._pan_dir = 1
 
@@ -199,10 +206,15 @@ class Wander(Behaviour):
         self._sweep = StepSweep(self.scan_angles(pan), self.cfg, t)
         self._enter(SCAN, t, status)
 
-    def _start_turn(self, t: float, side: int, status: str, target_cm: float | None = None) -> None:
+    def _start_turn(self, t: float, side: int, status: str, target_cm: float | None = None,
+                    dip: bool = False) -> None:
         self._side = side
         self._phase = "center"
         self._target_cm = max(self.cfg.clear_cm, target_cm or 0.0)
+        # After a stuck ESCAPE the way ahead looks open but is not: the turn must first look away (the
+        # watched side passing something near) before an open reading can end it.
+        self._dip_needed = dip
+        self._watch = (self._clamp_pan(-side * self.cfg.cruise_arc_deg), self.cfg.backstop_cm)
         self._clear_since = None
         self._pivot_s = 0.0
         self._effort = self.cfg.turn
@@ -218,9 +230,18 @@ class Wander(Behaviour):
         self._history = []
         lo, hi = self.cruise_arc
         self._sweep_target = hi if (self._prev_pan or 0) <= (lo + hi) / 2 else lo
+        self._end_since: float | None = None
         self._enter(CRUISE, t, status)
 
     def _start_escape(self, t: float, reason: str, status: str) -> None:
+        # Reversing is blind (no rear sensor): at most one reverse in reverse_gap_s. A second escape soon
+        # after skips it, and the rescan that follows pivots instead (turning in place is safe for a
+        # round body).
+        self._reverse = t - self._last_reverse >= self.cfg.reverse_gap_s
+        if self._reverse:
+            self._last_reverse = t
+        else:
+            status = status.rsplit("backing up", 1)[0] + "not backing up again so soon"
         self.escapes[reason] += 1
         self._enter(ESCAPE, t, status)
 
@@ -257,8 +278,8 @@ class Wander(Behaviour):
             return Setpoint(pan=target)
         results = self._sweep.results
         best = self.choose(results)
+        avoid, self._avoid_ahead = self._avoid_ahead, False
         if best is None:
-            self._avoid_ahead = False
             widest = max(self.window(results), key=lambda x: x[1])
             blind = self.blind_side
             if blind:
@@ -278,7 +299,6 @@ class Wander(Behaviour):
                 self._start_escape(t, "boxed", f"ESCAPE: boxed in, widest opening {widest[1]:.0f} cm at "
                                                f"{widest[0]:+.0f} deg; backing up")
             return Setpoint(pan=target)
-        self._avoid_ahead = False
         angle, opening = best
         if abs(angle) < self.cfg.scan_step_deg / 2:
             lo, hi = self.cruise_arc
@@ -287,93 +307,125 @@ class Wander(Behaviour):
         else:
             side = sign(angle)
             self._start_turn(t, side, f"TURN: {self._side_name(side)} toward {angle:+.0f} deg "
-                                      f"(opening {opening:.0f} cm)", target_cm=0.9 * opening)
+                                      f"(opening {opening:.0f} cm)", target_cm=0.9 * opening, dip=avoid)
         return Setpoint(pan=target)
 
     @staticmethod
     def _side_name(side: int) -> str:
         return "left" if side > 0 else "right"
 
+    def blocking(self, offset_deg: float, r: float) -> float | None:
+        """How far ahead a return at offset_deg from a heading stops the rover driving along that
+        heading: its distance along the heading if it is in the way, 0 if it is inside the backstop
+        within the arc CRUISE sweeps, None if it does not matter."""
+        c = self.cfg
+        d = math.radians(offset_deg)
+        if r * abs(math.sin(d)) < c.corridor_cm:
+            return r * math.cos(d)
+        if abs(offset_deg) <= c.cruise_arc_deg + 1 and r < c.backstop_cm:
+            return 0.0
+        return None
+
     def window(self, results: list[tuple[float, float]]) -> list[tuple[float, float]]:
-        """Each scanned heading with the nearest reading across the arc CRUISE will sweep around it: a
-        heading is only as open as that arc (a wide opening beats a single long ray), and driving off
-        along it does not put the swept head on something inside the firmware's stand-off."""
-        reach = self.cfg.cruise_arc_deg + 5
-        return [(a, min(r2 for a2, r2 in results if abs(a2 - a) <= reach)) for a, _ in results]
+        """Each scanned heading with how far the rover could drive along it: the nearest of the returns
+        around it that would stop CRUISE (in the corridor, or inside the backstop where the head will
+        sweep). A heading next to a near return is not open, so a wide opening beats a single long ray."""
+        reach = self.cfg.cruise_arc_deg + 10
+        out = []
+        for a, _ in results:
+            stops = [self.blocking(a2 - a, r2) for a2, r2 in results if abs(a2 - a) <= reach]
+            out.append((a, min(x for x in stops if x is not None)))
+        return out
 
     def choose(self, results: list[tuple[float, float]]) -> tuple[float, float] | None:
-        """The heading with the most clearance, or None when nothing is open. Near-ties go to the side
-        the last turn went (turning back the way it came is how a wanderer dithers), then to the
-        smaller turn."""
-        cap = 300.0
-        open_ = [(a, min(r, cap)) for a, r in self.window(results) if r > self.cfg.clear_cm
-                 and not (self._avoid_ahead and abs(a) < self.cfg.cruise_arc_deg)]
-        if not open_:
+        """The heading with the most clearance, (angle, how far it is open), or None when nothing is
+        open. A heading whose scanned neighbours are not open counts half (a wide opening beats a single
+        long ray); near-ties go to the side the last turn went (turning back the way it came is how a
+        wanderer dithers), then to the smaller turn."""
+        c = self.cfg
+        win = self.window(results)
+        is_open = [r > c.clear_cm and not (self._avoid_ahead and abs(a) < c.cruise_arc_deg) for a, r in win]
+        ranked = []
+        for i, (a, r) in enumerate(win):
+            if not is_open[i]:
+                continue
+            nbrs = [is_open[j] for j in (i - 1, i + 1) if 0 <= j < len(win)]
+            width = sum(nbrs) / len(nbrs) if nbrs else 1.0
+            ranked.append((a, min(r, 300.0), min(r, 300.0) * (0.5 + 0.5 * width)))
+        if not ranked:
             return None
-        top = max(r for _, r in open_)
-        ties = [(a, r) for a, r in open_ if r >= top - self.cfg.tie_cm]
-        return min(ties, key=lambda ar: (self.last_turn != 0 and sign(round(ar[0])) == -self.last_turn,
-                                         abs(ar[0])))
+        top = max(x[2] for x in ranked)
+        ties = [x for x in ranked if x[2] >= top - c.tie_cm]
+        a, r, _ = min(ties, key=lambda x: (self.last_turn != 0 and sign(round(x[0])) == -self.last_turn, abs(x[0])))
+        return a, r
 
-    # TURN: head straight (stopped until it has settled), pivot until the forward range is as open as
-    # the opening the scan chose, then check either side.
+    # TURN: pivot while the head watches one direction, until the reading there is good enough; then,
+    # stopped, check the arc CRUISE will sweep (trailing side, straight ahead, leading side). The first
+    # watch is the trailing side: turning left, an opening enters the arc at its leading (left) edge
+    # and fills it last at the trailing (right) edge, so the arc can be open only once the trailing side
+    # is. A failed check watches the direction that failed: straight ahead (until as open as the
+    # opening the scan chose) or the leading side (until clear of the backstop).
     def _turn(self, t: float, pan: float | None, reading: float | None, dt: float) -> Setpoint:
         c = self.cfg
+        trail = self._clamp_pan(-self._side * c.cruise_arc_deg)
+        lead = self._clamp_pan(self._side * c.cruise_arc_deg)
+        watch, need = self._watch
         if self._phase == "check":
             assert self._sweep is not None
             target = self._sweep.step(t, pan, reading)
             if not self._sweep.done:
                 return Setpoint(pan=target)
-            if all(r > c.check_cm for _, r in self._sweep.results):
-                seed = self._sweep.results + [(0.0, self._forward)]
-                self._start_cruise(t, seed, f"CRUISE: clear ahead ({self._forward:.0f} cm)")
+            got = dict(self._sweep.results)
+            ahead = got.get(0.0, 0.0)
+            if self._pivot_s > c.pivot_max_s / 2:
+                self._target_cm = c.clear_cm      # the chosen opening was not found again: any clear one
+            if ahead > self._target_cm and all(r > c.backstop_cm for a, r in got.items() if a != 0.0):
+                self._start_cruise(t, self._sweep.results, f"CRUISE: clear ahead ({ahead:.0f} cm)")
                 return Setpoint(pan=target)
+            if got.get(lead, c.far_cm) <= c.backstop_cm:
+                self._watch = (lead, c.backstop_cm)
+            elif ahead <= self._target_cm:
+                self._watch = (0.0, self._target_cm)
+            else:
+                self._watch = (trail, c.backstop_cm)
             self._phase = "center"
-            self._target_cm = c.clear_cm
             self._clear_since = None
             self._pan_ok_since = None
-            return Setpoint(pan=0.0)
+            return Setpoint(pan=self._watch[0])
         if self._phase == "center":
-            # The forward reading means nothing until the head is straight and the servo has caught up
+            # A reading means nothing until the head is where it was sent and the servo has caught up
             # with the reported angle; turning meanwhile would overshoot unseen.
-            if pan is not None and abs(pan) <= 1.5:
+            if pan is not None and abs(pan - watch) <= 1.5:
                 self._pan_ok_since = self._pan_ok_since or t
-            if self._pan_ok_since is not None and t - self._pan_ok_since >= c.settle_s and reading is not None:
-                # Already looking at something as open as the target: the turn must first look away
-                # from it (a reading well below the target) or it would end where it started.
-                self._dip_needed = reading > self._target_cm
+            if self._pan_ok_since is not None and t - self._pan_ok_since >= c.settle_s:
                 self._phase = "pivot"
-            return Setpoint(pan=0.0)
+            return Setpoint(pan=watch)
         # pivot
         self._pivot_s += dt
         if self._pivot_s > c.pivot_max_s:
             self._start_scan(t, f"SCAN: no opening after {c.pivot_max_s:.0f} s of turning; rescanning", pan)
-            return Setpoint(pan=0.0)
-        if self._pivot_s > c.pivot_max_s / 2:
-            self._target_cm = c.clear_cm      # the chosen opening was not found again: any clear heading
+            return Setpoint(pan=watch)
         if reading is not None:
-            if self._dip_needed and reading < 0.8 * self._target_cm:
+            if self._dip_needed and reading < c.backstop_cm:
                 self._dip_needed = False
-            if reading > self._target_cm and not self._dip_needed:
+            if reading > need and not self._dip_needed:
                 self._clear_since = self._clear_since or t
                 if t - self._clear_since >= c.confirm_s:
-                    self._forward = reading
                     self._phase = "check"
-                    lo, hi = self.cruise_arc
-                    angles = [a for a in dict.fromkeys([hi, lo] if self._side > 0 else [lo, hi]) if abs(a) > 1]
-                    self._sweep = StepSweep(angles or [0.0], c, t)
-                    return Setpoint(pan=0.0)
+                    near = sorted([trail, 0.0, lead], key=lambda a: abs(a - watch))
+                    self._sweep = StepSweep(list(dict.fromkeys(near)), c, t)
+                    return Setpoint(pan=watch)
             else:
                 self._clear_since = None
-            # Not rotating (the forward reading does not change): the motors may be below their
-            # breakaway on this floor. Raise the effort a step at a time, up to turn_max.
+            # Not rotating (the reading does not change): the motors may be below their breakaway on
+            # this floor. Raise the effort a step at a time, up to turn_max.
             if reading < c.far_cm:
                 if self._spin_ref is None or abs(reading - self._spin_ref[1]) > 3:
                     self._spin_ref = (t, reading)
                 elif t - self._spin_ref[0] > c.spin_check_s and self._effort < c.turn_max:
                     self._effort = min(c.turn_max, self._effort + 0.05)
                     self._spin_ref = (t, reading)
-        return Setpoint(angular=self._side * self._effort, pan=0.0)
+        return Setpoint(angular=self._side * self._effort, pan=watch)
 
     # CRUISE: straight ahead, the head sweeping the arc in front.
     @staticmethod
@@ -386,11 +438,21 @@ class Wander(Behaviour):
             self._start_escape(t, "blocked", "ESCAPE: the firmware's stand-off refused forward; backing up")
             return Setpoint(pan=pan)
         lo, hi = self.cruise_arc
+        if pan is None or not lo - 2 <= pan <= hi + 2:
+            # The head is still coming back from a scan: what it sees is not what is ahead, and the
+            # firmware's stand-off would act on it. Wait for it before driving.
+            target = lo if pan is not None and pan < lo else hi
+            self._sweep_target = target
+            self._t_state = t       # the stuck clock starts once driving does
+            return Setpoint(pan=target)
         if pan is not None:
-            if pan >= hi - 1:
-                self._sweep_target = lo
-            elif pan <= lo + 1:
-                self._sweep_target = hi
+            # Turn back only after dwelling settle_s at each end: the servo lags the reported angle, and
+            # without the dwell the beam never reaches the ends of the arc.
+            if abs(pan - self._sweep_target) <= 1:
+                self._end_since = self._end_since or t
+                if t - self._end_since >= c.settle_s:
+                    self._sweep_target = lo if self._sweep_target == hi else hi
+                    self._end_since = None
             if reading is not None:
                 key = self._bin(pan)
                 self._bins.setdefault(key, deque(maxlen=int(c.bin_samples))).append((t, reading))
@@ -401,10 +463,13 @@ class Wander(Behaviour):
             if recent and lo - 5 <= k * 5.0 <= hi + 5:
                 fresh.append((k * 5.0, statistics.median(recent)))
         nearest = c.far_cm
-        if fresh:
-            angle, nearest = min(fresh, key=lambda ar: ar[1])
+        stops = [(a, r, self.blocking(a, r)) for a, r in fresh]
+        stops = [(a, r, f) for a, r, f in stops if f is not None]
+        if stops:
+            angle, r, nearest = min(stops, key=lambda x: x[2])
             if nearest < c.stop_cm:
-                self._start_scan(t, f"SCAN: blocked ahead at {nearest:.0f} cm ({angle:+.0f} deg)", pan)
+                why = "in the way" if nearest > 0 else "inside the stand-off margin"
+                self._start_scan(t, f"SCAN: {r:.0f} cm at {angle:+.0f} deg, {why}", pan)
                 return Setpoint(pan=pan)
         if self._stuck(t):
             self._avoid_ahead = True
@@ -415,17 +480,23 @@ class Wander(Behaviour):
         return Setpoint(linear=c.speed * (c.slow_floor + (1 - c.slow_floor) * frac), pan=self._sweep_target)
 
     def _stuck(self, t: float) -> bool:
-        """Driving forward for stuck_s and no direction's reading has come nearer by stuck_cm.
+        """Driving forward for stuck_s and what is in the way has not come nearer by stuck_cm.
 
-        Readings are compared per pan bin and sweep direction (the servo lags the reported angle by an
-        amount that depends on which way it is moving). When everything is out of reach there is no
-        evidence either way; only 3 x stuck_s of nothing at all counts then (pushing on something below
-        the beam with the room open beyond it)."""
+        Only returns inside the corridor count (a wall alongside does not get nearer however far the
+        rover drives). They are compared per pan bin and sweep direction (the servo lags the reported
+        angle by an amount that depends on which way it is moving), and progress is the median change:
+        sliding or slewing on something unseen brings some returns nearer and others farther. With
+        nothing in the way within reach there is no evidence either way; only 3 x stuck_s of that
+        counts (pushing on something below the beam with the room open beyond it)."""
         c = self.cfg
         self._history = [h for h in self._history if t - h[0] <= 3 * c.stuck_s]
         driving = t - self._t_state
         if driving < c.stuck_s:
             return False
+
+        def ahead(key: tuple[int, int], r: float) -> bool:
+            return r < c.far_cm and r * abs(math.sin(math.radians(key[0] * 5.0))) < c.corridor_cm
+
         old: dict[tuple[int, int], list[float]] = {}
         new: dict[tuple[int, int], list[float]] = {}
         for tr, key, r in self._history:
@@ -433,14 +504,15 @@ class Wander(Behaviour):
                 old.setdefault(key, []).append(r)
             elif tr >= t - 2.0:
                 new.setdefault(key, []).append(r)
-        common = [k for k in old if k in new and (min(old[k]) < c.far_cm or min(new[k]) < c.far_cm)]
+        common = [k for k in old if k in new and (ahead(k, min(old[k])) or ahead(k, min(new[k])))]
         if common:
-            return max(statistics.median(old[k]) - statistics.median(new[k]) for k in common) < c.stuck_cm
-        return driving >= 3 * c.stuck_s and all(r >= c.far_cm for _, _, r in self._history)
+            changes = [statistics.median(old[k]) - statistics.median(new[k]) for k in common]
+            return statistics.median(changes) < c.stuck_cm
+        return driving >= 3 * c.stuck_s and not any(ahead(key, r) for _, key, r in self._history)
 
     # ESCAPE: back up a little, then look again.
     def _escape(self, t: float) -> Setpoint:
-        if t - self._t_state >= self.cfg.escape_s:
+        if not self._reverse or t - self._t_state >= self.cfg.escape_s:
             self._start_scan(t, "SCAN: backed up, looking around", None)
             return Setpoint()
         return Setpoint(linear=-self.cfg.speed, pan=0.0)

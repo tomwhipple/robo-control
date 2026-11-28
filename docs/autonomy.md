@@ -1,0 +1,131 @@
+# Autonomy: the wander behaviour
+
+*How the rover drives itself. The control rules it obeys are [interfaces.md](interfaces.md) §2; the
+requirements behind them are [requirements.md](../requirements.md), Safety and authority.*
+
+The wander drives the rover around a room without hitting things, closed-loop on the one range
+sensor on its pan head. It is an ordinary controller with the agent role: it takes control the way a
+console does, a human pre-empts it, and STOP from anyone ends it.
+
+## Running it
+
+Start a simulated rover with a console, then the wander beside it:
+
+    make console ROBOT=rover          # the twin, roverd and a console window
+    make wander                       # in another terminal; ARGS="--for 60 --speed 0.3"
+
+The console shows the agent (`wander`) as the control holder and its narration in the Events tab.
+TAKE CONTROL in the console pre-empts it and STOP stops it; either ends the wander for good. Without
+`--for` it runs for 120 s, then stops, sends HOME and releases control.
+
+`python -m robo.autonomy.wander --help` lists every option, including each threshold below.
+
+## What it attaches to
+
+- By default, only a **simulator** listed in the registry (`sims/` in the settings directory,
+  [interfaces.md](interfaces.md) §1): exactly one for the robot id, or the one named by `--sim-pid`.
+  With none or several it lists what is there and exits (code 2).
+- `--endpoint tcp/host:port --namespace NS`: that bus, with multicast scouting off.
+- Either way, a robot whose `Info.simulated` is false is refused (code 2).
+- `--real` allows a real robot, found through the usual bus environment (`ROBO_*`), and prints a
+  warning banner first.
+
+## The runner's rules
+
+`robo/autonomy/runner.py` runs any behaviour under the same rules. The control rules themselves (the
+Intent stream as heartbeat, the re-arm rule, HOME) are `robo/controller.py`'s.
+
+| Rule | How |
+|---|---|
+| Takes control once, only when free | Waits for `Info`, `ControlState` and `State`; refuses (code 5) if anyone holds control; one `ACTION_TAKE`, refused (code 5) if not granted within 3 s. A latched stop is cleared by that take, as by any. |
+| Pre-emption and STOP end it for good | Each tick: a latched stop, or a holder other than itself, ends the run: motion zero, `RELEASE` if it still holds, exit code 3. It never sends another take. |
+| Robot unfit to drive | No `State` for 0.5 s, `NO_LINK`, `LOW_PACK`, the pack voltage below the description's `power.min_v` (the firmware reports BLOCKED in preference to LOW_PACK), or a mode other than IDLE, MOVING, BLOCKED: motion zero and the behaviour paused (a WAIT note). When it recovers the behaviour starts over with a scan. After `--wait-limit` s (default 5) unfit, the run ends (code 4). |
+| Caps | Linear clamped to `--speed` (default 0.35), angular to `--turn-max` (default 0.55), neither ever above 0.6. The pan is clamped to its range (below). |
+| End | After `--for` s, or on SIGINT/SIGTERM: motion zero, HOME (waits up to 4 s for HOMED), RELEASE, exit 0. |
+| Crash | An unhandled exception: Stop, then RELEASE (the controller rule), and a crash record (`robo/crash.py`). |
+| Narration | Every change of the behaviour's status is a `session/note` (author `wander`) and a line on stdout; a state's status does not change while it lasts, so there is no 20 Hz chatter. `--summary` writes the counts as JSON, `--trace` every tick as JSON lines. |
+
+Exit codes: 0 done, 1 crash, 2 no target or a target it must not drive, 3 interrupted (pre-empted,
+lease lost, STOP), 4 robot unfit for too long, 5 control held or refused.
+
+## The head's range comes from the description
+
+Where the head may point is the `pan` intent channel's `min`..`max` in the robot's `robot.json`,
+within ±70°, narrowed further by `--pan-min`/`--pan-max`. It need not be symmetric: the rover's head
+is stopped near −15° by a cable, so its description can say −15…+75 and the wander scans −15…+70.
+What the head cannot look at, the body turns to see: when nothing is open in the range the head
+covers and one side reaches less than 45°, the rover pivots toward that blind side until the way
+ahead is clear.
+
+## The wander
+
+`robo/autonomy/wander.py`. It has no odometry and assumes none: it never turns "90°" or drives
+"1 m". Every transition is decided on range readings; the only timed moves are a short reverse and
+the limits that end a state that is getting nowhere.
+
+**The corridor.** A return at angle θ from a heading, at range r, is *in the way* when it lies within
+`corridor_cm` (30) of the centre line the body sweeps driving straight on (r·|sin θ| < 30 cm); what
+counts then is its distance along the heading, r·cos θ. Any return nearer than `backstop_cm` (95)
+where the head sweeps while driving counts too, because the firmware refuses forward motion inside
+80 cm in whatever direction the head points. The firmware's stand-off is the backstop, never the
+avoidance.
+
+| State | Does | Leaves |
+|---|---|---|
+| SCAN | Stopped. Steps the head across its range (24° apart; 7 positions for ±70°); at each, waits for the reported pan to arrive plus `settle_s` (0.2 s: the report is open-loop and the servo lags it), then takes the median of the readings over `sample_s` (0.2 s). Scores each heading by how far it could drive along it (the nearest in-the-way return, or 0 for a backstop return within the sweep), halved when its scanned neighbours are not open too, so a wide opening beats a single long ray. | Best heading straight ahead → CRUISE; to a side → TURN toward it; nothing open → ESCAPE, or after an ESCAPE (or toward a blind side) a TURN that pivots until clear. Near-ties go to the side the last turn went, so it does not dither. |
+| TURN | Pivots toward the chosen side (`--turn`, 0.45) with the head watching one direction, until the reading there is good enough for `confirm_s` (0.2 s); then, stopped, measures the trailing side, straight ahead and the leading side of the arc CRUISE sweeps. First watch: the trailing side, which is the last part of the arc an opening fills. A failed check watches what failed: straight ahead, until it is as open as 90 % of the chosen opening, or the leading side, until it is clear of the backstop. If a watched reading does not change for 2 s, the motors may be below breakaway: the effort rises by 0.05 up to `--turn-max`. | The check passes → CRUISE. After 4 s any clear heading will do; after 8 s → SCAN. |
+| CRUISE | Straight ahead at `--speed`, slowing toward 85 % of it as the nearest in-the-way return goes from 180 to 110 cm. The head sweeps ±20° (within its range), dwelling `settle_s` at each end so the lagging servo reaches the ends; each 5° bin keeps the median of its last 3 readings, forgotten after 2.5 s. It does not drive until the head is inside the sweep. | Something in the way nearer than `stop_cm` (110), or a backstop return → SCAN. The firmware reports BLOCKED → ESCAPE. Stuck → ESCAPE. |
+| ESCAPE | Reverses at `--speed` for 1.5 s. Reversing is blind (no rear sensor), so it does so at most once in 15 s; a second ESCAPE within that goes straight to the scan. | → SCAN. |
+
+**Stuck.** While cruising, returns in the way are compared bin by bin (and by sweep direction, since
+the servo's lag depends on it) between the first and last 2 s of a 5 s window. Driving forward
+brings them nearer; pushing against something the sensor cannot see, or slewing on it, does not (the
+median change stays under 8 cm). With nothing in the way within reach there is no evidence either
+way, and only 15 s of that counts. After a stuck ESCAPE the next scan does not choose straight ahead,
+and the turn must first see something near before an open reading can end it.
+
+**Readings.** 999 (no echo) or an invalid reading counts as nothing within reach (400 cm) only once it
+has lasted 0.15 s; a lone dropout is ignored. Every bin value is a median, because at range the real
+sensor jitters by tens of centimetres between samples at one angle.
+
+## Evidence in simulation
+
+`make wander-test` (and so `make prepush`) runs the wander for 120 s in the real simulated stack
+(the MuJoCo twin with the firmware core, and roverd) from four start poses at once: the centre, facing
+a wall 1 m away, nose into a corner, and the corner again with the head limited to −15…+70°. The
+wander finds the simulator through the registry, as `make wander` does. From the twin's pose file and
+the bus each run must: keep at least 5 cm between the body and every wall, crate and box the sensor
+can see; not stay in contact with an obstacle below the beam for more than 10 s; drive more than
+2.5 m and reach at least two cells of a 3 × 3 grid over the room; scan and turn at least once; see
+the firmware's BLOCKED at most twice; and end at HOME with control released. `WANDER_PLOTS=<dir>`
+keeps a picture of each path. `python -m robo.testing.wander_sim --start X Y YAW --for S --png P` runs
+one by hand.
+
+`tests/test_wander.py` checks the runner's rules on the wire against the fake adapter, and the
+behaviour's decisions on hand-made readings.
+
+## What the simulation cannot tell
+
+- **The cone.** The twin's range is one ideal ray. A real ultrasonic sensor has a wide cone (a 30 cm
+  box at 30 cm fills −15…+30° of pan) and misses thin or angled surfaces: chair legs, a wall met at a
+  shallow angle, soft fabric. A wide cone makes the rover more cautious near walls than in the twin; a
+  missed surface is caught only by the stuck check, after contact.
+- **Below the beam.** The beam is 28 cm above the floor. The twin's crate2 (20 cm tall) is invisible
+  to it; so is anything low in a real room. The rover will touch such things, and the stuck check gets
+  it off them.
+- **Speed and turn rate.** In the twin 0.35 drives at about 8.5 cm/s and a pivot at 0.45 turns about
+  45°/s, with a dead band below about 0.25 (friction). On carpet the dead band is likely wider (the
+  turn effort ramps up when no rotation shows); on a hard floor the real rover may be much faster, and
+  the stale-reading limits (2.5 s in a bin) and the stop distance then leave less margin.
+- **The head.** The reported pan is open-loop; the twin's servo lags the report by about 0.2 s, the
+  real one by an unmeasured amount (`settle_s`). A head that does not reach where it is told (the
+  −16° cable stop) reads somewhere else, silently: the description's range must say where it can go.
+- **The rover does not drive straight.** In the twin it curves slightly with zero angular command; a
+  real rover with mismatched motors will curve more. The corridor margin covers some of that.
+
+## On the robot, later
+
+The decision layer should run on the robot ([requirements.md](../requirements.md), Robot design).
+What would move into the rover's Pi-side code (or firmware) first: the range filter, the CRUISE
+sweep and its stop rule (a reflex that should not depend on the bus), and the stuck check. SCAN
+choice, TURN and the runner's rules can stay as an agent on the bus.

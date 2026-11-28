@@ -87,6 +87,19 @@ class Room:
         """Gap between the rover's body and each obstacle, m (negative: overlapping)."""
         return {b.name: b.distance(x, y) - self.body_radius for b in self.obstacles}
 
+    def region(self, x: float, y: float, inside: float = 0.15) -> str:
+        """The room as a 3 x 3 grid: "r<row>c<col>" (row 0 south, col 0 west); "" within `inside` m of a
+        cell boundary, so a start on a boundary does not count twice."""
+        cell = 2 * self.half / 3
+        out = []
+        for v in (y, x):
+            u = (v + self.half) / cell
+            k = min(2, max(0, int(u)))
+            if min(u - k, k + 1 - u) * cell < inside and 0 < u < 3:
+                return ""
+            out.append(k)
+        return f"r{out[0]}c{out[1]}"
+
     def quadrant(self, x: float, y: float, inside: float = 0.25) -> str:
         """NE, NW, SE or SW; "" within `inside` m of the centre lines."""
         if abs(x) < inside or abs(y) < inside:

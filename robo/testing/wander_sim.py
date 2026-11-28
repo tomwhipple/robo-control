@@ -68,6 +68,7 @@ class WanderRun:
             "min_clearance_m": seen.get(vis_name, float("nan")), "nearest": vis_name,
             "min_clearance_hidden_m": min(hidden.values()) if hidden else float("nan"),
             "quadrants": sorted({room.quadrant(x, y) for x, y in xy} - {""}),
+            "regions": sorted({room.region(x, y) for x, y in xy} - {""}),
             "states": {s: self.count_notes(s + ":") for s in ("SCAN", "TURN", "CRUISE", "ESCAPE", "WAIT")},
             "blocked_events": self.count_events("BLOCKED"),
         }
@@ -183,7 +184,7 @@ def report(rec: WanderRun, room: Room, png: Path | None, title: str) -> dict[str
                  f"path {m['path_m']:.2f} m in {rec.path[-1][0] if rec.path else 0:.0f} s",
                  f"min clearance {m['min_clearance_m'] * 100:.0f} cm ({m['nearest']})",
                  f"below-sensor crate: {m['min_clearance_hidden_m'] * 100:.0f} cm",
-                 f"quadrants {' '.join(m['quadrants'])}",
+                 f"quadrants {' '.join(m['quadrants'])}; 3x3 regions {' '.join(m['regions'])}",
                  "states entered: " + ", ".join(f"{k} {v}" for k, v in m["states"].items() if v),
                  f"BLOCKED events {m['blocked_events']}", f"exit code {rec.exit_code}"]
         plot(room, [(x, y, yaw) for _, x, y, yaw in rec.path], png, title, lines)

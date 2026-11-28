@@ -196,6 +196,7 @@ class Runner:
         self.reason = ""
         self.exit_code: int | None = None
         self._trace = open(trace, "w") if trace else None
+        self._crash_handled = False
 
     # -- outside world -----------------------------------------------------------------------------
     def request_stop(self, why: str) -> None:
@@ -227,10 +228,16 @@ class Runner:
             code = self._run()
         except BaseException:
             # Controller rule for a crash: Stop, then RELEASE.
-            self.c.shutdown(f"{self.author}: unhandled exception")
+            self.crash_shutdown()
             raise
         self.exit_code = code
         return code
+
+    def crash_shutdown(self) -> None:
+        """Stop, then RELEASE: once, whoever notices the crash first."""
+        if not self._crash_handled:
+            self._crash_handled = True
+            self.c.shutdown(f"{self.author}: unhandled exception")
 
     def _wait(self, cond: Callable[[], Any], timeout: float) -> Any:
         deadline = self.clock() + timeout
@@ -256,7 +263,7 @@ class Runner:
         cs = c.control_state
         if cs.holder_id:
             return self._refuse(EXIT_NO_CONTROL, f"control of '{rid}' is held by {cs.holder_label or cs.holder_id}"
-                                                 " : not taking it")
+                                                 "; not taking it")
         if cs.stopped:
             self.say("a stop is latched; taking control clears it", publish=False)
         t_take = self.clock()
@@ -312,9 +319,9 @@ class Runner:
                 sp = self.behaviour.step(obs)
                 if self._trace:
                     self._trace.write(json.dumps({
-                        "t": round(now - self._t0, 3), "wall": round(time.time(), 3), "range": obs.range_cm, "pan": obs.pan_deg, "mode": obs.mode,
-                        "lin": round(sp.linear, 3), "ang": round(sp.angular, 3), "pan_sp": sp.pan,
-                        **self.behaviour.debug()}) + "\n")
+                        "t": round(now - self._t0, 3), "wall": round(time.time(), 3), "range": obs.range_cm,
+                        "pan": obs.pan_deg, "mode": obs.mode, "lin": round(sp.linear, 3), "ang": round(sp.angular, 3),
+                        "pan_sp": sp.pan, **self.behaviour.debug()}) + "\n")
                 if sp.status and sp.status != status:
                     status = sp.status
                     self.say(sp.status)
@@ -419,7 +426,7 @@ def main(behaviour: Behaviour, args: argparse.Namespace, *, speed: float, turn_m
     from robo import crash
 
     runner: Runner | None = None
-    crash.install(behaviour.name, on_crash=lambda: runner and runner.c.shutdown(f"{behaviour.name} crashed"),
+    crash.install(behaviour.name, on_crash=lambda: runner and runner.crash_shutdown(),
                   robot_id=args.robot)
     try:
         runner = build(behaviour, args, speed=speed, turn_max=turn_max)

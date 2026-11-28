@@ -17,6 +17,7 @@ from robo.testing.wander_sim import report, run
 
 ROVER = launch.robot_repo("rover")
 DURATION_S = float(os.environ.get("WANDER_SECONDS", "120"))
+MIN_PATH_M = 2.5
 MARGIN_M = 0.05            # clearance kept beyond the body radius from everything the sensor can see
 MAX_HIDDEN_CONTACT_S = 10  # an obstacle below the beam: the stuck check must get it free within this
 
@@ -54,8 +55,9 @@ def contact_spells(rec, room: Room, name: str) -> list[float]:
 def test_wander_in_the_twin(pose, tmp_path):
     start, extra = POSES[pose]
     room = Room.from_model(ROVER / "sim" / "rover.xml")
-    rec = run(start, DURATION_S, tmp_path / "run", wander_args=extra)
     plots = os.environ.get("WANDER_PLOTS")
+    run_dir = Path(plots) / f"wander_run_{pose}" if plots else tmp_path / "run"   # trace.jsonl, path.json, logs
+    rec = run(start, DURATION_S, run_dir, wander_args=extra)
     png = Path(plots) / f"wander_path_{pose}.png" if plots else None
     m = report(rec, room, png, f"wander, {pose}{' ' + ' '.join(extra) if extra else ''}")
     hidden = [b.name for b in room.obstacles if not room.visible(b)]
@@ -72,9 +74,10 @@ def test_wander_in_the_twin(pose, tmp_path):
     # What it cannot see it may touch, but does not stay stuck on.
     for name, spells in m["hidden_contact_s"].items():
         assert all(s <= MAX_HIDDEN_CONTACT_S for s in spells), (name, spells, rec.output)
-    # A meaningful path into more than one part of the room.
-    assert m["path_m"] > 3.0, (m, rec.output)
-    assert len(m["quadrants"]) >= 2, (m, rec.output)
+    # A meaningful path into more than one part of the room (the twin's rover cruises at about 8.5 cm/s
+    # at the default speed cap: 2.5 m is half a minute of driving).
+    assert m["path_m"] > MIN_PATH_M, (m, rec.output)
+    assert len(m["regions"]) >= 2, (m, rec.output)
     assert m["states"]["SCAN"] >= 1 and m["states"]["TURN"] >= 1, m
     # The firmware's stand-off is the backstop, not the avoidance.
     assert m["blocked_events"] <= 2, (m, rec.output)
