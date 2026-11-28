@@ -82,6 +82,7 @@ class ConsoleWindow(QMainWindow):
         self._info_rx: float | None = None
         self._reconnecting = False
         self._starting_sim = False
+        self._leaving = ""
         self._switching_sim = False   # from the click until the simulator is attached or the start failed
         self._sim_thread: threading.Thread | None = None
         self.simulator = simulator
@@ -191,13 +192,9 @@ class ConsoleWindow(QMainWindow):
         self.controller.stop(reason)
 
     def take_control(self) -> None:
-        if self._switching_sim:   # the robot this would act on is about to be left
-            return
-        self.controller.take()
+        self.controller.take()      # a no-op while suspended for a simulator switch
 
     def home(self) -> None:
-        if self._switching_sim:
-            return
         self.controller.home()
 
     def release_control(self) -> None:
@@ -215,6 +212,8 @@ class ConsoleWindow(QMainWindow):
         if self._reconnecting or self._starting_sim or self._closed or self.simulator is None:
             return
         self._starting_sim = self._switching_sim = True
+        self._leaving = (self._info.hostname if self._info and self._info.hostname else self.d.id)
+        self.controller.set_suspended(True)    # TAKE and HOME refuse until the switch is over
         self.switch_failed_notice.hide()
         self.switch_notice.show_text("Switching to the simulator… control is released and TAKE CONTROL / "
                                      "HOME are off until it is attached")
@@ -242,15 +241,21 @@ class ConsoleWindow(QMainWindow):
         if self._closed:
             return
         if err or self.bus.connect == [endpoint]:
-            self._switching_sim = False
-            self.switch_notice.hide()
+            self._end_switch()
             if err:
                 self.setup_tab.connection.set_failed_simulator(err)
-                self.switch_failed_notice.show_text(
-                    "Could not start the simulator — control was released and nothing else changed; "
-                    "TAKE CONTROL to carry on with the robot you were on")
+                self._say_still_on(f"Could not start the simulator ({err.splitlines()[0] if err else ''})")
             return
         self.apply_robot_host(endpoint, save=False)
+
+    def _end_switch(self) -> None:
+        self._switching_sim = False
+        self.controller.set_suspended(False)
+        self.switch_notice.hide()
+
+    def _say_still_on(self, what: str) -> None:
+        self.switch_failed_notice.show_text(
+            f"{what} — still on {self._leaving}, control released; TAKE CONTROL to carry on with it")
 
     def apply_robot_host(self, text: str, *, save: bool = True) -> None:
         """Point the bus at another robot host ("" = find it on the local network), saved per robot.
@@ -287,14 +292,16 @@ class ConsoleWindow(QMainWindow):
 
     def _on_reconnected(self, err: str) -> None:
         self._reconnecting = False
-        self._switching_sim = False
-        self.switch_notice.hide()
+        was_switching = self._switching_sim
+        self._end_switch()
         self._attach_t = time.monotonic()
         self.setup_tab.connection.set_busy(False)
         if err:
             self.bridge.expect_generation(self.bus.generation)
             self.controller.forget_robot(self.bus.generation)
             self.setup_tab.connection.set_failed(err)
+            if was_switching:
+                self._say_still_on("Could not attach to the simulator")
         self.refresh()
 
     def _forget_robot(self) -> None:

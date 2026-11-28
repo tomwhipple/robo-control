@@ -1,6 +1,7 @@
 """The Setup tab's robot connection: which host the console is attached to, and switching it, asserted on
 what the (fake) adapters receive."""
 import os
+import threading
 
 import pytest
 from PyQt6.QtCore import Qt
@@ -213,8 +214,9 @@ def test_launcher_gives_a_real_runs_logger_the_saved_host(tmp_path, monkeypatch)
 class StubSimulator:
     """Stands in for the simulated stack: "starts" by handing out the endpoint of a fake simulated adapter."""
 
-    def __init__(self, endpoint: str, delay_s: float = 0.0, error: str = "") -> None:
-        self.endpoint_, self.delay_s, self.error = endpoint, delay_s, error
+    def __init__(self, endpoint: str, delay_s: float = 0.0, error: str = "", gate=None) -> None:
+        """`gate`: a threading.Event start() waits for (the test opens it), instead of sleeping."""
+        self.endpoint_, self.delay_s, self.error, self.gate = endpoint, delay_s, error, gate
         self.starts = 0
         self.stopped = False
         self.running = False
@@ -227,6 +229,8 @@ class StubSimulator:
         import time
         self.starts += 1
         time.sleep(self.delay_s)
+        if self.gate is not None:
+            assert self.gate.wait(30), "the test never opened the gate"
         if self.error:
             raise RuntimeError(self.error)
         self.running = True
@@ -389,7 +393,8 @@ def test_click_releases_at_once_and_start_phase_refuses_take_home_and_motion(
         qtbot, real_robot_wire, tmp_path, monkeypatch):
     wire = real_robot_wire
     sim_adapter, sim_endpoint = wire.another_adapter(hostname="sim-host", simulated=True)
-    stub = StubSimulator(sim_endpoint, delay_s=2.5)
+    gate = threading.Event()
+    stub = StubSimulator(sim_endpoint, gate=gate)
     win = make_console(qtbot, wire, tmp_path, monkeypatch, stub)
     try:
         real = wire.adapter
@@ -428,6 +433,8 @@ def test_click_releases_at_once_and_start_phase_refuses_take_home_and_motion(
                 and r.msg.action == pb.ControlRequest.ACTION_TAKE] == []
         assert kinds_from(sim_adapter, win) == [] and len(sim_adapter.received) >= before_sim
         assert not win.controller.holds_control and not win.controller.wants_control
+        assert win.controller.suspended and not stub.running           # still starting: all of the above was in it
+        gate.set()
 
         qtbot.waitUntil(lambda: win.bus.generation == 1 and "sim-host" in b.attached.text(), timeout=10000)
         qtbot.waitUntil(lambda: not win.switch_notice.isVisible(), timeout=2000)
@@ -452,6 +459,33 @@ def test_failed_start_leaves_the_console_released_on_the_old_robot_and_says_so(
         assert "released" in win.switch_failed_notice.label.text() and not win.switch_notice.isVisible()
         assert wire.adapter.holder_id == "" and win.bus.generation == 0
         win.take_control()                                            # allowed again, on the old robot
+        qtbot.waitUntil(lambda: wire.adapter.holder_id == win.controller.id, timeout=3000)
+    finally:
+        win.shutdown()
+        win.deleteLater()
+
+
+def test_a_failed_attach_after_a_good_start_says_still_on_the_old_robot(
+        qtbot, real_robot_wire, tmp_path, monkeypatch):
+    wire = real_robot_wire
+    _sim_adapter, sim_endpoint = wire.another_adapter(hostname="sim-host", simulated=True)
+    win = make_console(qtbot, wire, tmp_path, monkeypatch, StubSimulator(sim_endpoint))
+    try:
+        qtbot.waitUntil(lambda: "real-robot" in box(win).attached.text(), timeout=4000)
+        win.take_control()
+        qtbot.waitUntil(lambda: win.controller.holds_control, timeout=3000)
+
+        def boom(*_a, **_k):
+            raise OSError("zenoh said no")
+
+        monkeypatch.setattr(win.bus, "reconnect", boom)
+        qtbot.mouseClick(box(win).sim_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: win.switch_failed_notice.isVisible(), timeout=6000)
+        text = win.switch_failed_notice.label.text()
+        assert "still on real-robot" in text and "released" in text
+        assert not win.switch_notice.isVisible() and not win.controller.suspended
+        assert wire.adapter.holder_id == "" and "zenoh said no" in box(win).message.text()
+        win.take_control()                                            # the operator may carry on, knowingly
         qtbot.waitUntil(lambda: wire.adapter.holder_id == win.controller.id, timeout=3000)
     finally:
         win.shutdown()

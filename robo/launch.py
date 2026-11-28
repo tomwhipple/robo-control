@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -55,13 +56,26 @@ class Run:
         self._lock = threading.Lock()
         # Linux: children get SIGTERM when the thread that started them exits (the console's
         # simulator-spawner thread lives as long as the console), so they never outlive a console that
-        # was killed. macOS has no equivalent; a killed console can leave its simulator running there.
+        # was killed. `setpriv` (util-linux) sets it before exec; without it a preexec hook does (a
+        # multithreaded process should avoid one). macOS has no equivalent: a killed console can leave
+        # its simulator running there.
+        self._prefix: list[str] = []
         self._preexec = None
         if die_with_parent and sys.platform.startswith("linux"):
-            import ctypes
-            libc = ctypes.CDLL("libc.so.6", use_errno=True)
-            sigterm = int(signal.SIGTERM)
-            self._preexec = lambda: libc.prctl(1, sigterm)   # PR_SET_PDEATHSIG, in the child before exec
+            setpriv = shutil.which("setpriv")
+            if setpriv:
+                self._prefix = [setpriv, "--pdeathsig", "TERM", "--"]
+            else:
+                import ctypes
+                libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                sigterm, parent = int(signal.SIGTERM), os.getpid()
+
+                def preexec() -> None:   # in the child between fork and exec
+                    libc.prctl(1, sigterm)   # PR_SET_PDEATHSIG
+                    if os.getppid() != parent:   # the parent went before the signal was armed
+                        os._exit(1)
+
+                self._preexec = preexec
 
     def port(self, name: str) -> int:
         if name not in self.ports:
@@ -84,11 +98,16 @@ class Run:
         with self._lock:
             if self.closed:
                 raise RuntimeError(f"not starting {name}: the run is stopping")
-            log = open(self.run_dir / f"{name}.log", "wb")
-            proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-                                    preexec_fn=self._preexec)
-            self.procs.append((name, proc))
-        return proc
+        log = open(self.run_dir / f"{name}.log", "wb")
+        proc = subprocess.Popen(self._prefix + cmd, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                                preexec_fn=self._preexec)
+        with self._lock:
+            if not self.closed:
+                self.procs.append((name, proc))
+                return proc
+        proc.kill()      # stop_all() began while it was starting, and has not seen it
+        proc.wait()
+        raise RuntimeError(f"not starting {name}: the run is stopping")
 
     def log_tail(self, name: str, lines: int = 25) -> str:
         try:

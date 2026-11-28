@@ -247,6 +247,7 @@ def test_connect_simulator_starts_the_stack_in_the_consoles_namespace(qtbot, tmp
         win.keyboard.release("forward")
         qtbot.keyClick(win, Qt.Key.Key_Escape)
         qtbot.waitUntil(lambda: any(s.sender_id == win.controller.id for s in stops), timeout=5000)
+        qtbot.waitUntil(lambda: win.controller.control_state.stopped, timeout=5000)   # the adapter's own latch
         qtbot.wait(1500)
         x = pose(run_dir)["x"]
         qtbot.wait(500)
@@ -368,3 +369,11 @@ def test_launcher_env_carries_sim_endpoint(tmp_path, monkeypatch):
     port = run.ports["bus"]
     assert env["ROBO_SIM_ENDPOINT"] == env["ROBO_ZENOH_CONNECT"] == f"tcp/127.0.0.1:{port}"
     assert run.seen["twin"]["ROBO_SIM_ENDPOINT"] == env["ROBO_SIM_ENDPOINT"]
+
+
+def test_a_stopped_run_refuses_to_start_anything(tmp_path):
+    run = launch.Run(tmp_path)
+    run.stop_all()
+    with pytest.raises(RuntimeError, match="stopping"):
+        run.start("x", [sys.executable, "-c", "pass"], dict(os.environ), tmp_path)
+    assert run.procs == []

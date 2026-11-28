@@ -168,6 +168,7 @@ class Controller:
         self._engaged = False
         self._armed = False
         self._inhibited = False
+        self._suspended = False
         self._want = False
         self._was_holder = False
         self._control: pb.ControlState | None = None
@@ -362,8 +363,20 @@ class Controller:
         self.bus.publish(self._keys["control/request"], pb.ControlRequest(
             controller_id=self.id, role=self.role, action=action, label=self.label))
 
+    def set_suspended(self, suspended: bool) -> None:
+        """While suspended `take()` and `home()` do nothing (the console is leaving this robot); Stop and
+        release still work."""
+        with self._lock:
+            self._suspended = bool(suspended)
+
+    @property
+    def suspended(self) -> bool:
+        return self._suspended
+
     def take(self) -> None:
         with self._lock:
+            if self._suspended:
+                return
             self._want = True
             self._armed = False
         self._request(pb.ControlRequest.ACTION_TAKE)
@@ -404,7 +417,7 @@ class Controller:
         otherwise. Every position setpoint becomes its home value, so the next Intents carry home, and
         motion is disarmed as after a take or a stop."""
         with self._lock:
-            if not self.can_home:
+            if self._suspended or not self.can_home:
                 return False
             self._armed = False
             for k in self._motion:

@@ -84,8 +84,8 @@ it at another host.
   touched (the simulator's port is per run), so **Connect** with the saved host, or **Use local
   network**, goes back to the real robot. While a robot reporting `Info.simulated` is attached,
   **Attached to** reads *SIMULATOR · <host>* and the button reads *Simulator connected* and is off. If the stack fails
-  to start the box says *could not start the simulator: <the failing process's log>* and a strip says the
-  console stays released on the robot it was on (TAKE CONTROL works again). The simulator stops when the
+  to start, or the attach fails, the box says why and a strip says the console is still on the robot it
+  was on, released (TAKE CONTROL works again). The simulator stops when the
   console closes, first thing after Stop and RELEASE; on Linux its processes also die with the console if
   it is killed (macOS has no equivalent, so a killed console can leave its simulator running there). The logger is not moved (it keeps
   recording what it reached at launch), so a simulator the console started is not recorded.

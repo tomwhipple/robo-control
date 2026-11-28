@@ -269,3 +269,23 @@ def test_shutdown_stops_then_releases(wire):
     kinds = ["stop" if isinstance(m, pb.Stop) else m.action for m in mine]
     assert kinds[0] == pb.ControlRequest.ACTION_TAKE and kinds.count("stop") == 3
     assert kinds.index("stop") < kinds.index(pb.ControlRequest.ACTION_RELEASE)   # see test_console
+
+
+def test_suspended_controller_does_not_take_or_home_but_still_stops_and_releases(wire):
+    c = connected(wire)
+    take(c)
+    c.set_suspended(True)
+    assert c.suspended and c.home() is False
+    n = len(wire.adapter.messages("control/request"))
+    c.release()
+    assert wait(lambda: not c.holds_control)
+    c.take()
+    assert c.home() is False
+    c.stop("test", wait=True)
+    assert wait(lambda: len(wire.adapter.messages("cmd/stop")) >= 1)
+    reqs = wire.adapter.messages("control/request")[n:]
+    assert [r.action for r in reqs] == [pb.ControlRequest.ACTION_RELEASE]   # no TAKE reached the wire
+    assert wire.adapter.messages("cmd/home") == []
+    c.set_suspended(False)
+    take(c)
+    assert c.holds_control
