@@ -1,5 +1,4 @@
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -11,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import robo_v1_pb2 as pb
 from robo import bus
+from robo.testing.wire import free_port
 from robo.logger import reader
 from robo.logger.synth import write_demo_session
 
@@ -55,7 +55,7 @@ class Desc:
 
 def test_history_tab_lists_sessions_and_shows_status(qtbot, monkeypatch, sessions):
     from robo.console.tabs.history import HistoryTab
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    port = free_port()
     monkeypatch.setenv("ROBO_NS", "t_hist")
     monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
     monkeypatch.setenv("ROBO_ZENOH_LISTEN", f"tcp/127.0.0.1:{port}")

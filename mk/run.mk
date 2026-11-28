@@ -1,5 +1,8 @@
-run-console: venv proto ## open a robot's console: make run-console ROBOT=rover [SIM=1]
+##@ Run
+.PHONY: console cameras
+
+console: venv proto ## open ROBOT's console: on its local simulation (SIM=0: the real robot); builds the robot repo's side first
 	$(PY) -m robo.launch --robot $(ROBOT) $(if $(filter 1,$(SIM)),--sim) $(ARGS)
 
-run-cameras: venv proto ## open the external-cameras window (cameras.json in the settings directory)
+cameras: venv proto ## open the external-cameras window (cameras.json in the settings directory)
 	$(PY) -m robo.console.cameras $(ARGS)

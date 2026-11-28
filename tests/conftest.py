@@ -1,0 +1,42 @@
+"""pytest wiring for tests/ (`make pytest` runs them under pytest-xdist: PYTEST_WORKERS).
+
+Nothing a test does may reach the owner's real settings, crash records, recordings or temp files:
+the defaults below point them at a directory of this process, and a test that wants its own sets
+them itself (tmp_path). Ports come from robo.testing.wire.free_port, which draws from a slice of
+its own per xdist worker.
+"""
+import os
+import tempfile
+
+import pytest
+
+_scratch = tempfile.mkdtemp(prefix="robo-pytest-")
+os.environ.setdefault("ROBO_CONFIG_DIR", os.path.join(_scratch, "config"))
+os.environ.setdefault("ROBO_CRASH_DIR", os.path.join(_scratch, "crashes"))
+os.environ.setdefault("ROBO_SESSIONS_DIR", os.path.join(_scratch, "sessions"))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+tempfile.tempdir = os.path.join(_scratch, "tmp")
+os.makedirs(tempfile.tempdir, exist_ok=True)
+os.environ["TMPDIR"] = tempfile.tempdir
+
+
+def pytest_unconfigure(config):
+    import shutil
+    shutil.rmtree(_scratch, ignore_errors=True)
+
+
+# --- pytest-xdist: tests that must share one worker (make pytest: --dist loadgroup) ---
+# Test modules whose tests cannot run on two workers at once, by module name. Everything else is
+# isolated per test (tmp_path, a private bus namespace on a loopback port of the worker's slice).
+# With one process (PYTEST_WORKERS=0) the groups change nothing.
+XDIST_GROUPS: dict[str, str] = {}
+
+
+# tryfirst: xdist's own modifyitems hook reads the xdist_group markers to tag each nodeid
+# "@<group>"; a marker added after it is silently ignored and the group's tests scatter.
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        group = XDIST_GROUPS.get(item.module.__name__.rsplit(".", 1)[-1])
+        if group:
+            item.add_marker(pytest.mark.xdist_group(group))

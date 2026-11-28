@@ -2,7 +2,6 @@
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -14,18 +13,13 @@ import pytest
 
 import robo_v1_pb2 as pb
 from robo import bus, launch
+from robo.testing.wire import free_port
 
 ROVER = launch.robot_repo("rover")
 pytestmark = [
     pytest.mark.timeout(180),
     pytest.mark.skipif(not (ROVER / "robo" / "robot.json").exists(), reason=f"no rover repo at {ROVER}"),
 ]
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def wait_until(cond, timeout: float, what: str):

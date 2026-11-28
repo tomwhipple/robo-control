@@ -9,6 +9,9 @@ protobuf>=7.36.2,<7.37
 rerun-sdk
 numpy
 pillow
-pytest
+pytest==9.1.1    # pinned: pytest 9.2.0 silently breaks `--dist loadgroup`,
+                 # pytest-dev/pytest-xdist #1386/#1407; unpin only once a
+                 # pytest-xdist release after 3.8.0 ships the fix
+pytest-xdist==3.8.0  # `make pytest` runs tests/ in parallel workers (PYTEST_WORKERS)
 pytest-qt
 pytest-timeout

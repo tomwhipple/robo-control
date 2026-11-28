@@ -1,4 +1,3 @@
-import socket
 import threading
 import time
 import uuid
@@ -7,11 +6,11 @@ import pytest
 
 import robo_v1_pb2 as pb
 from robo import bus
+from robo.testing.wire import free_port
 
 
 def test_roundtrip_on_loopback(monkeypatch):
-    import socket
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    port = free_port()
     monkeypatch.setenv("ROBO_NS", "t_bus")
     monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
     monkeypatch.setenv("ROBO_ZENOH_LISTEN", f"tcp/127.0.0.1:{port}")
@@ -35,8 +34,7 @@ def test_roundtrip_on_loopback(monkeypatch):
 
 def test_two_connectors_reach_each_other_through_a_shared_endpoint(monkeypatch):
     """Console and logger both connect to the adapter; they must still hear each other."""
-    import socket, time
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    port = free_port()
     monkeypatch.setenv("ROBO_NS", "t_bus3")
     monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
     monkeypatch.setenv("ROBO_ZENOH_LISTEN", f"tcp/127.0.0.1:{port}")
@@ -56,10 +54,7 @@ def test_two_connectors_reach_each_other_through_a_shared_endpoint(monkeypatch):
 
 
 # -- reconnect -----------------------------------------------------------------------------------------
-def _port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+_port = free_port
 
 
 def _hub(ns: str) -> tuple[bus.Bus, str]:

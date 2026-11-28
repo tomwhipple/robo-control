@@ -18,10 +18,10 @@ acceptance test.
 
 ## The main checkout always launches
 
-`make run-console ROBOT=rover SIM=1` in the main checkout must always work: it is what the owner runs.
+`make console` (the rover on its local simulation) in the main checkout must always work: it is what the owner runs.
 
 - Work in a worktree (`.claude/worktrees/<task>`), never in the main checkout.
-- `main` moves only by fast-forward, and only after `make gate` passes on the commit being merged.
+- `main` moves only by fast-forward, and only after `make prepush` passes on the commit being merged.
   The gate includes a launch test that starts the whole simulated stack and drives it.
 - A console started from a worktree uses its own bus namespace, so it cannot command a robot the main
   checkout is driving.
@@ -53,11 +53,11 @@ No "was X, now Y" in a design document. History is in git.
 
 ## Gates
 
-`make gate` runs everything below; run it before merging to `main` and report what it said.
+`make prepush` builds what the gates read (`generated`, the rover's `make robo-control`), then runs `host`, `pytest` and `robots-test` at the same time, each with its own log in `build/prepush-logs/<stamp>-<pid>/` (`PREPUSH_SERIAL=1`: one at a time). `make test` is `host` and `pytest`. The Python suites run in `PYTEST_WORKERS` pytest-xdist workers (default 8, a capped count; 0 = one process); a test takes its ports from `robo.testing.wire.free_port` and its files from `tmp_path`, and a module that cannot share a process is listed in `XDIST_GROUPS` in `tests/conftest.py`. Run `prepush` before merging to `main` and report what it said.
 
 | target | covers |
 |---|---|
-| `make test` | Python tests: bus, controller and console rules on the wire, logger, crash reporting |
-| `make core-test` | the C++ control lease, under ASan/UBSan |
+| `make pytest` | Python tests: bus, controller and console rules on the wire, logger, crash reporting |
+| `make host` | the C++ control lease, under ASan/UBSan |
 | `make robots-test` | each robot repo's own tests (firmware logic, adapter, twin) |
 | `make launch-test` | the simulated stack starts, a test controller drives the twin, everything exits cleanly |

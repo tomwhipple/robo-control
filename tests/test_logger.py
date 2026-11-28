@@ -1,7 +1,6 @@
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -13,16 +12,12 @@ from mcap.reader import make_reader
 
 import robo_v1_pb2 as pb
 from robo import bus
+from robo.testing.wire import free_port
 from robo.logger import reader
 from robo.logger.recorder import Recorder
 
 pytestmark = pytest.mark.timeout(60)
 REPO = Path(__file__).resolve().parents[1]
-
-
-def free_port() -> int:
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close()
-    return p
 
 
 class Net:

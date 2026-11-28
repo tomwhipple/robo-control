@@ -1,7 +1,7 @@
 # Console
 
 One native window per robot (`python -m robo.console --robot <id> --description <robot.json>`; normally
-started by `make run-console`). The controller rules it follows are in [interfaces.md](interfaces.md) §2
+started by `make console`). The controller rules it follows are in [interfaces.md](interfaces.md) §2
 and live in `robo/controller.py`, which the agent interface uses too.
 
 Every console window (and the external-cameras window) carries the robot-head icon
@@ -188,7 +188,7 @@ filed as an issue with `gh` (`robo/crash.py`).
 
 ## External cameras
 
-`make run-cameras` opens a second window showing cameras that belong to the lab, not to one robot: one
+`make cameras` opens a second window showing cameras that belong to the lab, not to one robot: one
 tile per camera, with its name and the age of its newest frame. A camera is an MJPEG-over-HTTP stream.
 The list is `cameras.json` in the settings directory:
 
@@ -196,5 +196,5 @@ The list is `cameras.json` in the settings directory:
 {"cameras": {"bench": "http://HOST:PORT/NAME"}}
 ```
 
-`make run-cameras ARGS="--camera bench=http://HOST:PORT/NAME --save"` adds one and saves it. The window
+`make cameras ARGS="--camera bench=http://HOST:PORT/NAME --save"` adds one and saves it. The window
 only views; it does not record and sends nothing to a robot.

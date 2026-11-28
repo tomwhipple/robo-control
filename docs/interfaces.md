@@ -137,7 +137,7 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
 
 - `robo/robot.json`: the robot description (below), committed.
 - `make robo-control`: builds everything the console needs from that repo (adapter, twin, model), only
-  if stale. Run by `make run-console`.
+  if stale. Run by `make console`.
 
 ```jsonc
 {

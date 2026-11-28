@@ -67,7 +67,7 @@ announcements and tag poses.
 wheels with limits, sensors, cameras, command channels and ranges, state names, and the display model.
 The console loads it from the robot's checkout; the adapter publishes only which commit it was built
 from. Where the model is itself a build product (the biped's plant, generated from CAD into `build/`), the
-description names it and `make run-console` builds it (§4).
+description names it and `make console` builds it (§4).
 
 **Authority.** One commander per robot, held as a lease that expires without renewal. Anyone may take a
 free lease; a human console takes it from an agent at any time. Stop is honoured from anyone. Limits
@@ -152,14 +152,14 @@ plugin (pre-drive checks, any robot-specific tab).
 `../rover-cam`), and the robot repos find `schemas` and `core` in `../robo-control` the same way. One
 variable overrides the location.
 
-**Running.** `make run-console ROBOT=rover` (or `biped`; `SIM=1` for the twin) first runs one agreed
+**Running.** `make console ROBOT=rover` (or `biped`; the twin by default, `SIM=0` for the robot) first runs one agreed
 target in the robot's repo, which builds whatever the console needs there (adapter, twin, model) if it
 is stale, then opens the window. robo-control knows that target's name and nothing else about the
 robot's build.
 
 **The main checkout always launches.** `main` in `~/code/robo-control` is what Tom runs, against the
 main checkouts beside it. Development happens in worktrees and reaches `main` only by fast-forward
-after the gate, and the gate includes a launch test: the console starts against each robot's twin,
+after `make prepush`, which includes a launch test: the console starts against each robot's twin,
 drives it for a few seconds and exits cleanly. A worktree run uses its own bus namespace, so a console
 under development cannot command a robot that the main checkout is driving.
 
@@ -340,7 +340,7 @@ Decided (Tom, 2026-11-26 and -27):
   issues.
 - The console always launches from the main checkout.
 - History in a separate Rerun window is fine, especially at first.
-- The console expects robot codebases in adjacent directories; `make run-console` triggers a dependent
+- The console expects robot codebases in adjacent directories; `make console` triggers a dependent
   build when needed.
 - The biped's firmware command line is relayed through the console for now (biped only, Phase 5,
   holder of control only, logged in the session; calibration and register writes stay in the biped's
