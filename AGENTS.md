@@ -12,6 +12,12 @@ someone else to pick it up cold: the goal, what is done (commits linked), what i
 Update the issue when its status changes; everything in progress or planned has one. The plan
 ([plan.md](plan.md)) holds the design and the order of work, not the status.
 
+**What to work on next** comes from one list across the robot repos, a GitHub Project
+([Robots](https://github.com/users/tomwhipple/projects/4), named in `project.json`): `make issues` prints
+the open issues of all three repos in the order to take them (priority P0 to P3, then not yet started,
+then oldest). The owner sets priorities; `tools/project.py set REPO#N P1` does it from the command
+line. After filing an issue in any of the repos, run `make issues-sync` so it is on the list.
+
 A meaningful change goes on a branch and is pushed; small ones (a typo, a doc touch-up) go straight to
 `main`. Work on a robot's own repo that the console depends on is tracked here when the console is its
 acceptance test.

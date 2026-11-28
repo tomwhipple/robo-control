@@ -25,4 +25,4 @@ ROBOT   ?=
 SIM     ?= 1
 export PYTHONPATH := $(CURDIR):$(CURDIR)/$(GEN_PY)
 
-include mk/run.mk mk/console.mk mk/logger.mk mk/build.mk mk/core.mk mk/test.mk mk/housekeeping.mk
+include mk/run.mk mk/console.mk mk/logger.mk mk/build.mk mk/core.mk mk/test.mk mk/issues.mk mk/housekeeping.mk

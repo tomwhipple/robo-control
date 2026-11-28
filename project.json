@@ -1,0 +1,7 @@
+{
+  "owner": "tomwhipple",
+  "number": 4,
+  "url": "https://github.com/users/tomwhipple/projects/4",
+  "repos": ["tomwhipple/biped-robot", "tomwhipple/rover-bot", "tomwhipple/robo-control"],
+  "priorities": ["P0", "P1", "P2", "P3"]
+}
