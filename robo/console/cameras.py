@@ -114,7 +114,6 @@ def main(argv: list[str] | None = None) -> int:
     from robo.console import branding, theme
 
     crash.install("cameras")
-    branding.set_process_name()
     app = QApplication(sys.argv[:1])
     branding.apply(app)
     app.setApplicationDisplayName("Robo Control — cameras")
@@ -140,4 +139,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from robo.console import app_bundle
+    app_bundle.enter()
     sys.exit(main())

@@ -48,7 +48,6 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         description.id = args.robot
 
-    branding.set_process_name()
     app = QApplication(sys.argv[:1])
     branding.apply(app)
     app.setApplicationDisplayName(f"{description.name} — robo-control")
@@ -102,4 +101,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from robo.console import app_bundle
+    app_bundle.enter()
     sys.exit(main())

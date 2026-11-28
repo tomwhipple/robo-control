@@ -28,6 +28,3 @@ def test_apply_sets_application_icon_and_name_for_every_window():
     assert app.applicationName() == branding.APP_NAME
     assert not QWidget().windowIcon().isNull()  # a window that sets nothing inherits it
 
-
-def test_set_process_name_is_harmless_off_macos():
-    branding.set_process_name()

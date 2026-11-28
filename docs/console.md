@@ -4,10 +4,13 @@ One native window per robot (`python -m robo.console --robot <id> --description 
 started by `make run-console`). The controller rules it follows are in [interfaces.md](interfaces.md) §2
 and live in `robo/controller.py`, which the agent interface uses too.
 
-The icon and the name ("Robo Control") on every console window come from
-`robo.console.branding` (icon() and apply()); the application icon is the Dock and
-Cmd-Tab icon on macOS. `robo.console.branding.icon()` renders `icon.svg` at any
-requested size:
+Every console window (and the external-cameras window) carries the robot-head icon
+(`robo/console/assets/icon.svg`). On macOS they also run as the application **Robo Control** in the menu
+bar, Cmd-Tab, the Dock and Activity Monitor. macOS names a process after the app bundle its executable lies
+in, so the window process re-executes itself (same pid, arguments and environment) through
+`build/Robo Control.app` of its own checkout, whose executable is a symlink to the venv's Python
+(`robo/console/app_bundle.py`; built or refreshed on demand, `python -m robo.console.app_bundle` rebuilds
+it). `ROBO_NO_BUNDLE_RENAME=1` turns this off and the application is named Python again.
 
 ![The console icon at 256, 128, 64, 32 and 16 px](img/app-icon.png)
 
