@@ -81,7 +81,7 @@ class InputMixer:
 
     def apply(self, kb: KeyboardState, kb_active: bool, pad: PadCommand | None, dt: float) -> None:
         kb_on = kb_active and kb.engaged
-        pad_on = pad is not None and pad.deadman
+        pad_on = pad is not None and pad.engaged
         fwd = turn = 0.0
         if kb_on:
             s = 1.0 if kb.shift else self.max_speed
@@ -95,7 +95,7 @@ class InputMixer:
         for ch in d.motion_channels:
             v = fwd if ch.name == self.roles.forward else turn if ch.name == self.roles.turn else 0.0
             self.c.set_motion(ch.name, _scale(v, ch.min, ch.max) if (kb_on or pad_on) else 0.0)
-        self.c.set_deadman(kb_on or pad_on)
+        self.c.set_motion_engaged(kb_on or pad_on)
         # A setpoint moves only while this console holds control: one built up beforehand would be
         # sent, whole, in the first Intent after taking it.
         if pad is not None and pad.pan_rate and self.roles.aim and self.c.holds_control:

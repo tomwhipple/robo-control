@@ -40,7 +40,7 @@ Firmware accepts commands at up to three levels. The console MUST cover the firs
 - Every robot MUST define a HOME state: a known, safe initial state it can be commanded to from anywhere in its normal range (the rover: motors stopped, camera pan at 0, straight ahead; the biped: its home pose). HOME is a motion command: unlike STOP it MUST be accepted only from the controller holding control, and not while a stop is latched.
 - Limits (speed, range of motion, stand-off, low battery) MUST be enforced in firmware, so nothing on the bus can override them.
 - At most one controller commands a robot at a time. Control is taken explicitly and its holder is published. A human always pre-empts an agent.
-- An agent MAY drive without a human holding a dead-man and without a command console running; that a human can pre-empt is enough.
+- An agent MAY drive without a human at the controls and without a command console running; that a human can pre-empt is enough.
 - Robots SHOULD have a hardware off or emergency-stop switch.
 - Membership of the lab network is sufficient authorisation for now.
 

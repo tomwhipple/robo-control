@@ -83,7 +83,7 @@ def test_launch_expands_home_from_the_description(tmp_path):
 def test_no_intent_without_control(wire):
     c = connected(wire)
     c.set_motion("linear", 1)
-    c.set_deadman(True)
+    c.set_motion_engaged(True)
     for _ in range(10):
         assert c.tick() is None
         time.sleep(0.02)
@@ -91,15 +91,15 @@ def test_no_intent_without_control(wire):
     assert intents_from(wire, c) == []
 
 
-def test_motion_zero_unless_deadman_and_rearm(wire):
+def test_motion_zero_unless_engaged_and_rearm(wire):
     c = connected(wire)
     c.set_motion("linear", 0.5)
-    c.set_deadman(True)          # held through the take: must not move until released once
+    c.set_motion_engaged(True)          # held through the take: must not move until released once
     take(c)
     assert c.tick().channels["linear"] == 0
-    c.set_deadman(False)
+    c.set_motion_engaged(False)
     assert c.tick().channels["linear"] == 0
-    c.set_deadman(True)
+    c.set_motion_engaged(True)
     assert c.tick().channels["linear"] == pytest.approx(0.5)
     assert wait(lambda: any(r.channels["linear"] == pytest.approx(0.5) for r in wire.adapter.relayed))
 
@@ -107,12 +107,12 @@ def test_motion_zero_unless_deadman_and_rearm(wire):
 def test_clamp_to_description(wire):
     c = connected(wire)
     take(c)
-    c.set_deadman(False)
+    c.set_motion_engaged(False)
     c.tick()
     c.set_motion("linear", 5)
     c.set_motion("angular", -9)
     c.set_position("pan", 500)
-    c.set_deadman(True)
+    c.set_motion_engaged(True)
     m = c.tick()
     assert m.channels["linear"] == 1.0 and m.channels["angular"] == -1.0 and m.channels["pan"] == 90
     with pytest.raises(KeyError):
@@ -145,10 +145,10 @@ def test_stop_three_times_without_event_loop(wire):
 def test_stop_latch_drops_intents_until_retake(wire):
     c = connected(wire)
     take(c)
-    c.set_deadman(False)
+    c.set_motion_engaged(False)
     c.tick()
     c.set_motion("linear", 0.4)
-    c.set_deadman(True)
+    c.set_motion_engaged(True)
     c.tick()
     assert wait(lambda: len(wire.adapter.relayed) > 0)
     c.stop("test", wait=True)
@@ -158,10 +158,10 @@ def test_stop_latch_drops_intents_until_retake(wire):
     assert len(wire.adapter.relayed) == n
     take(c)
     assert wait(lambda: not c.stopped)
-    assert c.tick().channels["linear"] == 0      # dead-man still held: not re-armed
-    c.set_deadman(False)
+    assert c.tick().channels["linear"] == 0      # motion input still held: not re-armed
+    c.set_motion_engaged(False)
     c.tick()
-    c.set_deadman(True)
+    c.set_motion_engaged(True)
     assert c.tick().channels["linear"] == pytest.approx(0.4)
     assert wait(lambda: len(wire.adapter.relayed) > n)
 
@@ -195,23 +195,23 @@ def test_home_needs_control_and_no_stop(wire):
 def test_home_resets_positions_and_disarms(wire):
     c = connected(wire)
     take(c)
-    c.set_deadman(False)
+    c.set_motion_engaged(False)
     c.tick()
     c.set_position("pan", 50)
     c.set_motion("linear", 0.4)
-    c.set_deadman(True)
+    c.set_motion_engaged(True)
     assert c.tick().channels["linear"] == pytest.approx(0.4)
     assert wait(lambda: wire.adapter.pan_cmd == 50)
     assert c.home()
-    m = c.tick()                                  # the dead-man is still held
+    m = c.tick()                                  # the motion input is still held
     assert m.channels["pan"] == 0 and m.channels["linear"] == 0 and m.channels["angular"] == 0
     assert wait(lambda: any(e.code == "HOMED" for e in wire.adapter.events))
     assert wait(lambda: c.at_home)
     c.set_motion("linear", 0.4)
     assert c.tick().channels["linear"] == 0
-    c.set_deadman(False)
+    c.set_motion_engaged(False)
     c.tick()
-    c.set_deadman(True)
+    c.set_motion_engaged(True)
     m = c.tick()
     assert m.channels["linear"] == pytest.approx(0.4) and m.channels["pan"] == 0
 

@@ -94,22 +94,25 @@ by every adapter.
   count as heartbeats), so a setpoint sent before the `Home` cannot fight it. `State.at_home` is true
   whenever the robot is in its HOME state, whether or not a `Home` took it there.
 - **Release.** `ACTION_RELEASE` from the holder frees control and sends the firmware's stop.
-- **Dead-man.** The firmware stops by itself when commands stop arriving (rover: 300 ms). The adapter
+- **Command timeout.** The firmware stops by itself when commands stop arriving (rover: 300 ms). The adapter
   adds nothing to that; a controller that wants the robot to keep moving keeps sending.
 
 Controller rules, implemented once in `robo/controller.py` and used by the console and the agent
 interface:
 
 - A controller sends `Intent` at 20 Hz for as long as it holds control, with all motion channels zero
-  unless its dead-man is held.
-- Keyboard: the dead-man is the motion key itself; key release or window focus loss zeroes motion on
+  unless its operator is driving.
+- Keyboard: the held motion key is the hold-to-drive; key release or window focus loss zeroes motion on
   the next `Intent`.
-- Game controller: motion is non-zero only while the dead-man button is held.
+- Game controller: the sticks drive directly; releasing them (inside the deadzone) zeroes motion on the
+  next `Intent`. The deadzone is applied first and the output is rescaled so it ramps from zero at its edge.
+- After a take, a cleared stop, HOME or leaving the console's Setup tab, motion stays zero until the motion
+  input has been neutral once (keys released, sticks inside the deadzone).
 - Quit, crash or unhandled exception: publish `Stop`, then `ACTION_RELEASE`.
 - HOME (`Controller.home()`): only while holding control with no stop latched (otherwise nothing is
   published). It publishes `Home`, sets every position channel's setpoint to its home value, so the
   next `Intent`s carry home rather than the old setpoint, and disarms motion as a take or a stop does:
-  the dead-man must be let go once before motion resumes.
+  the motion input must be neutral once before motion resumes.
 
 Event codes (`Event.code`) from the adapter:
 

@@ -16,7 +16,7 @@ Always visible above the tabs:
 | Link | time since the last State: green < 250 ms, amber < 1 s, red beyond |
 | Pack | pack voltage and a bar from the description's `min_v` to `max_v`; red below `min_v` |
 | Flags | active `State.flags` |
-| Game controller | the pad bound to this window and whether its dead-man is held; **UNPLUGGED** if it went away |
+| Game controller | the pad bound to this window and *driving* while a stick is out of its deadzone, else *idle*; **UNPLUGGED** if it went away |
 | Recording | **REC**, *idle — not recording*, or **NO LOGGER** after 3 s without a `SessionState` (nothing is blocked) |
 | HOME | sends `Home` ([interfaces.md](interfaces.md) §2): motion stops and every position channel returns to its home value (the rover: wheels stopped, pan at 0, straight ahead). Teal, smaller than STOP and to its left. Enabled only while this window holds control and no stop is latched; its tooltip says why when it is not |
 | STOP | sends `Stop` (three times, 50 ms apart) whether or not this window holds control; the largest control, right-most |
@@ -77,13 +77,16 @@ changed later in the window does not move the logger.
 ## Driving
 
 Only the window holding control sends `Intent`s, at 20 Hz from the GUI thread, so a frozen window sends
-nothing and the firmware's timeout stops the robot. Motion is zero unless a dead-man is held: a motion key
-(only while the window is active and not while typing in a text field), or the pad's dead-man button.
-After taking control or a stop, motion stays zero until the dead-man has been let go once. Pan is a
+nothing and the firmware's timeout stops the robot. Motion is zero unless the operator is driving: a motion
+key is held (only while the window is active and not while typing in a text field) or a pad stick is out of
+its deadzone. The sticks drive directly; letting them go (inside the deadzone) zeroes motion on the next
+tick. After taking control, after a stop, after HOME and after leaving Setup, motion stays zero until the
+motion keys have been released and the sticks are back inside the deadzone once, so a stick still
+deflected at that moment cannot make the robot lurch. Pan is a
 setpoint and keeps its value between presses. It moves only while this console holds control, so taking
 control never sends a pan angle built up beforehand. HOME (button, `H`, or the pad's Home button) sets
 every position setpoint to its home value, so the Intents after it carry the home pan, and disarms motion
-as a take or a stop does: motion stays zero until the dead-man has been let go and pressed again. The
+as a take or a stop does. HOME needs no other button held. The
 Events tab shows the adapter's `HOME` and `HOMED` (or `HOME_DENIED`, `HOME_TIMEOUT`). Closing the window,
 or an internal error, sends Stop and then releases control.
 
@@ -92,8 +95,8 @@ input inhibit on its `Controller` (`set_input_inhibited`, from the tab-changed s
 continues at 20 Hz if this window holds control, but every motion channel is zero and the pan setpoint
 does not change, so entering Setup zeroes motion on the next tick. Pad buttons mapped to STOP, TAKE
 CONTROL and Home, and the keys T / R / H, do nothing (the pad view still lights them). The STOP button,
-Space and Esc, and the safety bar's TAKE CONTROL / RELEASE and HOME still work. Nothing arms while inhibited, so on leaving Setup
-motion stays zero until the dead-man (pad) or motion key (keyboard) has been let go and pressed again. The
+Space and Esc, and the safety bar's TAKE CONTROL / RELEASE and HOME still work. Nothing re-arms while inhibited, so on leaving Setup
+motion stays zero until the sticks are neutral and the motion keys released once. The
 safety bar's game-controller cell reads *testing — not driving*.
 
 ### Keyboard
@@ -118,7 +121,6 @@ Nintendo pads; the pad keeps working when the window is not focused.
 
 | Control | Action |
 |---|---|
-| right bumper (RB / R), held | dead-man: motion only while held |
 | left stick Y (up) | forward |
 | right stick X (left) | turn left |
 | d-pad left / right | pan left / right |

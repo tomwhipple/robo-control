@@ -42,11 +42,11 @@ class DemoAgent:
                 lin, ang = 0.55, 0.25 * math.sin((now - t0) * 0.7)
             self.c.set_motion("linear", lin)
             self.c.set_motion("angular", ang)
-            self.c.set_deadman(True)
+            self.c.set_motion_engaged(True)
             if self.c.description.channel("pan"):
                 self.c.set_position("pan", 45 * math.sin((now - t0) * 0.5))
             if not self.c.armed:
-                self.c.set_deadman(False)
+                self.c.set_motion_engaged(False)
             self.c.tick(now)
 
     def close(self) -> None:

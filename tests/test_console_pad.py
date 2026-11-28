@@ -132,7 +132,7 @@ def test_pad_view_paints_in_every_look(qtbot, layout, labels):
     qtbot.addWidget(v)
     v.resize(400, 260)
     v.highlight = {"rightshoulder": "#3ddc84", "b": "#ff5555"}
-    v.role_names = {"rightshoulder": "dead-man", "b": "STOP"}
+    v.role_names = {"rightshoulder": "pan", "b": "STOP"}
     v.show_snapshot(PadSnapshot({"leftx": 0.5, "lefty": -1.0, "rightx": 0, "righty": 0,
                                  "lefttrigger": 0.7, "righttrigger": 1.0}, {"a": True, "leftstick": True}))
     img = QImage(400, 260, QImage.Format.Format_ARGB32)

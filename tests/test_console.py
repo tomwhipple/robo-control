@@ -139,22 +139,111 @@ def bound_pad(qtbot, console) -> FakePad:
     return pad
 
 
-def test_pad_motion_only_with_deadman(qtbot, wire, console):
+def test_pad_sticks_drive_directly_and_release_zeroes(qtbot, wire, console):
     pad = bound_pad(qtbot, console)
     take(qtbot, console)
-    pad.move("lefty", -1.0)            # full forward
+    pad.move("lefty", -1.0)            # full forward, no button held
     pad.move("rightx", -0.5)           # left turn
-    qtbot.wait(400)
-    assert all(m.channels["linear"] == 0 for m in mine(wire, console))
-    pad.press("rightshoulder")
     qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
     m = mine(wire, console)[-1]
     assert m.channels["linear"] == pytest.approx(0.6)                    # scaled by max speed
     assert m.channels["angular"] == pytest.approx((0.5 - 0.12) / 0.88 * 0.6, abs=1e-3)   # deadzone, scale
+    assert console.pad_engaged
     seq = last_seq(console)
-    pad.release("rightshoulder")
+    pad.move("lefty", 0.0)
+    pad.move("rightx", 0.0)
     nxt = next_intent_after(qtbot, wire, console, seq)
     assert nxt.channels["linear"] == 0 and nxt.channels["angular"] == 0
+    assert not console.pad_engaged
+
+
+def test_pad_stick_inside_deadzone_is_neither_motion_nor_engaged(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    take(qtbot, console)
+    pad.move("lefty", -0.05)           # a resting stick that reads off centre
+    pad.move("rightx", 0.1)
+    qtbot.wait(400)
+    assert all_zero(mine(wire, console)) and len(mine(wire, console)) > 3
+    assert not console.pad_engaged
+    pad.move("lefty", -0.20)           # just outside: ramps from zero, no jump
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+    assert mine(wire, console)[-1].channels["linear"] == pytest.approx((0.20 - 0.12) / 0.88 * 0.6, abs=1e-3)
+
+
+def test_pad_stick_deflected_at_take_waits_for_neutral_once(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    pad.move("lefty", -1.0)
+    take(qtbot, console)
+    n = last_seq(console)
+    qtbot.wait(400)
+    assert all_zero([m for m in mine(wire, console) if m.header.seq > n]) and last_seq(console) > n + 5
+    pad.move("lefty", 0.0)
+    qtbot.wait(150)
+    pad.move("lefty", -1.0)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+
+
+def test_pad_stick_deflected_at_retake_after_stop_waits_for_neutral_once(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    take(qtbot, console)
+    pad.move("lefty", -1.0)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+    qtbot.keyClick(console, K.Key_Space)
+    qtbot.waitUntil(lambda: console.controller.stopped, timeout=2000)
+    qtbot.wait(300)                    # the Stop repeats have all arrived
+    qtbot.keyClick(console, K.Key_T)
+    qtbot.waitUntil(lambda: not console.controller.stopped, timeout=2000)
+    n = last_seq(console)
+    qtbot.wait(400)
+    assert all_zero([m for m in mine(wire, console) if m.header.seq > n])
+    pad.move("lefty", 0.0)
+    qtbot.wait(150)
+    pad.move("lefty", -1.0)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+
+
+def test_pad_home_needs_no_other_button_and_rearms_motion(qtbot, wire, console):
+    pad = bound_pad(qtbot, console)
+    take(qtbot, console)
+    pan_to_50(qtbot, wire, console)
+    pad.move("lefty", -1.0)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+    pad.press("y")                     # the one press, nothing else held but the stick
+    qtbot.waitUntil(lambda: len(homes(wire, console)) == 1, timeout=2000)
+    n = last_seq(console)
+    qtbot.wait(400)
+    assert all_zero([m for m in mine(wire, console) if m.header.seq > n])
+    assert len(homes(wire, console)) == 1
+    pad.release("y")
+    pad.move("lefty", 0.0)
+    qtbot.wait(150)
+    pad.move("lefty", -1.0)
+    qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
+
+
+def test_old_settings_with_a_dead_man_key_still_drive_without_a_button(qtbot, wire, tmp_path, monkeypatch):
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "rover.json").write_text('{"mapping": {"deadman": "rightshoulder", "deadzone": 0.2}}')
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(cfg))
+    pads = FakePadBackend()
+    win = ConsoleWindow(wire.description, wire.bus(), label="test console", pad_backend=pads,
+                        settings=Settings("rover", cfg), usb_scanner=UsbScanner(enabled=False))
+    try:
+        assert not hasattr(win.mapping, "deadman") and win.mapping.deadzone == 0.2
+        win.show()
+        win.activateWindow()
+        qtbot.waitUntil(lambda: win.controller.control_state is not None and win._state is not None, timeout=8000)
+        win.pads = pads
+        pad = bound_pad(qtbot, win)
+        take(qtbot, win)
+        pad.move("lefty", -1.0)
+        qtbot.waitUntil(lambda: mine(wire, win)[-1].channels["linear"] > 0, timeout=2000)
+        win.setup_tab.mapping_changed.emit()
+        assert "deadman" not in win.settings.get("mapping")
+    finally:
+        win.shutdown()
+        win.deleteLater()
 
 
 def test_pad_pan_is_the_pan_buttons_only(qtbot, wire, console):
@@ -164,7 +253,6 @@ def test_pad_pan_is_the_pan_buttons_only(qtbot, wire, console):
     start = next(a.applied for a in console.controller.state.actuators if a.name == "pan")
     for axis in ("rightx", "righty", "leftx", "lefty"):
         pad.move(axis, -1.0)
-    pad.press("rightshoulder")
     qtbot.wait(400)
     assert all("pan" not in m.channels for m in mine(wire, console)), "no stick moves the pan"
     pad.press("dpleft")
@@ -195,9 +283,6 @@ def test_pad_unplug_zeroes_and_warns(qtbot, wire, console):
     pad = bound_pad(qtbot, console)
     take(qtbot, console)
     pad.move("lefty", -1.0)
-    pad.press("rightshoulder", False)
-    qtbot.wait(120)
-    pad.press("rightshoulder")
     qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
     seq = last_seq(console)
     console.pads.unplug("p1")
@@ -390,25 +475,25 @@ def test_setup_zeroes_a_held_key_on_the_next_tick_and_rearms_on_leaving(qtbot, w
     qtbot.keyRelease(console, K.Key_W)
 
 
-def test_setup_pad_deadman_and_stick_send_only_zero_then_rearm(qtbot, wire, console):
+def test_setup_pad_stick_sends_only_zero_then_rearms(qtbot, wire, console):
     pad = bound_pad(qtbot, console)
     take(qtbot, console)
     to_setup(qtbot, console)
     seq = last_seq(console)
     pad.move("lefty", -1.0)
     pad.move("rightx", -0.5)
-    pad.press("rightshoulder")
     qtbot.wait(500)
     new = [m for m in mine(wire, console) if m.header.seq > seq]
     assert len(new) >= 5 and all_zero(new)
-    assert console.setup_tab.pad_view.snap.buttons["rightshoulder"]          # still lit in the live view
+    assert console.setup_tab.pad_view.snap.axes["lefty"] == -1.0              # still shown in the live view
     leave_setup(qtbot, console)
     n = last_seq(console)
     qtbot.wait(400)
     assert all_zero([m for m in mine(wire, console) if m.header.seq > n])
-    pad.release("rightshoulder")
+    pad.move("lefty", 0.0)
+    pad.move("rightx", 0.0)
     qtbot.wait(120)
-    pad.press("rightshoulder")
+    pad.move("lefty", -1.0)
     qtbot.waitUntil(lambda: mine(wire, console)[-1].channels["linear"] > 0, timeout=2000)
 
 
@@ -499,7 +584,7 @@ def test_home_button_disabled_without_control(qtbot, wire, console):
     assert homes(wire, console) == [] and console.controller.homes_sent == 0
 
 
-def test_home_button_returns_pan_and_needs_the_deadman_again(qtbot, wire, console):
+def test_home_button_returns_pan_and_rearms_motion(qtbot, wire, console):
     take(qtbot, console)
     qtbot.waitUntil(console.bar.home.isEnabled, timeout=1000)
     pan_to_50(qtbot, wire, console)

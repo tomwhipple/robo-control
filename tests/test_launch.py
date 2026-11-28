@@ -124,7 +124,7 @@ def test_drive_stop_and_standoff(stack):
     wait_until(lambda: pose(run_dir)["x"] - start["x"] > 0.3, 10, "forward motion")
     assert seen["state"].mode == "MOVING"
 
-    # The dead-man: when the stream stops, the firmware stops by itself.
+    # When the stream stops, the firmware stops by itself.
     d.stop_stream()
     time.sleep(1.0)
     a = pose(run_dir)["x"]

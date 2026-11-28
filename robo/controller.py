@@ -1,6 +1,6 @@
 """Controller-side rules (docs/interfaces.md §2), shared by the console and the agent interface.
 
-No Qt here. Inputs come in through a neutral API (`set_motion`, `set_deadman`, `set_position`), so
+No Qt here. Inputs come in through a neutral API (`set_motion`, `set_motion_engaged`, `set_position`), so
 keyboard, game controller and agent drive the robot the same way; `tick()` is called at 20 Hz by
 whoever owns the loop and publishes one Intent only while this controller holds control.
 """
@@ -135,9 +135,10 @@ def new_controller_id(role: int) -> str:
 class Controller:
     """One controller of one robot. Thread-safe: bus callbacks arrive on the bus's threads.
 
-    Motion channels are sent as zero unless the dead-man is engaged AND has been seen released since
-    control was taken or a stop was latched, so re-taking control while a key or button is still held
-    does not move the robot until it is let go and pressed again.
+    Motion channels are sent as zero unless the motion input is engaged (a motion key held, a stick
+    deflected) AND has been seen neutral since control
+    was taken, a stop was latched or HOME ran, so a key or stick still deflected at that moment does not
+    move the robot until it has been let go once.
     """
 
     def __init__(
@@ -164,7 +165,7 @@ class Controller:
         self._lock = threading.RLock()
         self._motion = {c.name: 0.0 for c in description.motion_channels}
         self._positions: dict[str, float | None] = {c.name: None for c in description.position_channels}
-        self._deadman = False
+        self._engaged = False
         self._armed = False
         self._inhibited = False
         self._want = False
@@ -297,9 +298,10 @@ class Controller:
         with self._lock:
             self._motion[channel] = ch.clamp(value)
 
-    def set_deadman(self, engaged: bool) -> None:
+    def set_motion_engaged(self, engaged: bool) -> None:
+        """engaged: the motion input is live (key held, stick out of its deadzone)."""
         with self._lock:
-            self._deadman = bool(engaged)
+            self._engaged = bool(engaged)
             if not engaged and not self._inhibited:
                 self._armed = True
 
@@ -307,7 +309,7 @@ class Controller:
         """While inhibited the Intent stream continues but motion is zero and setpoints do not change.
 
         Entering disarms, and nothing arms while inhibited, so after leaving, motion stays zero until the
-        dead-man has been released once (as after a take or a stop).
+        motion input has been neutral once (as after a take or a stop).
         """
         with self._lock:
             self._inhibited = bool(inhibited)
@@ -352,8 +354,8 @@ class Controller:
             return dict(self._motion)
 
     @property
-    def deadman(self) -> bool:
-        return self._deadman
+    def motion_engaged(self) -> bool:
+        return self._engaged
 
     # -- commands ----------------------------------------------------------------------------------
     def _request(self, action: int) -> None:
@@ -423,9 +425,9 @@ class Controller:
         with self._lock:
             if not self._holds():
                 return None
-            if not self._deadman and not self._inhibited:
+            if not self._engaged and not self._inhibited:
                 self._armed = True
-            live = self._deadman and self._armed and not self.stopped and not self._inhibited
+            live = self._engaged and self._armed and not self.stopped and not self._inhibited
             msg = pb.Intent(controller_id=self.id)
             for c in self.description.motion_channels:
                 msg.channels[c.name] = c.clamp(self._motion[c.name]) if live else 0.0

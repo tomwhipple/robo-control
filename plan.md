@@ -13,7 +13,7 @@
 | Video                                     | **Recorded at the camera, off the bus**, as a video file plus per-frame capture times, listed in the session manifest | Video need not be on the bus if it can be correlated later; the bench cameras already record this way (mp4 + `.pts`)                                                                                                              | Live viewing needs its own stream per camera                                                                  |
 | Message schemas                           | **Protobuf**, using Foxglove's published schemas where one exists                                                     | Rerun and Lichtblick decode them without custom code; unknown Protobuf messages are still plottable by reflection                                                                                                                 | None found                                                                                                    |
 | History view                              | **Rerun**, pinned, in its own window (accepted, at least at first)                                                             | Native viewer; time series, message table, video, 3-D; reads MCAP; imports MuJoCo models (0.44, 2026-11-25); serves live data and files                                                                                           | Breaking releases every few weeks; a second window; native video playback had problems in 0.24, not rechecked |
-| Teleop, live state, safety bar, authority | **Build new in robo-control**, rover first                                                                            | No tool surveyed can command a robot with a dead-man. Console v2 seemed very buggy on a brief try, so it is a source of parts and tests, not the base                                                                             | Python's run-time errors: covered by tests and crash reporting (§3)                                                                                    |
+| Teleop, live state, safety bar, authority | **Build new in robo-control**, rover first                                                                            | No tool surveyed can command a robot safely (stop on loss of commands, control hand-over). Console v2 seemed very buggy on a brief try, so it is a source of parts and tests, not the base                                                                             | Python's run-time errors: covered by tests and crash reporting (§3)                                                                                    |
 | Agent interface                           | **Build** a small MCP server over the bus                                                                             | Every existing robot MCP server wraps ROS. MCP is model-agnostic, so local and hosted models both work                                                                                                                            | —                                                                                                             |
 | Framework                                 | **Not ROS 2, not ArduPilot/MAVLink, not LeRobot**                                                                     | ROS 2: macOS is Tier 3 (source build) and micro-ROS for ESP-IDF says "not ready for production use". MAVLink: no biped support. LeRobot: assumes the host drives the servo bus at ~30 Hz, and derives timestamps from frame index | Revisit ROS 2 only if the rover reaches lidar SLAM (its design's stage 4)                                     |
 
@@ -44,7 +44,7 @@ side and the bus on the other, and it is the only thing that does.
 - The simulator replaces the firmware below the adapter, so the adapter under test is the adapter that
   runs on the robot.
 - The adapter never originates motion. It relays each command it receives, one for one, and stops when
-  they stop, so the firmware's own timeout remains the dead-man.
+  they stop, so the firmware's own command timeout is what stops the robot.
 - The adapter holds the robot's control lease, so authority works with no console running.
 - Until the biped's Pi is fitted, its adapter runs on whichever machine runs the console.
 
@@ -105,14 +105,14 @@ Decided: **Python for the console, C++ for everything that runs on a robot.**
 |                    | For                                                                                                                                                                                                       | Against                                                                                                                                                |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Python (PyQt6)** | MuJoCo's official bindings (3-D view, twins); Rerun's layouts are scriptable only from Python; pyqtgraph; zenoh and MCAP libraries; console v2's working parts and tests can be reused; fastest to change | Errors surface at run time, so it depends on tests; needs a venv on each machine                                                                       |
-| **C++ (Qt)**       | One language with `roverd` and both firmwares, so bus, lease and dead-man code is written once; MuJoCo is a C library; zenoh-cpp and MCAP C++ exist; the biped repo's sanitizer and lint gates carry over | Slowest UI iteration; Rerun has no C++ layout API; nothing reusable from v2's Python; plotting needs another library                                   |
+| **C++ (Qt)**       | One language with `roverd` and both firmwares, so bus, lease and stop code is written once; MuJoCo is a C library; zenoh-cpp and MCAP C++ exist; the biped repo's sanitizer and lint gates carry over | Slowest UI iteration; Rerun has no C++ layout API; nothing reusable from v2's Python; plotting needs another library                                   |
 | **Rust**           | Zenoh and Rerun are both Rust, and embedding the Rerun viewer in our own window (History as a tab, not a second window) is only possible here; strict compiler suits agent-written code                   | No Qt: a different UI toolkit (egui); MuJoCo bindings are community-maintained (not checked); a third language with no existing code in either project |
 | **Swift**          | Best native macOS feel                                                                                                                                                                                    | macOS only, and the console is a function that may run on the Linux server; no Zenoh Swift binding is listed                                           |
 
 Why Python: the console is mostly views over MuJoCo, plots and Rerun, where Python has the first-class
 libraries, and UI work is where iteration speed matters.
 
-To keep the safety rules in one place: the lease, dead-man and stop logic is a small C++ library, which
+To keep the safety rules in one place: the lease and stop logic is a small C++ library, which
 `roverd` needs in C++ anyway, and the Python console loads it (as v2 loads `libbimo_console`).
 
 **Crash reporting.** Python's weakness is that errors surface at run time, so every one is caught and
@@ -137,7 +137,7 @@ reported:
 robo-control/
   requirements.md  plan.md  AGENTS.md
   schemas/         Protobuf messages
-  core/            C++: topics, control lease, dead-man, stop; Python binding
+  core/            C++: topics, control lease, stop
   robo/logger/     MCAP writer, session manifest, importers
   robo/console/    window shell, safety bar, tabs, gamepad, keymap
   robo/agent/      MCP server
@@ -180,7 +180,7 @@ Each phase ends with something that runs and a check that proves it.
 
 ### Phase 1: core
 
-- `schemas`, `core` (lease, dead-man, stop, source stamping) with its Python binding, and the logger.
+- `schemas`, `core` (lease, stop, source stamping), and the logger.
 - *Check:* a scripted fake robot publishes for 10 min; the session opens in Rerun; a test reads the MCAP
   back complete and in order with both timestamps; lease tests cover take, pre-empt, expiry and stop.
 
@@ -190,9 +190,9 @@ Each phase ends with something that runs and a check that proves it.
   rendering the mast camera.
 - `roverd` in C++, built for macOS and the Pi, running against the twin.
 - Console shell: safety bar, Current-state tab (schematic with commanded and measured wheel speeds and
-  pan angle, pack voltage, range), camera pane, game controller with a held dead-man, keyboard.
+  pan angle, pack voltage, range), camera pane, game controller, keyboard.
 - *Check:* **Tom drives the simulated rover around the room with the controller.** Releasing the
-  dead-man, killing the console, and driving at a wall each stop it, the last by the firmware rule in
+  sticks, killing the console, and driving at a wall each stop it, the last by the firmware rule in
   the twin. Automated tests assert the same on the serial line.
 
 ### Phase 3: record, history, playback

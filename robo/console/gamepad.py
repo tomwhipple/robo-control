@@ -207,7 +207,6 @@ def open_backend() -> PadBackend:
 
 @dataclass
 class PadMapping:
-    deadman: str = "rightshoulder"
     linear: str = "lefty"
     linear_invert: bool = True      # stick up reads negative; up = forward
     angular: str = "rightx"
@@ -232,7 +231,7 @@ class PadMapping:
 
 @dataclass
 class PadCommand:
-    deadman: bool = False
+    engaged: bool = False   # a motion axis is outside the deadzone: the sprung stick is the hold-to-drive
     forward: float = 0.0    # -1..1 before the speed scale
     turn: float = 0.0
     pan_rate: float = 0.0   # channel units per second, + = towards the channel's max
@@ -243,6 +242,7 @@ class PadCommand:
 
 
 def _dz(v: float, deadzone: float) -> float:
+    """Zero inside the deadzone; outside, rescaled so the output ramps from zero at its edge."""
     if abs(v) <= deadzone:
         return 0.0
     return (abs(v) - deadzone) / (1 - deadzone) * (1 if v > 0 else -1)
@@ -266,7 +266,6 @@ class PadReader:
         b, a = snap.buttons, snap.axes
         stop_now, take_now, home_now = b.get(m.stop, False), b.get(m.take, False), b.get(m.home, False)
         cmd = PadCommand(
-            deadman=b.get(m.deadman, False),
             stop=stop_now and not self._prev.get("stop", False),
             take=take_now and not self._prev.get("take", False),
             home=home_now and not self._prev.get("home", False),
@@ -280,4 +279,5 @@ class PadReader:
         # Pan comes from the two pan buttons only: a stick that rests off centre must not aim the robot.
         cmd.pan_rate = (b.get(m.pan_left, False) - b.get(m.pan_right, False)) * m.pan_rate
         cmd.forward, cmd.turn = _dz(fwd, m.deadzone), _dz(turn, m.deadzone)
+        cmd.engaged = cmd.forward != 0.0 or cmd.turn != 0.0
         return cmd

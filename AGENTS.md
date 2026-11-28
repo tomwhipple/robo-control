@@ -39,7 +39,7 @@ beside this one (`robots.json`). This repo knows a robot only through its `robo/
 
 ## Safety rules are tested on the wire
 
-A test of a safety rule (dead-man, stop, control hand-over) asserts the messages a robot adapter
+A test of a safety rule (motion zeroing, stop, control hand-over) asserts the messages a robot adapter
 receives, not the state of a widget. The adapter-side rules are in `core/` (C++), the controller-side
 rules in `robo/controller.py`; neither is reimplemented elsewhere.
 

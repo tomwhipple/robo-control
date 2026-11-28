@@ -132,7 +132,6 @@ class SetupTab(QWidget):
         self.layout_combo.addItems(["Two sticks", "Single stick (left)"])
         self.layout_combo.currentIndexChanged.connect(lambda i: self._set("single_stick", i == 1))
         form.addRow("Driving", self.layout_combo)
-        form.addRow("Dead-man (hold)", combo("deadman", BUTTONS, bl_))
         lin = QHBoxLayout()
         lin.addWidget(combo("linear", AXES, al_), 1)
         self.lin_inv = QCheckBox("invert")
@@ -173,7 +172,7 @@ class SetupTab(QWidget):
         sp.addWidget(self.speed_label)
         form.addRow("Max speed", sp)
         form.addRow("", _caption("Max speed scales the motion channels for the pad and the keys "
-                                 "(Shift with a key gives full speed). Motion from the pad needs the dead-man held."))
+                                 "(Shift with a key gives full speed). The sticks drive directly; letting go stops."))
         reset = QPushButton("Restore defaults")
         reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         reset.clicked.connect(self._defaults)
@@ -251,8 +250,8 @@ class SetupTab(QWidget):
     def _highlight(self) -> None:
         m = self.mapping
         v = self.pad_view
-        v.highlight = {m.deadman: theme.OK, m.stop: theme.BAD, m.take: theme.INFO}
-        v.role_names = {m.deadman: "dead-man", m.stop: "STOP", m.take: "take control"}
+        v.highlight = {m.stop: theme.BAD, m.take: theme.INFO}
+        v.role_names = {m.stop: "STOP", m.take: "take control"}
         v.highlight.update({m.pan_left: theme.COMMANDED, m.pan_right: theme.COMMANDED, m.home: theme.HOME})
         v.role_names.update({m.pan_left: "pan", m.pan_right: "pan", m.home: "home"})
         v.update()

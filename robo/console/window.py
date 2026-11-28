@@ -72,7 +72,7 @@ class ConsoleWindow(QMainWindow):
                                   description.id)
         self.pad_reader = PadReader(self.mapping)
         self.pad_snapshot = None
-        self.pad_deadman = False
+        self.pad_engaged = False
         self._pad_was_bound: str | None = None
         self._state: pb.State | None = None
         self._state_rx: float | None = None
@@ -272,14 +272,14 @@ class ConsoleWindow(QMainWindow):
             self.pad_notice.hide()
         elif self.binding.unplugged and self._pad_was_bound:
             self.pad_notice.show_text(f"Game controller “{self._pad_was_bound}” unplugged — "
-                                      "dead-man released, motion zeroed. Plug it back in to resume.")
+                                      "motion zeroed. Plug it back in to resume.")
             self._pad_was_bound = None
         cmd = self.pad_reader.command(snap) if snap is not None else None
         if snap is None:
             self.pad_reader.reset()
         if self.input_inhibited:
             cmd = None   # still read (edges keep tracking) and drawn, never acted on
-        self.pad_deadman = bool(cmd and cmd.deadman)
+        self.pad_engaged = bool(cmd and cmd.engaged)
         if cmd and cmd.stop:
             self.stop("game controller STOP")
         if cmd and cmd.take:
@@ -458,13 +458,12 @@ class ConsoleWindow(QMainWindow):
 
         bound = self.binding.bound
         if bound is not None:
-            held = self.pad_deadman
+            live = self.pad_engaged
             name = bound.name if len(bound.name) <= 26 else bound.name[:25] + "…"
             if self.input_inhibited:
                 self.bar.set_pad(name, "testing — not driving", theme.INFO)
             else:
-                self.bar.set_pad(name, "dead-man HELD" if held else "dead-man released",
-                                 theme.OK if held else theme.TEXT)
+                self.bar.set_pad(name, "driving" if live else "idle", theme.OK if live else theme.TEXT)
         elif self.binding.unplugged:
             self.bar.set_pad("UNPLUGGED", self.binding.wanted_name or "", theme.BAD)
         else:
