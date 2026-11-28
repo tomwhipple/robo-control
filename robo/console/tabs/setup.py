@@ -22,7 +22,7 @@ KEYS = [("W / ↑", "forward"), ("S / ↓", "back"), ("A / ←", "turn left"), (
         ("Shift (held)", "full speed instead of the max-speed scale"), ("Q / E", "pan left / right, 5° a press"),
         ("Space / Esc", "STOP (Esc also while typing)"), ("T", "take control"), ("R", "release control"),
         ("H", "HOME (needs control)"),
-        ("⌘N" if sys.platform == "darwin" else "Ctrl+N", "New Connection (opens a new window)")]
+        ("⌘N" if sys.platform == "darwin" else "Ctrl+N", "New Connection…")]
 
 
 def _caption(text: str) -> QLabel:
@@ -208,6 +208,7 @@ class SetupTab(QWidget):
 
         self.connection = RobotConnectionBox(controller.robot_id, controller.id,
                                              f"{controller.label} ({role_name(controller.role)})")
+        self.connection.setMinimumWidth(380)    # room for the keyboard map's actions below it
         right.addWidget(self.connection)
         right.addWidget(kb)
         right.addStretch(1)

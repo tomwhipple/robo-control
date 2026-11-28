@@ -9,8 +9,9 @@ uses too.
 
 `python -m robo.console` with no robot (and `make console` with no `ROBOT`) opens the New Connection dialog
 first; choosing an entry opens that window and the chooser exits once it is up; Cancel exits (0).
+`--new-connection` opens a window with its New Connection dialog already showing.
 
-Every console window (and the external-cameras window) carries the robot-head icon
+Every console window (the chooser and the external-cameras window too) carries the robot-head icon
 (`robo/console/assets/icon.svg`). On macOS they also run as the application **Robo Control** in the menu
 bar, Cmd-Tab, the Dock and Activity Monitor. macOS names a process after the app bundle its executable lies
 in, so the window process re-executes itself (same pid, arguments and environment) through

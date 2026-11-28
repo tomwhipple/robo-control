@@ -462,12 +462,6 @@ class Opening(QObject):
 
 
 # -- the dialog ----------------------------------------------------------------------------------------
-def _is_text_entry(w: QWidget | None) -> bool:
-    if isinstance(w, QLineEdit):
-        return not w.isReadOnly()
-    return isinstance(w, QComboBox) and w.isEditable()
-
-
 class NewConnectionDialog(QDialog):
     """Modeless: the window it was opened from keeps driving (its 20 Hz tick, STOP button and keys work
     while this is open). Opened from a window (`stop` given), Esc sends STOP to that window's robot and
@@ -543,7 +537,7 @@ class NewConnectionDialog(QDialog):
             item.setExpanded(True)
             self._groups[g] = item
             self._keys[g] = []
-        self.tree.currentItemChanged.connect(lambda *_: self._update_buttons())
+        self.tree.currentItemChanged.connect(lambda *_: self._selection_changed())
         self.tree.itemDoubleClicked.connect(lambda item, _c: self._open_item(item))
         lay.addWidget(self.tree, 1)
 
@@ -669,11 +663,17 @@ class NewConnectionDialog(QDialog):
         return False
 
     def _select_first(self) -> None:
+        """The first entry that can be opened and is not this window's own robot."""
         for key, e in self.entries.items():
-            if e.launch is not None and not e.why_not:
+            if e.launch is not None and not e.why_not and "open in this window" not in e.note:
                 self._select(key)
                 return
         self._select(OTHER_KEY)
+
+    def _selection_changed(self) -> None:
+        if self.opening is not None and self.opening.state == FAILED:
+            self.opening = None              # the failure was about the previous choice
+        self._update_buttons()
 
     def selected(self) -> Entry | None:
         return self.entries.get(self._current_key())
@@ -777,7 +777,7 @@ class NewConnectionDialog(QDialog):
                 self._stop("Esc key (New Connection dialog)")
                 self.reject()
                 return True
-            if ev.key() == Qt.Key.Key_Space and not _is_text_entry(QApplication.focusWidget()) \
+            if ev.key() == Qt.Key.Key_Space and not isinstance(QApplication.focusWidget(), QLineEdit) \
                     and not ev.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
                 self._stop("Space key (New Connection dialog)")
                 return True
