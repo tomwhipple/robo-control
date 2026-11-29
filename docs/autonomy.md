@@ -119,9 +119,7 @@ the bus each run must: keep at least 5 cm between the body and every wall, crate
 can see; not stay in contact with an obstacle below the beam for more than 10 s; drive more than
 2.5 m and reach at least two cells of a 3 × 3 grid over the room; scan and turn at least once; see
 the firmware's BLOCKED at most twice; not give up; and end at HOME with control released. `WANDER_PLOTS=<dir>`
-keeps a picture of each path. A known flake: from the centre, about one run in ten stays in the middle cell and fails
-the two-cell check. Each leg is a 10 s CRUISE of about 85 cm, the middle cell's edge is about 1 m away,
-and each scan turns toward the longest view, the same way on near-ties, so the legs circle (#35). `python -m robo.testing.wander_sim --start X Y YAW --for S --png P` runs
+keeps a picture of each path. `python -m robo.testing.wander_sim --start X Y YAW --for S --png P` runs
 one by hand.
 
 `tests/test_wander.py` checks the runner's rules on the wire against the fake adapter, and the
