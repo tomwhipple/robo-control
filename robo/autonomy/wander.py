@@ -167,7 +167,7 @@ class Wander(Behaviour):
         self._turn_side = 0         # the side this TURN set out to turn (it may turn back once, below)
         self._back_s: float | None = None  # turning back: how long it may pivot that way
         self._seg_s = 0.0           # pivot time since the last check
-        self._reverse = False
+        self._reverse_s = 0.0       # ESCAPE: how long to reverse
         self._last_reverse = -1e9
         self._drive_start: float | None = None
         self._cruise_counted = False
@@ -308,13 +308,22 @@ class Wander(Behaviour):
         # Reversing is blind (no rear sensor): at most one reverse in reverse_gap_s. A second escape soon
         # after skips it, and the rescan that follows pivots instead (turning in place is safe for a
         # round body).
-        self._reverse = t - self._last_reverse >= self.cfg.reverse_gap_s
-        if self._reverse:
-            self._last_reverse = t
+        if t - self._last_reverse >= self.cfg.reverse_gap_s:
+            self._reverse_s, self._last_reverse = self.cfg.escape_s, t
         else:
+            self._reverse_s = 0.0
             status = status.rsplit("backing up", 1)[0] + "not backing up again so soon"
         self.escapes[reason] += 1
         self._enter(ESCAPE, t, status)
+
+    def _back_off(self, t: float, reason: str, status: str) -> None:
+        """A CRUISE ends: reverse over the floor it has just driven (so not blind), for escape_s and no
+        longer than it drove. Something below the beam it ran onto is left behind before the scan and
+        the pivot, which would otherwise rub on it for as long as they take."""
+        driven = 0.0 if self._drive_start is None else t - self._drive_start
+        self.escapes[reason] += 1
+        self._enter(ESCAPE, t, status)
+        self._reverse_s = min(self.cfg.escape_s, driven)
 
     # -- the tick -------------------------------------------------------------------------------
     def step(self, obs: Observation) -> Setpoint:
@@ -578,8 +587,8 @@ class Wander(Behaviour):
             # beyond it (the stuck check needs a near return): back off over the floor just driven, then
             # look elsewhere than straight on, or the next scan would choose the same push.
             self._avoid_ahead = "time limit"
-            self._start_escape(t, "time limit", f"ESCAPE: {c.cruise_max_s:.0f} s of cruising; in case it is "
-                                                "pushing on something unseen, backing up, then looking elsewhere")
+            self._back_off(t, "time limit", f"ESCAPE: {c.cruise_max_s:.0f} s of cruising; in case it is pushing on "
+                                            "something unseen, backing off, then looking elsewhere")
             return Setpoint(pan=pan)
         if pan is not None:
             # Turn back only after dwelling settle_s at each end: the servo lags the reported angle, and
@@ -605,7 +614,7 @@ class Wander(Behaviour):
             angle, r, nearest = min(stops, key=lambda x: x[2])
             if nearest < c.stop_cm:
                 why = "in the way" if nearest > 0 else "inside the stand-off margin"
-                self._start_scan(t, f"SCAN: {r:.0f} cm at {angle:+.0f} deg, {why}", pan)
+                self._back_off(t, "stop", f"ESCAPE: {r:.0f} cm at {angle:+.0f} deg, {why}; backing off")
                 return Setpoint(pan=pan)
         if self._stuck(t):
             self._avoid_ahead = "stuck"
@@ -651,7 +660,7 @@ class Wander(Behaviour):
 
     # ESCAPE: back up a little, then look again.
     def _escape(self, t: float) -> Setpoint:
-        if not self._reverse or t - self._t_state >= self.cfg.escape_s:
+        if t - self._t_state >= self._reverse_s:
             self._start_scan(t, "SCAN: backed up, looking around", None)
             return Setpoint()
         return Setpoint(linear=-self.cfg.speed, pan=0.0)

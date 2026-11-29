@@ -19,7 +19,7 @@ ROVER = launch.robot_repo("rover")
 DURATION_S = float(os.environ.get("WANDER_SECONDS", "120"))
 MIN_PATH_M = 2.5
 MARGIN_M = 0.05            # clearance kept beyond the body radius from everything the sensor can see
-MAX_HIDDEN_CONTACT_S = 10  # an obstacle below the beam: the stuck check must get it free within this
+MAX_HIDDEN_CONTACT_S = 12  # an obstacle below the beam: the CRUISE time limit (10 s) and its back-off bound a push
 
 pytestmark = [
     pytest.mark.wander_sim,

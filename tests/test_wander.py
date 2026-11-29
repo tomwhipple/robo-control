@@ -389,8 +389,11 @@ def test_cruise_stops_for_a_near_return_before_the_stand_off():
     w._start_cruise(0.0, [(0.0, 300)], "CRUISE: test")
     sp = w.step(obs(0.05, 300, 0.0))
     assert sp.linear > 0
-    w.step(obs(0.10, 105, 10.0))
-    assert w.state == wd.SCAN and w.status == "SCAN: 105 cm at +10 deg, in the way"
+    w.step(obs(1.10, 105, 10.0))
+    # It backs off over the floor it drove (no longer than it drove), then scans.
+    assert w.state == wd.ESCAPE and w.status == "ESCAPE: 105 cm at +10 deg, in the way; backing off"
+    assert w.step(obs(1.15, 105, 10.0)).linear < 0
+    assert w.step(obs(2.20, 125, 10.0)).linear == 0 and w.state == wd.SCAN
 
 
 def test_the_firmware_stand_off_while_cruising_means_escape():
@@ -479,6 +482,7 @@ def test_the_cruise_time_limit_backs_off_and_looks_elsewhere():
     i = next(i for i, (st, s) in enumerate(states) if st == wd.ESCAPE)
     assert states[i - 1][0] == wd.CRUISE and "10 s of cruising" in states[i][1], states
     assert states[i + 1][0] == wd.SCAN and states[i + 2][0] == wd.TURN, states
+    assert states[i][1].endswith("backing off, then looking elsewhere"), states
     assert w.escapes["time limit"] >= 1
 
 
@@ -512,7 +516,7 @@ def sign_of(x):
 def instant_stops(changes):
     """CRUISEs that the stop rule ended within 1 s: SCAN chose what CRUISE would not drive."""
     return [(t0, s1) for (t0, st0, _), (t1, st1, s1) in zip(changes, changes[1:])
-            if st0 == wd.CRUISE and st1 == wd.SCAN and t1 - t0 < 1.0
+            if st0 == wd.CRUISE and st1 == wd.ESCAPE and t1 - t0 < 1.0
             and ("in the way" in s1 or "stand-off" in s1)]
 
 
