@@ -275,13 +275,13 @@ def test_stop_from_anyone_ends_a_drive_and_the_agent_does_not_clear_it(wire, age
     t_stop = next(r.t for r in wire.adapter.received if r.topic == "cmd/stop")
     th.join(5)
     r = results["r"]
-    assert r.structured["outcome"] == "stopped" and "bystander (hands off)" in body(r), body(r)
+    assert r.structured["outcome"] == "stopped" and "bystander" in body(r) and "hands off" in body(r), body(r)
     assert "Do not drive again" in body(r)
     assert not [x for x in wire.adapter.relayed if x.t >= t_stop]
     assert wire.adapter.stopped
     # The next drive is refused without a take: the agent never clears another's stop.
     r2 = call(agent, "drive", {"robot": "rover", "linear": 0.3, "seconds": 1.0})
-    assert r2.is_error and "STOP from bystander" in body(r2)
+    assert r2.is_error and "bystander" in body(r2).split("\n")[0], body(r2)
     assert [x.msg.action for x in from_agent(wire, agent, "control/request")] == [
         pb.ControlRequest.ACTION_TAKE, pb.ControlRequest.ACTION_RELEASE]
     assert wire.adapter.stopped
@@ -305,7 +305,8 @@ def test_the_stop_tool_stops_any_robot_even_one_a_human_drives(wire, agent):
     assert wait(lambda: len(from_agent(wire, agent, "cmd/stop")) == 3)
     # A robot that has not answered still gets the STOP on its key.
     unseen = []
-    wire.bus().subscribe(busmod.robot_key("ghost", "cmd/stop"), lambda k, m: unseen.append(m))
+    wire.adapter_bus.subscribe(busmod.robot_key("ghost", "cmd/stop"), lambda k, m: unseen.append(m))
+    time.sleep(1.0)       # the new subscription reaches the agent's session (a real adapter's is long declared)
     g = call(agent, "stop", {"robot": "ghost"})
     assert g.is_error and "published on its key anyway" in body(g)
     assert wait(lambda: len(unseen) == 3)
@@ -412,9 +413,17 @@ def test_tool_calls_are_notes_on_the_bus_and_recording_is_reported(wire, agent):
     notes = []
     b = wire.bus()
     b.subscribe(busmod.session_key("note"), lambda k, m: notes.append(m))
+    # A new peer links up with the agent's through the adapter's gossip: until then notes do not reach it.
+    for _ in range(30):
+        call(agent, "list_robots")
+        if wait(lambda: notes, 0.3):
+            break
+    assert notes, "the test's bus never linked up with the agent's"
+    time.sleep(0.2)
+    notes.clear()
     call(agent, "read_state", {"robot": "rover"})
     call(agent, "drive", {"robot": "rover", "linear": 0.2, "seconds": 0.2})
-    assert wait(lambda: len(notes) >= 3)
+    assert wait(lambda: len(notes) >= 3, 5)
     assert all(n.author == "agent:test agent" for n in notes)
     texts = [n.text for n in notes]
     assert texts[0].startswith("read_state rover")
@@ -429,7 +438,7 @@ def test_tool_calls_are_notes_on_the_bus_and_recording_is_reported(wire, agent):
             time.sleep(0.2)
     threading.Thread(target=logger, daemon=True).start()
     try:
-        assert wait(lambda: agent.recording()["state"] == "recording")
+        assert wait(lambda: agent.recording()["state"] == "recording", 5)
         assert "recording: session s1" in body(call(agent, "read_state", {"robot": "rover"}))
     finally:
         run.set()

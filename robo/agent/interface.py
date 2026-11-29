@@ -481,6 +481,14 @@ class AgentInterface:
         stops = list(link.stops)
         return bool(stops) and stops[-1].sender_id == link.controller.id
 
+    def _whose_stop(self, link: Link) -> str:
+        """' from <sender> (<reason>)' for the latest Stop seen; else the adapter's latest STOP event says it."""
+        stops = [s for s in list(link.stops) if s.sender_id != link.controller.id]
+        if stops:
+            return f" from {stops[-1].sender_id}" + (f" ({stops[-1].reason})" if stops[-1].reason else "")
+        events = [e for _, e in list(link.events) if e.code == "STOP"]
+        return f" ({events[-1].text})" if events else ""
+
     def _unfit(self, link: Link) -> str:
         c = link.controller
         st, age = c.state, c.link_age_s()
@@ -542,9 +550,7 @@ class AgentInterface:
             return self._refuse(link, f"control is held by {who}; this agent does not take it"
                                 + (" (a human always has priority)" if cs.holder_role == pb.ROLE_HUMAN else ""), args)
         if cs.stopped and not self._own_stop_latched(link):
-            stops = list(link.stops)
-            by = f" from {stops[-1].sender_id}" + (f" ({stops[-1].reason})" if stops[-1].reason else "") if stops else ""
-            return self._refuse(link, f"a STOP{by} is latched. This agent does not clear another's stop: a person "
+            return self._refuse(link, f"a STOP{self._whose_stop(link)} is latched. This agent does not clear another's stop: a person "
                                       "clears it by taking control in a console (then releasing it).", args)
         unfit = self._unfit(link)
         if unfit:
@@ -621,9 +627,7 @@ class AgentInterface:
                     time.sleep(0.01)
                 if self._own_stop_latched(link):
                     return "stopped", "this agent's own stop"
-                stops = [s for s in list(link.stops) if s.sender_id != c.id]
-                by = f" by {stops[-1].sender_id}" + (f" ({stops[-1].reason})" if stops[-1].reason else "") if stops else ""
-                return "stopped", f"a STOP was latched{by}"
+                return "stopped", f"a STOP{self._whose_stop(link)} was latched"
             if not c.holds_control:
                 cs = c.control_state
                 if cs is not None and cs.holder_id:
