@@ -61,12 +61,12 @@ def camera_video_key(robot_id: str, camera: str) -> str:
 
 def lab_pose_key(robot_id: str) -> str:
     """`<ns>/lab/pose/<robot>`: the robot's pose in the lab frame from the lab cameras (docs/lab-tags.md)."""
-    return f"{namespace()}/lab/pose/{robot_id}"
+    return lab_key(f"pose/{robot_id}")
 
 
 def lab_tags_key(camera: str) -> str:
     """`<ns>/lab/camera/<camera>/tags`: what the tag service saw in each frame of a lab camera."""
-    return f"{namespace()}/lab/camera/{camera}/tags"
+    return lab_key(f"camera/{camera}/tags")
 
 
 def host_clock_key(host: str | None = None) -> str:
