@@ -61,7 +61,9 @@ reason, of a window this one is opening after its New Connection dialog was clos
   cameras from `Info.cameras` (MJPEG), one large and one inset, stacked or single, with frame age and the
   range overlaid. Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
   one bar per actuator.
-- **History.** Recorded sessions and the Rerun viewer (`robo/console/tabs/history.py`).
+- **History.** Recorded sessions and the Rerun viewer (`robo/console/tabs/history.py`): per robot its plots,
+  state and messages, and the lab frame from above when the lab tag service saw it
+  ([recording.md](recording.md#opening-a-session)).
 - **Events.** Robot Events, control changes, Stops and session Notes in source-time order, filterable by
   severity and text; a line to add a Note to the session.
 - **Setup.** Bind a game controller, see its sticks and buttons live, change its mapping, deadzone and the

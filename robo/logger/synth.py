@@ -1,4 +1,5 @@
-"""Synthetic sessions for tests and demos: a rover-like robot driven through a short run."""
+"""Synthetic sessions for tests and demos: a rover-like robot driven through a short run, optionally seen by a lab
+camera's tag service (docs/lab-tags.md)."""
 from __future__ import annotations
 
 import math
@@ -22,18 +23,23 @@ def _hdr(t: int, seq: int) -> pb.Header:
 
 
 def write_demo_session(directory: str | Path, robot: str = "rover", seconds: float = 12.0, rate_hz: float = 20.0,
-                       t0_ns: int = T0_NS) -> Path:
-    """Write one finalised session directory (no bus needed) and return its path."""
+                       t0_ns: int = T0_NS, lab: bool = False) -> Path:
+    """Write one finalised session directory (no bus needed) and return its path.
+
+    `lab`: the tag service's messages too (`lab_messages`), the robot driving one lap of a circle in the lab frame."""
     rec = Recorder(_NullBus(), directory, idle_s=1e6, preroll_s=0.0)  # type: ignore[arg-type]
     rec.sessions_dir.mkdir(parents=True, exist_ok=True)
     key = lambda topic: robo_bus.robot_key(robot, topic)  # noqa: E731
     seq = 0
 
-    def put(topic: str, msg: Any, t: int, latency_ns: int = 2_000_000) -> None:
+    def put_key(k: str, msg: Any, t: int, latency_ns: int = 2_000_000) -> None:
         nonlocal seq
         seq += 1
         msg.header.CopyFrom(_hdr(t, seq))
-        rec._handle(key(topic) if not topic.startswith("!") else robo_bus.session_key(topic[1:]), msg, t + latency_ns)
+        rec._handle(k, msg, t + latency_ns)
+
+    def put(topic: str, msg: Any, t: int, latency_ns: int = 2_000_000) -> None:
+        put_key(key(topic) if not topic.startswith("!") else robo_bus.session_key(topic[1:]), msg, t, latency_ns)
 
     put("info", pb.Info(robot_id=robot, kind="diff_drive", firmware_version="0.3", description_commit="abc1234",
                         simulated=True, cameras={"front": "http://127.0.0.1:8081/stream"}), t0_ns)
@@ -44,6 +50,8 @@ def write_demo_session(directory: str | Path, robot: str = "rover", seconds: flo
     put("event", pb.Event(severity=pb.SEVERITY_INFO, code="CONTROL_TAKEN", text="console"), t0_ns + 21_000_000)
     put("!note", pb.Note(author="tw", text="demo run start"), t0_ns + 30_000_000)
     n = int(seconds * rate_hz)
+    lab_msgs = iter(lab_messages(robot, t0_ns + 100_000_000, seconds) if lab else ())
+    pending = next(lab_msgs, None)
     for i in range(n):
         t = t0_ns + 100_000_000 + int(i * 1e9 / rate_hz)
         s = i / rate_hz
@@ -52,6 +60,9 @@ def write_demo_session(directory: str | Path, robot: str = "rover", seconds: flo
         blocked = 6.0 < s < 7.0
         left = (lin - ang) * 150
         right = (lin + ang) * 150
+        while pending is not None and pending[2] <= t:
+            put_key(*pending, latency_ns=30_000_000)
+            pending = next(lab_msgs, None)
         put("cmd/intent", pb.Intent(controller_id="console", channels={"linear": lin, "angular": ang, "pan": 0.0}), t)
         put("state", pb.State(
             mode="BLOCKED" if blocked else ("MOVING" if abs(lin) > 0.01 else "IDLE"),
@@ -72,8 +83,54 @@ def write_demo_session(directory: str | Path, robot: str = "rover", seconds: flo
         if i == int(9 * rate_hz):
             put("cmd/stop", pb.Stop(sender_id="console", reason="demo stop"), t)
             put("event", pb.Event(severity=pb.SEVERITY_ERROR, code="STOP", text="stopped by console"), t + 1_000_000)
+    while pending is not None:
+        put_key(*pending, latency_ns=30_000_000)
+        pending = next(lab_msgs, None)
     rec.stop = lambda: None  # type: ignore[method-assign]
     sess_dir = rec._sess["dir"] if rec._sess else None
     rec._close_session()
     assert sess_dir is not None
     return Path(sess_dir)
+
+
+LAB_RATE_HZ = 5.0
+LAB_CIRCLE = (0.0, 0.7, 0.5)                 # centre x, y and radius (m) of the synthetic robot's lap
+LAB_CAMERA_AT = (0.0, -0.9, 1.3)              # the synthetic camera, behind tag 20
+LAB_AMBIGUOUS = (7, 23, 41)                   # pose indices published `ambiguous`
+
+
+def lab_messages(robot: str, t0_ns: int, seconds: float, camera: str = "emeet") -> list[tuple[str, Any, int]]:
+    """(key, message, source time) of a tag service watching `robot` drive one lap of LAB_CIRCLE counter-clockwise at
+    LAB_RATE_HZ: `calibrated: false` for the first third, the camera not located from 40 % to 55 % of the run (no
+    poses then), and the poses LAB_AMBIGUOUS `ambiguous`. Every frame gives a LabTags; a located one a LabPose too."""
+    cx, cy, r = LAB_CIRCLE
+    out: list[tuple[str, Any, int]] = []
+    n = int(seconds * LAB_RATE_HZ)
+    pose = 0
+    for i in range(n):
+        s = i / LAB_RATE_HZ
+        t = t0_ns + int(i * 1e9 / LAB_RATE_HZ) + 1_000_000
+        a = 2 * math.pi * s / seconds - math.pi / 2  # starts at the bottom of the circle, heading +x
+        x, y = cx + r * math.cos(a), cy + r * math.sin(a)
+        calibrated = s >= seconds / 3
+        located = not (0.4 * seconds <= s < 0.55 * seconds)
+        tags = pb.LabTags(camera=camera, located=located, calibrated=calibrated, width=1280, height=720,
+                          process_ms=18.0, skipped=1 if i % 10 == 9 else 0, timestamp_source="receipt",
+                          tags=[pb.LabTag(id=30, role=f"robot:{robot}", cx_px=640 + 300 * x, cy_px=500 - 200 * y,
+                                          size_px=32)])
+        if located:
+            tags.tags.insert(0, pb.LabTag(id=20, role="reference", cx_px=640, cy_px=560, size_px=48))
+            tags.camera_x_m, tags.camera_y_m, tags.camera_z_m = LAB_CAMERA_AT
+            tags.reference_rms_px = 0.4
+        out.append((robo_bus.lab_tags_key(camera), tags, t))
+        if not located:
+            continue
+        yaw = math.degrees(a + math.pi / 2)
+        yaw = (yaw + 180) % 360 - 180
+        h = math.radians(yaw) / 2
+        out.append((robo_bus.lab_pose_key(robot), pb.LabPose(
+            robot_id=robot, camera=camera, x_m=x, y_m=y, z_m=0.0, qw=math.cos(h), qz=math.sin(h), yaw_deg=yaw,
+            tag_ids=[30], rms_px=0.6, ambiguous=pose in LAB_AMBIGUOUS, reference_ids=[20], reference_age_s=0.0,
+            calibrated=calibrated, timestamp_source="receipt"), t))
+        pose += 1
+    return out

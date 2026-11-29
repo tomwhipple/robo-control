@@ -87,6 +87,8 @@ one (`X-Timestamp-Ns`), else its receipt at the lab server (`timestamp_source: r
 The relay passes no camera times, so bench poses are late by the USB, ffmpeg and HTTP latency (tens of ms, not
 measured), like the bench video's frame times. The logger records both keys (it records everything; these are not
 activity), so a session holds the pose track with its frames' times; `bus.mcap`'s `publish_time` is that time.
+History draws them: the lab frame from above, the paths and the pose plots
+([recording.md](recording.md#opening-a-session)).
 
 **Accuracy** (synthetic, `tests/test_lab_tags.py`: the eMeet's present view, 1280×720, f = 700 px known, blur and
 noise; 150 mm reference, 100 mm rover tag at 30–40 px): position within 3 mm median, 20 mm worst; heading within

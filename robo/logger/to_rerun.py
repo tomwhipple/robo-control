@@ -9,12 +9,20 @@ Entity layout, per robot `<id>`:
   /robots/<id>/summary                                       markdown snapshot of the State (latest-at the cursor)
   /robots/<id>/camera/<name>                                 the recorded camera frame at the cursor (SourceTime = capture time)
   /robots/<id>/log, /session/log                             events, stops, control changes, notes
+  /robots/<id>/lab/position/{x_m,y_m}, .../lab/heading/{yaw_deg,ambiguous}   the robot's lab pose (LabPose)
   /bus/...                                                   every message as one text line, by message type
+The lab frame (docs/lab-tags.md), shared by all robots, z up, drawn from above:
+  /lab/tag20, /lab/tag20/arrow                               the origin tag (static)
+  /lab/robots/<id>/{position,heading}                        the robot at the cursor
+  /lab/robots/<id>/path/<k>                                  its path so far, in pieces of PATH_PIECE poses
+  /lab/note                                                  shown while the poses are uncalibrated
+  /lab/cameras/<camera>, .../located, .../tags               where the camera is, located or not, tags it saw
 Two timelines: `source_time` (Header.source_time_ns, falls back to receipt) and `log_time` (receipt).
 """
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import queue
 import shutil
@@ -24,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -44,10 +53,21 @@ SEVERITY = {pb.SEVERITY_ERROR: "ERROR", pb.SEVERITY_WARNING: "WARN"}
 FLUSH_ROWS = 50_000
 DEFAULT_WINDOW_S = 30.0
 VIDEO_MAX_FPS = 5.0   # frames sent to the viewer per camera, at most
+RED, GREY, ORANGE = (214, 39, 40), (190, 190, 190), (255, 160, 40)
+ROBOT_COLORS = [(31, 119, 180), (255, 127, 14), (44, 160, 44), (148, 103, 189), (140, 86, 75), (227, 119, 194),
+                (23, 190, 207), (188, 189, 34)]
+TAG20_M = 0.150          # the origin tag's edge (docs/lab-tags.md)
+HEADING_M = 0.15         # length of the heading arrow
+PATH_PIECE = 50          # poses per path entity: each pose re-logs only its own piece
+NOTE_XY = (0.0, -0.15)   # where the "uncalibrated" note sits, just below tag 20
 
 
 def ep(*parts: str) -> str:
     return rr.new_entity_path(list(parts))
+
+
+def robot_color(rid: str) -> tuple[int, int, int]:
+    return ROBOT_COLORS[zlib.crc32(rid.encode()) % len(ROBOT_COLORS)]
 
 
 @dataclass
@@ -56,20 +76,56 @@ class RobotShape:
     sensors: set[str] = field(default_factory=set)
     channels: set[str] = field(default_factory=set)
     cameras: set[str] = field(default_factory=set)
+    lab: bool = False  # has a lab pose (LabPose)
 
 
-Shape = dict[str, RobotShape]
+class Shape(dict[str, RobotShape]):
+    """Robot id -> what it publishes; and what the lab tag service reported on (cameras, extent of the poses)."""
+
+    def __init__(self, *a: Any, **k: Any) -> None:
+        super().__init__(*a, **k)
+        self.lab_cameras: set[str] = set()
+        self.lab_extent: list[float] = [0.0, 0.0, 0.0, 0.0]  # x min, x max, y min, y max: tag 20, poses, cameras
 
 
-def _shape_of(rid: str, shape: Shape) -> RobotShape:
+def _shape_of(rid: str, shape: dict[str, RobotShape]) -> RobotShape:
     return shape.setdefault(rid, RobotShape())
+
+
+def _lab_topic(topic: str) -> tuple[str, str] | None:
+    """("pose", robot) or ("tags", camera) for a lab key's topic."""
+    p = topic.split("/")
+    if len(p) == 3 and p[:2] == ["lab", "pose"]:
+        return "pose", p[2]
+    if len(p) == 4 and p[:2] == ["lab", "camera"] and p[3] == "tags":
+        return "tags", p[2]
+    return None
+
+
+def _update_lab_shape(shape: Shape, lab: tuple[str, str], msg: Any) -> bool:
+    kind, name = lab
+    ext = shape.lab_extent
+    x, y = (msg.camera_x_m, msg.camera_y_m) if kind == "tags" else (msg.x_m, msg.y_m)
+    if kind == "pose" or msg.located:
+        ext[0], ext[1] = min(ext[0], x), max(ext[1], x)
+        ext[2], ext[3] = min(ext[2], y), max(ext[3], y)
+    if kind == "tags":
+        new = name not in shape.lab_cameras
+        shape.lab_cameras.add(name)
+        return new
+    new = name not in shape or not shape[name].lab
+    _shape_of(name, shape).lab = True
+    return new
 
 
 def update_shape(shape: Shape, key: str, msg: Any) -> bool:
     """Add what a message reveals; True if the shape grew."""
     rid, topic = robo_bus.topic_of(key)
-    if rid is None or isinstance(msg, (bytes, bytearray)):
+    if isinstance(msg, (bytes, bytearray)):
         return False
+    if rid is None:
+        lab = _lab_topic(topic)
+        return _update_lab_shape(shape, lab, msg) if lab else False
     new = rid not in shape
     s = _shape_of(rid, shape)
     if topic == "state":
@@ -102,10 +158,14 @@ class Emitter:
         s.append(src); l.append(log); v.append(value); x.append(extra)
         self.pending += 1
 
-    def scalar(self, path: str, src: int, log: int, value: float, color: tuple[int, int, int], name: str) -> None:
+    def scalar(self, path: str, src: int, log: int, value: float, color: tuple[int, int, int], name: str,
+               marks: bool = False) -> None:
+        """`marks`: a cross at each value instead of a line."""
         if path not in self._styled:
             self._styled.add(path)
-            rr.log(path, rr.SeriesLines(colors=[color], names=[name]), static=True)
+            style = (rr.SeriesPoints(colors=[color], names=[name], markers=["cross"], marker_sizes=[6.0]) if marks
+                     else rr.SeriesLines(colors=[color], names=[name]))
+            rr.log(path, style, static=True)
         self._add("scalar", path, src, log, float(value))
 
     def text(self, path: str, src: int, log: int, text: str, level: str = "INFO") -> None:
@@ -142,6 +202,13 @@ class Converter:
         self._active: dict[tuple[str, str], bool] = {}
         self._mode: dict[str, str] = {}
         self._flags: dict[str, str] = {}
+        self._lab_static = False
+        self._path: dict[str, tuple[int, list[tuple[float, float, float]]]] = {}  # robot -> (piece, its points)
+        self._calibrated: dict[str, bool] = {}  # robot -> its latest pose's `calibrated`
+        self._pose_camera: dict[str, str] = {}
+        self._note = ""
+        self._located: dict[str, bool] = {}
+        self._camera_at: dict[str, tuple[float, float, float]] = {}
 
     @staticmethod
     def _summary(msg: Any) -> str:
@@ -182,6 +249,12 @@ class Converter:
             self._control_state(rid or "", msg, src, log_ns)
         elif topic == "session/note":
             e.text(ep("session", "log"), src, log_ns, f"[{msg.author}] {msg.text}")
+        elif rid is None and (lab := _lab_topic(topic)):
+            level = "TRACE"
+            if lab[0] == "pose":
+                self._lab_pose(lab[1], msg, src, log_ns)
+            else:
+                self._lab_tags(lab[1], msg, src, log_ns)
         if self.raw:
             parts = ["bus", rid, *topic.split("/")] if rid else ["bus", *topic.split("/")]
             e.text(ep(*[p for p in parts if p]), src, log_ns, f"{type(msg).__name__} {self._summary(msg)}", level)
@@ -229,6 +302,91 @@ class Converter:
               f"sensors: {sens or '-'}\n\nloop {m.loop_time_ms:.2f} ms, link age {m.firmware_link_age_ms:.0f} ms, "
               f"deadline misses {m.deadline_misses}")
 
+    @staticmethod
+    def _log_at(src: int, log: int, *items: tuple[str, Any]) -> None:
+        rr.set_time(SRC, timestamp=np.datetime64(src, "ns"))
+        rr.set_time(LOG, timestamp=np.datetime64(log, "ns"))
+        for path, arch in items:
+            rr.log(path, arch)
+        rr.reset_time()
+
+    def _lab_setup(self) -> None:
+        """The lab frame and tag 20, once the first lab message arrives (a session without any has no /lab)."""
+        if self._lab_static:
+            return
+        self._lab_static = True
+        h = TAG20_M / 2
+        rr.log(ep("lab"), rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+        rr.log(ep("lab", "tag20"), rr.LineStrips3D([[(-h, -h, 0), (h, -h, 0), (h, h, 0), (-h, h, 0), (-h, -h, 0)]],
+                                                   colors=[GREY], labels=["tag 20"], show_labels=True), static=True)
+        rr.log(ep("lab", "tag20", "arrow"), rr.Arrows3D(origins=[(0, -h / 2, 0)], vectors=[(0, h, 0)], colors=[GREY]),
+               static=True)
+
+    def _lab_pose(self, rid: str, m: pb.LabPose, src: int, log: int) -> None:
+        e = self.e
+        self._lab_setup()
+        base = ("robots", rid, "lab")
+        e.scalar(ep(*base, "position", "x_m"), src, log, m.x_m, COMMANDED, "x_m")
+        e.scalar(ep(*base, "position", "y_m"), src, log, m.y_m, APPLIED, "y_m")
+        e.scalar(ep(*base, "heading", "yaw_deg"), src, log, m.yaw_deg, COMMANDED, "yaw_deg")
+        if m.ambiguous:
+            e.scalar(ep(*base, "heading", "ambiguous"), src, log, m.yaw_deg, RED, "ambiguous", marks=True)
+        prev = self._calibrated.get(rid)
+        self._calibrated[rid] = m.calibrated
+        self._pose_camera[rid] = m.camera or "?"
+        if prev != m.calibrated and not (prev is None and m.calibrated):
+            e.text(ep("robots", rid, "log"), src, log,
+                   f"lab pose ({m.camera}): " + ("calibrated" if m.calibrated else
+                                                "calibrated: false, nominal intrinsics, distances approximate"),
+                   "INFO" if m.calibrated else "WARN")
+
+        p = (m.x_m, m.y_m, 0.0)
+        yaw = math.radians(m.yaw_deg)
+        color = robot_color(rid)
+        k, pts = self._path.get(rid, (0, []))
+        pts.append(p)
+        items: list[tuple[str, Any]] = [
+            (ep("lab", "robots", rid, "path", str(k)), rr.LineStrips3D([pts], colors=[color])),
+            (ep("lab", "robots", rid, "position"),
+             rr.Points3D([p], radii=[0.02], colors=[color], labels=[rid], show_labels=True)),
+            (ep("lab", "robots", rid, "heading"),
+             rr.Arrows3D(origins=[p], vectors=[(HEADING_M * math.cos(yaw), HEADING_M * math.sin(yaw), 0.0)],
+                         colors=[color]))]
+        self._path[rid] = (k + 1, [p]) if len(pts) >= PATH_PIECE else (k, pts)
+        cams = sorted({self._pose_camera[r] for r, c in self._calibrated.items() if not c})
+        note = f"uncalibrated: {', '.join(cams)} (nominal intrinsics, positions approximate)" if cams else ""
+        if note != self._note:
+            self._note = note
+            items.append((ep("lab", "note"), rr.Points3D([(*NOTE_XY, 0.0)], radii=[0.005], colors=[ORANGE],
+                                                         labels=[note], show_labels=True)
+                          if note else rr.Clear(recursive=False)))
+        self._log_at(src, log, *items)
+
+    def _lab_tags(self, cam: str, m: pb.LabTags, src: int, log: int) -> None:
+        e = self.e
+        self._lab_setup()
+        base = ("lab", "cameras", cam)
+        if self._located.get(cam) != m.located:
+            self._located[cam] = m.located
+            e.state(ep(*base, "located"), src, log, "located" if m.located else "not located")
+        if m.located:
+            at = (round(m.camera_x_m, 3), round(m.camera_y_m, 3), round(m.camera_z_m, 3))
+            if self._camera_at.get(cam) != at:
+                self._camera_at[cam] = at
+                # drawn on the floor below the camera; its height is in the label
+                self._log_at(src, log, (ep(*base), rr.Points3D(
+                    [(at[0], at[1], 0.0)], radii=[0.03], colors=[GREY], labels=[f"camera {cam}, {at[2]:.2f} m up"],
+                    show_labels=True)))
+        where = (f"located at ({m.camera_x_m:.2f}, {m.camera_y_m:.2f}, {m.camera_z_m:.2f}) m" if m.located
+                 else "**not located**")
+        rows = "\n".join(f"| {t.id} | {t.role or '-'} | {t.cx_px:.0f}, {t.cy_px:.0f} | {t.size_px:.0f} |"
+                         for t in m.tags)
+        table = f"| tag | role | centre px | size px |\n|---|---|---|---|\n{rows}" if m.tags else "no tags"
+        e.doc(ep(*base, "tags"), src, log,
+              f"**{cam}** tags seen: {', '.join(str(t.id) for t in m.tags) or 'none'}; {where}; "
+              f"{'calibrated' if m.calibrated else '**nominal intrinsics**'}; {m.width}x{m.height}, "
+              f"{m.process_ms:.0f} ms, {m.skipped} skipped\n\n{table}")
+
 
 def _plot(origin: str, name: str, window: Window) -> rrb.TimeSeriesView:
     return rrb.TimeSeriesView(origin=origin, name=name, time_ranges=window.visible(), axis_x=window.axis(),
@@ -255,7 +413,31 @@ class Window:
                             view_range=rr.TimeRange(start=start, end=end))
 
 
-def build_blueprint(shape: Shape, window_s: float = DEFAULT_WINDOW_S, raw_messages: bool = True,
+def _lab_column(shape: dict[str, RobotShape], window: Window) -> rrb.Container | None:
+    """The lab frame from above, beside every robot's tab; None when nothing lab was seen."""
+    cams = sorted(getattr(shape, "lab_cameras", ()))
+    if not cams and not any(s.lab for s in shape.values()):
+        return None
+    x0, x1, y0, y1 = getattr(shape, "lab_extent", [0.0, 0.0, 0.0, 0.0])
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    height = max(1.5, 1.6 * max(x1 - x0, y1 - y0) + 0.5)
+    frame = rrb.Spatial3DView(
+        origin=ep("lab"), name="lab frame from above (m): x right, y up", contents=[ep("lab") + "/**"],
+        line_grid=rrb.LineGrid3D(visible=True, spacing=0.1, plane=rr.components.Plane3D.XY),
+        # straight down onto the floor, with lab +y up the screen
+        eye_controls=rrb.EyeControls3D(kind=rrb.components.Eye3DKind.Orbital, position=(cx, cy, height),
+                                       look_target=(cx, cy, 0.0), eye_up=(0.0, 1.0, 0.0)))
+    views: list[rrb.View] = [frame]
+    if cams:
+        views.append(rrb.StateTimelineView(
+            origin="/", name="lab cameras: located", time_ranges=window.visible(), time_view=window.axis(),
+            contents=[ep("lab", "cameras", c, "located") for c in cams]))
+        views += [rrb.TextDocumentView(origin=ep("lab", "cameras", c, "tags"), name=f"{c}: tags at cursor")
+                  for c in cams]
+    return rrb.Vertical(*views, row_shares=[4] + [1] * (len(views) - 1), name="lab")
+
+
+def build_blueprint(shape: dict[str, RobotShape], window_s: float = DEFAULT_WINDOW_S, raw_messages: bool = True,
                     live: bool = False) -> rrb.Blueprint:
     """`live` keeps the cursor at the newest data; a recorded session shows a little of what follows the cursor."""
     window = Window(window_s, 0.0 if live else window_s / 6)
@@ -267,6 +449,9 @@ def build_blueprint(shape: Shape, window_s: float = DEFAULT_WINDOW_S, raw_messag
                                  for a in sorted(s.actuators)]
         plots += [_plot(ep(*base, "intent", c), f"intent {c}", window) for c in sorted(s.channels)]
         plots += [_plot(ep(*base, "sensors", x), f"sensor {x}", window) for x in sorted(s.sensors)]
+        if s.lab:
+            plots += [_plot(ep(*base, "lab", "position"), "lab position: x_m / y_m", window),
+                      _plot(ep(*base, "lab", "heading"), "lab heading: yaw_deg (x: ambiguous)", window)]
         plots += [_plot(ep(*base, "health", h), h, window) for h in ("pack_v", "loop_time_ms", "link_age_ms")]
         timelines = rrb.StateTimelineView(
             origin="/", name="mode, flags, control, actuator activity", time_ranges=window.visible(),
@@ -288,6 +473,9 @@ def build_blueprint(shape: Shape, window_s: float = DEFAULT_WINDOW_S, raw_messag
     body: rrb.Container | rrb.View = tabs[0] if len(tabs) == 1 else rrb.Tabs(*tabs)
     if not tabs:
         body = rrb.TextLogView(origin="/session", name="waiting for robots")
+    lab = _lab_column(shape, window)
+    if lab is not None:
+        body = rrb.Horizontal(body, lab, column_shares=[3, 2]) if tabs else lab
     return rrb.Blueprint(body, rrb.TimePanel(timeline=SRC, expanded=True,
                         **({"play_state": rrb.components.PlayState.Following} if live else {})), rrb.SelectionPanel(state="collapsed"))
 
@@ -295,7 +483,7 @@ def build_blueprint(shape: Shape, window_s: float = DEFAULT_WINDOW_S, raw_messag
 def convert_session(path: str | Path, raw_messages: bool = True) -> tuple[Shape, int]:
     """Log a session into the current recording stream. Returns the shape and message count."""
     records = list(reader.iter_messages(path))
-    shape: Shape = {}
+    shape = Shape()
     for r in records:
         update_shape(shape, r.key, r.message)
     em = Emitter()
@@ -347,8 +535,14 @@ def resolve_session(arg: str) -> Path:
     raise FileNotFoundError(f"not a session directory (no bus.mcap): {p}")
 
 
+def _own_log_time() -> None:
+    """`log_time` here is the bus receipt time, set with every row: the SDK must not stamp its own wall clock."""
+    rr.set_log_time_enabled(False)
+
+
 def session_to_rrd(session: Path, out: Path, window_s: float, raw_messages: bool) -> int:
     rr.init(APP_ID, recording_id=session.name if session.is_dir() else session.stem, spawn=False)
+    _own_log_time()
     rr.save(out)
     shape, n = convert_session(session, raw_messages)
     bp = build_blueprint(shape, window_s, raw_messages)
@@ -364,6 +558,7 @@ def run_live(window_s: float, raw_messages: bool, viewer: str | None = None) -> 
         port = s.getsockname()[1]
     proc = subprocess.Popen([exe, "--port", str(port), "--hide-welcome-screen"])
     rr.init(APP_ID, spawn=False)
+    _own_log_time()
     rr.connect_grpc(f"rerun+http://127.0.0.1:{port}/proxy")
     stop = False
 
@@ -377,7 +572,7 @@ def run_live(window_s: float, raw_messages: bool, viewer: str | None = None) -> 
     q: queue.Queue[tuple[str, Any, int]] = queue.Queue(50_000)
     b = robo_bus.Bus()
     b.subscribe(f"{robo_bus.namespace()}/**", lambda k, m: q.put_nowait((k, m, time.time_ns())) if not q.full() else None)
-    shape: Shape = {}
+    shape = Shape()
     em = Emitter()
     conv = Converter(em, raw_messages)
     last_flush = last_bp = 0.0
