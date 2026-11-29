@@ -18,7 +18,9 @@ from robo.testing.wire import free_port
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, inspect=None) -> int:
+    """`inspect(adapter)` is called once the console has exited, while the adapter still holds what it
+    received."""
     argv = list(sys.argv[1:] if argv is None else argv)
     console_args: list[str] = []
     if "--" in argv:
@@ -59,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         code = 130
     finally:
+        if inspect is not None:
+            inspect(adapter)
         if agent:
             agent.close()
         adapter.close()

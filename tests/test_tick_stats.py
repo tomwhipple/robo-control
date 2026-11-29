@@ -6,7 +6,7 @@ import io
 import pytest
 
 from robo.console.tick_stats import TickLog, TickStats
-from robo.testing.tick_probe import parse_phases, report
+from robo.testing.tick_probe import parse_phases, report, wire_gaps
 
 
 def test_summary_of_a_steady_tick():
@@ -63,3 +63,18 @@ def test_probe_report_splits_a_phase_into_its_first_seconds_and_the_rest(tmp_pat
     assert out[2]["mean_ms"] == pytest.approx(500.0) and out[2]["worst_ms"] == 1000.0
     with pytest.raises(ValueError):
         parse_phases("asleep:5")
+
+
+def test_wire_gaps_charge_a_transition_to_the_state_being_entered():
+    arrivals = [0.00, 0.05, 0.10, 0.70, 0.75, 0.80, 1.40, 1.45]
+    out = wire_gaps(arrivals, [("active", 0.0), ("minimised", 0.12), ("active", 0.78)])
+    assert [(g["phase"], g["intents"], g["worst_gap_ms"]) for g in out] == [
+        ("active", 2, 50.0), ("minimised", 2, 600.0), ("active", 3, 600.0)]
+    assert wire_gaps([], [("active", 0.0)])[0]["worst_gap_ms"] is None
+
+
+def test_the_run_loop_change_is_only_for_the_cocoa_platform(qtbot):
+    from PyQt6.QtGui import QGuiApplication
+
+    from robo.console import macos
+    assert macos.keep_timers_through_window_animations() == (QGuiApplication.platformName() == "cocoa")

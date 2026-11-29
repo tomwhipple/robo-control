@@ -203,7 +203,13 @@ worst interval in ms).
 active, background (Finder in front), minimised and hidden, and prints the figures for each phase
 (`ARGS="--phases active:20,minimised:240"` chooses them). It opens a real window and changes the front
 application while it runs. A pad that is plugged in and remembered for the rover is bound as usual, and
-the `pad` column records it.
+the `pad` column records it. It also prints the longest gap between Intents as the fake rover received
+them in each phase, which is what a robot's command timeout sees.
+
+On macOS the window's minimise and restore animations run a nested run loop on the main thread in a mode
+of AppKit's own (`dockmsg-mode`), in which Qt's timers do not fire. The console adds that mode to the
+main run loop's common modes at start (`robo/console/macos.py`), so the tick keeps its period through
+both animations.
 
 ## Without a robot
 

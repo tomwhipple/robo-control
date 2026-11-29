@@ -24,8 +24,9 @@ TABS = {"state": 0, "history": 1, "events": 2, "setup": 3}
 def _app(title: str):
     from PyQt6.QtWidgets import QApplication
 
-    from robo.console import branding, theme
+    from robo.console import branding, macos, theme
     app = QApplication(sys.argv[:1])
+    macos.keep_timers_through_window_animations()
     branding.apply(app)
     app.setApplicationDisplayName(title)
     theme.apply(app)

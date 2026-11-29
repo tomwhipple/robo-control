@@ -132,6 +132,21 @@ def test_focus_loss_zeroes_motion_next_tick(qtbot, wire, console, how):
         assert all(m.channels["angular"] == 0 for m in mine(wire, console) if m.header.seq > nxt.header.seq)
 
 
+def test_intents_keep_arriving_while_the_window_is_minimised_and_restored(qtbot, wire, console):
+    """On the wire: no gap a robot's command timeout would notice (the rover's is 300 ms) while the window
+    changes state. Run offscreen this cannot show the macOS Dock animation's stall; `make tick-probe` does."""
+    take(qtbot, console)
+    qtbot.waitUntil(lambda: len(mine(wire, console)) > 5, timeout=3000)
+    t0 = time.monotonic()
+    for change in (console.showMinimized, console.showNormal, console.showMinimized, console.showNormal):
+        change()
+        qtbot.wait(400)
+    times = [r.t for r in list(wire.adapter.received)
+             if r.topic == "cmd/intent" and r.msg.controller_id == console.controller.id and r.t >= t0]
+    assert len(times) > 20
+    assert max(b - a for a, b in zip(times, times[1:])) < 0.25
+
+
 def test_the_console_measures_its_own_tick(qtbot, request, tmp_path, monkeypatch):
     log = tmp_path / "tick.csv"
     monkeypatch.setenv("ROBO_TICK_LOG", str(log))
