@@ -80,9 +80,10 @@ def test_session_records_camera_with_frame_times(net, tmp_path):
                                  any(s.recording for s in states))[-1])
         time.sleep(2.5)
     finally:
-        rec.stop()          # the logger goes first, as in a launch's shutdown: its closing report is lost
+        src.close()         # frames stop first, so none lands after the logger has finalised the manifest
+        time.sleep(0.5)
+        rec.stop()          # then the logger, before the recorder: its closing report is lost (the fallback)
         vid.stop()
-        src.close()
     (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     m = json.loads((d / "manifest.json").read_text())
     assert len(m["video"]) == 1
