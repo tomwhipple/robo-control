@@ -2,10 +2,11 @@
 import os
 
 import pytest
+from PyQt6.QtCore import QRectF
 from PyQt6.QtGui import QImage
 
 from robo.console.gamepad import FACE_CAPS, LABEL_SETS, PadSnapshot, axis_labels, button_labels
-from robo.console.pad_view import GEOMETRY, H, LAYOUTS, W, PadView
+from robo.console.pad_view import GEOMETRY, H, LAYOUTS, LEGEND_Y, W, PadView, body_path
 from robo.console.settings import Settings
 from robo.console.usb_scan import (HINT_TEXT, UsbDevice, UsbScanner, pad_hint, parse_ioreg,
                                    unreadable_controllers)
@@ -167,6 +168,28 @@ def test_pressed_button_is_drawn_where_its_position_is_in_both_layouts(qtbot):
     xbox, sym = PadView("xbox"), PadView("symmetric")
     assert xbox.button_rects()["a"] != sym.button_rects()["a"]          # same SDL name, different place
     assert GEOMETRY["xbox"]["leftstick"][1] < GEOMETRY["xbox"]["dpad"][1]   # left stick above the d-pad
+    sym_g = GEOMETRY["symmetric"]
+    assert sym_g["leftstick"][1] == sym_g["rightstick"][1] > sym_g["dpad"][1]  # sticks side by side, low
+
+
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+def test_controls_sit_on_the_body_and_the_drawing_fits(qtbot, layout):
+    body = body_path(layout)
+    frame = QRectF(0, 0, W, LEGEND_Y)
+    assert frame.contains(body.boundingRect())
+    v = PadView(layout)
+    qtbot.addWidget(v)
+    rects = v.button_rects()
+    for name, r in rects.items():
+        assert frame.contains(r), name
+        if name not in ("leftshoulder", "rightshoulder"):           # the bumpers sit on the top edge
+            assert body.contains(r), name
+    for w, h in ((W, v.minimumHeight()), (700, 330)):               # squeezed, and as the Setup tab sizes it
+        v.resize(w, h)
+        assert min(w / W, h / H) >= 0.84, (w, h)                    # never drawn smaller than 85 %
+        img = QImage(w, h, QImage.Format.Format_ARGB32)
+        v.render(img)
+        assert not img.isNull()
 
 
 def test_labels_are_text_only():

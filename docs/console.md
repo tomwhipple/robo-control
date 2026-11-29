@@ -167,8 +167,12 @@ Nintendo pads; the pad keeps working when the window is not focused.
 | start / menu / + | take control |
 | north face button (Y Xbox, X Nintendo, △ PlayStation) | HOME |
 
-The Setup tab draws the pad in one of two layouts (Xbox-style, the default, or PlayStation / Switch Pro
-style) with face-button letters from one of three label sets (Xbox, Nintendo, PlayStation); both are saved
+The Setup tab draws the pad in one of two layouts, each with its own outline: Xbox-style, the default
+(short grips that splay outwards; left stick and face buttons high, d-pad and right stick low), or
+PlayStation / Switch Pro style (long, nearly parallel grips; d-pad and face buttons high, both sticks side
+by side low). Bumpers sit on the top edge with the triggers behind them; pressed buttons light up, the
+stick dots move and the triggers fill as the pad is used. Face-button letters come from one of three label
+sets (Xbox, Nintendo, PlayStation). Layout and label set are saved
 per robot (`pad_layout`, `pad_labels`) and the mapping dropdowns use the chosen label set. They change only
 the drawing and the text: the mapping stays positional, so the east button is STOP whatever its cap says,
 and a pad that enumerates as a Nintendo pad but is printed with Xbox letters works unchanged.
