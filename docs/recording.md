@@ -198,8 +198,8 @@ the message type, or by level); and a "state at cursor" panel. A robot the lab t
 ([lab-tags.md](lab-tags.md)) also gets plots of its lab pose (`x_m` and `y_m`, and `yaw_deg` with a cross
 where the pose is `ambiguous`), and the robot's text pane says when its poses become `calibrated: false` and
 back. Beside the robots' tabs, the lab column shows the lab frame from above (x right, y up, a 0.1 m floor
-grid): tag 20 as its 150 mm square with an arrow along +y, each robot's path so far as a line in its colour,
-its position and a 0.15 m heading arrow at the cursor, each lab camera where it was last located (on the
+grid): tag 20 as its 150 mm square with an arrow along +y, each robot's path so far as a line in its colour
+(broken where no pose came for over a second, so a dropout shows as a gap, not a straight drive), its position and a 0.15 m heading arrow at the cursor, each lab camera where it was last located (on the
 floor below it, its height in the label), and an orange note below tag 20 while the poses at the cursor are
 uncalibrated (nominal intrinsics); then a state timeline of each camera's `located`, and per camera the tags
 its frame at the cursor showed. The lab entities are under `/lab` and `/robots/<id>/lab`; a session without

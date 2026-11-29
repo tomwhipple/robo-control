@@ -14,7 +14,8 @@ Entity layout, per robot `<id>`:
 The lab frame (docs/lab-tags.md), shared by all robots, z up, drawn from above:
   /lab/tag20, /lab/tag20/arrow                               the origin tag (static)
   /lab/robots/<id>/{position,heading}                        the robot at the cursor
-  /lab/robots/<id>/path/<k>                                  its path so far, in pieces of PATH_PIECE poses
+  /lab/robots/<id>/path/<k>                                  its path so far, in pieces of PATH_PIECE poses,
+                                                             broken where no pose came for PATH_BREAK_NS
   /lab/note                                                  shown while the poses are uncalibrated
   /lab/cameras/<camera>, .../located, .../tags               where the camera is, located or not, tags it saw
 Two timelines: `source_time` (Header.source_time_ns, falls back to receipt) and `log_time` (receipt).
@@ -59,6 +60,7 @@ ROBOT_COLORS = [(31, 119, 180), (255, 127, 14), (44, 160, 44), (148, 103, 189), 
 TAG20_M = 0.150          # the origin tag's edge (docs/lab-tags.md)
 HEADING_M = 0.15         # length of the heading arrow
 PATH_PIECE = 50          # poses per path entity: each pose re-logs only its own piece
+PATH_BREAK_NS = 1_000_000_000  # no pose for 1 s (5 frames at the service's 5 Hz): a dropout, not a drive
 NOTE_XY = (0.0, -0.15)   # where the "uncalibrated" note sits, just below tag 20
 
 
@@ -203,7 +205,8 @@ class Converter:
         self._mode: dict[str, str] = {}
         self._flags: dict[str, str] = {}
         self._lab_static = False
-        self._path: dict[str, tuple[int, list[tuple[float, float, float]]]] = {}  # robot -> (piece, its points)
+        # robot -> (piece, its points, source time of the last pose)
+        self._path: dict[str, tuple[int, list[tuple[float, float, float]], int]] = {}
         self._calibrated: dict[str, bool] = {}  # robot -> its latest pose's `calibrated`
         self._pose_camera: dict[str, str] = {}
         self._note = ""
@@ -343,7 +346,9 @@ class Converter:
         p = (m.x_m, m.y_m, 0.0)
         yaw = math.radians(m.yaw_deg)
         color = robot_color(rid)
-        k, pts = self._path.get(rid, (0, []))
+        k, pts, last = self._path.get(rid, (0, [], src))
+        if pts and src - last > PATH_BREAK_NS:
+            k, pts = k + 1, []  # a gap shows as a gap: the next piece does not start at the last pose
         pts.append(p)
         items: list[tuple[str, Any]] = [
             (ep("lab", "robots", rid, "path", str(k)), rr.LineStrips3D([pts], colors=[color])),
@@ -352,7 +357,7 @@ class Converter:
             (ep("lab", "robots", rid, "heading"),
              rr.Arrows3D(origins=[p], vectors=[(HEADING_M * math.cos(yaw), HEADING_M * math.sin(yaw), 0.0)],
                          colors=[color]))]
-        self._path[rid] = (k + 1, [p]) if len(pts) >= PATH_PIECE else (k, pts)
+        self._path[rid] = (k + 1, [p], src) if len(pts) >= PATH_PIECE else (k, pts, src)
         cams = sorted({self._pose_camera[r] for r, c in self._calibrated.items() if not c})
         note = f"uncalibrated: {', '.join(cams)} (nominal intrinsics, positions approximate)" if cams else ""
         if note != self._note:

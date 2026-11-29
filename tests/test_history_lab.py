@@ -16,7 +16,7 @@ from robo.logger.synth import LAB_AMBIGUOUS, LAB_CAMERA_AT, T0_NS, lab_messages,
 
 pytestmark = pytest.mark.timeout(120)
 REPO = Path(__file__).resolve().parents[1]
-SECONDS = 12.0
+SECONDS = 24.0  # long enough that a path piece fills after the not-located gap
 
 
 def _convert(session: Path, out: Path) -> Path:
@@ -70,14 +70,24 @@ def test_lab_frame_shows_path_position_heading_tag_and_camera(converted):
     poses, _ = _expected()
     assert len(poses) > 30
 
-    # the path so far: its pieces, each at its latest, join into every pose in order
+    # the path so far: its pieces, each at its latest. A full piece's successor starts at its last pose, so the
+    # line runs on; after a dropout (no pose for over PATH_BREAK_NS) the next piece starts at the next pose
     pieces = sorted((int(p.rsplit("/", 1)[1]), p) for p in rows if p.startswith("/lab/robots/rover/path/"))
-    assert len(pieces) == math.ceil((len(poses) - 1) / (tr.PATH_PIECE - 1)) and len(pieces) > 1
+    strips = [_data(rows[p])[-1]["LineStrips3D:strips"][0] for _, p in pieces]
     path: list = []
-    for k, p in pieces:
-        strip = _data(rows[p])[-1]["LineStrips3D:strips"][0]
-        path += strip if k == 0 else strip[1:]
-    assert np.allclose(path, [(m.x_m, m.y_m, 0.0) for m, _ in poses], atol=1e-6)
+    for strip in strips:
+        joins = bool(path) and np.allclose(strip[0], path[-1])
+        path += strip[1:] if joins else strip
+    expected = [(m.x_m, m.y_m, 0.0) for m, _ in poses]
+    assert len(path) == len(expected) and np.allclose(path, expected, atol=1e-6)  # every pose, each once
+    gaps = [i for i in range(1, len(poses)) if poses[i][1] - poses[i - 1][1] > tr.PATH_BREAK_NS]
+    assert len(gaps) == 1 and poses[gaps[0]][1] - poses[gaps[0] - 1][1] > 1.5e9  # the not-located stretch
+    before, after = expected[gaps[0] - 1], expected[gaps[0]]
+    for strip in strips:  # no segment crosses the gap
+        for a, b in zip(strip, strip[1:]):
+            assert not (np.allclose(a, before, atol=1e-6) and np.allclose(b, after, atol=1e-6))
+    assert [np.allclose(s[0], after, atol=1e-6) for s in strips] == [False, True, False]
+    assert np.allclose(strips[2][0], strips[1][-1]) and len(strips[1]) == tr.PATH_PIECE  # a full piece runs on
     # at the cursor, the path holds only the poses so far: piece 0's rows grow one pose at a time
     assert [len(r["LineStrips3D:strips"][0]) for r in _data(rows[pieces[0][1]])][:3] == [1, 2, 3]
 
