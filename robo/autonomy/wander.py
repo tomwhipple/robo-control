@@ -162,7 +162,6 @@ class Wander(Behaviour):
         self._target_cm = self.cfg.clear_cm
         self._pan_ok_since: float | None = None
         self._dip_needed = False
-        self._stall_turn = False    # this TURN is a no-progress turn
         self._turn_side = 0         # the side this TURN set out to turn (it may turn back once, below)
         self._back_s: float | None = None  # turning back: how long it may pivot that way
         self._seg_s = 0.0           # pivot time since the last check
@@ -242,21 +241,18 @@ class Wander(Behaviour):
     def resume(self, t: float) -> None:
         self._start_scan(t, "SCAN: resuming, looking around again")
 
-    def _start_scan(self, t: float, status: str, pan: float | None = None, turn_failed: bool = False) -> None:
+    def _start_scan(self, t: float, status: str, pan: float | None = None) -> None:
         c = self.cfg
         self._leave_cruise(t)
         if self._progress_t is None:
             self._progress_t = t
-        # A no-progress turn that found no opening is no progress either: the next one follows at once
-        # (turn_failed), so a rover that cannot get anywhere gives up within the run, not 45 s per turn.
-        stalled = turn_failed or self._short >= c.stall_cycles or t - self._progress_t >= c.no_progress_s
+        stalled = self._short >= c.stall_cycles or t - self._progress_t >= c.no_progress_s
         if stalled and self.state != SCAN:
             # No progress: the same picture keeps giving the same answer. Turn the body until what the
             # head sees has changed (it must pass something near, then find an opening), toward the
             # side the head sees, which brings a blind side into view; after stall_turns of those
             # without a real CRUISE, give up rather than loop for the rest of the run.
-            why = (f"the last turn to look elsewhere found no opening in {c.pivot_max_s:.0f} s" if turn_failed
-                   else f"{self._short} cruises in a row ended within {c.short_cruise_s:.0f} s" if self._short >= c.stall_cycles
+            why = (f"{self._short} cruises in a row ended within {c.short_cruise_s:.0f} s" if self._short >= c.stall_cycles
                    else f"no cruise of {c.short_cruise_s:.0f} s for {t - self._progress_t:.0f} s")
             self._short, self._progress_t = 0, t
             self._stall_turns += 1
@@ -268,7 +264,6 @@ class Wander(Behaviour):
             side = -self.blind_side or (self.last_turn or 1)
             self._start_turn(t, side, f"TURN: no progress ({why}); turning {self._side_name(side)} until the "
                                       f"view changes ({self._stall_turns} of {int(c.stall_turns)})", dip=True)
-            self._stall_turn = True
             self.stall_escalations += 1
             return
         self._sweep = StepSweep(self.scan_angles(pan), c, t)
@@ -282,7 +277,6 @@ class Wander(Behaviour):
         # A no-progress turn must first look away (the watched side passing something near) before an
         # open reading can end it, or it would end where it started.
         self._dip_needed = dip
-        self._stall_turn = False
         self._turn_side, self._back_s, self._seg_s = side, None, 0.0
         self._watch = (self._clamp_pan(-side * self.cfg.cruise_arc_deg), self.cfg.backstop_cm + self.cfg.hysteresis_cm)
         self._clear_since = None
@@ -519,8 +513,7 @@ class Wander(Behaviour):
         self._pivot_s += dt
         self._seg_s += dt
         if self._pivot_s > c.pivot_max_s:
-            self._start_scan(t, f"SCAN: no opening after {c.pivot_max_s:.0f} s of turning; rescanning", pan,
-                             turn_failed=self._stall_turn)
+            self._start_scan(t, f"SCAN: no opening after {c.pivot_max_s:.0f} s of turning; rescanning", pan)
             return Setpoint(pan=watch)
         if self._side != self._turn_side and self._seg_s > (self._back_s or 0.0):
             # Turned back as far as the headings it had watched go by: on the way it set out.

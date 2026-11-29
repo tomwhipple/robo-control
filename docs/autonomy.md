@@ -99,7 +99,7 @@ ahead.
 **No progress.** A CRUISE that drove less than 3 s (or ended stuck) made no progress. Three in a row,
 or 45 s without a CRUISE that did: the rover turns the body toward the side the head sees (or the
 way it last turned) until the watched reading has passed something near and then found an opening,
-at most 8 s. A no-progress turn that finds no opening within 8 s is followed at once by the next. After three such turns without a CRUISE that drove, it gives up: the note says "STUCK:
+at most 8 s. After three such turns without a CRUISE that drove, it gives up: the note says "STUCK:
 no way out found: …", and the run ends with HOME, RELEASE and exit code 6, never a silent success.
 The summary (`--summary`) counts the CRUISEs that drove and the no-progress turns.
 
