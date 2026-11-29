@@ -48,3 +48,5 @@ def pytest_collection_modifyitems(config, items):
 def pytest_configure(config):
     config.addinivalue_line("markers", "wander_sim: slow; the wander behaviour in the real simulated stack "
                                        "(make wander-test, which make prepush runs)")
+    config.addinivalue_line("markers", "playback_sim: slow; a driven session replayed in the real simulated stack "
+                                       "(make playback-test, which make prepush runs)")

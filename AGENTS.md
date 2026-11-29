@@ -59,7 +59,7 @@ No "was X, now Y" in a design document. History is in git.
 
 ## Gates
 
-`make prepush` builds what the gates read (`generated`, the rover's `make robo-control`), then runs `host`, `pytest`, `robots-test` and `wander-test` at the same time, each with its own log in `build/prepush-logs/<stamp>-<pid>/` (`PREPUSH_SERIAL=1`: one at a time). `make test` is `host` and `pytest`. The Python suites run in `PYTEST_WORKERS` pytest-xdist workers (default 8, a capped count; 0 = one process); a test takes its ports from `robo.testing.wire.free_port` and its files from `tmp_path`, and a module that cannot share a process is listed in `XDIST_GROUPS` in `tests/conftest.py`. Run `prepush` before merging to `main` and report what it said.
+`make prepush` builds what the gates read (`generated`, the rover's `make robo-control`), then runs `host`, `pytest`, `robots-test`, `wander-test` and `playback-test` at the same time, each with its own log in `build/prepush-logs/<stamp>-<pid>/` (`PREPUSH_SERIAL=1`: one at a time). `make test` is `host` and `pytest`. The Python suites run in `PYTEST_WORKERS` pytest-xdist workers (default 8, a capped count; 0 = one process); a test takes its ports from `robo.testing.wire.free_port` and its files from `tmp_path`, and a module that cannot share a process is listed in `XDIST_GROUPS` in `tests/conftest.py`. Run `prepush` before merging to `main` and report what it said.
 
 | target | covers |
 |---|---|
@@ -68,3 +68,4 @@ No "was X, now Y" in a design document. History is in git.
 | `make robots-test` | each robot repo's own tests (firmware logic, adapter, twin) |
 | `make launch-test` | the simulated stack starts, a test controller drives the twin, everything exits cleanly |
 | `make wander-test` | the wander behaviour drives the rover's simulated stack from five start poses without touching what its sensor can see ([docs/autonomy.md](docs/autonomy.md)); `make pytest` leaves these slow tests out |
+| `make playback-test` | a session driven in the rover's simulated stack and recorded is replayed into a fresh twin and reproduces the path ([docs/playback.md](docs/playback.md)); `make pytest` leaves it out |

@@ -1,5 +1,5 @@
-##@ Tests: prepush runs host, pytest, robots-test and wander-test side by side; each runs alone
-.PHONY: test pytest host console-test robots-test launch-test wander-test prepush rover-built
+##@ Tests: prepush runs host, pytest, robots-test, wander-test and playback-test side by side; each runs alone
+.PHONY: test pytest host console-test robots-test launch-test wander-test playback-test prepush rover-built
 
 # pytest-xdist workers: a capped count, never `-n auto`. PYTEST_WORKERS=0 runs one process.
 # --dist loadgroup keeps each @pytest.mark.xdist_group on one worker. A venv without
@@ -23,7 +23,7 @@ ROVER_DIR ?= $(shell $(PY) -c "from robo import launch; print(launch.robot_repo(
 test: host pytest ## every test in this repo: host, then pytest (the robots' own tests: robots-test)
 
 pytest: proto ## the Python tests (tests/) but the slow wander_sim ones: bus, controller and console rules on the wire, logger, crash reporting, launch; PYTEST_WORKERS=<n> sets the xdist workers (default 8, 0 = one process)
-	$(call run_pytest,,-m 'not wander_sim' tests)
+	$(call run_pytest,,-m 'not wander_sim and not playback_sim' tests)
 
 host: core ## core/'s C++ tests, under ASan/UBSan
 	ctest --test-dir $(CORE_BUILD) --output-on-failure
@@ -43,10 +43,15 @@ wander-test: proto ## the wander behaviour in the rover's simulated stack, from 
 	@echo "$(PY) -m pytest -q -n 5 -m wander_sim tests/test_wander_sim.py"; \
 	$(PY) -m pytest -q -s -n 5 -m wander_sim tests/test_wander_sim.py
 
+# A drive recorded by the logger in one simulated stack, replayed into a second (about 1 min).
+playback-test: proto ## a driven session replayed into a fresh rover twin reproduces the path (docs/playback.md)
+	@echo "$(PY) -m pytest -q -s -m playback_sim tests/test_playback_sim.py"; \
+	$(PY) -m pytest -q -s -m playback_sim tests/test_playback_sim.py
+
 # The rover side the launch test and robots-test both build (make robo-control): once, alone, so the
 # two never build it at the same time.
 rover-built: generated
 	$(MAKE) -C $(ROVER_DIR) robo-control ROBO_CONTROL_DIR=$(CURDIR) PY=$(PY)
 
-prepush: ## every gate before main moves: generated and the rover's build first, then host, pytest, robots-test and wander-test at the same time (PREPUSH_SERIAL=1: one at a time)
-	@sh tools/prepush.sh "generated rover-built" host pytest robots-test wander-test
+prepush: ## every gate before main moves: generated and the rover's build first, then host, pytest, robots-test, wander-test and playback-test at the same time (PREPUSH_SERIAL=1: one at a time)
+	@sh tools/prepush.sh "generated rover-built" host pytest robots-test wander-test playback-test
