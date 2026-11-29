@@ -355,7 +355,7 @@ def test_discovery_lists_a_robot_from_its_info_and_never_publishes(monkeypatch):
         assert wire.endpoint in d.endpoints
         time.sleep(1.0)
         assert wire.adapter.received == []                             # no command of any kind
-        topics = {busmod.topic_of(k)[1] for k in heard}
+        topics = {tp for k in heard if not busmod.host_of_clock_topic(tp := busmod.topic_of(k)[1])}
         assert topics <= {"info", "state", "event", "control/state"}, topics   # only the adapter's own
     finally:
         disc.close()

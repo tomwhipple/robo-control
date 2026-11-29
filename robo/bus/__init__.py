@@ -9,6 +9,7 @@ from typing import Callable, Type, TypeVar
 
 import zenoh
 import robo_v1_pb2 as pb
+from robo import clock
 from robo.endpoints import (ROBO_DEFAULT_PORT, advertised_endpoints, local_ipv4_addresses,  # noqa: F401
                             robot_endpoint)
 
@@ -53,20 +54,45 @@ def camera_video_key(robot_id: str, camera: str) -> str:
     return robot_key(robot_id, f"camera/{camera}/video")
 
 
+def host_clock_key(host: str | None = None) -> str:
+    return f"{namespace()}/host/{host or clock.hostname()}/clock"
+
+
+def host_of_clock_topic(topic: str) -> str | None:
+    """The host of a `host/<host>/clock` topic, else None."""
+    parts = topic.split("/")
+    return parts[1] if len(parts) == 3 and parts[0] == "host" and parts[2] == "clock" else None
+
+
 def message_type(key: str) -> type | None:
     topic = topic_of(key)[1]
     if topic.startswith("camera/") and topic.endswith("/video"):
         return pb.VideoRecording
+    if host_of_clock_topic(topic):
+        return pb.HostClock
     return MESSAGE_TYPES.get(topic)
 
 
+def host_clock_message(state: clock.ClockState, host: str | None = None) -> pb.HostClock:
+    return pb.HostClock(host=host or clock.hostname(), synced=state.synced, method=state.method,
+                        server=state.server, stratum=state.stratum, offset_known=state.offset_ms is not None,
+                        offset_ms=state.offset_ms or 0.0, error_ms=state.error_ms or 0.0, detail=state.detail,
+                        checked_ns=state.checked_ns)
+
+
+def host_clock_dict(m: pb.HostClock) -> dict:
+    """A HostClock as the session manifest records it."""
+    return {"synced": m.synced, "method": m.method, "server": m.server, "stratum": m.stratum,
+            "offset_ms": m.offset_ms if m.offset_known else None,
+            "error_ms": m.error_ms if m.offset_known else None, "detail": m.detail, "checked_ns": m.checked_ns}
+
+
+CLOCK_REPORT_S = 10.0
+
+
 def clock_synced() -> bool:
-    """True only when this host reports a synchronised clock; macOS has no cheap answer."""
-    try:
-        with open("/run/systemd/timesync/synchronized"):
-            return True
-    except OSError:
-        return False
+    """True only when this host's clock is known to be synchronised (robo/clock.py)."""
+    return clock.current().synced
 
 
 def now_ns() -> int:
@@ -118,15 +144,32 @@ class Bus:
         # callback may publish.
         self._lock = threading.Lock()
         self._closed = False
-        self._synced = clock_synced()
+        self._clock_key = host_clock_key()
+        self._clock_reported: tuple[float, bool] | None = None   # (monotonic time, synced) of the last report
+        clock.current()   # start the check now, so the first messages carry its answer
 
     def header(self, key: str, sim_time_ns: int = 0) -> pb.Header:
         with self._lock:
             seq = self._seq[key] = self._seq.get(key, 0) + 1
-        return pb.Header(source_time_ns=now_ns(), synced=self._synced, seq=seq, sim_time_ns=sim_time_ns)
+        return pb.Header(source_time_ns=now_ns(), synced=clock_synced(), seq=seq, sim_time_ns=sim_time_ns)
 
     def publish(self, key: str, msg) -> None:
-        """Publish msg on key, stamping its header if it has none."""
+        """Publish msg on key, stamping its header if it has none; report this host's clock when due."""
+        self._put(key, msg)
+        if key != self._clock_key:
+            self._report_clock()
+
+    def _report_clock(self) -> None:
+        st = clock.current()
+        now = time.monotonic()
+        with self._lock:
+            last = self._clock_reported
+            if last is not None and last[1] == st.synced and now - last[0] < CLOCK_REPORT_S:
+                return
+            self._clock_reported = (now, st.synced)
+        self._put(self._clock_key, host_clock_message(st))
+
+    def _put(self, key: str, msg) -> None:
         if not msg.header.source_time_ns:
             msg.header.CopyFrom(self.header(key))
         with self._lock:

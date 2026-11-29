@@ -28,7 +28,7 @@ flushed every second, so a crashed logger leaves a file that reads up to the las
 | `notes` | `[{time_utc, author, text}]` from `<ns>/session/note` (the logger's own failure notes excluded) |
 | `robots` | per robot id: `kind`, `firmware_version`, `adapter_version`, `description_commit`, `simulated`, `cameras`, `limits` from its latest `Info` |
 | `schema` | `git_commit` of the checkout the logger runs from, `schemas_dirty`, `proto_sha256` of `robo_v1.proto` |
-| `clock` | logger host sync state at start and now; each robot's last `Header.synced` |
+| `clock` | `logger_host_synced_at_start`/`_now`; `logger_host` (`host`, and its full clock state `at_start` and `now`); `hosts`: per host, its latest `HostClock` (`synced`, `method`, `server`, `stratum`, `offset_ms`, `error_ms`, `detail`, `checked_ns`) from 30 s before the start to the end; `robots_synced`: each robot's last `Header.synced` |
 | `segments` | `[{start_utc, end_utc, start_ns, end_ns}]` recorded intervals |
 | `messages`, `bytes`, `topics`, `dropped_messages` | counts (drops = logger queue overflow) |
 | `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path, end_ns, frames, format, timestamp_source, active}` (empty until a camera reports; see Video; `robot` is `lab` for a bench camera) |

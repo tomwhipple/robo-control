@@ -158,3 +158,19 @@ message Note {
   string author = 2;
   string text = 3;
 }
+
+// host/<host>/clock: a host's clock (robo/clock.py). Every bus participant that publishes reports its
+// host's clock on its first message, on a change of `synced`, and at most every 10 s with its traffic.
+message HostClock {
+  Header header = 1;
+  string host = 2;
+  bool synced = 3;           // the same value as Header.synced on this host's messages
+  string method = 4;         // how it was judged: "kernel", "kernel+chrony", "chrony", "sntp", "none", "pending"
+  string server = 5;         // the host's time source, when known
+  uint32 stratum = 6;        // the source's stratum; 0 = unknown
+  bool offset_known = 7;
+  double offset_ms = 8;      // this host's clock minus its source's (+ = ahead)
+  double error_ms = 9;       // how far the true offset may be from offset_ms
+  string detail = 10;
+  uint64 checked_ns = 11;    // when the check ran
+}

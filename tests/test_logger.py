@@ -11,7 +11,7 @@ import pytest
 from mcap.reader import make_reader
 
 import robo_v1_pb2 as pb
-from robo import bus
+from robo import bus, clock
 from robo.testing.wire import free_port
 from robo.logger import reader
 from robo.logger.recorder import Recorder
@@ -82,7 +82,8 @@ def session_dirs(path: Path) -> list[Path]:
 def recorded(path: Path, drop_own=True):
     out = []
     for r in reader.iter_messages(path):
-        if r.key.endswith("/warmup") or (drop_own and r.key.endswith("/session/state")):
+        if r.key.endswith("/warmup") or (drop_own and r.key.endswith("/session/state")) \
+                or bus.host_of_clock_topic(bus.topic_of(r.key)[1]):     # each publishing host's clock report
             continue
         out.append(r)
     return out
@@ -227,6 +228,28 @@ def test_manifest(net, tmp_path):
     infos = reader.list_sessions(tmp_path)
     assert [s.session_id for s in infos] == [d.name] and infos[0].robots == ["r1"]
     assert reader.list_sessions(tmp_path, robot="zz") == []
+
+
+def test_manifest_records_each_hosts_clock(net, tmp_path):
+    early = pb.HostClock(host="bench-pi", synced=True, method="kernel", server="mira")
+    rec = make_recorder(net, tmp_path)
+    net.send(bus.host_clock_key("bench-pi"), early)               # before the session: still listed
+    time.sleep(0.2)
+    net.send(net.key("r1", "cmd/stop"), pb.Stop(sender_id="c"))   # opens the session
+    time.sleep(0.2)
+    net.send(bus.host_clock_key("toms-mac"), pb.HostClock(host="toms-mac", synced=False, method="sntp",
+                                                          server="mira", offset_known=True, offset_ms=-125.0,
+                                                          error_ms=2.0, detail="offset over 10 ms"))
+    time.sleep(0.5)
+    rec.stop()
+    (d,) = session_dirs(tmp_path)
+    c = json.loads((d / "manifest.json").read_text())["clock"]
+    assert c["hosts"]["bench-pi"]["synced"] is True and c["hosts"]["bench-pi"]["offset_ms"] is None
+    mac = c["hosts"]["toms-mac"]
+    assert (mac["synced"], mac["method"], mac["server"], mac["offset_ms"]) == (False, "sntp", "mira", -125.0)
+    lh = c["logger_host"]
+    assert lh["host"] == clock.hostname() and set(lh["at_start"]) >= {"synced", "method", "offset_ms"}
+    assert lh["at_start"]["synced"] == c["logger_host_synced_at_start"]
 
 
 def test_session_state_at_1hz(net, tmp_path):

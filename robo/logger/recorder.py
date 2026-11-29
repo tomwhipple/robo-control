@@ -21,6 +21,7 @@ from mcap_protobuf.schema import register_schema
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
+from robo import clock
 
 MANIFEST_VERSION = 1
 CONTEXT_PERIOD_S = 10.0
@@ -32,6 +33,7 @@ RING_MAX = 50000
 RETRY_AFTER_FAILURE_S = 10.0
 IDLE_MODES = {"", "IDLE", "NO_LINK"}
 CONTEXT_TOPICS = {"info", "control/state"}
+HOST_CLOCK_FRESH_S = 30
 LOGGER_AUTHOR = "logger"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -102,6 +104,7 @@ class Recorder:
         self._ctx_written_ns: dict[str, int] = {}
         self._info: dict[str, Any] = {}
         self._synced: dict[str, bool] = {}
+        self._hosts: dict[str, tuple[int, dict[str, Any]]] = {}   # host -> (receipt ns, its latest HostClock)
         self._last_intent: dict[str, dict[str, float]] = {}
         self._last_activity_ns = 0
         self._started_ns = time.time_ns()
@@ -188,6 +191,11 @@ class Recorder:
             self._observe_video(rid, e.msg)
         if rid and hasattr(e.msg, "header") and topic in ("info", "state", "control/state"):
             self._synced[rid] = bool(e.msg.header.synced)
+        host = robo_bus.host_of_clock_topic(topic) if rid is None else None
+        if host and isinstance(e.msg, pb.HostClock):
+            self._hosts[host] = (e.recv_ns, robo_bus.host_clock_dict(e.msg))
+            if self._sess is not None:
+                self._sess["hosts"][host] = self._hosts[host][1]
         if topic in CONTEXT_TOPICS:
             self._ctx_latest[e.key] = e
 
@@ -300,7 +308,10 @@ class Recorder:
         self._sess = {"id": name, "dir": d, "file": f, "writer": w, "channels": {}, "schemas": {},
                       "start_ns": entries[0].recv_ns if entries else now, "end_ns": 0,
                       "segments": [], "video": {}, "messages": 0, "bytes": 0, "topics": {}, "notes": [],
-                      "robots": set(), "clock_start": robo_bus.clock_synced(), "dropped_at_start": self.dropped}
+                      "robots": set(), "clock_start": robo_bus.clock_synced(), "dropped_at_start": self.dropped,
+                      "logger_clock": clock.current().as_dict(),
+                      # Hosts heard from shortly before the start: a publishing host reports every 10 s.
+                      "hosts": {h: d for h, (t, d) in self._hosts.items() if now - t <= HOST_CLOCK_FRESH_S * 1e9}}
         self._ctx_written_ns.clear()
         self.error = None
 
@@ -370,6 +381,9 @@ class Recorder:
             "schema": schema_provenance(),
             "clock": {"logger_host_synced_at_start": s["clock_start"],
                       "logger_host_synced_now": robo_bus.clock_synced(),
+                      "logger_host": {"host": clock.hostname(), "at_start": s["logger_clock"],
+                                      "now": clock.current().as_dict()},
+                      "hosts": dict(sorted(s["hosts"].items())),
                       "robots_synced": {r: self._synced.get(r) for r in sorted(s["robots"])}},
             "segments": seg,
             "messages": s["messages"], "bytes": s["bytes"],

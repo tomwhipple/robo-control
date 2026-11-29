@@ -9,6 +9,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/timex.h>
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -42,7 +45,15 @@ inline bool best_effort(const std::string& topic) {
     return topic == "state" || topic == "cmd/intent";
 }
 
+// True only when this host's clock is known to be synchronised. Linux: the kernel's NTP flag, which
+// chrony and systemd-timesyncd both keep (adjtimex with no modes only reads it; cheap enough to call per
+// message). Elsewhere, or if the kernel will not say: systemd-timesyncd's marker file, else false.
 inline bool clock_synced() {
+#if defined(__linux__)
+    struct timex tx {};
+    int rc = ::adjtimex(&tx);
+    if (rc >= 0) return rc != TIME_ERROR;
+#endif
     struct stat st {};
     return ::stat("/run/systemd/timesync/synchronized", &st) == 0;
 }

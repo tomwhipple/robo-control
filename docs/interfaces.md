@@ -22,6 +22,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/camera/<name>/video` | `VideoRecording` | whatever records that camera | on start, every 2 s while recording, on close; reliable |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
+| `<ns>/host/<host>/clock` | `HostClock` | every process that publishes, for its host | with its first message, when `synced` changes, and at most every 10 s with its traffic; reliable |
 
 Robots are discovered by subscribing to `<ns>/robot/*/info`.
 
@@ -35,6 +36,8 @@ Session configuration comes from the environment, the same in every language:
 | `ROBO_ZENOH_CONNECT` | comma-separated endpoints to connect to | unset |
 | `ROBO_ZENOH_SCOUTING` | `1` multicast scouting on, `0` off | `1` |
 | `ROBO_DISCOVERY` | `0` turns off the console's discovery session (below) | `1` |
+| `ROBO_CLOCK_LIMIT_MS` | a clock is synchronised only if its offset from its source is known to be within this | `10` |
+| `ROBO_CLOCK_INTERVAL_S` | how often a process re-checks its host's clock | `60` |
 
 Zenoh peers exchange data only over direct links; one peer does not relay for two others. On the lab
 network multicast scouting links every peer to every other. A simulated run sets
@@ -94,7 +97,20 @@ process opened on it keeps running and reads *not attached*.
 The logger of a real run reaches the robot by multicast, as the console does.
 
 `Header.source_time_ns` is UTC. `Header.synced` is true only when the publisher knows its clock is
-synchronised (Linux: `timedatectl`/chrony report; macOS and anything unknown: false).
+synchronised, judged without root (`robo/clock.py`; C++: `robo::bus::clock_synced()`, the kernel flag only):
+
+- **Linux**: the kernel's NTP flag (`adjtimex`, read only: what chrony and systemd-timesyncd keep and
+  `timedatectl` reports as NTPSynchronized), and where chrony runs, `chronyc tracking`: its leap status
+  must not be "Not synchronised" and its offset must be within `ROBO_CLOCK_LIMIT_MS`.
+- **macOS**: there is no flag a user can read, so the host measures. It asks the server Date & Time is
+  set to (`/etc/ntp.conf`, else `time.apple.com`) over SNTP; synchronised when that server answers as
+  synchronised and |offset| plus half the round trip is within `ROBO_CLOCK_LIMIT_MS`.
+- Anything else: false.
+
+A process re-checks every `ROBO_CLOCK_INTERVAL_S` in the background and never waits on the network to
+publish. `HostClock` carries the detail: method, source, stratum, offset and its error bound.
+`python -m robo.clock [--server HOST]` prints the same, and this host's offset from another NTP server.
+The lab's time source is the lab server (plan.md §2, Time).
 
 ## 2. Control
 

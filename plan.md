@@ -73,11 +73,13 @@ description names it and `make console ROBOT=<id>` builds it (§4).
 free lease; a human console takes it from an agent at any time. Stop is honoured from anyone. Limits
 stay in firmware. Network membership is the only access control.
 
-**Time.** One source for everything: the lab router's NTP service, which the ansible repo
-(`router-ntp.yml`) sets up and advertises over DHCP. The lab server does not use it today: its chrony
-follows public pools (0.18 ms from its sources when checked on 2026-11-27). Whether the router play has
-been applied was not confirmed. Spike S3 points every machine at the router and measures the result.
-Every message has a source time; the logger adds receipt time.
+**Time.** One source for every machine on the LAN and the Tailnet: the lab server (mira). Its chrony
+follows public servers (System76's NTS servers and the Ubuntu pools) and serves the LAN and the Tailnet;
+the Mac, the rover's Pi (systemd-timesyncd, set by the rover's `make deploy`) and, through the router's
+DHCP option 42, the biped's ESP32 take time from it. The router is not a source: its NTP service runs
+13.5 ms behind UTC (S3 below). Each process judges its own host's sync state without root and reports
+it in every message's header and on `host/<host>/clock` (docs/interfaces.md §1); the session manifest
+records each host's state. Every message has a source time; the logger adds receipt time.
 
 The rover's microcontroller: each state line carries the ATmega's `millis()`, and `roverd` maps that
 onto the Pi's clock, which is better than stamping at receipt. The aLaMode's battery-backed RTC is a
@@ -175,8 +177,32 @@ Each phase ends with something that runs and a check that proves it.
   video together; list what Rerun cannot do from the History tab's requirements. Records what a later in-console History tab would have to add.
 - **S2, bus on the real network.** Zenoh between laptop, lab server and the rover's Pi: 20 Hz commands
   and 50 Hz state for 30 min over Wi-Fi. *Check:* latency distribution and loss, written down.
-- **S3, clocks.** Point laptop, lab server and Pi at the router's NTP; measure each offset and the
-  ESP32's (`t_us`). *Check:* a number for each, and the Mac reporting its sync state.
+  The tool is `robo/bus_spike.py` (standalone: the standard library and `eclipse-zenoh`): 96-byte
+  messages at 20 Hz and 384-byte ones at 50 Hz on `spike/<run>/…`, best effort with DROP as the bus
+  sends `cmd/intent` and `state`, echoed by the other host; it reports round trip, one-way times with
+  the hosts' clock offset taken out (and that offset), loss each way and the longest gaps.
+  - Loopback on the lab server (2026-11-29, 5 min, a smoke test and the tool's own floor; Python and a
+    busy machine, not the network): no loss of 21 000; round trip p50 0.2–0.3 ms, p99 3.5 ms, p99.9 12–17 ms, max 71 ms;
+    longest gap between arrivals 96 ms.
+  - Over Wi-Fi (Mac–lab server, Mac–Pi, lab server–Pi): not yet run (#43).
+- **S3, clocks.** Point laptop, lab server, Pi and ESP32 at the lab server's NTP; measure each offset
+  and the ESP32's (`t_us`). *Check:* a number for each, and the Mac reporting its sync state.
+  - From the lab server, 2026-11-29, `python -m robo.clock --server …` (SNTP, the fastest of 6 exchanges
+    per round, 10 rounds over 5 min; lab server minus server, median and range):
+
+    | Server | Offset | Round trip |
+    |---|---|---|
+    | router (192.168.2.1, stratum 2) | +13.47 ms (+13.32 to +13.68) | 1.1 ms |
+    | time.nist.gov (stratum 1) | +0.35 ms (−0.77 to +2.13) | 13 ms |
+    | time.apple.com (stratum 1) | +0.33 ms (−2.19 to +1.44) | 47 ms |
+    | time.cloudflare.com | +0.65 ms (−1.57 to +3.14) | 30 ms |
+    | 1.pool.ntp.org | −0.70 ms (−9.4 to +4.8) | 45 ms |
+    | 2.pool.ntp.org | +0.06 ms (−45 to +2.0) | 42 ms |
+
+    The lab server's chrony puts it 0.7 ms ahead of its selected source. The router is steady but
+    13.5 ms behind every public server, so the lab server is the source.
+  - Before the change (#9): the Mac about 125 ms slow, the Pi within 4 ms.
+  - Each host against the lab server once it serves, and the ESP32: not yet measured (#44).
 
 ### Phase 1: core
 
@@ -291,8 +317,8 @@ start. It is also the first robot the console drives.
    camera. The limits are the same C++ source the sketch compiles, so the twin cannot drift from it.
 5. **Robot description** committed: two wheels, pan servo, range sensor, camera, limits, model. The
    chassis is a kit with no CAD; the model is built from measured dimensions.
-6. **Clock and provisioning.** The Pi is already in the lab's ansible inventory (`raspberrypi4`); add
-   chrony against the router and the `roverd` service there.
+6. **Clock and provisioning.** `make deploy` installs `roverd` and its service on the Pi (`rover.local`)
+   and points its systemd-timesyncd at the lab server.
 7. **Hardware switch.** The main switch is the rover's hardware off, which meets the SHOULD.
 8. **Later, unchanged from its design:** wheel encoders on D2/D3 publish odometry; tag follow runs on the
    Pi and publishes its target; a lidar arrives as another publisher.
