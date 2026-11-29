@@ -132,3 +132,34 @@ def test_blueprint_plots_share_one_cursor_relative_window():
     assert live_bp.time_panel.timeline == tr.SRC == rec_bp.time_panel.timeline
     assert str(live_bp.time_panel.play_state) == "Following"
     assert rec_bp.time_panel.play_state is None
+
+
+def test_to_rerun_shows_recorded_camera_frames(sessions, tmp_path):
+    import io
+    import json
+    from PIL import Image
+    (sess,) = [s.path for s in reader.list_sessions(sessions, robot="rover")]
+    m = json.loads((sess / "manifest.json").read_text())
+    jpegs = []
+    for i in range(3):
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 12), (i * 80, 0, 0)).save(buf, "JPEG")
+        jpegs.append(buf.getvalue())
+    (sess / "video").mkdir()
+    (sess / "video" / "rover-mast-1.mjpg").write_bytes(b"".join(jpegs))
+    rows, off = ["index,capture_ns,rx_ns,offset,length"], 0
+    for i, j in enumerate(jpegs):
+        rows.append(f"{i},{m['start_ns'] + i * 10**8},{m['start_ns'] + i * 10**8 + 5},{off},{len(j)}")
+        off += len(j)
+    (sess / "video" / "rover-mast-1.frames.csv").write_text("\n".join(rows) + "\n")
+    m["video"] = [{"robot": "rover", "camera": "mast", "path": "video/rover-mast-1.mjpg",
+                   "frames_path": "video/rover-mast-1.frames.csv", "start_ns": m["start_ns"]}]
+    (sess / "manifest.json").write_text(json.dumps(m))
+    out = tmp_path / "out.rrd"
+    env = {**os.environ, "PYTHONPATH": f"{REPO}:{REPO}/build/gen/py"}
+    r = subprocess.run([sys.executable, "-m", "robo.logger.to_rerun", "--session", str(sess), "--save", str(out)],
+                       capture_output=True, text=True, env=env, cwd=REPO, timeout=100)
+    assert r.returncode == 0, r.stderr
+    rerun = Path(sys.executable).parent / "rerun"
+    pr = subprocess.run([str(rerun), "rrd", "print", str(out)], capture_output=True, text=True, timeout=60)
+    assert "/robots/rover/camera/mast" in pr.stdout

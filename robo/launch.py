@@ -212,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
                 run_dir=str(run.run_dir), started=time.time(), description=str(description_path)))
         if not args.no_logger:
             run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []), env, CHECKOUT)
+            if args.sim:  # the simulated cameras record into the logger's session (docs/recording.md)
+                run.start("video", [python, "-m", "robo.logger.video"] + extra.get("video", []), env, CHECKOUT)
         if args.no_console:
             print(f"{description['name']}: running without a console; logs in {run.run_dir}", flush=True)
             while True:

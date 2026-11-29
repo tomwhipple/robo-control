@@ -7,6 +7,7 @@ session under `--dir`, else `$ROBO_SESSIONS_DIR`, else `~/robo-sessions`:
 <YYYYMMDD-HHMMSSZ>-<robots>/
   bus.mcap        every recorded message, Protobuf schemas embedded
   manifest.json   what the session is, rewritten every 2 s and finalised on exit
+  video/          camera files and their frame times (below), when a camera recorded
 ```
 
 ## MCAP
@@ -30,7 +31,7 @@ flushed every second, so a crashed logger leaves a file that reads up to the las
 | `clock` | logger host sync state at start and now; each robot's last `Header.synced` |
 | `segments` | `[{start_utc, end_utc, start_ns, end_ns}]` recorded intervals |
 | `messages`, `bytes`, `topics`, `dropped_messages` | counts (drops = logger queue overflow) |
-| `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path}` (empty until cameras report) |
+| `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path, end_ns, frames, format, timestamp_source, active}` (empty until a camera reports; see Video) |
 | `error` | set when writing failed |
 
 ## Gating
@@ -46,6 +47,50 @@ session is finalised and the next activity starts a new one.
 `<ns>/session/state` (`SessionState`) is published every second. A write error (disk full) stops
 recording, is printed to stderr, written to the manifest, and announced as a `Note` by author
 `logger`; the process keeps running and retries at the next activity after 10 s.
+
+## Video
+
+Video does not travel on the bus. The camera records itself and the logger only lists the files.
+
+**Who starts and stops it.** `python -m robo.logger.video` (`robo/logger/video.py`) stands beside the cameras; a
+simulated launch (`make console ROBOT=rover`, `python -m robo.launch --sim`) starts it next to the logger. It follows
+`<ns>/session/state`: while the logger is recording (and the state is fresh, under 3 s old) it opens every camera in
+the `Info.cameras` of the robots it has seen and writes into the session directory; when recording pauses
+(idle), the session ends or the logger disappears it closes the files. The next segment of the session starts
+new files (`-2`, ...). Only robots whose `Info.simulated` is set are recorded, unless `--include-real`.
+
+**Files**, per camera and segment, in `video/`:
+
+- `<robot>-<camera>-<n>.mjpg`: the camera's JPEGs exactly as received, back to back (no new dependency; any
+  tool that splits on JPEG start/end markers reads it, or use the offsets below).
+- `<robot>-<camera>-<n>.frames.csv`: `index,capture_ns,rx_ns,offset,length`, one row per frame. `capture_ns` is the
+  camera's `X-Timestamp-Ns` (UTC ns, the telemetry clock; `X-Timestamp` in seconds is accepted), `rx_ns` when the
+  recorder received it, `offset`/`length` locate the JPEG in the `.mjpg`. Rows are flushed per frame, so a crash
+  loses at most the last one. Capture times strictly increase (a repeated or reordered frame is dropped).
+
+**Reporting.** For each file the recorder publishes `VideoRecording` on `<ns>/robot/<id>/camera/<name>/video` (on
+start, every 2 s, and with `active = false` on close). The logger lists it under `video` in the manifest (matched
+to its session by `session_id`; paths are relative to the session directory), widens the session's `end_ns` to cover
+the last frame, and also records the message in the MCAP. `timestamp_source` is `camera`, or `receipt` for a camera
+that sends no capture time: its frames are stamped on receipt and the timing error is the stream's latency.
+
+**Reading.** `reader.list_videos(session, robot=None, camera=None)` returns `Video` objects (paths made absolute;
+`frames()`, `nearest(t_ns)`, `jpeg(frame)`); `reader.nearest_frame(session, t_ns, robot, camera)` finds the closest
+frame over all of a camera's files. The History conversion logs each frame as a Rerun `EncodedImage` at
+`/robots/<id>/camera/<name>` on `source_time` = capture time, and the robot's tab gets a camera view, so the
+viewer shows the frame at the cursor beside the plots.
+
+**Not done (real cameras; need hardware).**
+
+- `rovercam` on the Pi stamps each frame at receipt, not at capture, and serves the stream without recording. It
+  needs to stamp capture time (`X-Timestamp-Ns`, from the NTP-synced clock) and, in `roverd`, to run this
+  recorder's side of the contract (follow `session/state`, write the two files, publish `VideoRecording`). Because
+  the files then live on the Pi, the manifest paths cannot be relative to the session directory on the logger host:
+  the files must be collected into the session afterwards (rsync at session end) or the entry needs a host.
+- The bench camera relay (`camd` / `cam_relay`, external cameras) already writes mp4 plus `.pts`; it must be told when
+  to start and stop by the session and report through the same message, with its frame times converted to
+  `frames.csv` (or the reader taught `.pts`).
+- The shared `--include-real` path has not been run against a real robot.
 
 ## Opening a session
 

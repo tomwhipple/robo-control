@@ -19,6 +19,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/cmd/intent` | `Intent` | the controller holding control | 20 Hz, best effort, drop |
 | `<ns>/robot/<id>/cmd/stop` | `Stop` | anyone | on demand, reliable; sent 3 times 50 ms apart |
 | `<ns>/robot/<id>/cmd/home` | `Home` | the controller holding control | on demand, reliable |
+| `<ns>/robot/<id>/camera/<name>/video` | `VideoRecording` | whatever records that camera | on start, every 2 s while recording, on close; reliable |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 
@@ -272,4 +273,5 @@ size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the
 ## 6. Cameras
 
 A camera is an MJPEG-over-HTTP stream (`multipart/x-mixed-replace`), announced by name in
-`Info.cameras`. Video is recorded at the camera with per-frame capture times, not on the bus.
+`Info.cameras`. Video is recorded at the camera with per-frame capture times, not on the bus; the recorder follows
+`session/state` and reports each file it writes as a `VideoRecording` ([recording.md](recording.md#video)).

@@ -60,7 +60,7 @@ class MjpegSource:
                             continue
                         self.wfile.write(
                             f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n"
-                            f"X-Timestamp: {t:.6f}\r\n\r\n".encode())
+                            f"X-Timestamp: {t:.6f}\r\nX-Timestamp-Ns: {int(t * 1e9)}\r\n\r\n".encode())
                         self.wfile.write(frame)
                         self.wfile.write(b"\r\n")
                 except (BrokenPipeError, ConnectionResetError):

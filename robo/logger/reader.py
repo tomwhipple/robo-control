@@ -1,6 +1,8 @@
 """Read sessions back: decoded messages in time order, and a listing of a sessions directory."""
 from __future__ import annotations
 
+import bisect
+import csv
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,3 +126,89 @@ def list_sessions(directory: str | Path, robot: str | None = None) -> list[Sessi
                                robots, m.get("messages", 0), m.get("label", ""), bool(m.get("finalized"))))
     out.sort(key=lambda s: (s.start_ns, s.session_id), reverse=True)
     return out
+
+
+@dataclass
+class Frame:
+    index: int
+    capture_ns: int   # the camera's capture time, on the telemetry clock
+    rx_ns: int        # when the recorder received it
+    offset: int       # byte offset of the JPEG in the video file
+    length: int
+
+
+@dataclass
+class Video:
+    """One recorded camera file of a session (manifest `video` entry)."""
+    robot: str
+    camera: str
+    path: Path           # the MJPEG file (JPEGs back to back)
+    frames_path: Path    # CSV of per-frame capture times
+    start_ns: int = 0
+    end_ns: int = 0
+    frames_count: int = 0
+    format: str = "mjpeg-concat"
+    timestamp_source: str = "camera"   # "receipt": the camera sent no capture time
+    active: bool = False
+    _frames: list[Frame] | None = field(default=None, repr=False, compare=False)
+
+    def frames(self) -> list[Frame]:
+        """Every frame in the file, in capture order; read from the frames file (which a crash leaves intact)."""
+        if self._frames is None:
+            out: list[Frame] = []
+            try:
+                with open(self.frames_path, newline="") as f:
+                    for row in csv.DictReader(f):
+                        try:
+                            out.append(Frame(int(row["index"]), int(row["capture_ns"]), int(row["rx_ns"]),
+                                             int(row["offset"]), int(row["length"])))
+                        except (KeyError, ValueError, TypeError):
+                            break  # a row cut off by a crash
+            except OSError:
+                pass
+            self._frames = out
+        return self._frames
+
+    def nearest(self, t_ns: int) -> Frame | None:
+        fr = self.frames()
+        if not fr:
+            return None
+        i = bisect.bisect_left([f.capture_ns for f in fr], t_ns)
+        cands = fr[max(0, i - 1):i + 1]
+        return min(cands, key=lambda f: abs(f.capture_ns - t_ns))
+
+    def jpeg(self, frame: Frame) -> bytes:
+        with open(self.path, "rb") as f:
+            f.seek(frame.offset)
+            return f.read(frame.length)
+
+
+def list_videos(session: str | Path, robot: str | None = None, camera: str | None = None) -> list[Video]:
+    """The camera files a session's manifest lists, oldest first; paths are made absolute."""
+    d = Path(session)
+    d = d if d.is_dir() else d.parent
+    try:
+        entries = read_manifest(d).get("video", [])
+    except (OSError, ValueError):
+        return []
+    out: list[Video] = []
+    for e in entries:
+        if (robot is not None and e.get("robot") != robot) or (camera is not None and e.get("camera") != camera):
+            continue
+        out.append(Video(e.get("robot", ""), e.get("camera", ""), d / e["path"], d / e["frames_path"],
+                         e.get("start_ns", 0), e.get("end_ns", 0), e.get("frames", 0),
+                         e.get("format", "mjpeg-concat"), e.get("timestamp_source", "camera"),
+                         bool(e.get("active"))))
+    out.sort(key=lambda v: (v.start_ns, str(v.path)))
+    return out
+
+
+def nearest_frame(session: str | Path, t_ns: int, robot: str | None = None,
+                  camera: str | None = None) -> tuple[Video, Frame] | None:
+    """The frame (over all of a camera's files in the session) captured nearest to `t_ns`."""
+    best: tuple[int, Video, Frame] | None = None
+    for v in list_videos(session, robot, camera):
+        f = v.nearest(t_ns)
+        if f is not None and (best is None or abs(f.capture_ns - t_ns) < best[0]):
+            best = (abs(f.capture_ns - t_ns), v, f)
+    return (best[1], best[2]) if best else None

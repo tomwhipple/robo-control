@@ -7,6 +7,7 @@ Entity layout, per robot `<id>`:
   /robots/<id>/intent/<channel>                              commanded intent channels
   /robots/<id>/status/{mode,flags,control}                   state timelines
   /robots/<id>/summary                                       markdown snapshot of the State (latest-at the cursor)
+  /robots/<id>/camera/<name>                                 the recorded camera frame at the cursor (SourceTime = capture time)
   /robots/<id>/log, /session/log                             events, stops, control changes, notes
   /bus/...                                                   every message as one text line, by message type
 Two timelines: `source_time` (Header.source_time_ns, falls back to receipt) and `log_time` (receipt).
@@ -53,6 +54,7 @@ class RobotShape:
     actuators: dict[str, bool] = field(default_factory=dict)  # name -> has a measured value
     sensors: set[str] = field(default_factory=set)
     channels: set[str] = field(default_factory=set)
+    cameras: set[str] = field(default_factory=set)
 
 
 Shape = dict[str, RobotShape]
@@ -268,6 +270,8 @@ def build_blueprint(shape: Shape, window_s: float = DEFAULT_WINDOW_S, raw_messag
         timelines = rrb.StateTimelineView(
             origin="/", name="mode, flags, control, actuator activity", time_ranges=window.visible(),
             time_view=window.axis(), contents=[ep(*base, "status") + "/**", ep(*base, "active") + "/**"])
+        cams: list[rrb.View] = [rrb.Spatial2DView(origin=ep(*base, "camera", c), name=f"camera {c}")
+                                for c in sorted(s.cameras)]
         messages: list[rrb.View] = [rrb.TextLogView(
             origin="/", name="events, stops, control, notes",
             contents=[ep(*base, "log"), ep("session", "log")])]
@@ -277,7 +281,7 @@ def build_blueprint(shape: Shape, window_s: float = DEFAULT_WINDOW_S, raw_messag
         right = rrb.Vertical(timelines, rrb.TextDocumentView(origin=ep(*base, "summary"), name="state at cursor"),
                              row_shares=[3, 2], name="state")
         tabs.append(rrb.Vertical(
-            rrb.Grid(*plots, grid_columns=2, name="plots"),
+            rrb.Grid(*cams, *plots, grid_columns=2, name="plots"),
             rrb.Horizontal(*messages, right, name="messages and state"),
             row_shares=[3, 2], name=rid))
     body: rrb.Container | rrb.View = tabs[0] if len(tabs) == 1 else rrb.Tabs(*tabs)
@@ -300,7 +304,26 @@ def convert_session(path: str | Path, raw_messages: bool = True) -> tuple[Shape,
         if em.pending >= FLUSH_ROWS:
             em.flush()
     em.flush()
+    if Path(path).is_dir():
+        _log_video(path, shape)
     return shape, len(records)
+
+
+def _log_video(session: str | Path, shape: Shape) -> None:
+    """Every recorded camera frame, on both timelines at its capture time (the viewer shows the one at the cursor)."""
+    for v in reader.list_videos(session):
+        frames = v.frames()
+        if not frames or not v.path.exists():
+            continue
+        _shape_of(v.robot, shape).cameras.add(v.camera)
+        path = ep("robots", v.robot, "camera", v.camera)
+        with open(v.path, "rb") as f:
+            for fr in frames:
+                f.seek(fr.offset)
+                rr.set_time(SRC, timestamp=np.datetime64(fr.capture_ns, "ns"))
+                rr.set_time(LOG, timestamp=np.datetime64(fr.rx_ns, "ns"))
+                rr.log(path, rr.EncodedImage(contents=f.read(fr.length), media_type="image/jpeg"))
+    rr.reset_time()
 
 
 def rerun_executable() -> str:

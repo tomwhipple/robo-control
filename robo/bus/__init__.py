@@ -49,8 +49,15 @@ def topic_of(key: str) -> tuple[str | None, str]:
     return None, "/".join(parts[1:])
 
 
+def camera_video_key(robot_id: str, camera: str) -> str:
+    return robot_key(robot_id, f"camera/{camera}/video")
+
+
 def message_type(key: str) -> type | None:
-    return MESSAGE_TYPES.get(topic_of(key)[1])
+    topic = topic_of(key)[1]
+    if topic.startswith("camera/") and topic.endswith("/video"):
+        return pb.VideoRecording
+    return MESSAGE_TYPES.get(topic)
 
 
 def clock_synced() -> bool:

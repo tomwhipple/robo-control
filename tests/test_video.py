@@ -1,0 +1,169 @@
+"""Camera recording into a session: the camera side writes the files, the logger lists them (docs/recording.md)."""
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+import robo_v1_pb2 as pb
+from robo import bus
+from robo.logger import reader
+from robo.logger.recorder import Recorder
+from robo.logger.video import VideoRecorder
+from robo.testing import mjpeg_source
+from robo.testing.wire import free_port
+
+pytestmark = pytest.mark.timeout(90)
+
+
+class Net:
+    def __init__(self, monkeypatch):
+        self.ns = f"t_vid_{os.getpid()}_{time.monotonic_ns() % 10**6}"
+        port = free_port()
+        monkeypatch.setenv("ROBO_NS", self.ns)
+        monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
+        monkeypatch.setenv("ROBO_ZENOH_LISTEN", f"tcp/127.0.0.1:{port}")
+        self.pub = bus.Bus()
+        monkeypatch.delenv("ROBO_ZENOH_LISTEN")
+        monkeypatch.setenv("ROBO_ZENOH_CONNECT", f"tcp/127.0.0.1:{port}")
+        self.logbus = bus.Bus()
+        self.cambus = self.pub   # the camera side shares the robot's peer, as roverd's recorder would
+
+    def info(self, rid: str, cameras: dict[str, str], simulated: bool = True) -> None:
+        msg = pb.Info(robot_id=rid, kind="diff_drive", simulated=simulated)
+        msg.cameras.update(cameras)
+        self.pub.publish(bus.robot_key(rid, "info"), msg)
+
+    def close(self):
+        for b in (self.logbus, self.pub):
+            b.close()
+
+
+@pytest.fixture
+def net(monkeypatch):
+    n = Net(monkeypatch)
+    yield n
+    n.close()
+
+
+def wait_for(cond, timeout=15.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def start_stack(net, tmp_path, idle_s=60.0, include_real=False):
+    rec = Recorder(net.logbus, tmp_path, idle_s=idle_s, preroll_s=1.0)
+    rec.start()
+    vid = VideoRecorder(net.cambus, include_real=include_real)
+    vid.start()
+    states: list[pb.SessionState] = []
+    net.pub.subscribe(bus.session_key("state"), lambda k, m: states.append(m))
+    assert wait_for(lambda: states), "the logger never linked"
+    return rec, vid, states
+
+
+def activity(net, rid="sim"):
+    net.pub.publish(bus.robot_key(rid, "cmd/stop"), pb.Stop(sender_id="test"))
+
+
+def test_session_records_camera_with_frame_times(net, tmp_path):
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=20).start()
+    rec, vid, states = start_stack(net, tmp_path)
+    try:
+        # Info keeps arriving, as from a real adapter; activity opens the session
+        assert wait_for(lambda: (net.info("sim", {"mast": src.url}), activity(net),
+                                 any(s.recording for s in states))[-1])
+        time.sleep(2.5)
+        vid.stop()          # the final report goes out before the logger finishes
+        time.sleep(0.5)
+    finally:
+        rec.stop()
+        src.close()
+    (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    m = json.loads((d / "manifest.json").read_text())
+    assert len(m["video"]) == 1
+    e = m["video"][0]
+    assert (e["robot"], e["camera"]) == ("sim", "mast")
+    assert e["path"].startswith("video/") and e["frames_path"].endswith(".frames.csv")
+    assert (d / e["path"]).is_file() and (d / e["frames_path"]).is_file()
+    assert e["frames"] >= 20 and not e["active"] and e["timestamp_source"] == "camera"
+
+    (v,) = reader.list_videos(d)
+    frames = v.frames()
+    assert len(frames) == e["frames"]
+    times = [f.capture_ns for f in frames]
+    assert times == sorted(set(times)), "capture times strictly increase"
+    assert m["start_ns"] <= times[0] and times[-1] <= m["end_ns"]
+    assert (e["start_ns"], e["end_ns"]) == (times[0], times[-1])
+    assert (d / e["path"]).stat().st_size == sum(f.length for f in frames)
+
+    mid = frames[len(frames) // 2]
+    got = reader.nearest_frame(d, mid.capture_ns + 1000, robot="sim", camera="mast")
+    assert got is not None and got[1].index == mid.index
+    jpeg = got[0].jpeg(got[1])
+    assert jpeg[:2] == b"\xff\xd8" and jpeg[-2:] == b"\xff\xd9"
+    assert reader.nearest_frame(d, 0)[1].index == 0
+    assert reader.nearest_frame(d, times[-1] + 10**12)[1].index == frames[-1].index
+    assert reader.nearest_frame(d, 0, camera="nope") is None
+
+
+def test_pause_closes_the_file_and_resume_starts_another(net, tmp_path):
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=20).start()
+    rec, vid, states = start_stack(net, tmp_path, idle_s=1.5)
+    try:
+        assert wait_for(lambda: (net.info("sim", {"mast": src.url}), activity(net),
+                                 any(s.recording for s in states))[-1])
+        time.sleep(0.8)
+        assert wait_for(lambda: states[-1].recording is False, 20)   # idle: the segment ends
+        n_paused = len(list((tmp_path.glob("*/video/*.mjpg"))))
+        time.sleep(1.0)
+        assert len(list((tmp_path.glob("*/video/*.mjpg")))) == n_paused   # nothing records while paused
+        states.clear()
+        assert wait_for(lambda: (activity(net), any(s.recording for s in states))[-1])
+        time.sleep(1.0)
+        vid.stop()
+        time.sleep(0.5)
+    finally:
+        rec.stop()
+        src.close()
+    (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    videos = reader.list_videos(d, "sim", "mast")
+    assert len(videos) == 2 and videos[0].end_ns < videos[1].start_ns
+    assert all(v.frames() for v in videos)
+    assert reader.nearest_frame(d, videos[1].start_ns)[0].path == videos[1].path
+
+
+def test_real_robots_are_not_recorded_by_default(net, tmp_path):
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("bench"), fps=20).start()
+    rec, vid, states = start_stack(net, tmp_path)
+    try:
+        assert wait_for(lambda: (net.info("real", {"bench": src.url}, simulated=False), activity(net, "real"),
+                                 any(s.recording for s in states))[-1])
+        time.sleep(1.5)
+        vid.stop()
+    finally:
+        rec.stop()
+        src.close()
+    (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    assert json.loads((d / "manifest.json").read_text())["video"] == []
+    assert not (d / "video").exists()
+
+
+def test_reader_without_video_and_with_a_cut_off_frames_file(tmp_path):
+    (tmp_path / "manifest.json").write_text(json.dumps({"video": []}))
+    assert reader.list_videos(tmp_path) == [] and reader.nearest_frame(tmp_path, 5) is None
+    (tmp_path / "video").mkdir()
+    (tmp_path / "video" / "a.mjpg").write_bytes(b"AABBCC")
+    (tmp_path / "video" / "a.csv").write_text(
+        "index,capture_ns,rx_ns,offset,length\n0,100,101,0,2\n1,200,201,2,2\n2,300,3")
+    (tmp_path / "manifest.json").write_text(json.dumps({"video": [
+        {"robot": "r", "camera": "c", "path": "video/a.mjpg", "frames_path": "video/a.csv", "start_ns": 100}]}))
+    (v,) = reader.list_videos(tmp_path)
+    assert [f.index for f in v.frames()] == [0, 1]
+    assert v.nearest(149).index == 0 and v.nearest(151).index == 1
+    assert v.jpeg(v.nearest(200)) == b"BB"

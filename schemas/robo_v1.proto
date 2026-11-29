@@ -135,6 +135,23 @@ message SessionState {
   uint64 bytes = 7;
 }
 
+// robot/<id>/camera/<name>/video: published by whatever records that camera (docs/recording.md).
+// Reports one recording file of one session; the logger lists it in the manifest's `video`.
+// Re-published about every 2 s while active and once more, active = false, when the file is closed.
+message VideoRecording {
+  Header header = 1;
+  string session_id = 2;       // the SessionState it was started under
+  string camera = 3;
+  string path = 4;             // MJPEG file, relative to the session directory
+  string frames_path = 5;      // CSV of per-frame capture times, relative to the session directory
+  uint64 start_ns = 6;         // capture time of the first frame
+  uint64 end_ns = 7;           // capture time of the last frame
+  uint64 frames = 8;
+  bool active = 9;
+  string format = 10;          // "mjpeg-concat"
+  string timestamp_source = 11; // "camera" = the camera stamped each frame; "receipt" = the recorder's own clock
+}
+
 // session/note: free text an operator or agent adds to the session.
 message Note {
   Header header = 1;

@@ -184,10 +184,23 @@ class Recorder:
             return
         if rid and topic == "info":
             self._info[rid] = e.msg
+        if rid and isinstance(e.msg, pb.VideoRecording):
+            self._observe_video(rid, e.msg)
         if rid and hasattr(e.msg, "header") and topic in ("info", "state", "control/state"):
             self._synced[rid] = bool(e.msg.header.synced)
         if topic in CONTEXT_TOPICS:
             self._ctx_latest[e.key] = e
+
+    def _observe_video(self, rid: str, v: Any) -> None:
+        """A camera reports a recording file of this session: list it in the manifest (it is not activity)."""
+        s = self._sess
+        if s is None or v.session_id != s["id"] or not v.path:
+            return
+        s["video"][v.path] = {
+            "robot": rid, "camera": v.camera, "path": v.path, "start_ns": v.start_ns, "frames_path": v.frames_path,
+            "end_ns": v.end_ns, "frames": v.frames, "format": v.format, "timestamp_source": v.timestamp_source,
+            "active": v.active}
+        s["end_ns"] = max(s["end_ns"], v.end_ns)  # the session's span covers its video
 
     def _handle(self, key: str, msg: Any, t: int) -> None:
         e = _Entry(key, msg, t)
@@ -286,7 +299,7 @@ class Recorder:
         w.start(profile="", library="robo-logger")
         self._sess = {"id": name, "dir": d, "file": f, "writer": w, "channels": {}, "schemas": {},
                       "start_ns": entries[0].recv_ns if entries else now, "end_ns": 0,
-                      "segments": [], "messages": 0, "bytes": 0, "topics": {}, "notes": [],
+                      "segments": [], "video": {}, "messages": 0, "bytes": 0, "topics": {}, "notes": [],
                       "robots": set(), "clock_start": robo_bus.clock_synced(), "dropped_at_start": self.dropped}
         self._ctx_written_ns.clear()
         self.error = None
@@ -362,7 +375,7 @@ class Recorder:
             "messages": s["messages"], "bytes": s["bytes"],
             "dropped_messages": self.dropped - s["dropped_at_start"],
             "topics": dict(sorted(s["topics"].items())),
-            "video": [],
+            "video": sorted(s["video"].values(), key=lambda v: (v["start_ns"], v["path"])),
             "error": self.error,
         }
 
