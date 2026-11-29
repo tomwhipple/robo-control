@@ -301,6 +301,12 @@ def test_the_stop_tool_stops_any_robot_even_one_a_human_drives(wire, agent):
     r = call(agent, "stop", {"reason": "saw a cat"})
     assert not r.is_error and r.structured["stopped"] == {"rover": True}
     assert wait(lambda: len(from_agent(wire, agent, "cmd/stop")) == 3)
+    # A robot that has not answered still gets the STOP on its key.
+    unseen = []
+    wire.bus().subscribe(busmod.robot_key("ghost", "cmd/stop"), lambda k, m: unseen.append(m))
+    g = call(agent, "stop", {"robot": "ghost"})
+    assert g.is_error and "published on its key anyway" in body(g)
+    assert wait(lambda: len(unseen) == 3)
     stops = [x.msg for x in from_agent(wire, agent, "cmd/stop")]
     assert len(stops) == 3 and all("saw a cat" in s.reason for s in stops)
     assert wire.adapter.stopped and wire.adapter.holder_id == h.id

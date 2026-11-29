@@ -654,7 +654,18 @@ class AgentInterface:
         rid = args.get("robot") or ""
         reason = args.get("reason") or f"{self.label}: stop"
         if rid:
-            links = [self.link(rid)]
+            try:
+                links = [self.link(rid)]
+            except ToolError as err:
+                # Stop never needs anything: publish it on the robot's key even though it has not answered.
+                for i in range(3):
+                    if i:
+                        time.sleep(0.05)
+                    self.bus.publish(busmod.robot_key(rid, "cmd/stop"),
+                                     pb.Stop(sender_id=f"agent:{self.label}", reason=reason))
+                self.note(f"stop {rid} ({reason}): not seen on the bus; STOP published anyway")
+                return self._result([f"{err}. STOP was published on its key anyway; nothing confirmed it."],
+                                    {"stopped": {rid: None}}, error=True)
         else:
             self._discover()
             links = [self.link(r) for r in self.robot_ids()]

@@ -17,7 +17,7 @@ itself, as a console would, with the agent role.
 | `read_state` | One robot's latest `State` (mode, flags, sensors, actuators, pack, at HOME), control, events of the last 60 s | no |
 | `get_camera_frame` | The next JPEG of one of the robot's cameras (`Info.cameras`), as an MCP image | no |
 | `drive` | `linear`, `angular` (and optionally `pan`) for `seconds` (at most 10), then motion zero and RELEASE | yes |
-| `stop` | STOP one robot, or every robot on the bus | stop only |
+| `stop` | STOP one robot (published on its key even if it has not answered), or every robot on the bus | stop only |
 | `query_session` | The logger's state and recent sessions; or one session's label, span, robots, notes and event counts | no |
 
 Every result ends with the recording state: recording, paused (the logger is idle and resumes on the next
