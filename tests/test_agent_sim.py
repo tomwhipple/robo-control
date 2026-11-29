@@ -27,10 +27,6 @@ pytestmark = [
     pytest.mark.timeout(240),
     pytest.mark.skipif(not (ROVER / "robo" / "robot.json").exists(), reason=f"no rover repo at {ROVER}"),
 ]
-# The twin renders its cameras on the CPU (Mesa's software EGL), never on a GPU.
-SOFTWARE_GL = {"MUJOCO_GL": "egl", "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
-               "EGL_PLATFORM": "surfaceless", "LIBGL_ALWAYS_SOFTWARE": "1", "CUDA_VISIBLE_DEVICES": ""}
-RENDER = sys.platform == "darwin" or Path(SOFTWARE_GL["__EGL_VENDOR_LIBRARY_FILENAMES"]).exists()
 
 
 def wait_until(cond, timeout: float, what: str):
@@ -60,9 +56,7 @@ def stack(tmp_path):
     cfg, sessions = tmp_path / "cfg", tmp_path / "sessions"
     clean = {k: v for k, v in os.environ.items() if not k.startswith("ROBO_ZENOH_")}
     env = launch.stack_env(dict(clean, ROBO_NS=ns, ROBO_CONFIG_DIR=str(cfg), QT_QPA_PLATFORM="offscreen"))
-    if RENDER and sys.platform != "darwin":
-        env.update(SOFTWARE_GL)
-    twin = "--start 0 0 0" + ("" if RENDER else " --no-render")
+    twin = "--start 0 0 0 --no-render"     # get_camera_frame is tested against an MJPEG source (test_agent.py)
     proc = subprocess.Popen(
         [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--no-console", "--no-build",
          "--bus-port", str(port), "--run-dir", str(tmp_path), "--extra", f"twin={twin}",
@@ -120,11 +114,6 @@ def test_an_agent_drives_the_twin_to_a_described_target_and_a_console_pre_empts_
         robots = c.call("list_robots")["structuredContent"]["robots"]
         assert [(r["id"], r["simulated"], r["drivable"]) for r in robots] == [("rover", True, True)], robots
         assert robots[0]["cameras"] == ["mast", "overview"]
-        if RENDER:
-            frame = c.call("get_camera_frame", {"robot": "rover", "camera": "mast"}, timeout=30)
-            assert not frame["isError"], result_text(frame)
-            img = next(x for x in frame["content"] if x["type"] == "image")
-            assert img["mimeType"] == "image/jpeg" and len(img["data"]) > 1000
 
         # The described target: "stop facing the east wall, 100 to 130 cm from it". The scripted agent drives
         # in short bounded steps, reading the range sensor between them, as a model would.

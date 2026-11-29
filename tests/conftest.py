@@ -32,7 +32,9 @@ def pytest_unconfigure(config):
 # Test modules whose tests cannot run on two workers at once, by module name. Everything else is
 # isolated per test (tmp_path, a private bus namespace on a loopback port of the worker's slice).
 # With one process (PYTEST_WORKERS=0) the groups change nothing.
-XDIST_GROUPS: dict[str, str] = {}
+# The modules that start the rover's whole simulated stack take turns, so pytest adds one stack at a time
+# to the load prepush already carries (wander-test and playback-test run theirs alongside).
+XDIST_GROUPS: dict[str, str] = {"test_launch": "sim_stack", "test_agent_sim": "sim_stack"}
 
 
 # tryfirst: xdist's own modifyitems hook reads the xdist_group markers to tag each nodeid

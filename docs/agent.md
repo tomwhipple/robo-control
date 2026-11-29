@@ -113,8 +113,9 @@ dependency tree (pydantic, anyio, starlette, httpx, ...) into the reviewed envir
   shutdown; the server as a process over stdio; and `robo.agent.chat` against a scripted stand-in for a
   model server.
 - `tests/test_agent_sim.py` (`make pytest`): the rover's simulated stack with the logger. A scripted MCP
-  client starts `python -m robo.agent --sim`, gets a camera frame, and drives the twin in short steps,
+  client starts `python -m robo.agent --sim` and drives the twin in short steps,
   reading the range sensor between them, to the described target "stop facing the east wall, 100 to
   130 cm from it" (checked against the twin's true pose); then a test console takes control in the middle
   of a drive and pre-empts it within one command period, the twin follows the console, the agent's next
-  drive is refused without a TAKE, and the session's notes show the agent's tool calls.
+  drive is refused without a TAKE, and the session's notes show the agent's tool calls. It runs in turn with
+  `test_launch.py` (one simulated stack from pytest at a time).
