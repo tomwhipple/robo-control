@@ -40,6 +40,8 @@ class MjpegSource:
         self._cond = threading.Condition()
         self._n = 0
         self._stop = threading.Event()
+        self._cuts = 0       # cut() drops every connection open at the time; clients may connect again
+        self.connections = 0
         source = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -52,12 +54,16 @@ class MjpegSource:
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 seen = -1
+                with source._cond:
+                    cuts = source._cuts
+                    source.connections += 1
                 try:
-                    while not source._stop.is_set():
+                    while not source._stop.is_set() and source._cuts == cuts:
                         with source._cond:
-                            source._cond.wait_for(lambda: source._n != seen or source._stop.is_set(), 1.0)
+                            source._cond.wait_for(lambda: source._n != seen or source._stop.is_set()
+                                                  or source._cuts != cuts, 1.0)
                             frame, seen, t = source._frame, source._n, source._t
-                        if not frame:
+                        if not frame or source._cuts != cuts:
                             continue
                         stamp = f"X-Timestamp: {t:.6f}\r\nX-Timestamp-Ns: {int(t * 1e9)}\r\n" if stamps else ""
                         self.wfile.write(
@@ -99,6 +105,12 @@ class MjpegSource:
                 self._cond.notify_all()
             next_t += period
             time.sleep(max(0.0, next_t - time.monotonic()))
+
+    def cut(self) -> None:
+        """Drop the connections open now, as a camera relay that restarts does; the source keeps serving."""
+        with self._cond:
+            self._cuts += 1
+            self._cond.notify_all()
 
     def close(self) -> None:
         self._stop.set()

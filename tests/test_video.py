@@ -1,6 +1,7 @@
 """Camera recording into a session: the camera side writes the files, the logger lists them (docs/recording.md)."""
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -254,6 +255,111 @@ def test_lab_camera_list_is_read_again_at_each_session(net, tmp_path):
     for d in sorted(p for p in tmp_path.iterdir() if p.is_dir()):
         cams[d.name] = sorted(v.camera for v in reader.list_videos(d))
     assert list(cams.values()) == [["a"], ["a", "b"]]
+
+
+def bench_stack(net, tmp_path, src):
+    """The lab server's bench recording: a service logger and the lab-cameras-only recorder, sharing one bus."""
+    rec = Recorder(net.logbus, tmp_path, idle_s=60.0, preroll_s=1.0, service=True)
+    rec.start()
+    vid = VideoRecorder(net.cambus, robots=False, lab_cameras={"bench": src.url}, max_fps=15)
+    vid.start()
+    states: list[pb.SessionState] = []
+    net.pub.subscribe(bus.session_key("state"), lambda k, m: states.append(m))
+    assert wait_for(lambda: (note(net), any(s.recording for s in states))[-1])
+    return rec, vid
+
+
+def bench_files(tmp_path):
+    return sorted(p.name for p in tmp_path.glob("*/video/*"))
+
+
+def test_another_loggers_state_does_not_restart_the_files(net, tmp_path):
+    # The 2026-11-29 lab bus: beside the lab's service logger, a console on a Mac runs a logger of an older build
+    # (no host or pid) that records its own session into a directory on the Mac, and publishes its state at 1 Hz
+    # too. The bench recorder took whichever state came last: a new file every second (issue #64).
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("bench"), fps=10, stamps=False).start()
+    stop = threading.Event()
+
+    def mac_logger():
+        while not stop.wait(0.4):
+            net.pub.publish(bus.session_key("state"), pb.SessionState(
+                recording=True, session_id="20261128-172101Z-rover",
+                path="/Users/tw/robo-sessions/20261128-172101Z-rover"))
+
+    threading.Thread(target=mac_logger, daemon=True).start()
+    rec, vid = bench_stack(net, tmp_path, src)
+    try:
+        time.sleep(4.0)
+        vid.stop()
+        time.sleep(0.5)
+        rec.stop()
+    finally:
+        stop.set()
+        src.close()
+    (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    assert bench_files(tmp_path) == ["lab-bench-1.frames.csv", "lab-bench-1.mjpg"]
+    (e,) = json.loads((d / "manifest.json").read_text())["video"]
+    assert e["frames"] >= 25 and e["drops"] == 0, "one file for the whole segment, every frame in it"
+
+
+def test_a_second_logger_on_this_machine_does_not_take_the_recording_over(net, tmp_path):
+    # Another logger on the same machine (a console's own, writing a directory that exists here) starts while the
+    # bench recorder follows the service logger: the recorder stays with the session it is recording.
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("bench"), fps=10, stamps=False).start()
+    lab, own = tmp_path / "lab", tmp_path / "own"
+    rec, vid = bench_stack(net, lab, src)
+    other_bus = bus.Bus()
+    other = Recorder(other_bus, own, idle_s=60.0, preroll_s=1.0)
+    try:
+        assert wait_for(lambda: bench_files(lab))
+        time.sleep(1.2)   # session ids are to the second: the other logger's must differ from the lab's
+        other.start()
+        others: list[pb.SessionState] = []
+        net.pub.subscribe(bus.session_key("state"), lambda k, m: m.path.startswith(str(own)) and others.append(m))
+        assert wait_for(lambda: (note(net), any(s.recording for s in others))[-1])
+        assert others[-1].session_id != json.loads(next(lab.glob("*/manifest.json")).read_text())["session_id"]
+        time.sleep(3.0)
+        vid.stop()
+        time.sleep(0.5)
+    finally:
+        rec.stop()
+        other.stop()
+        other_bus.close()
+        src.close()
+    assert bench_files(lab) == ["lab-bench-1.frames.csv", "lab-bench-1.mjpg"]
+    assert not bench_files(own)
+
+
+def test_a_stream_drop_keeps_the_file_and_is_reported(net, tmp_path, capsys):
+    # The relay restarts (or another one takes its port): the stream ends and comes back. The recorder reconnects
+    # into the same file, says so on stderr, and counts the drop in VideoRecording, so the manifest has it.
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("bench"), fps=10, stamps=False).start()
+    reports: list[pb.VideoRecording] = []
+    net.logbus.subscribe(bus.camera_video_key("lab", "bench"), lambda k, m: reports.append(m))
+    rec, vid = bench_stack(net, tmp_path, src)
+    try:
+        assert wait_for(lambda: reports)
+        time.sleep(1.0)
+        src.cut()
+        assert wait_for(lambda: src.connections == 2)
+        assert wait_for(lambda: any(r.drops == 1 and r.active for r in reports))
+        time.sleep(1.5)
+        vid.stop()
+        time.sleep(0.5)
+        rec.stop()
+    finally:
+        src.close()
+    (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    assert bench_files(tmp_path) == ["lab-bench-1.frames.csv", "lab-bench-1.mjpg"]
+    (e,) = json.loads((d / "manifest.json").read_text())["video"]
+    assert e["drops"] == 1 and not e["active"]
+    (v,) = reader.list_videos(d)
+    times = [f.capture_ns for f in v.frames()]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert max(gaps) >= 0.5e9 and len(times) >= 20, "frames on both sides of the drop, in the one file"
+    assert reports[-1].drops == 1 and not reports[-1].active
+    err = capsys.readouterr().err
+    assert "lab/bench: stream dropped" in err and "lab/bench: stream back" in err
 
 
 def test_lab_camera_options():

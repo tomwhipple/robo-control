@@ -154,6 +154,7 @@ message VideoRecording {
   bool active = 9;
   string format = 10;          // "mjpeg-concat"
   string timestamp_source = 11; // "camera" = the camera stamped each frame; "receipt" = the recorder's own clock
+  uint32 drops = 12;           // times the camera's stream dropped and was reconnected into this same file
 }
 
 // session/note: free text an operator or agent adds to the session.

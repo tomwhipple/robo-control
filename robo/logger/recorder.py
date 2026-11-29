@@ -218,7 +218,7 @@ class Recorder:
         s["video"][v.path] = {
             "robot": rid, "camera": v.camera, "path": v.path, "start_ns": v.start_ns, "frames_path": v.frames_path,
             "end_ns": v.end_ns, "frames": v.frames, "format": v.format, "timestamp_source": v.timestamp_source,
-            "active": v.active}
+            "drops": v.drops, "active": v.active}
         s["end_ns"] = max(s["end_ns"], v.end_ns)  # the session's span covers its video
 
     def _handle(self, key: str, msg: Any, t: int) -> None:

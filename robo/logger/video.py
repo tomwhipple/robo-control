@@ -5,7 +5,12 @@
 `video/<robot>-<camera>-<n>.mjpg` (the JPEGs as received, back to back) and `.frames.csv` (one row per frame
 with its capture time) into the session directory, and reports the file on
 `<ns>/robot/<id>/camera/<name>/video` (`VideoRecording`) so the logger lists it in the manifest. When
-recording pauses or the session ends the files are closed; the next segment starts the next file.
+recording pauses or the session ends the files are closed; the next segment starts the next file. A stream that
+drops is reconnected into the same file, logged, and counted in `VideoRecording.drops`.
+
+More than one logger may publish `session/state` (a console's own beside the lab's service logger): the recorder
+follows one, a service logger first, among those recording into a directory on this machine, and keeps following
+it while it records; the others' states do not touch its files.
 
 Frames are capped at `--max-fps` (5), recording stops when the disk has under `--min-free-gb` (2) free, and the
 files are created at a camera's first frame. Only cameras of simulated robots are recorded unless `--include-real`.
@@ -50,6 +55,10 @@ def _safe(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", s)
 
 
+def _log(text: str) -> None:
+    print(f"video: {text}", file=sys.stderr, flush=True)
+
+
 def _log_once(seen: set[str], what: str, exc: BaseException) -> None:
     kind = f"{what}:{type(exc).__name__}"
     if kind not in seen:
@@ -83,6 +92,8 @@ class CameraRecording:
         self.end_ns = 0
         self.source = "camera"
         self.halted = False   # stopped for lack of disk space
+        self.drops = 0        # the stream ended or failed after delivering into this file, and was reconnected
+        self._lost_at = 0.0   # monotonic time of the last drop, until the stream is back
         self._offset = 0
         self._last_report = 0.0
         self._last_disk = 0.0
@@ -106,6 +117,7 @@ class CameraRecording:
                 pass
         if self.frames:
             self._report(False)
+            _log(f"{self.robot}/{self.camera}: closed {self.rel}: {self.frames} frames, {self.drops} drops")
 
     def _report(self, active: bool) -> None:
         self._last_report = time.monotonic()
@@ -113,7 +125,7 @@ class CameraRecording:
             self.bus.publish(robo_bus.camera_video_key(self.robot, self.camera), pb.VideoRecording(
                 session_id=self.session_id, camera=self.camera, path=self.rel, frames_path=self.frames_rel,
                 start_ns=self.start_ns, end_ns=self.end_ns, frames=self.frames, active=active, format=FORMAT,
-                timestamp_source=self.source))
+                timestamp_source=self.source, drops=self.drops))
         except Exception as exc:
             _log_once(self._errors, "report failed", exc)
 
@@ -121,17 +133,32 @@ class CameraRecording:
         delay = RECONNECT_S
         while not self._stop.is_set() and not self.halted:
             got = self.frames
+            parts = 0
             try:
                 self._resp = urllib.request.urlopen(self.url, timeout=READ_TIMEOUT_S)
                 boundary = boundary_of(self._resp.headers.get("Content-Type", ""))
                 for jpeg, headers, rx in parse_parts(self._resp, boundary, self._stop):
+                    parts += 1
+                    if self._lost_at:
+                        _log(f"{self.robot}/{self.camera}: stream back after {time.monotonic() - self._lost_at:.1f} s,"
+                             f" recording on into {self.rel}")
+                        self._lost_at = 0.0
                     self._write(jpeg, capture_ns(headers), rx)
                     if self.halted:
                         break
             except Exception as exc:
                 if self._stop.is_set():
                     return
-                _log_once(self._errors, f"{self.robot}/{self.camera} {self.url}", exc)
+                if parts and self._video is not None:
+                    # The stream was delivering into the open file and stopped (a relay restart, a network drop):
+                    # the file stays open and the reconnect goes on writing it; the drop is logged and reported.
+                    self.drops += 1
+                    self._lost_at = time.monotonic()
+                    _log(f"{self.robot}/{self.camera}: stream dropped after {self.frames} frames in {self.rel}"
+                         f" ({exc!r}), reconnecting ({self.drops} drops in this file)")
+                    self._report(True)
+                else:
+                    _log_once(self._errors, f"{self.robot}/{self.camera} {self.url}", exc)
             finally:
                 if self._resp is not None:
                     try:
@@ -170,6 +197,7 @@ class CameraRecording:
         first = self._video is None
         if first:
             self._open()
+            _log(f"{self.robot}/{self.camera}: recording {self.rel} in session {self.session_id}")
         self._video.write(jpeg)
         self._video.flush()
         self._frames.write(f"{self.frames},{cap},{rx},{self._offset},{len(jpeg)}\n")
@@ -198,9 +226,11 @@ class VideoRecorder:
         self.min_free_bytes = int(min_free_gb * 1e9)
         self._lock = threading.Lock()
         self._cameras: dict[tuple[str, str], str] = {}
-        self._state: tuple[float, pb.SessionState] | None = None
+        self._states: dict[tuple, tuple[float, pb.SessionState]] = {}  # per logger: when heard, its last state
         self._active: dict[tuple[str, str], CameraRecording] = {}
+        self._following: tuple | None = None   # the logger whose session is being recorded
         self._session_id = ""
+        self._noted: set[tuple] = set()          # other loggers' sessions already logged as not followed
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="video-recorder", daemon=True)
 
@@ -226,7 +256,7 @@ class VideoRecorder:
 
     def _on_state(self, key: str, msg: Any) -> None:
         with self._lock:
-            self._state = (time.monotonic(), msg)
+            self._states[_logger_of(msg)] = (time.monotonic(), msg)
 
     def _run(self) -> None:
         while not self._stop.wait(POLL_S):
@@ -248,23 +278,53 @@ class VideoRecorder:
             rec.close()
         self._active.clear()
 
+    def _choose(self, states: dict[tuple, pb.SessionState]) -> tuple[tuple, pb.SessionState] | None:
+        """The logger to follow: one recording into a directory on this machine (the files must be where the
+        session is), a service logger first, else the one already followed, else the first heard."""
+        here = [(k, s) for k, s in states.items() if s.recording and s.path and Path(s.path).is_dir()]
+        if not here:
+            return None
+        return max(here, key=lambda c: (c[1].service, c[0] == self._following))
+
+    def _note_others(self, states: dict[tuple, pb.SessionState], chosen: tuple | None) -> None:
+        for k, s in states.items():
+            if k == chosen or not s.recording or (k, s.session_id) in self._noted:
+                continue
+            self._noted.add((k, s.session_id))
+            why = "not a directory on this machine" if not (s.path and Path(s.path).is_dir()) else \
+                "another logger's session is being recorded"
+            _log(f"another logger on the bus ({_describe(s)}) records session {s.session_id} into {s.path}:"
+                 f" not followed, {why}")
+
     def _step(self) -> None:
+        now = time.monotonic()
         with self._lock:
-            state = self._state
+            for k in [k for k, (t, _) in self._states.items() if now - t >= STATE_STALE_S]:
+                del self._states[k]
+            states = {k: s for k, (_, s) in self._states.items()}
             cameras = dict(self._cameras)
-        want = (state is not None and time.monotonic() - state[0] < STATE_STALE_S and state[1].recording
-                and bool(state[1].path))
-        if not want or state is None:
+        chosen = self._choose(states)
+        self._note_others(states, chosen[0] if chosen else None)
+        if chosen is None:
+            if self._following is not None:
+                was = states.get(self._following)
+                why = ("its state is over 3 s old" if was is None else
+                       "the segment paused" if was.session_id == self._session_id else "the session ended")
+                _log(f"stopped recording session {self._session_id}: {why}")
+                self._following = None
             self._close_all()
             return
-        s = state[1]
-        if s.session_id != self._session_id:
+        key, s = chosen
+        if (key, s.session_id) != (self._following, self._session_id) or self._following is None:
+            if self._following is not None:
+                _log(f"stopped recording session {self._session_id}: now following {_describe(s)}")
             self._close_all()
-            self._session_id = s.session_id
-            self._lab = self._load_lab()
+            self._following = key
+            if s.session_id != self._session_id:
+                self._session_id = s.session_id
+                self._lab = self._load_lab()
+            _log(f"recording session {s.session_id} of the logger {_describe(s)} into {s.path}")
         session_dir = Path(s.path)
-        if not session_dir.is_dir():
-            return  # the logger writes on another machine: the files must be where the session is
         cameras.update({(LAB_ID, name): url for name, url in self._lab.items()})
         for (rid, name), url in cameras.items():
             if (rid, name) not in self._active:
@@ -272,6 +332,17 @@ class VideoRecorder:
                     if (session_dir / "video").is_dir() else 1
                 self._active[(rid, name)] = CameraRecording(self.bus, s.session_id, session_dir, rid, name, url, n,
                                                         self.max_fps, self.min_free_bytes)
+
+
+def _logger_of(s: pb.SessionState) -> tuple:
+    """Which logger a SessionState comes from: its host, pid and sessions directory (a logger too old to send them
+    is told by its session's directory)."""
+    return (s.host, s.pid, s.sessions_dir or (str(Path(s.path).parent) if s.path else ""))
+
+
+def _describe(s: pb.SessionState) -> str:
+    who = f"{s.host} pid {s.pid}" if (s.host or s.pid) else "of unknown host and pid"
+    return f"{who}{', service' if s.service else ''}"
 
 
 def _camera_arg(text: str) -> tuple[str, str]:

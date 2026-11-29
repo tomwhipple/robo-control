@@ -55,7 +55,7 @@ flushed every second, so a crashed logger leaves a file that reads up to the las
 | `clock` | `logger_host_synced_at_start`/`_now`; `logger_host` (`host`, and its full clock state `at_start` and `now`); `hosts`: per host, its latest `HostClock` (`synced`, `method`, `server`, `stratum`, `offset_ms`, `error_ms`, `detail`, `checked_ns`) from 30 s before the start to the end; `robots_synced`: each robot's last `Header.synced` |
 | `segments` | `[{start_utc, end_utc, start_ns, end_ns}]` recorded intervals |
 | `messages`, `bytes`, `topics`, `dropped_messages` | counts (drops = logger queue overflow) |
-| `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path, end_ns, frames, format, timestamp_source, active}` (empty until a camera reports; see Video; `robot` is `lab` for a bench camera) |
+| `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path, end_ns, frames, format, timestamp_source, drops, active}` (empty until a camera reports; see Video; `robot` is `lab` for a bench camera) |
 | `error` | set when writing failed |
 
 ## Gating
@@ -89,7 +89,16 @@ the `Info.cameras` of the robots it has seen and writes into the session directo
 new files (`-2`, ...). Recording starts about a second after a segment begins (the recorder learns of it from the
 1 Hz `session/state`), so the preroll has no video. The files and the entry are created at a camera's first frame,
 so a camera that sends nothing leaves neither. A connection that fails is retried with a growing delay (1 s up to
-10 s), and the first error of each kind is printed to stderr. Only robots whose `Info.simulated` is set are recorded, unless `--include-real`.
+10 s), and the first error of each kind is printed to stderr. A stream that drops after delivering into the open
+file (a relay restart, a network drop) is reconnected into the same file: the drop is printed (and its recovery),
+and counted in `VideoRecording.drops`, so the frames file shows the gap and the manifest how many there were. The
+recorder prints each file it opens and closes, and why it starts or stops following a session.
+
+**More than one logger.** Every logger publishes `session/state`, so a bus can carry several (the lab's service
+logger and a console's own). The recorder follows one: among the loggers recording into a directory that exists on
+its machine, a service logger first, else the one it already follows. It keeps that one while it records; the other
+loggers' states never close its files (each is printed once per session as not followed). Loggers are told apart by
+`host`, `pid` and `sessions_dir`, or, for one too old to send them, by its session's directory. Only robots whose `Info.simulated` is set are recorded, unless `--include-real`.
 
 **Cost limits.** At most `--max-fps` (default 5) frames per second are kept per camera (by capture time). Recording
 stops, with a message on stderr, when the disk holding the session has under `--min-free-gb` (default 2) free. The
