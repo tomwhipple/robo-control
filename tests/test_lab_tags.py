@@ -214,8 +214,10 @@ class Net:
         self.pub = bus.Bus()
         monkeypatch.delenv("ROBO_ZENOH_LISTEN")
         monkeypatch.setenv("ROBO_ZENOH_CONNECT", f"tcp/127.0.0.1:{port}")
-        self.logbus = bus.Bus()
-        self.tagbus = bus.Bus()
+        # Each peer listens on a loopback port of its own, so gossip can link the logger and the tag service
+        # directly (they talk through no one; docs/interfaces.md §1).
+        self.logbus = bus.Bus(listen=["tcp/127.0.0.1:0"])
+        self.tagbus = bus.Bus(listen=["tcp/127.0.0.1:0"])
 
     def close(self):
         for b in (self.tagbus, self.logbus, self.pub):
