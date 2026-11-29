@@ -25,7 +25,8 @@ def exec_start(text):
 
 def test_every_placeholder_is_filled(tmp_path):
     units = rendered(tmp_path)
-    assert set(units) == {"robo-cam-relay.service", "robo-bench-video@.service", "robo-logger@.service"}
+    assert set(units) == {"robo-cam-relay.service", "robo-bench-video@.service", "robo-logger@.service",
+                          "robo-labsim@.service"}
     for text in units.values():
         assert "@MAIN@" not in text and "@BIPED@" not in text and "@PY@" not in text
         assert "[Install]" in text and "WantedBy=default.target" in text and "Restart=always" in text
@@ -55,9 +56,27 @@ def test_the_logger_service_unit(tmp_path):
     assert env_files[-1] == "EnvironmentFile=-%h/.config/robo-control/logger-%i.env"
 
 
+def test_the_simulator_service_unit(tmp_path):
+    unit = rendered(tmp_path)["robo-labsim@.service"]
+    argv = exec_start(unit)
+    assert argv[:3] == ["/srv/robo-control/.venv/bin/python", "-m", "robo.labsim.service"]
+    from robo.labsim import service
+    ap_args = argv[3:]
+    assert "--loopback" not in ap_args, "lab simulators are for other machines: they listen on every interface"
+    assert ap_args[ap_args.index("--max") + 1] == "3"
+    assert "Environment=ROBO_NS=%i" in unit and "Environment=ROBO_ZENOH_LISTEN=tcp/[::]:7449" in unit
+    # SIGTERM to the service alone, which stops each simulator in order; the cgroup catches what is left.
+    assert "KillMode=mixed" in unit and "MemoryMax=" in unit and "TasksMax=" in unit
+    timeout = int(next(ln for ln in unit.splitlines() if ln.startswith("TimeoutStopSec=")).split("=")[1])
+    assert timeout > service.TERM_GRACE_S + 5, "time for the launchers to stop their stacks"
+    env_files = [ln for ln in unit.splitlines() if ln.startswith("EnvironmentFile=")]
+    assert env_files[-1] == "EnvironmentFile=-%h/.config/robo-control/labsim-%i.env"
+
+
 def test_namespaced_units_are_enabled_per_namespace():
     names = [lab.instance(t, "robo") for t in lab.templates()]
-    assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-logger@robo.service"]
+    assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-labsim@robo.service",
+                             "robo-logger@robo.service"]
 
 
 @pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="no systemd here")
@@ -65,8 +84,10 @@ def test_systemd_accepts_the_units(tmp_path):
     units = rendered(tmp_path)
     (tmp_path / "robo-bench-video@robo.service").write_text(units["robo-bench-video@.service"])
     (tmp_path / "robo-logger@robo.service").write_text(units["robo-logger@.service"])
+    (tmp_path / "robo-labsim@robo.service").write_text(units["robo-labsim@.service"])
     out = subprocess.run(["systemd-analyze", "verify", "--man=no", "robo-cam-relay.service",
-                          "robo-bench-video@robo.service", "robo-logger@robo.service"], cwd=tmp_path,
+                          "robo-bench-video@robo.service", "robo-logger@robo.service", "robo-labsim@robo.service"],
+                         cwd=tmp_path,
                          capture_output=True, text=True)
     # Paths of this test (/srv/...) need not exist; anything else systemd complains about is a unit error.
     problems = [ln for ln in out.stderr.splitlines() if ln.strip() and "/srv/" not in ln

@@ -140,17 +140,20 @@ def stack_env(env: dict[str, str]) -> dict[str, str]:
 
 
 def start_sim(run: Run, description: dict, repo: Path, env: dict[str, str], subst: dict[str, str],
-              home: dict[str, float], extra: dict[str, list[str]] | None = None) -> dict[str, str]:
+              home: dict[str, float], extra: dict[str, list[str]] | None = None,
+              listen_host: str = "127.0.0.1") -> dict[str, str]:
     """Start the processes the description's `launch.sim` lists (the twin, then the adapter, which
-    listens on a free loopback port). Returns the environment that reaches that bus: scouting off,
-    ROBO_ZENOH_CONNECT the adapter's endpoint. `env` carries the bus namespace."""
+    listens on a free port of listen_host: loopback, or `[::]` for every interface so a console on another
+    machine can connect). Returns the environment that reaches that bus from this machine: scouting off,
+    ROBO_ZENOH_CONNECT the adapter's loopback endpoint. `env` carries the bus namespace."""
     extra = extra or {}
     bus_port = run.port("bus")
     env = dict(env, ROBO_ZENOH_SCOUTING="0")
-    # Each process also listens on loopback so the others can reach it directly (peers do not relay).
+    # Each process also listens (on the same interfaces) so the others, and a console that links to the
+    # adapter, can reach it directly: peers do not relay.
     endpoint = f"tcp/127.0.0.1:{bus_port}"
-    connect = dict(env, ROBO_ZENOH_CONNECT=endpoint, ROBO_ZENOH_LISTEN="tcp/127.0.0.1:0")
-    listen = dict(env, ROBO_ZENOH_LISTEN=endpoint)
+    connect = dict(env, ROBO_ZENOH_CONNECT=endpoint, ROBO_ZENOH_LISTEN=f"tcp/{listen_host}:0")
+    listen = dict(env, ROBO_ZENOH_LISTEN=f"tcp/{listen_host}:{bus_port}")
     for spec in description["launch"]["sim"]:
         name = spec["name"]
         cmd = [run.expand(c, subst, home) for c in spec["cmd"]] + extra.get(name, [])
@@ -197,7 +200,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--video", action="store_true",
                     help="with --sim: the simulated cameras record into the session (renders both cameras; docs/recording.md)")
     ap.add_argument("--no-console", action="store_true", help="run everything but the window, until interrupted")
-    ap.add_argument("--bus-port", type=int, help="loopback TCP port for a simulated run's bus (default: a free one)")
+    ap.add_argument("--bus-port", type=int, help="TCP port of a simulated run's adapter (default: a free one)")
+    ap.add_argument("--listen-all", action="store_true",
+                    help="with --sim: the stack listens on every interface, not only loopback, so a console on "
+                         "another machine can connect to the adapter (the lab simulator service, robo/labsim)")
     ap.add_argument("--run-dir", type=Path, help="scratch directory for this run (default: a new temp directory)")
     ap.add_argument("--no-build", action="store_true", help="skip the robot repo's `make robo-control`")
     ap.add_argument("--extra", action="append", default=[], metavar="NAME=ARGS",
@@ -212,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
     env = stack_env(dict(os.environ))
     env["ROBO_NS"] = default_namespace(env)
     python = sys.executable
+    if args.listen_all and not args.sim:
+        ap.error("--listen-all needs --sim")
     if not args.robot:
         if args.sim or args.no_console:
             ap.error("--sim and --no-console need --robot")
@@ -246,7 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     record = None
     try:
         if args.sim:
-            env = start_sim(run, description, repo, env, subst, home, extra)
+            env = start_sim(run, description, repo, env, subst, home, extra,
+                            listen_host="[::]" if args.listen_all else "127.0.0.1")
             record = registry.write(registry.SIMS, registry.SimRecord(
                 robot_id=description["id"], name=description.get("name", description["id"]),
                 namespace=env.get("ROBO_NS", "robo"), endpoint=env["ROBO_ZENOH_CONNECT"], pid=os.getpid(),

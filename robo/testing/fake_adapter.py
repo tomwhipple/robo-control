@@ -457,11 +457,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--demo-agent", action="store_true", help="an agent controller drives the rover around")
     ap.add_argument("--range", type=float, default=250.0, help="fixed range reading in cm (with --no-world)")
     ap.add_argument("--pack", type=float, default=11.8)
+    ap.add_argument("--claims-real", action="store_true",
+                    help="Info.simulated false: an adapter that says it is a real robot (tests of robo.labsim)")
     args = ap.parse_args(argv)
 
     world = None if args.no_world else World()
     adapter = FakeAdapter(args.description, robot_id=args.robot_id, world=world, pack_v=args.pack,
-                          range_cm=args.range)
+                          range_cm=args.range, simulated=not args.claims_real)
     sources = []
     if args.cameras:
         from robo.testing.scenes import mast_painter, overview_painter

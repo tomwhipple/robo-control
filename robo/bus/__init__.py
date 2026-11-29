@@ -26,6 +26,7 @@ MESSAGE_TYPES: dict[str, type] = {
     "cmd/home": pb.Home,
     "session/state": pb.SessionState,
     "session/note": pb.Note,
+    "lab/simulators": pb.LabSimulators,
 }
 BEST_EFFORT = {"state", "cmd/intent"}
 
@@ -40,6 +41,10 @@ def robot_key(robot_id: str, topic: str) -> str:
 
 def session_key(topic: str) -> str:
     return f"{namespace()}/session/{topic}"
+
+
+def lab_key(topic: str) -> str:
+    return f"{namespace()}/lab/{topic}"
 
 
 def topic_of(key: str) -> tuple[str | None, str]:
@@ -205,6 +210,51 @@ class Bus:
         handle = self._session.declare_subscriber(key_expr, on_sample)
         with self._lock:
             self._handles.append(handle)
+
+    def serve(self, key: str, handler: Callable[[M], object], cls: Type[M]) -> None:
+        """Answer the Zenoh queries on key: handler(request) runs on a thread of its own per query and returns
+        the reply message, which is sent once (its header stamped). A request that does not parse is not
+        answered."""
+
+        def run(query: zenoh.Query, req: M) -> None:
+            try:
+                reply = handler(req)
+                if not reply.header.source_time_ns:
+                    reply.header.CopyFrom(self.header(key))
+                query.reply(query.key_expr, reply.SerializeToString())
+            except Exception as exc:  # the asker gets no reply and times out; say why here
+                print(f"bus: answering {key} failed: {exc!r}", flush=True)
+            finally:
+                query.drop()
+
+        def on_query(query: zenoh.Query) -> None:
+            req = cls()
+            try:
+                req.ParseFromString(query.payload.to_bytes() if query.payload is not None else b"")
+            except Exception:
+                query.drop()
+                return
+            threading.Thread(target=run, args=(query, req), name=f"serve:{key}", daemon=True).start()
+
+        handle = self._session.declare_queryable(key, on_query)
+        with self._lock:
+            self._handles.append(handle)
+
+    def request(self, key: str, msg, reply_cls: Type[M], timeout_s: float) -> M | None:
+        """Send msg as a Zenoh query on key and return the first reply that parses as reply_cls, or None when
+        none came within timeout_s (nobody answers on key, or not in time)."""
+        if not msg.header.source_time_ns:
+            msg.header.CopyFrom(self.header(key))
+        for r in self._session.get(key, payload=msg.SerializeToString(), timeout=timeout_s):
+            if r.ok is None:
+                continue
+            out = reply_cls()
+            try:
+                out.ParseFromString(r.ok.payload.to_bytes())
+            except Exception:
+                continue
+            return out
+        return None
 
     def close(self, timeout_s: float = 3.0) -> None:
         """Close the session. Waits at most timeout_s for Zenoh (a session still trying to reach an

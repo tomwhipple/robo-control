@@ -9,6 +9,7 @@ worktree.*
 |---|---|---|
 | `robo-logger@robo.service` | records the lab bus into `~/lab-sessions/robo` | below |
 | `robo-cam-relay.service`, `robo-bench-video@robo.service` | the bench cameras, recorded with the session | [recording.md](recording.md#bench-cameras-lab-server) |
+| `robo-labsim@robo.service` | simulated robots started on request, for consoles on other machines | [below](#simulator-service) |
 
 **Install, or reinstall after a change to the code or the units**, as `claw` on the lab server:
 
@@ -60,3 +61,32 @@ the robots the service knows.
 cover forwarded traffic), so TCP 7448 and UDP 7446 need nothing opened. If a firewall is ever turned on, both must
 be allowed from the lab LAN: `sudo ufw allow from 192.168.2.0/24 to any port 7448 proto tcp` and the same for
 `port 7446 proto udp`.
+
+## Simulator service
+
+Starts a robot's simulated stack on the lab server when a console (or anyone on the lab bus) asks, and lists the
+ones it runs; the contract is [interfaces.md §7](interfaces.md#7-lab-simulators).
+
+| | |
+|---|---|
+| command | `.venv/bin/python -m robo.labsim.service --max 3 --extra twin=--no-render` |
+| bus | `ROBO_NS=robo`, peer mode, multicast scouting on, listening on `tcp/[::]:7449`; answers `robo/lab/simulators/request`, publishes `robo/lab/simulators` |
+| simulators | each in namespace `robo_labsim<k>`, scouting off, its adapter on a free port of every interface; at most 3; their twins render no cameras |
+| limits | the unit's `MemoryMax=8G`, `TasksMax=1024`, `CPUWeight=50`, `Nice=5` bound the service and all its simulators together |
+| sessions | a simulator's own logger records into `~/lab-sessions/robo_labsim<k>` |
+| check | `python -m robo.labsim list` (from any machine on the bus): exit 0 and the list when it answers, exit 3 when not |
+
+From a machine on the lab network, in its main checkout:
+
+```
+PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsim start rover    # rover-sim1: ... adapter at tcp/192.168.2.5:<port>
+PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsim list
+env $(PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsim env rover-sim1) \
+    PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.console --robot rover --description ../rover-cam/robo/robot.json
+PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsim stop rover-sim1
+```
+
+Where multicast does not get through, add `--connect tcp/192.168.2.5:7449`. The service builds the robot in its
+repo beside the main checkout (`make robo-control`) before each start, so a start takes a few seconds more after
+a pull. A restart of the unit stops every simulator. Its log (`journalctl --user -u robo-labsim@robo`) names who
+started and stopped each one.

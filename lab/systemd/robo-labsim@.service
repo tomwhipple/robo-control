@@ -1,0 +1,41 @@
+# The lab simulator service: starts robots' simulated stacks on request from the lab bus (namespace %i;
+# robo-labsim@robo for the lab bus), each in a namespace of its own, and lists them on %i/lab/simulators.
+# It never commands a robot. Installed by `make lab-services` (tools/lab_services.py), which fills in the
+# paths; docs/lab-server.md.
+[Unit]
+Description=robo-control: lab simulator service (namespace %i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@MAIN@
+Environment=ROBO_NS=%i
+Environment=PYTHONPATH=@MAIN@:@MAIN@/build/gen/py
+Environment=PYTHONUNBUFFERED=1
+# protoc (for `make proto`) is in ~/.local/bin on the lab server; a robot's `make robo-control` needs cmake,
+# and the one in ~/.local/bin there is broken, so ESP-IDF's comes first.
+Environment=PATH=%h/.espressif/tools/cmake/3.30.2/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# A fixed port, so a machine that multicast does not reach can connect to tcp/<lab server>:7449.
+Environment=ROBO_ZENOH_LISTEN=tcp/[::]:7449
+# Bus settings shared by the lab units, then this instance's own (another namespace needs another port).
+EnvironmentFile=-%h/.config/robo-control/lab.env
+EnvironmentFile=-%h/.config/robo-control/labsim-%i.env
+ExecStartPre=/usr/bin/make -C @MAIN@ --no-print-directory proto
+# The twins do not render cameras: their MJPEG streams listen on the lab server's loopback only.
+ExecStart=@PY@ -m robo.labsim.service --max 3 --extra twin=--no-render
+Restart=always
+RestartSec=5
+# Every simulator is a child of the service, so these bound all of them together.
+Nice=5
+CPUWeight=50
+MemoryMax=8G
+TasksMax=1024
+# SIGTERM to the service only: it stops each simulator's launcher (which stops its stack in order) and
+# sweeps each one's process group. Whatever is left after that is killed with the unit's cgroup.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=40
+
+[Install]
+WantedBy=default.target

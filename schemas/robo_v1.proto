@@ -178,3 +178,59 @@ message HostClock {
   string detail = 10;
   uint64 checked_ns = 11;    // when the check ran
 }
+
+// Lab simulators (docs/interfaces.md §7): simulated robot stacks the lab server's simulator service runs on
+// request. Each runs in a bus namespace of its own, never the lab's, and its adapter says it is simulated.
+enum LabSimState {
+  LAB_SIM_STATE_UNSPECIFIED = 0;
+  LAB_SIM_STARTING = 1;      // its processes are starting; no endpoint to connect to yet
+  LAB_SIM_RUNNING = 2;       // its adapter answers with Info.simulated = true
+  LAB_SIM_STOPPING = 3;      // stop requested; the entry goes when its processes are gone
+}
+
+message LabSimulator {
+  string id = 1;                  // "rover-sim1": unique among the service's simulators while it runs
+  string robot_id = 2;            // the robot id inside its namespace (the description's id)
+  string name = 3;                // the description's display name
+  string namespace = 4;           // its own bus namespace ("robo_labsim1"); never the service's
+  repeated string endpoints = 5;  // where a console connects: its adapter's Info.endpoints (scouting off)
+  LabSimState state = 6;
+  bool simulated = 7;             // always true
+  uint64 started_ns = 8;          // UTC
+  string host = 9;                // the machine it runs on
+  string description_commit = 10; // from its adapter's Info
+  string run_dir = 11;            // its logs, on host
+  string sessions_dir = 12;       // where its own logger records, on host; empty = no logger
+  string requester = 13;          // who started it
+}
+
+// lab/simulators: published by the simulator service every 1 s and on each change. Absence for 3 s = no service.
+message LabSimulators {
+  Header header = 1;
+  string host = 2;                // the machine the service runs on
+  uint32 pid = 3;
+  uint32 max_running = 4;         // at most this many simulators at once (starting ones count)
+  repeated string robots = 5;     // robot ids it can start
+  repeated LabSimulator simulators = 6;
+}
+
+// The query lab/simulators/request: start or stop a simulator. The reply is one LabSimReply.
+message LabSimRequest {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    START = 1;
+    STOP = 2;
+  }
+  Header header = 1;
+  Action action = 2;
+  string robot_id = 3;            // START: one of LabSimulators.robots
+  string id = 4;                  // STOP: a LabSimulator.id
+  string requester = 5;           // who asks ("tom@mac console"), for the service's log and the entry
+}
+
+message LabSimReply {
+  Header header = 1;
+  bool ok = 2;
+  string error = 3;               // why not, for the operator
+  LabSimulator simulator = 4;     // START: the running simulator; STOP: the one stopped
+}

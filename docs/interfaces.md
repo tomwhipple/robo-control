@@ -22,6 +22,8 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/camera/<name>/video` | `VideoRecording` | whatever records that camera | on start, every 2 s while recording, on close; reliable |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
+| `<ns>/lab/simulators` | `LabSimulators` | the lab simulator service | every 1 s and on each change; reliable (§7) |
+| `<ns>/lab/simulators/request` | `LabSimRequest` → `LabSimReply` | anyone (a Zenoh query) | on demand (§7) |
 | `<ns>/host/<host>/clock` | `HostClock` | every process that publishes, for its host | with its first message, when `synced` changes, and at most every 10 s with its traffic; reliable |
 
 Robots are discovered by subscribing to `<ns>/robot/*/info`.
@@ -293,3 +295,70 @@ A camera is an MJPEG-over-HTTP stream (`multipart/x-mixed-replace`), announced b
 `session/state` and reports each file it writes as a `VideoRecording` ([recording.md](recording.md#video)).
 The lab's own cameras, which belong to no robot, report under the robot id `lab` (`<ns>/robot/lab/camera/<name>/video`);
 no robot may use that id ([recording.md](recording.md#bench-cameras-lab-server)).
+
+## 7. Lab simulators
+
+The lab server runs simulated robots for other machines: the simulator service (`robo/labsim/service.py`,
+the unit `robo-labsim@robo`, [lab-server.md](lab-server.md#simulator-service)) starts a robot's simulated stack
+(twin, adapter, its own logger) on request and lists what it runs. Clients use `robo/labsim` (Python) or its CLI.
+
+**On the bus**, in the lab namespace `<ns>`:
+
+- `<ns>/lab/simulators`: `LabSimulators`, every 1 s and at once on each change: the service's `host` and `pid`,
+  `max_running`, the `robots` it can start (robots.json's robots whose description has a `launch.sim`), and one
+  `LabSimulator` per simulator it runs, starting, running or stopping. A simulator is listed while it is in
+  the latest announcement; no announcement for 3 s means no service and so no lab simulators.
+- `<ns>/lab/simulators/request`: a Zenoh query carrying a `LabSimRequest` (`START` with `robot_id`, or `STOP` with
+  `id`; `requester` says who asks) answered with one `LabSimReply` (`ok`, else `error` for the operator; the
+  `simulator`). A `START` is answered once the stack is up, which includes building the robot
+  (`make robo-control`), so a client waits up to 4 min; a `STOP` once its processes are gone. The service
+  publishes the changed list before it replies. A client sends a request only after it has heard an
+  announcement, which shows its session has linked to the service.
+
+**What makes a simulator unmistakable.**
+
+- It runs in a namespace of its own, `<ns>_labsim<k>` (`robo_labsim1`), chosen by the service, never the lab's:
+  a request names only a robot, never a namespace or an id. Its robot id inside that namespace is the
+  description's (`robo_labsim1/robot/rover/…`), so no key of it is a key of a real robot.
+- Its bus has multicast scouting off: nothing on the lab network finds it by scouting, and a console reaches
+  it only by connecting to its adapter's endpoint. Its adapter listens on every interface of the lab server
+  on a free port, and the rest of its stack does too, so a console that links to the adapter links to the
+  others through gossip (peers do not relay).
+- It is listed as running only once its adapter's `Info` has said `simulated`; a stack whose adapter says
+  otherwise is stopped and the start fails. `LabSimulator.simulated` is always true.
+- Its `id` is `<robot>-sim<k>` (`rover-sim1`), unique among the service's simulators while it runs.
+
+**Limits.** At most `max_running` simulators at once (3 on the lab server; a starting one counts); one start
+at a time. Each is one launcher (`python -m robo.launch --robot <id> --sim --no-console --listen-all`) in a
+process group of its own. Stopping one sends SIGTERM to its launcher, which stops its stack in order, then
+SIGKILL to whatever is left of the group 15 s later at most; a simulator whose stack dies by itself is
+removed. When the service stops, it stops them all first. Its logs are in `run_dir` on the lab server
+(kept only when it failed); its logger records into `~/lab-sessions/<its namespace>`.
+
+**A console on a lab simulator** uses the bus environment `LabSimulator` gives, as for a running simulator
+of the same machine (§1, "How a console window reaches its robot"), with the robot description of
+`robots.json`'s repo for `robot_id` on the console's machine:
+
+| | |
+|---|---|
+| `ROBO_NS` | its `namespace` |
+| `ROBO_ZENOH_SCOUTING` | `0` |
+| `ROBO_ZENOH_CONNECT` | its `endpoints`, comma-separated (the lab server's LAN address and the adapter's port) |
+| `ROBO_ZENOH_LISTEN` | unset (Zenoh's default) |
+
+`Simulator.bus_env()` returns it; `python -m robo.labsim env <id>` prints it. Its camera streams are not
+reachable from another machine yet: the twin serves them on the lab server's loopback.
+
+**Client API** (`robo.labsim`), on the bus of the environment or a given `robo.bus.Bus`:
+
+```python
+with labsim.Client(requester="tom@mac console") as lab:
+    svc = lab.service()          # Service(host, pid, max_running, robots, simulators) or None (waits up to 4 s)
+    sims = lab.list()            # [Simulator(id, robot_id, name, namespace, endpoints, state, host, ...)]
+    sim = lab.start("rover")     # the running Simulator; LabSimError(message) when refused or failed
+    env = sim.bus_env()          # the console's bus environment (above)
+    lab.stop(sim.id)             # once its processes are gone
+```
+
+`NoService` (a `LabSimError`) when no service answered. **CLI:** `python -m robo.labsim [--json] [--connect EP]
+list | start ROBOT | stop ID | env ID`; exit 0 done, 1 refused or failed, 3 no service.
