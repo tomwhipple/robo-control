@@ -83,7 +83,7 @@ heading it judges is the one CRUISE drives.
 | State | Does | Leaves |
 |---|---|---|
 | SCAN | Stopped. Steps the head across its range (24° apart; 7 positions for ±70°); at each, waits for the reported pan to arrive plus `settle_s` (0.2 s: the report is open-loop and the servo lags it), then takes the median of the readings over `sample_s` (0.2 s). Positions always include straight ahead. Scores each scanned heading by how far it could drive along it (the rule above, with the hysteresis; 0 when its blind flank was not seen), halved when its scanned neighbours are not open too, so a wide opening beats a single long ray. | Best heading straight ahead → CRUISE; to a side → TURN toward it; nothing open → ESCAPE, or after an ESCAPE (or, with a blind side, toward the side the head sees) a TURN that pivots until clear. Near-ties go to the side the last turn went, so it does not dither. |
-| TURN | Pivots toward the chosen side (`--turn`, 0.45) with the head watching one direction, until the reading there is good enough for `confirm_s` (0.2 s); then, stopped, measures the trailing side, straight ahead and the leading side of the arc CRUISE sweeps. First watch: the trailing side, which is the last part of the arc an opening fills. The check applies the rule above with the hysteresis. A failed check watches what failed: straight ahead, until it is as open as 90 % of the chosen opening, or the leading side, until it is clear of the backstop. If a watched reading does not change for 2 s, the motors may be below breakaway: the effort rises by 0.05 up to `--turn-max`. | The check passes → CRUISE. After 4 s any clear heading will do; after 8 s → SCAN. |
+| TURN | Pivots toward the chosen side (`--turn`, 0.45) with the head watching one direction, until the reading there is good enough for `confirm_s` (0.2 s); then, stopped, measures the trailing side, straight ahead and the leading side of the arc CRUISE sweeps. First watch: the trailing side, which is the last part of the arc an opening fills. The check applies the rule above with the hysteresis. A failed check watches what failed: straight ahead, until it is as open as 90 % of the chosen opening, or the leading side, until it is clear of the backstop. When only the leading side failed, the pivot has just reached something and the headings it passed were clear: pivoting on would sweep the heading across it, so it turns back instead, once per TURN and for no longer than the pivot that got there (headings the head watched go by), then checks again; if that fails it goes on the way it set out. If a watched reading does not change for 2 s, the motors may be below breakaway: the effort rises by 0.05 up to `--turn-max`. | The check passes → CRUISE. After 4 s any clear heading will do; after 8 s → SCAN. |
 | CRUISE | Straight ahead at `--speed`, slowing toward 85 % of it as the nearest in-the-way return goes from 180 to 110 cm. The head sweeps ±20° (within its range), dwelling `settle_s` at each end so the lagging servo reaches the ends; each 5° bin keeps the median of its last 3 readings, forgotten after 2.5 s. It does not drive until the head is inside the sweep. | Something in the way nearer than `stop_cm` (110), or a backstop return → SCAN. After `cruise_max_s` (10 s) of driving → SCAN: the twin's rover yaws about 1.5°/s with no turn command, enough to bring an obstacle that was beside the path, where the head does not look, into it. The firmware reports BLOCKED → ESCAPE. Stuck → ESCAPE. |
 | ESCAPE | Reverses at `--speed` for 1.5 s. Reversing is blind (no rear sensor), so it does so at most once in 15 s; a second ESCAPE within that goes straight to the scan. | → SCAN. |
 
@@ -99,7 +99,7 @@ ahead.
 **No progress.** A CRUISE that drove less than 3 s (or ended stuck) made no progress. Three in a row,
 or 45 s without a CRUISE that did: the rover turns the body toward the side the head sees (or the
 way it last turned) until the watched reading has passed something near and then found an opening,
-at most 8 s. After three such turns without a CRUISE that drove, it gives up: the note says "STUCK:
+at most 8 s. A no-progress turn that finds no opening within 8 s is followed at once by the next. After three such turns without a CRUISE that drove, it gives up: the note says "STUCK:
 no way out found: …", and the run ends with HOME, RELEASE and exit code 6, never a silent success.
 The summary (`--summary`) counts the CRUISEs that drove and the no-progress turns.
 
@@ -118,7 +118,9 @@ the bus each run must: keep at least 5 cm between the body and every wall, crate
 can see; not stay in contact with an obstacle below the beam for more than 10 s; drive more than
 2.5 m and reach at least two cells of a 3 × 3 grid over the room; scan and turn at least once; see
 the firmware's BLOCKED at most twice; not give up; and end at HOME with control released. `WANDER_PLOTS=<dir>`
-keeps a picture of each path. `python -m robo.testing.wander_sim --start X Y YAW --for S --png P` runs
+keeps a picture of each path. A known flake: from the centre, about one run in ten stays in the middle cell and fails
+the two-cell check. Each leg is a 10 s CRUISE of about 85 cm, the middle cell's edge is about 1 m away,
+and each scan turns toward the longest view, the same way on near-ties, so the legs circle (#35). `python -m robo.testing.wander_sim --start X Y YAW --for S --png P` runs
 one by hand.
 
 `tests/test_wander.py` checks the runner's rules on the wire against the fake adapter, and the
