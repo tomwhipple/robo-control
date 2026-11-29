@@ -1,0 +1,104 @@
+"""The safety bar lays out without one control drawn over another, at any width."""
+from __future__ import annotations
+
+import pytest
+from PyQt6.QtCore import QPoint, QRect
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
+
+from robo.console import theme
+from robo.console.safety_bar import SafetyBar
+from robo.console.widgets import ElidedLabel, Pill
+from robo.console.window import ConsoleWindow
+
+WINDOW_MARGINS = 20      # the central widget's left and right margins round the bar
+
+TYPICAL = dict(mode="LOW_PACK", holder=("Free", "nobody holds control"), flags=["LOW_PACK"],
+               pad=("none bound", "keyboard only · Setup tab"), rec="idle — not recording")
+CROWDED = dict(mode="BLOCKED", holder=("console tw@Toms-MacBook-Pro-26", "human · since 12:41:07"),
+               flags=["LOW_PACK", "BLOCKED", "CMD_TIMEOUT"],
+               pad=("Xbox One Wireless Controller", "bound · dead-man RB"), rec="Recording 20261129-194733Z-rover")
+
+
+def make_bar(qtbot, width: int, content: dict) -> SafetyBar:
+    host = QWidget()
+    qtbot.addWidget(host)
+    lay = QHBoxLayout(host)
+    lay.setContentsMargins(0, 0, 0, 0)
+    bar = SafetyBar("Rover", "rover", "diff_drive")
+    lay.addWidget(bar)
+    bar.host = host      # the test owns the window through the bar it gets back
+    bar.set_simulated(True)      # the SIM pill, the widest the robot cell gets
+    bar.set_mode(content["mode"])
+    bar.set_home(False, "", True)
+    bar.set_control(*content["holder"], theme.MUTED, False)
+    bar.set_link(0.036)
+    bar.set_pack(5.73, 10.5, 12.6, 11.1)
+    bar.set_flags(content["flags"])
+    bar.set_pad(*content["pad"], theme.MUTED)
+    bar.set_recording(content["rec"], theme.DIM, False)
+    host.setFixedSize(width, 140)
+    host.show()
+    qtbot.waitExposed(host)
+    qtbot.wait(50)
+    return bar
+
+
+def shown(bar: SafetyBar) -> list[tuple[QWidget, QRect]]:
+    """Each label and button with the part of it that is actually on screen, in the bar's coordinates."""
+    out = []
+    for w in bar.findChildren(QWidget):
+        if isinstance(w, (QLabel, QPushButton)) and w.isVisible():
+            part = w.visibleRegion().boundingRect()
+            if not part.isEmpty():
+                out.append((w, QRect(w.mapTo(bar, part.topLeft()), part.size())))
+    return out
+
+
+def overlaps(bar: SafetyBar) -> list[str]:
+    rects = shown(bar)
+    return [f"{a.text()!r} over {b.text()!r}" for i, (a, ra) in enumerate(rects) for b, rb in rects[i + 1:]
+            if ra.intersects(rb)]
+
+
+def whole(bar: SafetyBar, w: QWidget) -> bool:
+    return w.visibleRegion().boundingRect().size() == w.size() and w.mapTo(bar, QPoint(0, 0)).x() + w.width() <= bar.width()
+
+
+@pytest.mark.parametrize("content", [TYPICAL, CROWDED], ids=["typical", "crowded"])
+@pytest.mark.parametrize("width", [800, 1000, ConsoleWindow.MIN_WIDTH - WINDOW_MARGINS, 1440 - WINDOW_MARGINS, 1900])
+def test_nothing_is_drawn_over_anything_else(qtbot, width, content):
+    bar = make_bar(qtbot, width, content)
+    assert overlaps(bar) == []
+    assert whole(bar, bar.stop) and whole(bar, bar.home), "STOP and HOME keep their place at any width"
+    for w, _ in shown(bar):
+        if isinstance(w, QPushButton) or (isinstance(w, Pill) and whole(bar, w)):
+            assert w.width() >= w.minimumSizeHint().width(), f"{w.text()!r} is squeezed"
+
+
+def test_the_minimum_window_shows_every_cell(qtbot):
+    """At the console's minimum width the usual content fits: nothing is cut off at the strip's edge, the
+    pills that carry a state are whole, and only descriptive text is shortened."""
+    bar = make_bar(qtbot, ConsoleWindow.MIN_WIDTH - WINDOW_MARGINS, TYPICAL)
+    for w in bar.findChildren(QWidget):
+        if isinstance(w, (QLabel, QPushButton)) and w.isVisible():
+            assert whole(bar, w), f"{w.text()!r} is cut off"
+    assert whole(bar, bar.take)
+    assert bar.mode.text() == "LOW_PACK"
+    assert [p.text() for p in bar.cells.findChildren(Pill) if p.isVisible() and p is not bar.rec] == [
+        "SIM", "LOW_PACK", "AT HOME", "LOW_PACK"]
+
+
+def test_with_room_nothing_is_shortened(qtbot):
+    """How much room that takes depends on the platform's font: on macOS the usual content is whole at
+    the default 1440 px window; the offscreen platform's font is a little wider."""
+    bar = make_bar(qtbot, 1900, TYPICAL)
+    cut = [w.fullText() for w in bar.findChildren(QWidget)
+           if isinstance(w, (ElidedLabel, Pill)) and w.isVisible() and w.text() != w.fullText()]
+    assert cut == []
+
+
+def test_shortened_text_keeps_the_whole_of_it_in_the_tooltip(qtbot):
+    bar = make_bar(qtbot, 1000, CROWDED)
+    assert bar.holder.text() != bar.holder.fullText() and bar.holder.text().endswith("…")
+    assert bar.holder.toolTip() == "console tw@Toms-MacBook-Pro-26"
+    assert bar.rec.text().endswith("…") and bar.rec.toolTip() == "Recording 20261129-194733Z-rover"

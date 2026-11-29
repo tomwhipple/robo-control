@@ -139,6 +139,12 @@ Space and Esc, and the safety bar's TAKE CONTROL / RELEASE and HOME still work. 
 motion stays zero until the sticks are neutral and the motion keys released once. The
 safety bar's game-controller cell reads *testing — not driving*.
 
+The safety bar never draws one control over another. Its cells sit in a strip beside HOME and STOP: in a
+narrow window descriptive text is shortened with an ellipsis (the whole of it in the tooltip) while the
+pills that carry a state keep their width, and if the cells still do not fit, the strip is cut off at
+its right edge and HOME and STOP keep their place. The window's minimum width (1220 px) holds the usual
+content without cutting anything off.
+
 ### Keyboard
 
 | Key | Action |

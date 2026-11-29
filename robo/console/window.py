@@ -59,6 +59,7 @@ def _since(ns: int) -> str:
 
 
 class ConsoleWindow(QMainWindow):
+    MIN_WIDTH = 1220     # the safety bar's usual content fits at this width (tests/test_safety_bar.py)
     crash_reported = pyqtSignal(dict)
     # (hostname, endpoints, simulated, attached) from the robot's Info, on change
     attachment_changed = pyqtSignal(object)
@@ -105,7 +106,7 @@ class ConsoleWindow(QMainWindow):
 
         self.setWindowTitle(f"{description.name} — robo-control")
         self.resize(1440, 900)
-        self.setMinimumSize(1180, 760)
+        self.setMinimumSize(self.MIN_WIDTH, 760)
         central = QWidget()
         lay = QVBoxLayout(central)
         lay.setContentsMargins(10, 10, 10, 10)

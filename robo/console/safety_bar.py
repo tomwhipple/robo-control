@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
+                             QWidget)
 
 from robo.console import theme
-from robo.console.widgets import Cell, LevelBar, Pill, set_css
+from robo.console.widgets import Cell, ElidedLabel, LevelBar, Pill, set_css
 
 
-def _value_label(size: int = 15, bold: bool = True) -> QLabel:
-    lab = QLabel()
+def _value_label(size: int = 15, bold: bool = True, elide: bool = False) -> QLabel:
+    lab = ElidedLabel() if elide else QLabel()
     lab.setStyleSheet(f"font-size:{size}px; font-weight:{700 if bold else 500};")
     return lab
 
@@ -23,9 +24,27 @@ class SafetyBar(QFrame):
     def __init__(self, robot_name: str, robot_id: str, kind: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("safetybar")
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(6, 8, 10, 8)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(6, 8, 10, 8)
+        outer.setSpacing(0)
+        # The cells live in a strip that is cut off at its right edge when the window cannot hold them
+        # all at their smallest: a cell may then be out of sight, but nothing is ever drawn over another
+        # control, and HOME and STOP, outside the strip, keep their place.
+        self.cells = QWidget()
+        lay = QHBoxLayout(self.cells)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+        strip = QScrollArea()
+        strip.setWidgetResizable(True)
+        strip.setFrameShape(QFrame.Shape.NoFrame)
+        strip.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        strip.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        strip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        strip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        strip.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        strip.setWidget(self.cells)
+        self.strip = strip
+        outer.addWidget(strip, 1)
 
         ident = Cell("Robot", first=True)
         col = QVBoxLayout()
@@ -40,15 +59,14 @@ class SafetyBar(QFrame):
         row.addWidget(self.sim)
         row.addStretch(1)
         col.addLayout(row)
-        sub = QLabel(f"{robot_id} · {kind}")
+        sub = ElidedLabel(f"{robot_id} · {kind}")
         sub.setStyleSheet(f"color:{theme.MUTED}; font-size:11px;")
         col.addWidget(sub)
         ident.body.addLayout(col)
         lay.addWidget(ident)
 
         state = Cell("State")
-        self.mode = Pill("NO DATA", theme.BAD, size=14)
-        self.mode.setMinimumWidth(96)
+        self.mode = Pill("NO DATA", theme.BAD, size=14, floor=96)
         scol = QVBoxLayout()
         scol.setSpacing(3)
         scol.addWidget(self.mode)
@@ -62,11 +80,13 @@ class SafetyBar(QFrame):
         state.body.addLayout(scol)
         lay.addWidget(state)
 
-        control = Cell("Control")
+        # Text that says who and what gives way first in a narrow window (shortened with an ellipsis,
+        # the whole of it in the tooltip); pills and buttons keep their full width.
+        control = Cell("Control", floor=200)
         ccol = QVBoxLayout()
         ccol.setSpacing(2)
-        self.holder = _value_label(15)
-        self.holder_sub = QLabel()
+        self.holder = _value_label(15, elide=True)
+        self.holder_sub = ElidedLabel()
         set_css(self.holder_sub, f"color:{theme.MUTED}; font-size:11px;")
         ccol.addWidget(self.holder)
         ccol.addWidget(self.holder_sub)
@@ -77,7 +97,6 @@ class SafetyBar(QFrame):
         self.take.setMinimumWidth(130)
         self.take.clicked.connect(self._take_or_release)
         control.body.addWidget(self.take)
-        control.setMinimumWidth(316)
         lay.addWidget(control)
 
         link = Cell("Link")
@@ -96,20 +115,19 @@ class SafetyBar(QFrame):
         pack.body.addLayout(pcol)
         lay.addWidget(pack)
 
-        flags = Cell("Flags")
+        flags = Cell("Flags", floor=108)
         self.flags_row = QHBoxLayout()
         self.flags_row.setSpacing(4)
         flags.body.addLayout(self.flags_row)
         self._flags: tuple[str, ...] | None = None
         self.flags_cell = flags
-        flags.setMinimumWidth(108)
         lay.addWidget(flags)
 
         pad = Cell("Game controller")
         pcol2 = QVBoxLayout()
         pcol2.setSpacing(2)
-        self.pad = _value_label(13)
-        self.pad_sub = QLabel()
+        self.pad = _value_label(13, elide=True)
+        self.pad_sub = ElidedLabel()
         set_css(self.pad_sub, f"color:{theme.MUTED}; font-size:11px;")
         pcol2.addWidget(self.pad)
         pcol2.addWidget(self.pad_sub)
@@ -117,11 +135,12 @@ class SafetyBar(QFrame):
         lay.addWidget(pad)
 
         rec = Cell("Recording")
-        self.rec = Pill("NO LOGGER", theme.WARN)
+        self.rec = Pill("NO LOGGER", theme.WARN, elide_to=9)
         rec.body.addWidget(self.rec)
         lay.addWidget(rec)
 
         lay.addStretch(1)
+        lay = outer
         self.home = QPushButton("HOME")
         self.home.setObjectName("home")
         self.home.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -139,6 +158,10 @@ class SafetyBar(QFrame):
         self.stop.clicked.connect(self.stop_clicked)
         lay.addWidget(self.stop)
         self._holding = False
+        self._fit_strip()
+
+    def _fit_strip(self) -> None:
+        self.strip.setFixedHeight(self.cells.sizeHint().height())
 
     def _take_or_release(self) -> None:
         (self.release_clicked if self._holding else self.take_clicked).emit()
