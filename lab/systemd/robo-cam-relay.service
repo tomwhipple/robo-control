@@ -1,0 +1,21 @@
+# The bench camera relay: the lab's webcams (and the Sony) as MJPEG over HTTP on mira's Tailscale address,
+# port 8647, one URL per camera. On demand: a camera is opened only while something reads its URL.
+# Installed by `make lab-services` (tools/lab_services.py), which fills in the paths; docs/recording.md.
+[Unit]
+Description=robo-control: bench camera relay (MJPEG on :8647)
+After=network-online.target
+Wants=network-online.target
+# Never give up: the address may come up late after a boot, or the port may still be held by a relay
+# started by hand; it is retried until it is free.
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@BIPED@
+ExecStart=/usr/bin/python3 -u @BIPED@/tools/cam_relay.py
+Restart=always
+RestartSec=15
+KillSignal=SIGINT
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

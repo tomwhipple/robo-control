@@ -188,6 +188,82 @@ def test_low_disk_stops_recording(net, tmp_path):
     assert json.loads((d / "manifest.json").read_text())["video"] == [] and not list(d.glob("video/*"))
 
 
+def note(net, text="start"):
+    """What the console's note box sends: activity, so it opens a session with no robot on the bus."""
+    net.pub.publish(bus.session_key("note"), pb.Note(author="console", text=text))
+
+
+def test_lab_cameras_record_under_lab_and_robots_are_left_out(net, tmp_path):
+    # The bench recorder (robo-bench-video@.service): lab cameras only, from a source that stamps nothing,
+    # as the bench camera relay does; a simulated robot's camera on the same bus is not its business.
+    bench = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("bench"), fps=10, stamps=False).start()
+    mast = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=10).start()
+    rec = Recorder(net.logbus, tmp_path, idle_s=60.0, preroll_s=1.0)
+    rec.start()
+    vid = VideoRecorder(net.cambus, robots=False, lab_cameras={"bench": bench.url}, max_fps=15)
+    vid.start()
+    states: list[pb.SessionState] = []
+    net.pub.subscribe(bus.session_key("state"), lambda k, m: states.append(m))
+    try:
+        assert wait_for(lambda: (net.info("sim", {"mast": mast.url}), note(net),
+                                 any(s.recording for s in states))[-1])
+        time.sleep(2.0)
+        vid.stop()          # the recorder first, as a launch does: its closing report reaches the logger
+        time.sleep(0.5)
+        rec.stop()
+    finally:
+        bench.close()
+        mast.close()
+    (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    m = json.loads((d / "manifest.json").read_text())
+    assert [(e["robot"], e["camera"]) for e in m["video"]] == [("lab", "bench")]
+    e = m["video"][0]
+    assert e["path"] == "video/lab-bench-1.mjpg" and e["timestamp_source"] == "receipt" and not e["active"]
+    (v,) = reader.list_videos(d, robot="lab")
+    frames = v.frames()
+    assert len(frames) == e["frames"] >= 10, "a 10 fps camera under a 15 fps cap keeps (nearly) every frame"
+    assert all(f.capture_ns == f.rx_ns for f in frames), "stamped on receipt"
+    assert [f.index for f in frames] == list(range(len(frames)))
+    assert m["robots"].get("lab") == {}, "the lab has no Info: listed, with nothing about it"
+
+
+def test_lab_camera_list_is_read_again_at_each_session(net, tmp_path):
+    a = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("a"), fps=10, stamps=False).start()
+    b = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("b"), fps=10, stamps=False).start()
+    listed = {"a": a.url}
+    rec = Recorder(net.logbus, tmp_path, idle_s=1.5, preroll_s=1.0, session_gap_s=1.0)
+    rec.start()
+    vid = VideoRecorder(net.cambus, robots=False, lab_cameras=lambda: dict(listed))
+    vid.start()
+    states: list[pb.SessionState] = []
+    net.pub.subscribe(bus.session_key("state"), lambda k, m: states.append(m))
+    try:
+        assert wait_for(lambda: (note(net), any(s.recording for s in states))[-1])
+        first = next(s.session_id for s in states if s.recording)
+        time.sleep(0.5)       # the recorder has taken the list for this session
+        listed["b"] = b.url   # edited while the first session runs: taken at the next one
+        assert wait_for(lambda: states[-1].session_id != first, 20)   # idle, then the session ends
+        assert wait_for(lambda: (note(net), any(s.recording and s.session_id != first for s in states))[-1], 20)
+        time.sleep(1.0)
+    finally:
+        vid.stop()
+        rec.stop()
+        a.close()
+        b.close()
+    cams = {}
+    for d in sorted(p for p in tmp_path.iterdir() if p.is_dir()):
+        cams[d.name] = sorted(v.camera for v in reader.list_videos(d))
+    assert list(cams.values()) == [["a"], ["a", "b"]]
+
+
+def test_lab_camera_options():
+    from robo.logger import video
+    with pytest.raises(SystemExit):
+        video.main(["--no-robots"])           # would record nothing
+    with pytest.raises(SystemExit):
+        video.main(["--camera", "bench"])     # not NAME=URL
+
+
 def test_bare_x_timestamp_is_receipt_time():
     from robo.logger.video import capture_ns
     assert capture_ns({"x-timestamp-ns": "123"}) == 123

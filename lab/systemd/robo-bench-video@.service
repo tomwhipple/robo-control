@@ -1,0 +1,25 @@
+# The bench cameras recorded into the session: follows <ns>/session/state (instance = the bus namespace,
+# robo-bench-video@robo for the lab bus) and records the cameras in cameras.json under the robot id `lab`.
+# Installed by `make lab-services` (tools/lab_services.py), which fills in the paths; docs/recording.md.
+[Unit]
+Description=robo-control: bench cameras recorded with the session (namespace %i)
+After=network-online.target robo-cam-relay.service
+Wants=network-online.target robo-cam-relay.service
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@MAIN@
+Environment=ROBO_NS=%i
+Environment=PYTHONPATH=@MAIN@:@MAIN@/build/gen/py
+Environment=PYTHONUNBUFFERED=1
+# Bus settings beyond the namespace (ROBO_ZENOH_*), and ROBO_CONFIG_DIR, may be set here.
+EnvironmentFile=-%h/.config/robo-control/lab.env
+ExecStartPre=/usr/bin/make -C @MAIN@ --no-print-directory proto
+ExecStart=@PY@ -m robo.logger.video --lab-cameras --no-robots --max-fps 10
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

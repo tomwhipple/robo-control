@@ -208,4 +208,5 @@ The list is `cameras.json` in the settings directory:
 ```
 
 `make cameras ARGS="--camera bench=http://HOST:PORT/NAME --save"` adds one and saves it. The window
-only views; it does not record and sends nothing to a robot.
+only views; it does not record and sends nothing to a robot. On the lab server the same list says which
+cameras are recorded into every session ([recording.md](recording.md#bench-cameras-lab-server)).

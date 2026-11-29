@@ -1,0 +1,62 @@
+"""The lab server's systemd units (lab/systemd, tools/lab_services.py): filled in, valid, and running what exists."""
+import importlib.util
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("lab_services", ROOT / "tools" / "lab_services.py")
+lab = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lab)
+
+
+def rendered(tmp_path):
+    subst = lab.substitutions(main=Path("/srv/robo-control"), biped=Path("/srv/robot"))
+    return {p.name: p.read_text() for p in lab.write_units(tmp_path, subst)}
+
+
+def exec_start(text):
+    (line,) = [x for x in text.splitlines() if x.startswith("ExecStart=")]
+    return shlex.split(line.split("=", 1)[1])
+
+
+def test_every_placeholder_is_filled(tmp_path):
+    units = rendered(tmp_path)
+    assert set(units) == {"robo-cam-relay.service", "robo-bench-video@.service"}
+    for text in units.values():
+        assert "@MAIN@" not in text and "@BIPED@" not in text and "@PY@" not in text
+        assert "[Install]" in text and "WantedBy=default.target" in text and "Restart=always" in text
+    with pytest.raises(ValueError, match="@NOPE@"):
+        lab.render("ExecStart=@NOPE@/x", {})
+
+
+def test_units_run_the_main_checkout_and_the_biped_relay(tmp_path):
+    units = rendered(tmp_path)
+    assert exec_start(units["robo-cam-relay.service"])[1:] == ["-u", "/srv/robot/tools/cam_relay.py"]
+    video = units["robo-bench-video@.service"]
+    argv = exec_start(video)
+    assert argv[:3] == ["/srv/robo-control/.venv/bin/python", "-m", "robo.logger.video"]
+    args = __import__("robo.logger.video", fromlist=["parser"]).parser().parse_args(argv[3:])
+    assert args.lab_cameras and args.no_robots and args.max_fps == 10, "the relay's rate (the EMEET sends ~20 fps)"
+    assert "Environment=ROBO_NS=%i" in video
+    assert "PYTHONPATH=/srv/robo-control:/srv/robo-control/build/gen/py" in video
+
+
+def test_namespaced_units_are_enabled_per_namespace():
+    names = [lab.instance(t, "robo") for t in lab.templates()]
+    assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service"]
+
+
+@pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="no systemd here")
+def test_systemd_accepts_the_units(tmp_path):
+    units = rendered(tmp_path)
+    (tmp_path / "robo-bench-video@robo.service").write_text(units["robo-bench-video@.service"])
+    out = subprocess.run(["systemd-analyze", "verify", "--man=no", "robo-cam-relay.service",
+                          "robo-bench-video@robo.service"], cwd=tmp_path, capture_output=True, text=True)
+    # Paths of this test (/srv/...) need not exist; anything else systemd complains about is a unit error.
+    problems = [ln for ln in out.stderr.splitlines() if ln.strip() and "/srv/" not in ln
+                and "RuntimeDirectory" not in ln and "initialize manager" not in ln]
+    assert not problems, out.stderr

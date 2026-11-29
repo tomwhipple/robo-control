@@ -275,3 +275,5 @@ size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the
 A camera is an MJPEG-over-HTTP stream (`multipart/x-mixed-replace`), announced by name in
 `Info.cameras`. Video is recorded at the camera with per-frame capture times, not on the bus; the recorder follows
 `session/state` and reports each file it writes as a `VideoRecording` ([recording.md](recording.md#video)).
+The lab's own cameras, which belong to no robot, report under the robot id `lab` (`<ns>/robot/lab/camera/<name>/video`);
+no robot may use that id ([recording.md](recording.md#bench-cameras-lab-server)).

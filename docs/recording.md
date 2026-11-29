@@ -31,7 +31,7 @@ flushed every second, so a crashed logger leaves a file that reads up to the las
 | `clock` | logger host sync state at start and now; each robot's last `Header.synced` |
 | `segments` | `[{start_utc, end_utc, start_ns, end_ns}]` recorded intervals |
 | `messages`, `bytes`, `topics`, `dropped_messages` | counts (drops = logger queue overflow) |
-| `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path, end_ns, frames, format, timestamp_source, active}` (empty until a camera reports; see Video) |
+| `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path, end_ns, frames, format, timestamp_source, active}` (empty until a camera reports; see Video; `robot` is `lab` for a bench camera) |
 | `error` | set when writing failed |
 
 ## Gating
@@ -102,10 +102,41 @@ viewer shows the frame at the cursor beside the plots.
   recorder's side of the contract (follow `session/state`, write the two files, publish `VideoRecording`). Because
   the files then live on the Pi, the manifest paths cannot be relative to the session directory on the logger host:
   the files must be collected into the session afterwards (rsync at session end) or the entry needs a host.
-- The bench camera relay (`camd` / `cam_relay`, external cameras) already writes mp4 plus `.pts`; it must be told when
-  to start and stop by the session and report through the same message, with its frame times converted to
-  `frames.csv` (or the reader taught `.pts`).
 - The shared `--include-real` path has not been run against a real robot.
+
+## Bench cameras (lab server)
+
+The lab's own cameras (the bench webcams; they belong to no robot) are recorded by the same recorder, on the lab
+server, as `systemd --user` services that start at boot and need nobody to start them:
+
+| Unit | Runs | Does |
+|---|---|---|
+| `robo-cam-relay.service` | the biped repo's `tools/cam_relay.py` (its presets) | serves each camera as MJPEG on mira's Tailscale address, port 8647: `http://100.105.166.4:8647/<name>` (`emeet`, `brio`, `sony`; `/` is a JSON status). A camera is opened only while something reads its URL ([bench-console.md](https://github.com/tomwhipple/biped-robot/blob/main/docs/bench-console.md)). |
+| `robo-bench-video@<ns>.service` (`@robo` on the lab bus) | `python -m robo.logger.video --lab-cameras --no-robots --max-fps 10` | follows `<ns>/session/state` like any recorder, and records each camera in `cameras.json` (the settings directory, the external-cameras window's list) under the robot id `lab` |
+
+So while a session records, the recorder reads the relay's URL, which opens the camera; when the session pauses
+or ends it lets go and the relay closes the camera 10 s later. The files are the ones above,
+`video/lab-<camera>-<n>.mjpg` and `.frames.csv`, reported on `<ns>/robot/lab/camera/<camera>/video` and listed in
+the manifest with `robot: lab` (`robots` then lists `lab` with nothing about it, since nothing publishes its
+`Info`). History shows them in a `lab` tab. The recorder writes into the session directory, so it runs on the
+machine the logger writes on; a session the logger writes elsewhere gets no bench video.
+
+**Frame times** are `receipt`: the relay passes the camera's JPEGs through but not the camera's timestamps, so each
+frame is stamped when the recorder receives it (mira's NTP clock). That is later than the exposure by the USB
+transfer, ffmpeg and the local HTTP hop: tens of milliseconds, not measured. The EMEET delivers about 20 frames a
+second although the relay asks for 10; `--max-fps 10` keeps one frame per 100 ms (about 1.4 MB/s, 5 GB per hour of
+recording). A webcam serves one reader: while a session records it, `tools/vision/camd.py` and `cam_record.sh`
+cannot open that camera, and while they hold it the recorder retries and records nothing from it. The Sony is not
+in the list by default: reading it holds the camera for the whole session.
+
+**Setting it up**, on the lab server, from the main checkout (the units run the main checkout and its venv, never a
+worktree): `make lab-services ARGS="--camera emeet=http://100.105.166.4:8647/emeet"` writes the units
+(`tools/lab_services.py`, templates in `lab/systemd/`) into `~/.config/systemd/user`, saves the camera into
+`cameras.json`, enables and restarts them. Lingering must be on for the units to start at boot without a login
+(`loginctl enable-linger`; it is on for `claw` on mira). `tools/lab_services.py status` and `uninstall` do what
+they say. Bus settings other than the namespace (`ROBO_ZENOH_*`) go in `~/.config/robo-control/lab.env`. The list
+in `cameras.json` is re-read at each new session; after a change to the code or the units, run `make lab-services`
+again.
 
 ## Opening a session
 

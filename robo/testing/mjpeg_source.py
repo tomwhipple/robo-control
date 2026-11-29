@@ -33,7 +33,8 @@ class MjpegSource:
     """Serves frames from paint(draw, w, h, frame_no) at `fps` on 127.0.0.1:<port>/stream."""
 
     def __init__(self, paint: Painter, port: int = 0, fps: float = 15.0, size: tuple[int, int] = (640, 480),
-                 quality: int = 80) -> None:
+                 quality: int = 80, stamps: bool = True) -> None:
+        """`stamps=False` sends no X-Timestamp headers, as the bench camera relay (tools/cam_relay.py) does."""
         self.paint, self.fps, self.size, self.quality = paint, fps, size, quality
         self._frame: bytes = b""
         self._cond = threading.Condition()
@@ -58,9 +59,10 @@ class MjpegSource:
                             frame, seen, t = source._frame, source._n, source._t
                         if not frame:
                             continue
+                        stamp = f"X-Timestamp: {t:.6f}\r\nX-Timestamp-Ns: {int(t * 1e9)}\r\n" if stamps else ""
                         self.wfile.write(
                             f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n"
-                            f"X-Timestamp: {t:.6f}\r\nX-Timestamp-Ns: {int(t * 1e9)}\r\n\r\n".encode())
+                            f"{stamp}\r\n".encode())
                         self.wfile.write(frame)
                         self.wfile.write(b"\r\n")
                 except (BrokenPipeError, ConnectionResetError):

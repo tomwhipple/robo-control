@@ -9,6 +9,11 @@ recording pauses or the session ends the files are closed; the next segment star
 
 Frames are capped at `--max-fps` (5), recording stops when the disk has under `--min-free-gb` (2) free, and the
 files are created at a camera's first frame. Only cameras of simulated robots are recorded unless `--include-real`.
+
+Lab cameras (the bench cameras, which belong to no robot) are recorded under the robot id `lab`: `--camera NAME=URL`
+names one, `--lab-cameras` takes the list in `cameras.json` (the external-cameras window's list, re-read at each new
+session), and `--no-robots` records only these. The lab server runs that as a service (docs/recording.md, "Bench
+cameras").
 """
 from __future__ import annotations
 
@@ -21,7 +26,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
@@ -37,6 +42,7 @@ STATE_STALE_S = 3.0
 RECONNECT_S = 1.0  # first retry; doubles up to RECONNECT_MAX_S
 READ_TIMEOUT_S = 3.0
 POLL_S = 0.1
+LAB_ID = "lab"  # the robot id lab cameras are recorded and reported under; no robot may use it
 
 
 def _safe(s: str) -> str:
@@ -218,10 +224,17 @@ class CameraRecording:
 
 
 class VideoRecorder:
+    """Records the cameras of the robots on the bus (`robots`) and the lab's own cameras (`lab_cameras`: name -> URL,
+    or a function returning that, called at each new session) into the logger's running session."""
+
     def __init__(self, bus: robo_bus.Bus, include_real: bool = False, max_fps: float = DEFAULT_MAX_FPS,
-                 min_free_gb: float = DEFAULT_MIN_FREE_GB) -> None:
+                 min_free_gb: float = DEFAULT_MIN_FREE_GB, robots: bool = True,
+                 lab_cameras: dict[str, str] | Callable[[], dict[str, str]] | None = None) -> None:
         self.bus = bus
         self.include_real = include_real
+        self.robots = robots
+        self._lab_source = lab_cameras if callable(lab_cameras) else (lambda: dict(lab_cameras or {}))
+        self._lab: dict[str, str] = {}
         self.max_fps = max_fps
         self.min_free_bytes = int(min_free_gb * 1e9)
         self._lock = threading.Lock()
@@ -244,7 +257,7 @@ class VideoRecorder:
 
     def _on_info(self, key: str, msg: Any) -> None:
         rid = robo_bus.topic_of(key)[0]
-        if not rid or (not msg.simulated and not self.include_real):
+        if not self.robots or not rid or rid == LAB_ID or (not msg.simulated and not self.include_real):
             return
         with self._lock:
             for k in [k for k in self._cameras if k[0] == rid]:
@@ -264,6 +277,13 @@ class VideoRecorder:
                 print(f"video: {exc!r}", file=sys.stderr, flush=True)
         self._close_all()
 
+    def _load_lab(self) -> dict[str, str]:
+        try:
+            return dict(self._lab_source())
+        except Exception as exc:
+            print(f"video: cannot read the lab cameras: {exc!r}", file=sys.stderr, flush=True)
+            return dict(self._lab)
+
     def _close_all(self) -> None:
         for rec in list(self._active.values()):
             rec.close()
@@ -282,9 +302,11 @@ class VideoRecorder:
         if s.session_id != self._session_id:
             self._close_all()
             self._session_id = s.session_id
+            self._lab = self._load_lab()
         session_dir = Path(s.path)
         if not session_dir.is_dir():
-            return
+            return  # the logger writes on another machine: the files must be where the session is
+        cameras.update({(LAB_ID, name): url for name, url in self._lab.items()})
         for (rid, name), url in cameras.items():
             if (rid, name) not in self._active:
                 n = len(list((session_dir / "video").glob(f"{_safe(rid)}-{_safe(name)}-*.mjpg"))) + 1 \
@@ -293,21 +315,48 @@ class VideoRecorder:
                                                         self.max_fps, self.min_free_bytes)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _camera_arg(text: str) -> tuple[str, str]:
+    from robo.console.cameras import parse_camera
+    return parse_camera(text)
+
+
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m robo.logger.video", description=__doc__.split("\n\n")[0])
     ap.add_argument("--include-real", action="store_true", help="also record cameras of robots that are not simulated")
+    ap.add_argument("--camera", action="append", default=[], type=_camera_arg, metavar="NAME=URL",
+                    help=f"also record this lab camera (robot id '{LAB_ID}'); repeatable")
+    ap.add_argument("--lab-cameras", action="store_true",
+                    help="also record the cameras in cameras.json in the settings directory (re-read at each session)")
+    ap.add_argument("--no-robots", action="store_true", help="record only lab cameras, not the robots' own")
     ap.add_argument("--max-fps", type=float, default=DEFAULT_MAX_FPS, help="most frames per second recorded per camera")
     ap.add_argument("--min-free-gb", type=float, default=DEFAULT_MIN_FREE_GB,
                     help="stop recording when the session's disk has less free space than this")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = parser()
     args = ap.parse_args(argv)
+    fixed = dict(args.camera)
+
+    def lab_cameras() -> dict[str, str]:
+        if not args.lab_cameras:
+            return fixed
+        from robo.console.cameras import load_cameras
+        return {**load_cameras(), **fixed}
+
+    if args.no_robots and not (fixed or args.lab_cameras):
+        ap.error("--no-robots records nothing without --camera or --lab-cameras")
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     bus = robo_bus.Bus()
     rec = VideoRecorder(bus, include_real=args.include_real, max_fps=args.max_fps,
-                        min_free_gb=args.min_free_gb)
+                        min_free_gb=args.min_free_gb, robots=not args.no_robots, lab_cameras=lab_cameras)
     rec.start()
-    print(f"video: ns={robo_bus.namespace()}", file=sys.stderr, flush=True)
+    lab = ", ".join(f"{n}={u}" for n, u in lab_cameras().items()) or "none"
+    print(f"video: ns={robo_bus.namespace()} robots={'no' if args.no_robots else 'yes'} lab cameras: {lab}",
+          file=sys.stderr, flush=True)
     stop.wait()
     rec.stop()
     bus.close()
