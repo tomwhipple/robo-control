@@ -572,7 +572,7 @@ class AgentInterface:
         t0 = self.clock()
         if pan is not None:
             c.set_position("pan", pan)
-        outcome, why = self._drive_loop(link, lin, ang, t0 + seconds, call)
+        outcome, why = self._drive_loop(link, lin, ang, t0, t0 + seconds, call)
         ran = self.clock() - t0
         # Motion zero, then give control up (unless it is already gone).
         for ch in c.description.motion_channels:
@@ -604,7 +604,7 @@ class AgentInterface:
                                     "state": {k: v for k, v in st.items() if k != "text"}, "events": events},
                             error=outcome in ("stopped", "preempted", "lost", "unfit", "cancelled", "closing"))
 
-    def _drive_loop(self, link: Link, lin: float, ang: float, t_end: float, call: Call) -> tuple[str, str]:
+    def _drive_loop(self, link: Link, lin: float, ang: float, t0: float, t_end: float, call: Call) -> tuple[str, str]:
         c = link.controller
         period = 1.0 / INTENT_HZ
         next_tick = self.clock()
@@ -614,6 +614,11 @@ class AgentInterface:
             if self._closing.is_set():
                 return "closing", "the agent interface is shutting down"
             if c.stopped:
+                # The adapter's ControlState can overtake the Stop itself (another subscriber, another
+                # thread): give the Stop a moment to arrive, to say whose it was.
+                deadline = self.clock() + 0.25
+                while self.clock() < deadline and not any(s.t >= t0 for s in list(link.stops)):
+                    time.sleep(0.01)
                 if self._own_stop_latched(link):
                     return "stopped", "this agent's own stop"
                 stops = [s for s in list(link.stops) if s.sender_id != c.id]
@@ -673,6 +678,8 @@ class AgentInterface:
                 raise ToolError(f"no robot on {self.where_text} to stop")
         t0 = self.clock()
         # All three Stops go out before the call returns, so a repeat cannot land after a later take.
+        for link in links:
+            link.stops.append(StopSeen(t0, link.controller.id, reason))
         threads = [threading.Thread(target=link.controller.stop, args=(reason,), kwargs={"wait": True}, daemon=True)
                    for link in links]
         for t in threads:

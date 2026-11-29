@@ -462,8 +462,9 @@ def test_query_session_lists_and_reads_a_recorded_session(wire, agent, tmp_path)
         assert wait(lambda: agent.connect() and agent.recording()["state"] != "absent", 10)
         r = call(agent, "drive", {"robot": "rover", "linear": 0.2, "seconds": 0.5})
         assert r.structured["outcome"] == "done"
-        assert r.structured["recording"]["state"] == "recording", body(r)
-        sid = r.structured["recording"]["session_id"]
+        # The logger's SessionState comes once a second: the drive's activity shows as recording within it.
+        assert wait(lambda: agent.recording()["state"] == "recording", 3), agent.recording()
+        sid = agent.recording()["session_id"]
         for _ in range(16):   # the manifest is rewritten every 2 s
             q = call(agent, "query_session", {"session": "current", "limit": 200})
             if not q.is_error and "agent:test agent" in {n["author"] for n in q.structured["notes"]}:
