@@ -55,7 +55,9 @@ reason, of a window this one is opening after its New Connection dialog was clos
   commanded direction dashed, the range beam with the dashed stand-off arc (explained by a legend entry, "forward stops inside N cm", beside "applied" and "commanded"), red when blocked; where the range sensor rides on the mast
   (`"range_on": "pan"`), the beam turns with the pan and the last return seen at each pan angle is drawn
   where it is in the robot's frame, fading over a minute and cleared when a wheel turns); a table of every
-  actuator (commanded / applied / measured) and sensor, loop time and deadline misses. Right: the robot's
+  actuator (commanded / applied / measured) and sensor, loop time and deadline misses, and the console's
+  own command tick (mean and worst interval over the last 5 s; amber when a tick ran late, red when one
+  took three periods). Right: the robot's
   cameras from `Info.cameras` (MJPEG), one large and one inset, stacked or single, with frame age and the
   range overlaid. Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
   one bar per actuator.
@@ -188,6 +190,20 @@ replug without restarting the console.
 Single-stick driving puts forward and turn on the left stick. Pan is on the two pan buttons in either
 layout, never on a stick. Stick values
 pass a deadzone (default 0.12) and are scaled by max speed (default 60 %).
+
+## The command tick's timing
+
+The 20 Hz loop runs on a GUI timer, which an operating system may slow for a window it considers out of
+use. The console measures the interval between its own ticks (`robo/console/tick_stats.py`): the State
+tab shows the mean and the worst over the last 5 s, and with `ROBO_TICK_LOG=<file>` the console appends
+one CSV line a second (window state, whether it holds control, whether a pad is bound, ticks, mean and
+worst interval in ms).
+
+`make tick-probe` runs the console against the fake rover, takes control, walks the window through
+active, background (Finder in front), minimised and hidden, and prints the figures for each phase
+(`ARGS="--phases active:20,minimised:240"` chooses them). It opens a real window and changes the front
+application while it runs. A pad that is plugged in and remembered for the rover is bound as usual, and
+the `pad` column records it.
 
 ## Without a robot
 

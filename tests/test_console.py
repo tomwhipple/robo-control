@@ -132,6 +132,21 @@ def test_focus_loss_zeroes_motion_next_tick(qtbot, wire, console, how):
         assert all(m.channels["angular"] == 0 for m in mine(wire, console) if m.header.seq > nxt.header.seq)
 
 
+def test_the_console_measures_its_own_tick(qtbot, request, tmp_path, monkeypatch):
+    log = tmp_path / "tick.csv"
+    monkeypatch.setenv("ROBO_TICK_LOG", str(log))
+    console = request.getfixturevalue("console")
+    qtbot.waitUntil(lambda: len(log.read_text().splitlines()) >= 3, timeout=5000)
+    head, first = log.read_text().splitlines()[:2]
+    assert head.startswith("utc,window,holding,pad,ticks,mean_ms,worst_ms")
+    f = first.split(",")
+    assert f[1] in ("active", "background") and f[2] == "0" and 10 <= int(f[4]) <= 25
+    assert 40 <= float(f[5]) <= 70, "about 20 Hz"
+    t = console.state_tab
+    assert 40 <= float(t.sensors.item(t.extra_rows["console tick"], 1).text()) <= 70
+    assert float(t.sensors.item(t.extra_rows["console tick, worst"], 1).text()) >= 40
+
+
 def bound_pad(qtbot, console) -> FakePad:
     pad = console.pads.plug(FakePad("p1", "Test Pad"))
     assert console.binding.bind(console.binding.pads()[0]) is None

@@ -28,6 +28,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--demo-agent", action="store_true", help="an agent drives the rover until you take control")
     ap.add_argument("--no-cameras", action="store_true")
     ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION))
+    ap.add_argument("--console-module", default="robo.console", help="the module run as the console process")
     args = ap.parse_args(argv)
 
     endpoint = f"tcp/127.0.0.1:{free_port()}"
@@ -53,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         from robo.testing.demo_agent import DemoAgent
         agent = DemoAgent(bus, adapter.d).start()
     try:
-        code = subprocess.call([sys.executable, "-m", "robo.console", "--robot", adapter.robot_id,
+        code = subprocess.call([sys.executable, "-m", args.console_module, "--robot", adapter.robot_id,
                                 "--description", args.description, *console_args], env=child_env, cwd=ROOT)
     except KeyboardInterrupt:
         code = 130

@@ -6,6 +6,7 @@ and the firmware's own timeout stops the robot.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import time
 from typing import Callable
 
@@ -27,6 +28,7 @@ from robo.console.settings import Settings
 from robo.console.tabs.events import EventsTab
 from robo.console.tabs.setup import SetupTab
 from robo.console.tabs.state import StateTab
+from robo.console.tick_stats import TickLog, TickStats
 from robo.console.usb_scan import UsbScanner
 from robo.console.widgets import Notice
 from robo.controller import INTENT_HZ, Controller, RobotDescription, role_name
@@ -95,6 +97,10 @@ class ConsoleWindow(QMainWindow):
         self._last_tick = time.monotonic()
         self._closed = False
         self.ticks = 0
+        self.tick_stats = TickStats(1.0 / INTENT_HZ)
+        self.tick_note = ""        # free text for the tick log's last column
+        log_path = os.environ.get("ROBO_TICK_LOG")
+        self.tick_log = TickLog(open(log_path, "a")) if log_path else None
         self._refreshes = 0
 
         self.setWindowTitle(f"{description.name} — robo-control")
@@ -271,9 +277,21 @@ class ConsoleWindow(QMainWindow):
         return (self.isActiveWindow() and not self.isMinimized()
                 and not is_text_entry(QApplication.focusWidget()))
 
+    def window_state(self) -> str:
+        """How visible the window is, as far as the operating system's timer throttling cares."""
+        if QApplication.applicationState() == Qt.ApplicationState.ApplicationHidden or not self.isVisible():
+            return "hidden"
+        if self.isMinimized():
+            return "minimised"
+        return "active" if self.isActiveWindow() else "background"
+
     def tick(self) -> None:
         now = time.monotonic()
         dt_s, self._last_tick = now - self._last_tick, now
+        interval = self.tick_stats.note(now)
+        if self.tick_log is not None:
+            self.tick_log.note(now, interval, self.window_state(), self.controller.holds_control,
+                               self.binding.bound is not None, self.tick_note)
         snap = self.binding.poll()
         self.pad_snapshot = snap
         if self.binding.bound is not None:
@@ -431,6 +449,7 @@ class ConsoleWindow(QMainWindow):
         if not fresh:
             self.state_tab.schematic.show_state(None)
         self.bar.set_link(st_age)
+        self.state_tab.show_tick(self.tick_stats.summary(now), 1000.0 / INTENT_HZ)
         lo, hi = float(self.d.power.get("min_v", 0)), float(self.d.power.get("max_v", 0))
         self.bar.set_pack(st.pack_v if st and fresh else None, lo, hi, self.d.power.get("nominal_v"))
         self.bar.set_flags(list(st.flags) if st and fresh else [])
@@ -506,6 +525,8 @@ class ConsoleWindow(QMainWindow):
         self._closed = True
         self.tick_timer.stop()
         self.ui_timer.stop()
+        if self.tick_log is not None:
+            self.tick_log.close()
         try:
             self.controller.shutdown("console closed")
         finally:

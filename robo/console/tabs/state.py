@@ -88,7 +88,7 @@ class StateTab(QWidget):
             _set(self.actuators, i, 0, a)
             _set(self.actuators, i, 4, self.d.actuator(a).unit or "")
         self.sensor_rows = {s.name: i for i, s in enumerate(description.sensors)}
-        extra = ["loop time", "deadline misses", "firmware link"]
+        extra = ["loop time", "deadline misses", "firmware link", "console tick", "console tick, worst"]
         self.sensors = _table(["Sensor", "Value", "Unit"], len(description.sensors) + len(extra),
                               [s.name for s in description.sensors] + extra)
         for s, i in self.sensor_rows.items():
@@ -110,6 +110,16 @@ class StateTab(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.addWidget(split)
+
+    def show_tick(self, tick, nominal_ms: float) -> None:
+        """The console's own command tick over the last few seconds (a TickSummary): its mean and worst
+        interval. Amber when ticks run late, red when one took as long as three."""
+        if not tick.count:
+            return
+        colour = theme.BAD if tick.worst_ms >= 3 * nominal_ms else theme.WARN if tick.late else theme.TEXT
+        _set(self.sensors, self.extra_rows["console tick"], 1, f"{tick.mean_ms:.1f}",
+             theme.WARN if abs(tick.mean_ms - nominal_ms) > 0.2 * nominal_ms else theme.TEXT)
+        _set(self.sensors, self.extra_rows["console tick, worst"], 1, f"{tick.worst_ms:.0f}", colour)
 
     def show_state(self, st: pb.State | None) -> None:
         self.schematic.show_state(st)
