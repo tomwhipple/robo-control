@@ -21,6 +21,7 @@ import pytest
 import robo_v1_pb2 as pb
 from robo import bus, labsim, launch
 from robo.controller import Controller, RobotDescription
+from robo.testing import procs
 from robo.testing.wire import free_port
 
 REPO = Path(__file__).resolve().parents[1]
@@ -39,45 +40,9 @@ def wait_until(cond, timeout: float, what: str):
     raise AssertionError(f"timed out waiting for {what}")
 
 
-def _ps() -> list[tuple[int, str, str]]:
-    """This user's processes as (pid, state, command line followed by environment), from `ps`: where there
-    is no /proc (macOS). `e` appends each process's environment to its command."""
-    out = subprocess.run(["ps", "eww", "-x", "-o", "pid=,stat=,command="], capture_output=True, text=True).stdout
-    rows = []
-    for line in out.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit():
-            rows.append((int(parts[0]), parts[1], parts[2]))
-    return rows
-
-
 def procs_of(namespace: str) -> list[int]:
     """Live processes of a simulator: every process of its stack runs with ROBO_NS = its namespace."""
-    if not Path("/proc").is_dir():
-        mark = f"ROBO_NS={namespace}"
-        return [pid for pid, state, text in _ps() if "Z" not in state and mark in text.split()]
-    mark = f"ROBO_NS={namespace}".encode()
-    out = []
-    for p in Path("/proc").iterdir():
-        if not p.name.isdigit():
-            continue
-        try:
-            env = (p / "environ").read_bytes().split(b"\0")
-            state = next((ln for ln in (p / "status").read_text().splitlines() if ln.startswith("State:")), "")
-        except OSError:
-            continue
-        if mark in env and "zombie" not in state:
-            out.append(int(p.name))
-    return out
-
-
-def cmdline(pid: int) -> bytes:
-    if not Path("/proc").is_dir():
-        return next((text.encode() for p, _, text in _ps() if p == pid), b"")
-    try:
-        return Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return b""
+    return [pid for pid, _ in procs.marked(namespace, "ROBO_NS")]
 
 
 def fake_repo(tmp_path: Path, *adapter_args: str) -> Path:
@@ -105,7 +70,7 @@ class Lab:
                "PYTHONPATH": f"{REPO}:{REPO}/build/gen/py"}
         self.run_root = tmp_path / "runs"
         self.run_root.mkdir()
-        self.proc = subprocess.Popen(
+        self.proc = procs.popen(
             [sys.executable, "-m", "robo.labsim.service", "--robot", f"rover={repo}", "--loopback", "--no-build",
              "--no-logger", "--run-root", str(self.run_root), "--start-timeout", "60", *args],
             env=env, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -134,12 +99,7 @@ class Lab:
     def close(self) -> None:
         self.client.close()
         self.bus.close()
-        if self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGTERM)
-            try:
-                self.proc.wait(40)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+        procs.stop(self.proc, signal.SIGTERM, 40)
 
 
 @pytest.fixture
@@ -231,7 +191,7 @@ def test_a_stack_that_says_it_is_real_is_never_listed(lab_factory, tmp_path):
 def test_a_stack_that_dies_is_removed(lab_factory):
     lab = lab_factory()
     sim = lab.client.start("rover")
-    adapter = [p for p in procs_of(sim.namespace) if b"fake_adapter" in cmdline(p)]
+    adapter = [p for p, cmd in procs.marked(sim.namespace, "ROBO_NS") if "fake_adapter" in cmd]
     assert len(adapter) == 1
     os.kill(adapter[0], signal.SIGKILL)
     wait_until(lambda: sim.id not in lab.listed(), 10, "the dead simulator gone from the list")

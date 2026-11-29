@@ -12,6 +12,7 @@ from mcap.reader import make_reader
 
 import robo_v1_pb2 as pb
 from robo import bus, clock
+from robo.testing import procs
 from robo.testing.wire import free_port
 from robo.logger import reader
 from robo.logger.recorder import Recorder
@@ -291,17 +292,26 @@ def test_session_state_at_1hz(net, tmp_path):
     assert got[-1].messages >= 1 and got[-1].idle_s < 4
 
 
-def spawn_logger(net, tmp_path, *extra):
-    p = subprocess.Popen([sys.executable, "-m", "robo.logger", "--dir", str(tmp_path), "--idle-s", "30",
-                          "--preroll-s", "1", *extra], env=net.env, cwd=REPO, stderr=subprocess.PIPE)
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        n = len(net.states)
-        time.sleep(1.2)
-        if len(net.states) > n:
-            return p
-    p.kill()
-    raise AssertionError("logger process never published SessionState")
+@pytest.fixture
+def spawn_logger(net, tmp_path):
+    """Starts a logger process on `net`; whatever happens in the test, it is gone afterwards."""
+    started: list[subprocess.Popen] = []
+
+    def spawn(*extra):
+        p = procs.popen([sys.executable, "-m", "robo.logger", "--dir", str(tmp_path), "--idle-s", "30",
+                         "--preroll-s", "1", *extra], env=net.env, cwd=REPO, stderr=subprocess.PIPE)
+        started.append(p)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            n = len(net.states)
+            time.sleep(1.2)
+            if len(net.states) > n:
+                return p
+        raise AssertionError("logger process never published SessionState")
+
+    yield spawn
+    for p in started:
+        procs.stop(p, signal.SIGKILL, 0)
 
 
 def feed(net, n=40):
@@ -310,8 +320,8 @@ def feed(net, n=40):
         time.sleep(0.05)
 
 
-def test_sigterm_finalises(net, tmp_path):
-    p = spawn_logger(net, tmp_path)
+def test_sigterm_finalises(net, tmp_path, spawn_logger):
+    p = spawn_logger()
     feed(net)
     p.send_signal(signal.SIGTERM)
     assert p.wait(20) == 0
@@ -323,8 +333,8 @@ def test_sigterm_finalises(net, tmp_path):
     assert len([r for r in recorded(d) if r.key.endswith("/state")]) == 40
 
 
-def test_sigkill_leaves_readable_prefix(net, tmp_path):
-    p = spawn_logger(net, tmp_path)
+def test_sigkill_leaves_readable_prefix(net, tmp_path, spawn_logger):
+    p = spawn_logger()
     feed(net)
     time.sleep(1.6)  # a periodic flush happens within 1 s
     p.send_signal(signal.SIGKILL)

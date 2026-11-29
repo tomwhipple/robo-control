@@ -17,6 +17,7 @@ import robo_v1_pb2 as pb
 from robo import bus, launch, registry
 from robo.agent.client import Client, result_text
 from robo.controller import INTENT_HZ
+from robo.testing import procs
 from robo.testing.wire import free_port
 
 ROVER = launch.robot_repo("rover")
@@ -57,7 +58,7 @@ def stack(tmp_path):
     clean = {k: v for k, v in os.environ.items() if not k.startswith("ROBO_ZENOH_")}
     env = launch.stack_env(dict(clean, ROBO_NS=ns, ROBO_CONFIG_DIR=str(cfg), QT_QPA_PLATFORM="offscreen"))
     twin = "--start 0 0 0 --no-render"     # get_camera_frame is tested against an MJPEG source (test_agent.py)
-    proc = subprocess.Popen(
+    proc = procs.popen(
         [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--no-console", "--no-build",
          "--bus-port", str(port), "--run-dir", str(tmp_path), "--extra", f"twin={twin}",
          "--extra", f"logger=--dir {sessions}"],
@@ -71,11 +72,7 @@ def stack(tmp_path):
         yield b, ns, tmp_path, server_env
         b.close()
     finally:
-        proc.send_signal(signal.SIGINT)
-        try:
-            proc.wait(20)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        procs.stop(proc, signal.SIGTERM)   # not SIGINT: see robo/testing/procs.py
 
 
 class Human:

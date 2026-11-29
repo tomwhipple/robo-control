@@ -17,6 +17,7 @@ from robo.autonomy import runner as rn
 from robo.autonomy import wander as wd
 from robo.autonomy.behaviour import Behaviour, Observation, Setpoint
 from robo.controller import Controller
+from robo.testing import procs
 from robo.testing.fake_adapter import DEFAULT_DESCRIPTION
 from robo.testing.wire import Wire
 
@@ -139,7 +140,7 @@ def test_the_wander_drives_the_fake_rover_and_narrates(wire):
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
 def test_a_signal_ends_the_process_with_home_then_release(wire, sig):
     env = dict(os.environ, **wire.env())
-    proc = subprocess.Popen(
+    proc = procs.popen(
         [sys.executable, "-m", "robo.autonomy.wander", "--endpoint", wire.endpoint, "--namespace", wire.ns,
          "--description", str(DEFAULT_DESCRIPTION), "--for", "60", *FAST],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -152,8 +153,7 @@ def test_a_signal_ends_the_process_with_home_then_release(wire, sig):
         out, _ = proc.communicate(timeout=10)
         assert time.monotonic() - t < 6
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        procs.stop(proc, signal.SIGKILL, 0)
     assert proc.returncode == rn.EXIT_OK, out
     assert f"{sig.name} received" in out
     assert len(requests(wire, cid, pb.ControlRequest.ACTION_TAKE)) == 1

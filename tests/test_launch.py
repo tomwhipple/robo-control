@@ -13,6 +13,7 @@ import pytest
 
 import robo_v1_pb2 as pb
 from robo import bus, launch
+from robo.testing import procs
 from robo.testing.wire import free_port
 
 ROVER = launch.robot_repo("rover")
@@ -37,7 +38,7 @@ def stack(tmp_path, monkeypatch):
     port = free_port()
     ns = "t_launch_" + uuid.uuid4().hex[:8]
     env = dict(os.environ, ROBO_NS=ns, QT_QPA_PLATFORM="offscreen")
-    proc = subprocess.Popen(
+    proc = procs.popen(
         [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--no-console", "--no-logger",
          "--bus-port", str(port), "--run-dir", str(tmp_path), "--extra", "twin=--no-render"],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -51,11 +52,7 @@ def stack(tmp_path, monkeypatch):
         yield b, tmp_path
         b.close()
     finally:
-        proc.send_signal(signal.SIGINT)
-        try:
-            proc.wait(15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        procs.stop(proc, signal.SIGTERM)   # not SIGINT: see robo/testing/procs.py
 
 
 def pose(run_dir: Path) -> dict:
@@ -265,25 +262,20 @@ def test_new_simulator_from_the_dialog_then_a_second_console_on_it(qtbot, tmp_pa
         assert second.poll() is None                                       # the observer stays, not attached
         qtbot.waitUntil(lambda: record(second.pid) is not None and not record(second.pid).attached, timeout=10_000)
     finally:
-        for c in children:
-            if c.poll() is None:
-                c.proc.send_signal(signal.SIGTERM)
-                try:
-                    c.proc.wait(20)
-                except subprocess.TimeoutExpired:
-                    c.proc.kill()
+        for c in children:   # each in a session of its own (nc.spawn): stop it and everything it started
+            procs.stop(c.proc, signal.SIGTERM)
     assert registry.open_consoles() == []
 
 
 def test_the_launcher_without_a_robot_opens_the_chooser(tmp_path):
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", ROBO_CRASH_DIR=str(tmp_path / "crashes"))
-    proc = subprocess.run([sys.executable, "-m", "robo.launch", "--extra", f"console=--screenshot {tmp_path / 'c.png'} "
-                           "--screenshot-after 1 --exit-after 1.5"], env=env, capture_output=True, text=True,
-                          timeout=60, cwd=launch.CHECKOUT)
+    proc = procs.run([sys.executable, "-m", "robo.launch", "--extra", f"console=--screenshot {tmp_path / 'c.png'} "
+                      "--screenshot-after 1 --exit-after 1.5"], env=env, capture_output=True, text=True,
+                     timeout=60, cwd=launch.CHECKOUT)
     assert proc.returncode == 0, proc.stderr
     assert (tmp_path / "c.png").exists()
-    bad = subprocess.run([sys.executable, "-m", "robo.launch", "--sim"], env=env, capture_output=True, text=True,
-                         timeout=60, cwd=launch.CHECKOUT)
+    bad = procs.run([sys.executable, "-m", "robo.launch", "--sim"], env=env, capture_output=True, text=True,
+                    timeout=60, cwd=launch.CHECKOUT)
     assert bad.returncode == 2 and "need --robot" in bad.stderr
 
 

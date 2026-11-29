@@ -28,6 +28,7 @@ from typing import Any, Callable
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo import launch, registry
+from robo.testing import procs
 from robo.testing.room import Room, path_length, plot
 from robo.testing.wire import free_port
 
@@ -113,8 +114,8 @@ def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wa
     if not build:
         cmd.append("--no-build")
     rec = WanderRun(start=start, run_dir=run_dir)
-    launcher = subprocess.Popen(cmd, env=env, cwd=launch.CHECKOUT, stdout=open(run_dir / "launch.out", "w"),
-                                stderr=subprocess.STDOUT)
+    launcher = procs.popen(cmd, env=env, cwd=launch.CHECKOUT, stdout=open(run_dir / "launch.out", "w"),
+                           stderr=subprocess.STDOUT)
     b = None
     wander = None
     try:
@@ -133,7 +134,7 @@ def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wa
         summary = run_dir / "summary.json"
         wenv = launch.stack_env(dict(clean, ROBO_CONFIG_DIR=str(cfg)))
         wenv.pop("ROBO_NS", None)
-        wander = subprocess.Popen(
+        wander = procs.popen(
             [sys.executable, "-m", "robo.autonomy.wander", "--robot", "rover", "--for", f"{duration:g}",
              "--summary", str(summary), "--trace", str(run_dir / "trace.jsonl"), *wander_args],
             env=wenv, cwd=launch.CHECKOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -166,17 +167,11 @@ def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wa
         (run_dir / "path.json").write_text(json.dumps([[w, *p] for w, p in zip(rec.wall, rec.path)]))
         return rec
     finally:
-        if wander is not None and wander.poll() is None:
-            wander.kill()
+        if wander is not None:
+            procs.stop(wander, signal.SIGKILL, 0)
         if b is not None:
             b.close()
-        # SIGTERM, not SIGINT: a process started from a non-interactive shell's background job inherits
-        # SIGINT ignored, the launcher would never see it, and its twin and roverd would outlive it.
-        launcher.send_signal(signal.SIGTERM)
-        try:
-            launcher.wait(20)
-        except subprocess.TimeoutExpired:
-            launcher.kill()
+        procs.stop(launcher, signal.SIGTERM)   # not SIGINT: see robo/testing/procs.py
 
 
 def report(rec: WanderRun, room: Room, png: Path | None, title: str) -> dict[str, Any]:

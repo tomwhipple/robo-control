@@ -30,6 +30,7 @@ from robo import launch, registry
 from robo.controller import Controller, RobotDescription
 from robo.logger.reader import list_sessions
 from robo.playback import compare
+from robo.testing import procs
 from robo.testing.wire import free_port
 
 ROVER = launch.robot_repo("rover")
@@ -99,18 +100,14 @@ def stack(run_dir: Path, sessions: Path | None):
            "--bus-port", str(port), "--run-dir", str(run_dir), "--extra", "twin=" + " ".join(twin), "--no-build"]
     if sessions is None:
         cmd.append("--no-logger")
-    launcher = subprocess.Popen(cmd, env=env, cwd=launch.CHECKOUT, stdout=open(run_dir / "launch.out", "w"),
-                                stderr=subprocess.STDOUT)
+    launcher = procs.popen(cmd, env=env, cwd=launch.CHECKOUT, stdout=open(run_dir / "launch.out", "w"),
+                           stderr=subprocess.STDOUT)
     try:
         wait(lambda: (run_dir / "pose.json").exists(), 120, "the twin", launcher)
         [sim] = wait(lambda: registry.running_sims(cfg), 60, "the simulator record", launcher)
         yield ns, sim.endpoint, clean
     finally:
-        launcher.send_signal(signal.SIGTERM)       # not SIGINT: see robo/testing/wander_sim.py
-        try:
-            launcher.wait(30)
-        except subprocess.TimeoutExpired:
-            launcher.kill()
+        procs.stop(launcher, signal.SIGTERM, 30)   # not SIGINT: see robo/testing/procs.py
 
 
 def drive(ns: str, endpoint: str, run_dir: Path) -> list[list[float]]:
@@ -168,7 +165,7 @@ def test_a_driven_session_replayed_into_a_fresh_twin_reproduces_the_path(tmp_pat
     report_dir = Path(os.environ["PLAYBACK_REPORTS"]) if os.environ.get("PLAYBACK_REPORTS") else tmp_path / "report"
     with stack(tmp_path / "b", None) as (ns, endpoint, env):
         env = {k: v for k, v in env.items() if k != "ROBO_NS"}
-        out = subprocess.run(
+        out = procs.run(
             [sys.executable, "-m", "robo.playback", str(session.path), "--pose-file", str(tmp_path / "b" / "pose.json"),
              "--recorded-path", str(tmp_path / "recorded_path.json"), "--report-dir", str(report_dir)],
             env=env, cwd=launch.CHECKOUT, capture_output=True, text=True, timeout=120)

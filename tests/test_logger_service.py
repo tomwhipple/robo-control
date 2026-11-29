@@ -16,6 +16,7 @@ import pytest
 
 import robo_v1_pb2 as pb
 from robo import bus, launch
+from robo.testing import procs
 from robo.testing.fake_adapter import FakeAdapter
 from robo.testing.wire import Wire
 
@@ -58,8 +59,8 @@ class Lab:
             return dict(self.loggers)
 
     def logger(self, sessions: Path, *extra: str) -> subprocess.Popen:
-        p = subprocess.Popen([sys.executable, "-m", "robo.logger", "--dir", str(sessions), "--idle-s", "30", *extra],
-                             env=self.env, cwd=REPO, stderr=subprocess.PIPE, text=True)
+        p = procs.popen([sys.executable, "-m", "robo.logger", "--dir", str(sessions), "--idle-s", "30", *extra],
+                        env=self.env, cwd=REPO, stderr=subprocess.PIPE, text=True)
         self.procs.append(p)
         wait_until(lambda: (socket.gethostname(), p.pid) in self.heard() or p.poll() is not None, 30, "the logger")
         assert p.poll() is None, p.stderr.read()
@@ -67,9 +68,9 @@ class Lab:
 
     def launcher(self, run_dir: Path, *extra: str) -> tuple[subprocess.Popen, list[str]]:
         """The launcher for a robot on the network (no --sim, no window); returns it and its output lines."""
-        p = subprocess.Popen([sys.executable, "-m", "robo.launch", "--robot", "rover", "--no-console", "--no-build",
-                              "--run-dir", str(run_dir), *extra],
-                             env=self.env, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        p = procs.popen([sys.executable, "-m", "robo.launch", "--robot", "rover", "--no-console", "--no-build",
+                         "--run-dir", str(run_dir), *extra],
+                        env=self.env, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.procs.append(p)
         lines: list[str] = []
         threading.Thread(target=lambda: lines.extend(p.stdout), daemon=True).start()
@@ -79,13 +80,9 @@ class Lab:
         return p, lines
 
     def close(self) -> None:
+        # SIGTERM, not SIGINT: a gate run as a background job inherits SIGINT ignored (robo/testing/procs.py).
         for p in reversed(self.procs):
-            if p.poll() is None:
-                p.send_signal(signal.SIGINT if p.args[2] == "robo.launch" else signal.SIGTERM)
-                try:
-                    p.wait(20)
-                except subprocess.TimeoutExpired:
-                    p.kill()
+            procs.stop(p, signal.SIGTERM)
         self.rover2.close()
         self.wire.close()
 
