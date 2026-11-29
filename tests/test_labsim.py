@@ -230,6 +230,8 @@ def test_stopping_the_service_stops_every_simulator(lab_factory):
     assert time.monotonic() - t0 < 30
     assert all(procs_of(s.namespace) == [] for s in sims), "no process of any simulator is left"
     wait_until(lambda: lab.heard and not lab.latest().simulators, 3, "a last, empty announcement")
+    assert lab.client.service(0) is not None
+    wait_until(lambda: lab.client.service(0) is None, labsim.ABSENT_AFTER_S + 2, "the client to call the service gone")
     assert any("stopped rover-sim1, rover-sim2" in ln for ln in lab.lines), "".join(lab.lines)
 
 

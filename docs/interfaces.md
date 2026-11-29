@@ -353,7 +353,8 @@ reachable from another machine yet: the twin serves them on the lab server's loo
 
 ```python
 with labsim.Client(requester="tom@mac console") as lab:
-    svc = lab.service()          # Service(host, pid, max_running, robots, simulators) or None (waits up to 4 s)
+    svc = lab.service()          # Service(host, pid, max_running, robots, simulators), or None: none within 4 s,
+                                 # or the latest is over 3 s old; service(0) never waits (a dialog's refresh)
     sims = lab.list()            # [Simulator(id, robot_id, name, namespace, endpoints, state, host, ...)]
     sim = lab.start("rover")     # the running Simulator; LabSimError(message) when refused or failed
     env = sim.bus_env()          # the console's bus environment (above)

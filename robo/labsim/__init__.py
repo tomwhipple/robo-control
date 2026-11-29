@@ -16,6 +16,7 @@ from __future__ import annotations
 import getpass
 import socket
 import threading
+import time
 from dataclasses import dataclass, field
 
 import robo_v1_pb2 as pb
@@ -110,24 +111,30 @@ class Client:
         self.requester = requester or default_requester()
         self._cond = threading.Condition()
         self._latest: pb.LabSimulators | None = None
+        self._latest_rx = 0.0      # time.monotonic() it arrived
         self._count = 0
         self.bus.subscribe(robo_bus.lab_key(ANNOUNCE), self._on_announce, pb.LabSimulators)
 
     def _on_announce(self, _key: str, m: pb.LabSimulators) -> None:
         with self._cond:
             self._latest = m
+            self._latest_rx = time.monotonic()
             self._count += 1
             self._cond.notify_all()
 
     def service(self, timeout_s: float = DEFAULT_WAIT_S, fresh: bool = False) -> Service | None:
         """The service's latest announcement, waiting up to timeout_s for one (fresh: for one sent after this
-        call), or None when none came."""
+        call), or None when none came or the latest is more than ABSENT_AFTER_S old (the service is gone).
+        timeout_s=0 never waits: what a dialog calls on each refresh."""
         with self._cond:
             seen = self._count
-            self._cond.wait_for(lambda: self._count > (seen if fresh else 0), timeout_s)
-            if self._latest is None or (fresh and self._count == seen):
+            self._cond.wait_for(lambda: self._count > (seen if fresh else 0) and self._current(), timeout_s)
+            if not self._current() or (fresh and self._count == seen):
                 return None
             return Service.from_pb(self._latest)
+
+    def _current(self) -> bool:
+        return self._latest is not None and time.monotonic() - self._latest_rx <= ABSENT_AFTER_S
 
     def list(self, timeout_s: float = DEFAULT_WAIT_S) -> list[Simulator]:
         """The service's simulators. Raises NoService when none answers."""
