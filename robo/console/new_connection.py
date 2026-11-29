@@ -9,13 +9,18 @@ What is listed, refreshed while the dialog is open:
   `*/robot/*/info`, separate from the session the window drives with. It never publishes;
 - running simulators: the launcher's records (robo/registry.py);
 - new simulators: robots in robots.json whose description has a `launch.sim` recipe;
+- the lab server's simulators: the latest announcement of the lab simulator service (robo/labsim) in this
+  console's namespace, heard on the discovery session, and one item per robot it can start;
 - other: a host typed by hand, and the hosts opened that way before.
 """
 from __future__ import annotations
 
 import datetime as dt
+import getpass
+import itertools
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -29,19 +34,21 @@ from typing import Callable, Mapping, Protocol, Sequence
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFormLayout, QHBoxLayout,
-                             QHeaderView, QLabel, QLineEdit, QPushButton, QTreeWidget, QTreeWidgetItem,
+                             QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QTreeWidget, QTreeWidgetItem,
                              QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
-from robo import launch, registry
+from robo import labsim, launch, registry
 from robo.console import theme
 from robo.console.settings import config_dir
 from robo.endpoints import ROBO_DEFAULT_PORT, robot_endpoint
 from robo.robots import KnownRobot, known_robots
 
-ROBOTS, SIMS, NEW_SIM, OTHER = "robots", "sims", "new_sim", "other"
-GROUPS = {ROBOTS: "ROBOTS ON THE NETWORK", SIMS: "RUNNING SIMULATORS", NEW_SIM: "NEW SIMULATOR", OTHER: "OTHER"}
+ROBOTS, SIMS, NEW_SIM, LAB, OTHER = "robots", "sims", "new_sim", "lab", "other"
+GROUPS = {ROBOTS: "ROBOTS ON THE NETWORK", SIMS: "RUNNING SIMULATORS", NEW_SIM: "NEW SIMULATOR",
+          LAB: "LAB SERVER", OTHER: "OTHER"}
+LAB_NEW = "labnew:"         # key prefix of the "+ New simulator on the lab server" items
 OTHER_KEY = "other:host"
 INFO_STALE_S = 6.0          # an adapter publishes Info every 2 s
 SEARCHING_S = 4.0           # "searching…" until then, "none found" after
@@ -83,6 +90,12 @@ class Entry:
     launch: Launch | None = None
     robot_id: str = ""      # OTHER entries: the description to use
     host: str = ""
+    tip: str = ""           # more, for the tooltip
+    lab_sim: labsim.Simulator | None = None    # a simulator on the lab server
+    lab_robot: str = ""     # "+ New simulator on the lab server": the robot to start there
+
+    def why_text(self) -> str:
+        return f"{'Cannot start' if self.key.startswith(LAB_NEW) else 'Not attachable'}: {self.why_not}"
 
 
 def child_env(base: Mapping[str, str], namespace: str, **robo: str) -> dict[str, str]:
@@ -110,6 +123,14 @@ def sim_launch(rec: registry.SimRecord, base: Mapping[str, str]) -> Launch:
     return console_launch(rec.robot_id, rec.description, f"the {rec.name} simulator",
                           child_env(base, rec.namespace, ROBO_ZENOH_SCOUTING="0", ROBO_ZENOH_CONNECT=rec.endpoint,
                                     ROBO_ZENOH_LISTEN="tcp/127.0.0.1:0"))
+
+
+def lab_launch(sim: labsim.Simulator, robot: KnownRobot, base: Mapping[str, str]) -> Launch:
+    """A simulator on the lab server: the bus environment it gives (its namespace, scouting off, its endpoints),
+    as for a simulator of this machine. Closing the window leaves the simulator running."""
+    env = sim.bus_env()
+    return console_launch(sim.robot_id, robot.description, f"the {robot.name} simulator on {sim.host}",
+                          child_env(base, env.pop("ROBO_NS"), **env))
 
 
 def host_launch(endpoint: str, robot: KnownRobot, namespace: str, base: Mapping[str, str]) -> Launch:
@@ -151,12 +172,16 @@ def _addresses(endpoints: Sequence[str]) -> str:
 def build_entries(*, found: Sequence[Discovered], sims: Sequence[registry.SimRecord],
                   consoles: Sequence[registry.ConsoleRecord], known: Sequence[KnownRobot], namespace: str,
                   recent: Sequence[dict], base_env: Mapping[str, str], launcher_extra: Sequence[str] = (),
-                  this_pid: int | None = None) -> list[Entry]:
-    """Every entry of the dialog, group by group."""
+                  this_pid: int | None = None, lab: labsim.Service | None = None,
+                  lab_absent: tuple[str, str] = ("no lab simulator service answers", "no lab server")) -> list[Entry]:
+    """Every entry of the dialog, group by group. `lab`: the lab service's latest announcement in this
+    console's namespace, or None, and then `lab_absent` says why (long, short)."""
     this_pid = os.getpid() if this_pid is None else this_pid
     consoles = list(consoles)
     by_id = {r.id: r for r in known}
     out: list[Entry] = []
+    lab_namespaces = {s.namespace for s in lab.simulators} if lab is not None else set()
+    found = [d for d in found if d.namespace not in lab_namespaces]   # listed once: in the lab group
 
     def foreign(ns: str) -> tuple[str, str]:
         if ns == namespace:
@@ -198,6 +223,8 @@ def build_entries(*, found: Sequence[Discovered], sims: Sequence[registry.SimRec
                              "starts a stack with its own window",
                              launch=new_sim_launch(r, namespace, base_env, launcher_extra)))
 
+    out += _lab_entries(lab, lab_absent, by_id, consoles, this_pid, base_env)
+
     for item in recent:
         host, rid = str(item.get("host", "")), str(item.get("robot", ""))
         robot = by_id.get(rid)
@@ -212,6 +239,58 @@ def build_entries(*, found: Sequence[Discovered], sims: Sequence[registry.SimRec
                          why, "no description" if why else "",
                          None if why else host_launch(endpoint, robot, namespace, base_env), rid, host))
     out.append(Entry(OTHER, OTHER_KEY, "Other host…", "type a host or endpoint below"))
+    return out
+
+
+def _lab_entries(lab: labsim.Service | None, absent: tuple[str, str], by_id: Mapping[str, KnownRobot],
+                 consoles: list[registry.ConsoleRecord], this_pid: int, base_env: Mapping[str, str]) -> list[Entry]:
+    """The lab server's simulators, then one "+ New simulator on the lab server" item per robot it can start.
+    Their namespaces are the service's own (`<ns>_labsim<k>`): the own-namespace rule is the service's."""
+    if lab is None:
+        return [Entry(LAB, LAB_NEW, "+ New simulator on the lab server", "", "", absent[0], absent[1])]
+    out: list[Entry] = []
+    for s in lab.simulators:
+        robot = by_id.get(s.robot_id)
+        name = robot.name if robot is not None and robot.present else (s.name or s.robot_id)
+        by = f"by {s.requester}" if s.requester else "by ?"
+        if s.state != "running":
+            why, short = f"it is {s.state} on the lab server; it opens once it runs", f"{s.state} · {by}"
+        elif robot is None:
+            why, short = f"no description: '{s.robot_id}' is not in robots.json", "no description"
+        elif not robot.present:
+            why, short = robot.problem, "no description"
+        elif not s.endpoints:
+            why, short = "the lab server gives no endpoint for it", "no endpoint"
+        else:
+            why, short = "", ""
+        windows = _windows_note(consoles, this_pid, lambda c, s=s: c.namespace == s.namespace
+                                and bool(set(c.connect) & set(s.endpoints)))
+        started = dt.datetime.fromtimestamp(s.started_ns / 1e9).strftime("%H:%M") if s.started_ns else "?"
+        where = _addresses(s.endpoints[:1]) + (" …" if len(s.endpoints) > 1 else "")
+        out.append(Entry(LAB, f"lab:{s.id}", f"{name} (simulated on {s.host}) — {s.id}", where or "no endpoint yet",
+                         " · ".join(x for x in (f"{s.state} · {by}", windows) if x), why, short,
+                         None if why else lab_launch(s, robot, base_env),
+                         tip=(f"{s.id} on {s.host}, bus namespace {s.namespace}, started {started} {by}"
+                              + (f"\nendpoints: {', '.join(s.endpoints)}" if s.endpoints else "")),
+                         lab_sim=s))
+    full = len(lab.simulators) >= lab.max_running
+    for rid in lab.robots:
+        robot = by_id.get(rid)
+        name = robot.name if robot is not None and robot.present else rid
+        if full:
+            why, short = (f"the lab server already runs {len(lab.simulators)} simulators (at most "
+                          f"{lab.max_running}); stop one first"), "lab server full"
+        elif robot is None or not robot.present:
+            why = (robot.problem if robot is not None else f"'{rid}' is not in robots.json") \
+                + ": no console here could open it"
+            short = "no description"
+        else:
+            why, short = "", ""
+        out.append(Entry(LAB, f"{LAB_NEW}{rid}", f"+ New simulator on the lab server: {name}", lab.host,
+                         "starts there, then opens a window on it", why, short, lab_robot=rid))
+    if not lab.robots:
+        out.append(Entry(LAB, LAB_NEW, "+ New simulator on the lab server", lab.host, "",
+                         "the lab server lists no robot it can simulate", "nothing to start"))
     return out
 
 
@@ -242,6 +321,9 @@ class Discovery:
     """Robots on the network, from their Info. Its own Zenoh session: peer mode, multicast scouting on,
     listening on nothing, subscribed to `*/robot/*/info` in every namespace. It never declares a publisher.
 
+    The same session carries `lab`, a robo.labsim.Client in this process's namespace (ROBO_NS): it subscribes to
+    the lab service's announcements and sends it queries (start, stop), still without a publisher.
+
     The session opens on a thread (zenoh.open blocks for about half a second) and closes on one.
     ROBO_DISCOVERY=0 turns it off (the tests do: they reach fake adapters by `connect` instead of multicast).
     """
@@ -256,6 +338,8 @@ class Discovery:
         self._seen: dict[tuple[str, str, str], tuple[float, Discovered]] = {}
         self._session = None
         self._closed = False
+        self.lab: labsim.Client | None = None
+        self.lab_namespace = busmod.namespace()
         self.started_at: float | None = None
         self.error = "" if self.enabled else "multicast discovery is off (ROBO_DISCOVERY=0)"
 
@@ -281,13 +365,14 @@ class Discovery:
         try:
             session = zenoh.open(self._config())
             session.declare_subscriber(self.KEY, self._on_sample)
+            lab = labsim.Client(_LabBus(session), requester=lab_requester())
         except Exception as err:
             self.error = f"discovery failed: {type(err).__name__}: {err}"
             return
         with self._lock:
             closed = self._closed
             if not closed:
-                self._session = session
+                self._session, self.lab = session, lab
         if closed:
             _close_quietly(session)
 
@@ -318,7 +403,7 @@ class Discovery:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            session, self._session = self._session, None
+            session, self._session, self.lab = self._session, None, None
         if session is not None:
             threading.Thread(target=_close_quietly, args=(session,), name="discovery-close", daemon=True).start()
 
@@ -328,6 +413,72 @@ def _close_quietly(session) -> None:
         session.close()
     except Exception:
         pass
+
+
+def lab_requester() -> str:
+    """Who asks the lab server, as its list shows it: `<user>@<host> console`."""
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = "?"
+    return f"{user}@{socket.gethostname().split('.')[0]} console"
+
+
+class _LabBus:
+    """What labsim.Client uses of a robo.bus.Bus (subscribe, request), over the discovery session: a Bus of
+    its own would listen on an endpoint, which the discovery session must not. It declares subscribers and
+    sends queries, never a publisher. The discovery closes the session."""
+
+    def __init__(self, session) -> None:
+        self._session = session
+        self._handles: list = []
+
+    def subscribe(self, key_expr: str, callback: Callable[[str, object], None], cls: type) -> None:
+        def on_sample(sample) -> None:
+            msg = cls()
+            try:
+                msg.ParseFromString(sample.payload.to_bytes())
+            except Exception:
+                return
+            callback(str(sample.key_expr), msg)
+
+        self._handles.append(self._session.declare_subscriber(key_expr, on_sample))
+
+    def request(self, key: str, msg, reply_cls: type, timeout_s: float):
+        if not msg.header.source_time_ns:
+            msg.header.CopyFrom(pb.Header(source_time_ns=busmod.now_ns(), synced=busmod.clock_synced()))
+        for r in self._session.get(key, payload=msg.SerializeToString(), timeout=timeout_s):
+            if r.ok is None:
+                continue
+            out = reply_cls()
+            try:
+                out.ParseFromString(r.ok.payload.to_bytes())
+            except Exception:
+                continue
+            return out
+        return None
+
+    def close(self) -> None:
+        pass
+
+
+class _LabRelay(QObject):
+    """Carries a lab request's result from its worker thread to the GUI thread (a queued signal). One for the
+    process, never deleted, so a worker that finishes after its dialog closed emits into nothing."""
+
+    done = pyqtSignal(int, object)      # token, the Simulator or the LabSimError
+
+
+_relay: _LabRelay | None = None
+_tokens = itertools.count(1)
+
+
+def lab_relay() -> _LabRelay:
+    """Created on first use, which is on the GUI thread (a dialog's constructor)."""
+    global _relay
+    if _relay is None:
+        _relay = _LabRelay()
+    return _relay
 
 
 @dataclass
@@ -494,6 +645,11 @@ class NewConnectionDialog(QDialog):
         self._groups: dict[str, QTreeWidgetItem] = {}
         self._keys: dict[str, list[str]] = {}
         self._finished = False
+        self.lab_service: labsim.Service | None = None
+        self._lab_pending: dict[int, tuple[str, str]] = {}     # token: (action, simulator id or robot id)
+        self._lab_msg: tuple[str, str] | None = None           # (text, colour) of the latest lab request
+        self._refreshing = False
+        lab_relay().done.connect(self._lab_done)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 12)
@@ -539,6 +695,8 @@ class NewConnectionDialog(QDialog):
             self._keys[g] = []
         self.tree.currentItemChanged.connect(lambda *_: self._selection_changed())
         self.tree.itemDoubleClicked.connect(lambda item, _c: self._open_item(item))
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._context_menu)
         lay.addWidget(self.tree, 1)
 
         other = QWidget()
@@ -574,6 +732,11 @@ class NewConnectionDialog(QDialog):
         hint.setStyleSheet(f"color:{theme.MUTED}; font-size:11px;")
         buttons = QHBoxLayout()
         buttons.addWidget(hint, 1)
+        self.stop_sim_btn = QPushButton("Stop simulator")
+        self.stop_sim_btn.setToolTip("Stop this simulator on the lab server, for every console on it")
+        self.stop_sim_btn.setAutoDefault(False)
+        self.stop_sim_btn.clicked.connect(self.stop_lab_selected)
+        self.stop_sim_btn.hide()
         self.cancel_btn = QPushButton("Cancel")
         self.open_btn = QPushButton("Open")
         self.open_btn.setObjectName("take")       # the theme's blue: the default action
@@ -582,12 +745,13 @@ class NewConnectionDialog(QDialog):
         self.cancel_btn.setAutoDefault(False)
         self.cancel_btn.clicked.connect(self.reject)
         self.open_btn.clicked.connect(self.open_selected)
+        buttons.addWidget(self.stop_sim_btn)
         buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.open_btn)
         lay.addLayout(buttons)
         QShortcut(QKeySequence(QKeySequence.StandardKey.Close), self, activated=self.reject)
 
-        self.resize(900, 520)
+        self.resize(900, 600)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(500)
@@ -597,11 +761,31 @@ class NewConnectionDialog(QDialog):
         self._select_first()
 
     # -- entries -----------------------------------------------------------------------------------
+    def lab(self) -> labsim.Client | None:
+        """The lab client of the discovery session, when it asks in this console's namespace."""
+        disc = self.sources.discovery
+        lab = getattr(disc, "lab", None)
+        return lab if lab is not None and getattr(disc, "lab_namespace", None) == self.namespace else None
+
+    def _lab_absent(self, snap: "Snapshot") -> tuple[str, str]:
+        if snap.discovery_error:
+            return snap.discovery_error, "no lab server"
+        if getattr(self.sources.discovery, "lab_namespace", self.namespace) != self.namespace:
+            return (f"the lab server is asked in bus namespace '{self.sources.discovery.lab_namespace}' and this "
+                    f"console works in '{self.namespace}'"), "other namespace"
+        if snap.searching:
+            return "looking for the lab server's simulator service", "searching…"
+        return (f"no lab simulator service answers in bus namespace '{self.namespace}' (none heard for "
+                f"{labsim.ABSENT_AFTER_S:g} s)"), "no lab server"
+
     def refresh(self) -> None:
         snap = self.sources.snapshot()
+        lab = self.lab()
+        self.lab_service = svc = lab.service(0) if lab is not None else None     # never waits
         entries = build_entries(found=snap.found, sims=snap.sims, consoles=snap.consoles, known=self.known,
                                 namespace=self.namespace, recent=recent_hosts(self.config_base),
-                                base_env=self.base_env, launcher_extra=self.launcher_extra, this_pid=self.this_pid)
+                                base_env=self.base_env, launcher_extra=self.launcher_extra, this_pid=self.this_pid,
+                                lab=svc, lab_absent=self._lab_absent(snap))
         self.entries = {e.key: e for e in entries}
         placeholders = {
             ROBOTS: (snap.discovery_error if snap.discovery_error
@@ -609,7 +793,19 @@ class NewConnectionDialog(QDialog):
                      else "none found on the local network (multicast)"),
             SIMS: "none running on this machine",
             NEW_SIM: "no robot in robots.json has a simulator (launch.sim)",
+            LAB: "",
         }
+        title = GROUPS[LAB] + (f" ({svc.host})" if svc is not None else "")
+        if self._groups[LAB].text(0) != title:
+            self._groups[LAB].setText(0, title)
+        self._refreshing = True
+        try:
+            self._refresh_items(entries, placeholders)
+        finally:
+            self._refreshing = False
+        self._update_buttons()
+
+    def _refresh_items(self, entries: list[Entry], placeholders: dict[str, str]) -> None:
         current = self._current_key()
         for g, group in self._groups.items():
             mine = [e for e in entries if e.group == g]
@@ -637,17 +833,19 @@ class NewConnectionDialog(QDialog):
                 self._show(item, e)
         if current and current != self._current_key():
             self._select(current)
-        self._update_buttons()
 
     def _show(self, item: QTreeWidgetItem, e: Entry) -> None:
         texts = (e.title, e.where, e.why_short or e.why_not or e.note)
+        tip = "\n".join(x for x in (e.why_text() if e.why_not else e.note, e.tip) if x)
         for col, text in enumerate(texts):
             if item.text(col) != text:
                 item.setText(col, text)
-            item.setToolTip(col, f"Not attachable: {e.why_not}" if e.why_not else e.note)
-        item.setForeground(0, theme.qc(theme.DIM if e.why_not else theme.INFO if e.group == NEW_SIM else theme.TEXT))
+            item.setToolTip(col, tip)
+        item.setForeground(0, theme.qc(theme.DIM if e.why_not else theme.INFO if e.group == NEW_SIM or e.lab_robot
+                                       else theme.TEXT))
         item.setForeground(1, theme.qc(theme.MUTED))
-        colour = theme.WARN if e.why_not else theme.SIM if e.note.startswith("simulated") else theme.MUTED
+        colour = (theme.WARN if e.why_not else theme.SIM if e.note.startswith("simulated") or e.lab_sim is not None
+                  else theme.MUTED)
         item.setForeground(2, theme.qc(colour))
 
     def _current_key(self) -> str:
@@ -673,6 +871,8 @@ class NewConnectionDialog(QDialog):
     def _selection_changed(self) -> None:
         if self.opening is not None and self.opening.state == FAILED:
             self.opening = None              # the failure was about the previous choice
+        if not self._refreshing and not self._lab_pending:
+            self._lab_msg = None             # the operator chose another entry
         self._update_buttons()
 
     def selected(self) -> Entry | None:
@@ -698,9 +898,16 @@ class NewConnectionDialog(QDialog):
         return host_launch(endpoint, robot, self.namespace, self.base_env), ""
 
     # -- opening -----------------------------------------------------------------------------------
+    def _lab_starting(self) -> bool:
+        return any(action == "start" for action, _ in self._lab_pending.values())
+
     def _update_buttons(self) -> None:
         e = self.selected()
-        busy = self.opening is not None and self.opening.state == STARTING
+        busy = self.opening is not None and self.opening.state == STARTING or self._lab_starting()
+        sim = e.lab_sim if e is not None else None
+        self.stop_sim_btn.setVisible(sim is not None)
+        self.stop_sim_btn.setEnabled(sim is not None and sim.state != "stopping"
+                                     and ("stop", sim.id) not in self._lab_pending.values())
         if e is not None and e.group == OTHER and e.key != OTHER_KEY and self.host.text() != e.host:
             self.host.setText(e.host)
             i = self.robot_pick.findData(e.robot_id)
@@ -712,13 +919,16 @@ class NewConnectionDialog(QDialog):
             job, why = self._other_launch()
             ok = job is not None
         else:
-            ok, why = e.launch is not None and not e.why_not, e.why_not
+            ok, why = (e.launch is not None or bool(e.lab_robot)) and not e.why_not, e.why_not
         self.open_btn.setEnabled(ok and not busy)
         if busy:
             return
         if self.opening is not None and self.opening.state == FAILED:
             return
-        self._say(f"Not attachable: {why}" if why and e is not None and e.key != OTHER_KEY
+        if self._lab_msg is not None:
+            self._say(*self._lab_msg)
+            return
+        self._say(e.why_text() if why and e is not None and e.key != OTHER_KEY
                   else why if self.host.text().strip() else "", theme.WARN)
 
     def _say(self, text: str, colour: str) -> None:
@@ -731,10 +941,16 @@ class NewConnectionDialog(QDialog):
             self.open_selected()
 
     def open_selected(self) -> None:
-        if self.opening is not None and self.opening.state == STARTING:
+        if self.opening is not None and self.opening.state == STARTING or self._lab_starting():
             return
         e = self.selected()
         if e is None:
+            return
+        if e.key.startswith(LAB_NEW):
+            if e.why_not or not e.lab_robot:
+                self._say(e.why_text(), theme.WARN)
+            else:
+                self.start_on_lab(e.lab_robot)
             return
         if e.key == OTHER_KEY:
             job, why = self._other_launch()
@@ -743,12 +959,15 @@ class NewConnectionDialog(QDialog):
                 return
             remember_host(self.host.text().strip(), self.robot_pick.currentData(), self.config_base)
         elif e.launch is None or e.why_not:
-            self._say(f"Not attachable: {e.why_not}", theme.WARN)
+            self._say(e.why_text(), theme.WARN)
             return
         else:
             job = e.launch
             if e.group == OTHER:
                 remember_host(e.host, e.robot_id, self.config_base)
+        self._spawn(job)
+
+    def _spawn(self, job: Launch) -> None:
         try:
             child = self.spawner(job)
         except Exception as err:
@@ -769,6 +988,87 @@ class NewConnectionDialog(QDialog):
             self.opened.emit(o)
             self.accept()
 
+    # -- the lab server ----------------------------------------------------------------------------
+    def start_on_lab(self, robot_id: str) -> None:
+        """Ask the lab server for a new simulator of robot_id, off the GUI thread (it answers once the stack is
+        up: seconds, minutes when it builds the robot first); a console window opens on it then."""
+        svc = self.lab_service
+        name = next((r.name for r in self.known if r.id == robot_id and r.present), robot_id)
+        where = f"on the lab server ({svc.host})" if svc is not None else "on the lab server"
+        self._lab_request("start", robot_id, f"Starting a {name} simulator {where}: it builds the robot if "
+                                             f"needed, then starts its stack (up to "
+                                             f"{labsim.START_TIMEOUT_S / 60:g} min)…")
+
+    def stop_lab_selected(self) -> None:
+        """Stop the selected lab simulator, off the GUI thread. Its entry goes with the next announcement."""
+        e = self.selected()
+        sim = e.lab_sim if e is not None else None
+        if sim is None or sim.state == "stopping" or ("stop", sim.id) in self._lab_pending.values():
+            return
+        self._lab_request("stop", sim.id, f"Stopping {sim.id} on the lab server ({sim.host})…")
+
+    def _lab_request(self, action: str, arg: str, text: str) -> None:
+        lab = self.lab()
+        if lab is None:
+            self._lab_msg = (f"{'Cannot start' if action == 'start' else 'Cannot stop'}: no lab simulator service "
+                             f"answers", theme.BAD)
+            self._say(*self._lab_msg)
+            return
+        if self.opening is not None and self.opening.state == FAILED:
+            self.opening = None
+        token = next(_tokens)
+        self._lab_pending[token] = (action, arg)
+        self._lab_msg = (text, theme.INFO)
+        relay = lab_relay()
+
+        def run() -> None:
+            try:
+                result: object = lab.start(arg) if action == "start" else lab.stop(arg)
+            except labsim.LabSimError as err:
+                result = err
+            except Exception as err:   # the session closed under it (the dialog went), or Zenoh failed
+                result = labsim.LabSimError(f"the lab server could not be asked: {type(err).__name__}: {err}")
+            relay.done.emit(token, result)
+
+        threading.Thread(target=run, name=f"labsim-{action}", daemon=True).start()
+        self._say(*self._lab_msg)
+        self._update_buttons()
+
+    def _lab_done(self, token: int, result: object) -> None:
+        req = self._lab_pending.pop(token, None)
+        if req is None or self._finished:
+            return
+        action, _arg = req
+        if isinstance(result, Exception):
+            self._lab_msg = (str(result), theme.BAD)          # the service's words, for the operator
+        elif action == "stop":
+            self._lab_msg = (f"{result.id} stopped on the lab server ({result.host})", theme.OK)
+        else:
+            robot = next((r for r in self.known if r.id == result.robot_id and r.present), None)
+            if robot is None:
+                self._lab_msg = (f"{result.id} runs on the lab server ({result.host}), but no console opens on it "
+                                 f"here: '{result.robot_id}' has no description in robots.json", theme.WARN)
+            else:
+                self._lab_msg = None
+                self.refresh()
+                self._select(f"lab:{result.id}")
+                self._spawn(lab_launch(result, robot, self.base_env))
+                return
+        self.refresh()
+        self._say(*self._lab_msg)
+
+    def _context_menu(self, pos) -> None:
+        item = self.tree.itemAt(pos)
+        e = self.entries.get(item.data(0, Qt.ItemDataRole.UserRole)) if item is not None else None
+        if e is None or e.lab_sim is None:
+            return
+        self.tree.setCurrentItem(item)
+        menu = QMenu(self)
+        act = menu.addAction(f"Stop {e.lab_sim.id} on {e.lab_sim.host}")
+        act.setEnabled(self.stop_sim_btn.isEnabled())
+        act.triggered.connect(self.stop_lab_selected)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
     # -- keys and closing --------------------------------------------------------------------------
     def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
         if ev.type() == QEvent.Type.KeyPress and isinstance(obj, QWidget) and obj.window() is self \
@@ -787,6 +1087,11 @@ class NewConnectionDialog(QDialog):
         if not self._finished:
             self._finished = True
             self._timer.stop()
+            try:
+                lab_relay().done.disconnect(self._lab_done)
+            except TypeError:
+                pass
+            self._lab_pending.clear()     # a start in flight goes on on the lab server; nothing here waits for it
             self.sources.close()
             app = QApplication.instance()
             if app is not None and self._stop is not None:

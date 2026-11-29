@@ -94,6 +94,7 @@ machine could attach a console window to, refreshed while it is open:
 | Robots on the network | each robot whose `Info` a separate discovery session hears (name, id, kind, `Info.hostname` and address; *simulated* if `Info.simulated`); gone 6 s after its last `Info` | a console with multicast scouting on, in the robot's namespace |
 | Running simulators | each simulated stack a launcher started on this machine and that still answers (robot, start time, whether a window is attached) | a console on that simulator's endpoint and namespace |
 | New simulator | **+ New simulator: <Robot>** for each robot in `robots.json` whose repo is present and whose description has `launch.sim` | the launcher, `python -m robo.launch --robot <id> --sim`: it builds if stale, starts the stack and its own console window, and stops the stack when that window closes |
+| Lab server (*host*) | the lab server's simulator service in this console's bus namespace ([interfaces.md §7](interfaces.md#7-lab-simulators)), heard on the discovery session: one entry per simulator it runs, **<Robot> (simulated on <host>) — <id>**, with its state (*starting*, *running*, *stopping*) and who asked for it; then **+ New simulator on the lab server: <Robot>** for each robot it can start. The entries go with the service: none once it has not announced itself for 3 s | a running one: a console on its endpoints and namespace (its `bus_env()`); **+ New simulator…**: asks the service to start one, then opens a console on it |
 | Other | the hosts opened by hand before, newest first, and **Other host…**: a hostname (`rover.local`), an IPv4 address or a bracketed IPv6 address, each optionally with `:port` (default 7447, the adapter's port), or a full endpoint `tcp/host:port`, plus the robot description to use | a console connected to that endpoint, multicast off |
 
 An entry already open in a console window on this machine says *open in this window* or *open in another
@@ -108,6 +109,22 @@ input. The dialog says *Opening…* (*Starting … building if needed, then the 
 and closes once the new window is up; if the process exits first it shows why (the end of its output) and
 stays open. Closed while a window is still opening, the progress and any failure move to a strip in this
 window. A start that fails leaves nothing running.
+
+**The lab server's simulators.** A lab simulator runs in a namespace of its own (`<ns>_labsim<k>`), so the
+own-namespace rule above is the service's: the dialog lists only the service of its own namespace, and a
+console from a development checkout lists none. Only a *running* simulator opens; a starting or stopping one
+stays listed, greyed, with its state. **+ New simulator on the lab server** is off, with the reason in its
+tooltip, while no service answers, while the service already runs its `max_running` (3 on the lab server), and for a robot without a
+description on this machine. Opening it asks the service to start one (`requester` *<user>@<host> console*)
+and says *Starting … on the lab server* meanwhile: the service builds the robot if needed, which takes up to
+4 min; the dialog stays usable but opens nothing else until the answer, then opens a console on the new
+simulator as on a running one. A refusal or failure shows in the service's own words (*the lab server already
+runs 3 simulators (at most 3); stop one first*). **Stop simulator** (a button shown with a lab simulator
+selected, also in its context menu) asks the service to stop it, for every console on it; its entry goes with
+the next announcement. Closing a console on a lab simulator does not stop it. The requests run off the GUI
+thread; closing the dialog while a start is in flight stops waiting for it, not the start: the simulator comes
+up on the lab server and is listed the next time. `ROBO_DISCOVERY=0` turns the lab group off with the rest of
+discovery.
 
 The dialog is not modal: while it is open this window keeps sending its Intents at 20 Hz if it holds control,
 and its STOP button and keys work. Opening it sends nothing to the robot; motion keys are released because

@@ -48,7 +48,7 @@ def test_no_robot_opens_the_new_connection_dialog_and_cancel_exits_0(tmp_path):
     assert proc.returncode == 0, proc.stderr                       # --exit-after cancels the dialog
     assert "Traceback" not in proc.stderr, proc.stderr
     img = QImage(str(shot))
-    assert (img.width(), img.height()) == (900, 520)                # the dialog, not a console window
+    assert (img.width(), img.height()) == (900, 600)                # the dialog, not a console window
     assert list((tmp_path / "crashes").glob("crash-*.json")) == []
     half = subprocess.run([sys.executable, "-m", "robo.console", "--robot", "rover"], env=env, cwd=ROOT,
                           capture_output=True, text=True, timeout=40)

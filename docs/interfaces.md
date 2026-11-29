@@ -71,18 +71,22 @@ bus session is the environment it was started with: `ROBO_NS`, and either multic
 |---|---|---|
 | a robot on the network | `python -m robo.console --robot <id> --description <robot.json>` | `ROBO_NS` = the robot's namespace, `ROBO_ZENOH_SCOUTING=1` |
 | a running simulator | the same | `ROBO_NS` = the simulator's, `ROBO_ZENOH_SCOUTING=0`, `ROBO_ZENOH_CONNECT` = its endpoint, `ROBO_ZENOH_LISTEN=tcp/127.0.0.1:0` |
+| a simulator on the lab server (§7) | the same | its `Simulator.bus_env()`: `ROBO_NS` = its namespace, `ROBO_ZENOH_SCOUTING=0`, `ROBO_ZENOH_CONNECT` = its endpoints |
 | a host typed by hand | the same | `ROBO_NS` = the console's, `ROBO_ZENOH_SCOUTING=0`, `ROBO_ZENOH_CONNECT` = the endpoint |
 | a new simulator | `python -m robo.launch --robot <id> --sim` | `ROBO_NS` = the console's |
 
 Every other `ROBO_ZENOH_*` of the window it was opened from is dropped; the rest of the environment passes
 through. A robot description is `robots.json`'s repo for the robot id (`ROBO_ROBOT_PATH_<ID>` overrides).
 Only entries in the opening console's own namespace can be opened, so a console from a development
-checkout cannot open what the main checkout drives.
+checkout cannot open what the main checkout drives. A lab simulator's namespace is its own by design; the
+dialog lists the lab server's simulators only from the service in the console's own namespace.
 
 **Discovery.** The dialog finds robots with a Zenoh session of its own, separate from the one the window
 drives with (which may have scouting off): peer mode, multicast scouting on, no listen endpoint, subscribed
 to `*/robot/*/info` (every namespace), alive only while the dialog is open. It never declares a publisher.
-A robot is listed until 6 s after its last `Info`.
+A robot is listed until 6 s after its last `Info`. The same session is the dialog's `labsim.Client` (§7): it
+subscribes to `<ns>/lab/simulators` of the console's namespace and sends the service its `START` and `STOP`
+queries, with `requester` `<user>@<host> console`.
 
 **Simulator and console registry** (`robo/registry.py`). One JSON file per process in the settings directory
 (`ROBO_CONFIG_DIR`, default `~/.config/robo-control`), written atomically:

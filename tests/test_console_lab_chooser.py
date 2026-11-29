@@ -1,0 +1,384 @@
+"""New Connection's lab-server group: the lab simulator service's simulators listed, opened, started and stopped
+from the dialog (robo/console/new_connection.py).
+
+Against the real simulator service (`python -m robo.labsim.service`) as a process on a private bus (a test
+namespace, a loopback port, scouting off), its simulators on loopback: the fake rover's stack, or a stack that
+never comes up and so stays `starting`. The dialog's discovery session connects to the service's port. What a
+window would be started with is asserted through the dialog's spawner seam; what the service was asked, in its
+log.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+from PyQt6.QtCore import Qt
+
+from robo import bus as busmod
+from robo import labsim, launch
+from robo.console import new_connection as nc
+from robo.robots import known_robots
+from robo.testing.wire import free_port
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytestmark = pytest.mark.timeout(120)
+FAKE = launch.CHECKOUT / "robo" / "testing" / "fake_rover.json"
+PYTHONPATH = os.pathsep.join([str(launch.CHECKOUT), str(launch.CHECKOUT / "build" / "gen" / "py")])
+BASE_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/home/op", "QT_QPA_PLATFORM": "offscreen",
+            "ROBO_NS": "t_window_ns", "ROBO_ZENOH_CONNECT": "tcp/10.9.9.9:7447", "ROBO_ZENOH_LISTEN": "tcp/127.0.0.1:0",
+            "ROBO_ZENOH_SCOUTING": "0", "ROBO_ZENOH_MODE": "client", "ROBO_ROBOT_PATH_ROVER": "/repos/rover"}
+
+
+def write_repo(base: Path, name: str, robot_id: str, robot_name: str, sim: list[dict] | None = None) -> Path:
+    """A robot repo holding the fake rover's description under robot_id; `sim` replaces its simulated stack."""
+    d = json.loads(FAKE.read_text())
+    d.update(id=robot_id, name=robot_name)
+    if sim is not None:
+        d["launch"]["sim"] = sim
+    repo = base / name
+    (repo / "robo").mkdir(parents=True)
+    (repo / "robo" / "robot.json").write_text(json.dumps(d))
+    return repo
+
+
+# An adapter that never opens its port: the service lists the simulator as starting until it is stopped (or the
+# launcher gives up after 30 s).
+NEVER_UP = [{"name": "adapter", "bus": "listen", "cmd": ["{python}", "-c", "import time; time.sleep(120)"]}]
+
+
+@pytest.fixture
+def repos(tmp_path):
+    base = tmp_path / "repos"
+    rover = write_repo(base, "rover-repo", "rover", "Rover")
+    biped = write_repo(base, "biped-repo", "biped", "Biped", NEVER_UP)
+    f = tmp_path / "robots.json"
+    f.write_text(json.dumps({"rover": "rover-repo", "biped": "biped-repo"}))
+    return {"rover": rover, "biped": biped, "known": known_robots(f, env={}, repos_base=base)}
+
+
+class LabServer:
+    """The simulator service as a process on a private bus, and an observer's client on that bus."""
+
+    def __init__(self, monkeypatch, tmp_path: Path, robots: dict[str, Path], max_running: int = 3) -> None:
+        self.ns = f"t_{uuid.uuid4().hex[:10]}"
+        monkeypatch.setenv("ROBO_NS", self.ns)
+        monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
+        monkeypatch.delenv("ROBO_ZENOH_LISTEN", raising=False)
+        monkeypatch.delenv("ROBO_ZENOH_CONNECT", raising=False)
+        self.endpoint = f"tcp/127.0.0.1:{free_port()}"
+        run_root = tmp_path / f"runs-{self.ns}"
+        run_root.mkdir()
+        env = {**os.environ, "ROBO_ZENOH_LISTEN": self.endpoint, "PYTHONPATH": PYTHONPATH,
+               "ROBO_CONFIG_DIR": str(tmp_path / f"config-{self.ns}")}
+        args = [a for rid, repo in robots.items() for a in ("--robot", f"{rid}={repo}")]
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "robo.labsim.service", *args, "--max", str(max_running), "--loopback",
+             "--no-build", "--no-logger", "--run-root", str(run_root), "--start-timeout", "60"],
+            env=env, cwd=launch.CHECKOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.lines: list[str] = []
+        threading.Thread(target=lambda: self.lines.extend(self.proc.stdout), daemon=True).start()
+        self.bus = busmod.Bus(connect=[self.endpoint], scouting=False, listen=["tcp/127.0.0.1:0"])
+        self.client = labsim.Client(self.bus, requester="pytest")
+        assert self.client.service(30) is not None, "the service did not announce itself:\n" + "".join(self.lines)
+
+    def listed(self) -> dict[str, labsim.Simulator]:
+        svc = self.client.service(0)
+        return {s.id: s for s in svc.simulators} if svc else {}
+
+    def log(self, part: str) -> list[str]:
+        return [ln.strip() for ln in list(self.lines) if part in ln]
+
+    def start_in_background(self, robot_id: str) -> dict:
+        out: dict = {}
+
+        def run() -> None:
+            try:
+                out["sim"] = self.client.start(robot_id)
+            except labsim.LabSimError as err:
+                out["error"] = err
+
+        threading.Thread(target=run, daemon=True).start()
+        return out
+
+    def close(self) -> None:
+        self.client.close()
+        self.bus.close()
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(40)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+@pytest.fixture
+def lab_factory(monkeypatch, tmp_path):
+    labs: list[LabServer] = []
+
+    def make(robots: dict[str, Path], **kw) -> LabServer:
+        lab = LabServer(monkeypatch, tmp_path, robots, **kw)
+        labs.append(lab)
+        return lab
+
+    yield make
+    for lab in labs:
+        lab.close()
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    d = tmp_path / "cfg"
+    d.mkdir()
+    return d
+
+
+class FakeChild:
+    def __init__(self) -> None:
+        self.pid = 4_100_000 + int(uuid.uuid4().int % 1000)
+
+    def poll(self):
+        return None
+
+    def output(self) -> str:
+        return ""
+
+
+class Spawner:
+    def __init__(self) -> None:
+        self.jobs: list[nc.Launch] = []
+
+    def __call__(self, job: nc.Launch):
+        self.jobs.append(job)
+        return FakeChild()
+
+
+def make_dialog(qtbot, known, cfg, endpoint: str, spawner=None, namespace: str | None = None):
+    disc = nc.Discovery(connect=[endpoint], scouting=False, enabled=True)
+    dlg = nc.NewConnectionDialog(None, sources=nc.Sources(disc, config_base=cfg, period_s=0.1),
+                                 spawner=spawner or Spawner(), known=known, namespace=namespace,
+                                 base_env=dict(BASE_ENV), config_base=cfg, this_pid=-1)
+    qtbot.addWidget(dlg)
+    dlg.show()
+    return dlg
+
+
+def keys(dlg, group: str = nc.LAB) -> list[str]:
+    g = dlg._groups[group]
+    return [g.child(i).data(0, Qt.ItemDataRole.UserRole) or "" for i in range(g.childCount())]
+
+
+def texts(dlg, col: int = 0, group: str = nc.LAB) -> list[str]:
+    g = dlg._groups[group]
+    return [g.child(i).text(col) for i in range(g.childCount())]
+
+
+def tooltip(dlg, key: str) -> str:
+    assert dlg._select(key)
+    return dlg.tree.currentItem().toolTip(0)
+
+
+def robo_env(env: dict) -> dict:
+    return {k: v for k, v in env.items() if k.startswith("ROBO_")}
+
+
+def lab_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name.startswith("labsim-")]
+
+
+# -- listing -------------------------------------------------------------------------------------------
+def test_the_group_and_its_labels_follow_the_service(qtbot, repos, cfg, lab_factory):
+    lab = lab_factory({"rover": repos["rover"]})
+    sim = lab.client.start("rover")
+    host = sim.host
+    dlg = make_dialog(qtbot, repos["known"], cfg, lab.endpoint)
+    qtbot.waitUntil(lambda: keys(dlg) == ["lab:rover-sim1", "labnew:rover"], timeout=8000)
+    assert dlg._groups[nc.LAB].text(0) == f"LAB SERVER ({host})"
+    assert texts(dlg) == [f"Rover (simulated on {host}) — rover-sim1", "+ New simulator on the lab server: Rover"]
+    assert texts(dlg, 1)[0] == sim.endpoints[0].split("/", 1)[1]
+    assert texts(dlg, 2)[0] == "running · by pytest"
+    assert f"bus namespace {sim.namespace}" in tooltip(dlg, "lab:rover-sim1")
+    assert keys(dlg, nc.ROBOTS) == [""]                               # not also a robot on the network
+    dlg._select("lab:rover-sim1")
+    assert dlg.open_btn.isEnabled() and dlg.stop_sim_btn.isVisible()
+    dlg._select("labnew:rover")
+    assert dlg.open_btn.isEnabled() and not dlg.stop_sim_btn.isVisible()
+
+    lab.proc.send_signal(signal.SIGTERM)   # it stops its simulators, announces the empty list, and is gone
+    qtbot.waitUntil(lambda: keys(dlg) == ["labnew:rover"], timeout=3000)
+    t0 = time.monotonic()
+    qtbot.waitUntil(lambda: keys(dlg) == ["labnew:"], timeout=int((labsim.ABSENT_AFTER_S + 3) * 1000))
+    assert time.monotonic() - t0 > labsim.ABSENT_AFTER_S - 1.5     # silent for 3 s: no lab server
+    assert dlg._groups[nc.LAB].text(0) == "LAB SERVER"
+    assert texts(dlg) == ["+ New simulator on the lab server"] and texts(dlg, 2) == ["no lab server"]
+
+
+def test_a_simulator_that_is_not_running_cannot_be_opened_and_stop_removes_it(qtbot, repos, cfg, lab_factory):
+    lab = lab_factory({"biped": repos["biped"]})
+    pending = lab.start_in_background("biped")
+    spawner = Spawner()
+    dlg = make_dialog(qtbot, repos["known"], cfg, lab.endpoint, spawner)
+    qtbot.waitUntil(lambda: "lab:biped-sim1" in keys(dlg), timeout=8000)
+    host = lab.listed()["biped-sim1"].host
+    assert texts(dlg)[0] == f"Biped (simulated on {host}) — biped-sim1"
+    assert texts(dlg, 2)[0] == "starting · by pytest"
+    assert tooltip(dlg, "lab:biped-sim1").startswith("Not attachable: it is starting on the lab server")
+    assert not dlg.open_btn.isEnabled() and dlg.status.text().startswith("Not attachable: it is starting")
+    dlg.open_selected()
+    assert spawner.jobs == []
+
+    assert dlg.stop_sim_btn.isVisible() and dlg.stop_sim_btn.isEnabled()
+    t0 = time.monotonic()
+    qtbot.mouseClick(dlg.stop_sim_btn, Qt.MouseButton.LeftButton)
+    assert time.monotonic() - t0 < 0.5                                 # asked off the GUI thread
+    assert dlg.status.text() == f"Stopping biped-sim1 on the lab server ({host})…"
+    qtbot.waitUntil(lambda: "lab:biped-sim1" not in keys(dlg), timeout=20000)
+    qtbot.waitUntil(lambda: dlg.status.text() == f"biped-sim1 stopped on the lab server ({host})", timeout=5000)
+    qtbot.waitUntil(lambda: "error" in pending, timeout=10000)
+    assert "stopped while starting" in str(pending["error"])
+    assert "biped-sim1" not in lab.listed() and spawner.jobs == []
+
+
+# -- opening -------------------------------------------------------------------------------------------
+def test_opening_a_lab_simulator_passes_its_bus_environment_and_stop_removes_it(qtbot, repos, cfg, lab_factory):
+    lab = lab_factory({"rover": repos["rover"]})
+    sim = lab.client.start("rover")
+    spawner = Spawner()
+    dlg = make_dialog(qtbot, repos["known"], cfg, lab.endpoint, spawner)
+    qtbot.waitUntil(lambda: "lab:rover-sim1" in keys(dlg), timeout=8000)
+    dlg._select("lab:rover-sim1")
+    assert dlg.open_btn.isEnabled() and dlg.open_btn.isDefault()
+    qtbot.mouseClick(dlg.open_btn, Qt.MouseButton.LeftButton)
+    [job] = spawner.jobs
+    assert job.argv == [sys.executable, "-m", "robo.console", "--robot", "rover", "--description",
+                        str(repos["rover"].resolve() / "robo" / "robot.json")]
+    # the window's ROBO_ZENOH_* dropped (no LISTEN, no MODE), the simulator's bus_env() added
+    assert robo_env(job.env) == {**sim.bus_env(), "ROBO_ROBOT_PATH_ROVER": "/repos/rover"}
+    assert sim.bus_env() == {"ROBO_NS": sim.namespace, "ROBO_ZENOH_SCOUTING": "0",
+                             "ROBO_ZENOH_CONNECT": ",".join(sim.endpoints)}
+    assert job.env["PYTHONPATH"] == PYTHONPATH and job.cwd == launch.CHECKOUT and not job.launcher
+    assert dlg.status.text() == f"Opening the Rover simulator on {sim.host} in a new window…"
+
+    # Stop, from the same entry: the entry goes with the next announcement
+    assert dlg.stop_sim_btn.isEnabled()
+    qtbot.mouseClick(dlg.stop_sim_btn, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: "lab:rover-sim1" not in keys(dlg), timeout=30000)
+    assert "rover-sim1" not in lab.listed()
+    assert lab.log("stop 'rover-sim1' asked by") == [f"labsim: stop 'rover-sim1' asked by {nc.lab_requester()}"]
+    assert len(spawner.jobs) == 1
+
+
+# -- starting ------------------------------------------------------------------------------------------
+def test_new_simulator_is_disabled_without_a_service(qtbot, repos, cfg, monkeypatch):
+    monkeypatch.setenv("ROBO_NS", f"t_{uuid.uuid4().hex[:10]}")
+    dlg = make_dialog(qtbot, repos["known"], cfg, f"tcp/127.0.0.1:{free_port()}")    # nobody there
+    assert keys(dlg) == ["labnew:"]
+    qtbot.waitUntil(lambda: texts(dlg, 2) == ["no lab server"], timeout=int((nc.SEARCHING_S + 2) * 1000))
+    assert dlg._groups[nc.LAB].text(0) == "LAB SERVER"
+    assert tooltip(dlg, "labnew:") == (f"Cannot start: no lab simulator service answers in bus namespace "
+                                       f"'{busmod.namespace()}' (none heard for 3 s)")
+    assert not dlg.open_btn.isEnabled() and dlg.status.text().startswith("Cannot start: no lab simulator service")
+    dlg.open_selected()
+    assert lab_threads() == []
+
+
+def test_new_simulator_is_disabled_at_max_running(qtbot, repos, cfg, lab_factory):
+    lab = lab_factory({"biped": repos["biped"]}, max_running=1)
+    lab.start_in_background("biped")                                  # a starting one counts
+    qtbot.waitUntil(lambda: "biped-sim1" in lab.listed(), timeout=8000)
+    dlg = make_dialog(qtbot, repos["known"], cfg, lab.endpoint)
+    qtbot.waitUntil(lambda: keys(dlg) == ["lab:biped-sim1", "labnew:biped"], timeout=8000)
+    why = "the lab server already runs 1 simulators (at most 1); stop one first"
+    assert texts(dlg, 2)[1] == "lab server full"
+    assert tooltip(dlg, "labnew:biped").startswith(f"Cannot start: {why}")
+    assert not dlg.open_btn.isEnabled() and dlg.status.text() == f"Cannot start: {why}"
+    dlg.open_selected()
+    assert lab_threads() == [] and lab.log(f"asked by {nc.lab_requester()}") == []
+
+
+def test_new_simulator_starts_off_the_gui_thread_then_opens(qtbot, repos, cfg, lab_factory):
+    lab = lab_factory({"rover": repos["rover"]})
+    spawner = Spawner()
+    dlg = make_dialog(qtbot, repos["known"], cfg, lab.endpoint, spawner)
+    qtbot.waitUntil(lambda: keys(dlg) == ["labnew:rover"], timeout=8000)
+    host = dlg.lab_service.host
+    dlg._select("labnew:rover")
+    assert dlg.open_btn.isEnabled()
+    t0 = time.monotonic()
+    qtbot.mouseClick(dlg.open_btn, Qt.MouseButton.LeftButton)
+    assert time.monotonic() - t0 < 0.5                                 # the GUI thread does not wait for it
+    assert [t.name for t in lab_threads()] == ["labsim-start"]
+    assert dlg.status.text().startswith(f"Starting a Rover simulator on the lab server ({host}): it builds")
+    assert not dlg.open_btn.isEnabled()
+    qtbot.waitUntil(lambda: len(spawner.jobs) == 1, timeout=60000)
+    sim = lab.listed()["rover-sim1"]
+    assert sim.state == "running" and sim.requester == nc.lab_requester()
+    assert sim.requester.endswith(" console") and "@" in sim.requester
+    [job] = spawner.jobs
+    assert job.argv[:5] == [sys.executable, "-m", "robo.console", "--robot", "rover"] and not job.launcher
+    assert robo_env(job.env) == {**sim.bus_env(), "ROBO_ROBOT_PATH_ROVER": "/repos/rover"}
+    assert dlg.status.text() == f"Opening the Rover simulator on {host} in a new window…"
+    qtbot.waitUntil(lambda: lab_threads() == [], timeout=2000)
+
+
+def test_a_refusal_is_shown_as_the_service_words_it(qtbot, repos, cfg, lab_factory, tmp_path):
+    served = write_repo(tmp_path / "served", "rover-repo", "rover", "Rover")      # the lab server's copy
+    lab = lab_factory({"rover": served})
+    spawner = Spawner()
+    dlg = make_dialog(qtbot, repos["known"], cfg, lab.endpoint, spawner)
+    qtbot.waitUntil(lambda: keys(dlg) == ["labnew:rover"], timeout=8000)
+    (served / "robo" / "robot.json").unlink()        # the service still lists it (it rereads every 10 s)
+    dlg._select("labnew:rover")
+    dlg.open_selected()
+    qtbot.waitUntil(lambda: bool(lab.log("refused: ")) and not lab_threads(), timeout=10000)
+    [line] = lab.log("refused: ")
+    error = line.split("refused: ", 1)[1]
+    assert error.startswith("the lab server cannot simulate 'rover'")
+    qtbot.waitUntil(lambda: dlg.status.text() == error, timeout=2000)        # exactly as it came
+    assert dlg.status.styleSheet() == f"color:{nc.theme.BAD};"
+    assert dlg.open_btn.isEnabled() and spawner.jobs == []
+    dlg.refresh()
+    assert dlg.status.text() == error                                  # a refresh does not wipe it
+
+
+# -- namespaces and closing ----------------------------------------------------------------------------
+def test_a_dialog_in_another_namespace_lists_no_lab_simulators(qtbot, repos, cfg, lab_factory, monkeypatch):
+    lab = lab_factory({"biped": repos["biped"]})
+    lab.start_in_background("biped")
+    qtbot.waitUntil(lambda: "biped-sim1" in lab.listed(), timeout=8000)
+    mine = make_dialog(qtbot, repos["known"], cfg, lab.endpoint)
+    qtbot.waitUntil(lambda: "lab:biped-sim1" in keys(mine), timeout=8000)
+
+    monkeypatch.setenv("ROBO_NS", lab.ns + "_dev")                    # a development checkout's console
+    other = make_dialog(qtbot, repos["known"], cfg, lab.endpoint)
+    passed = make_dialog(qtbot, repos["known"], cfg, lab.endpoint, namespace=lab.ns + "_dev2")
+    deadline = time.monotonic() + nc.SEARCHING_S + 1
+    while time.monotonic() < deadline:
+        qtbot.wait(200)
+        assert keys(other) == ["labnew:"] and keys(passed) == ["labnew:"]
+        assert other._groups[nc.LAB].text(0) == "LAB SERVER"
+    assert texts(other, 2) == ["no lab server"] and texts(passed, 2) == ["other namespace"]
+    assert "lab:biped-sim1" in keys(mine)
+
+
+def test_closing_the_dialog_while_a_start_is_in_flight(qtbot, repos, cfg, lab_factory):
+    lab = lab_factory({"biped": repos["biped"]})
+    spawner = Spawner()
+    dlg = make_dialog(qtbot, repos["known"], cfg, lab.endpoint, spawner)
+    qtbot.waitUntil(lambda: keys(dlg) == ["labnew:biped"], timeout=8000)
+    dlg._select("labnew:biped")
+    dlg.open_selected()
+    qtbot.waitUntil(lambda: "biped-sim1" in lab.listed(), timeout=8000)
+    assert dlg.status.text().startswith("Starting a Biped simulator")
+    dlg.reject()
+    dlg.deleteLater()
+    qtbot.wait(200)                                                    # the dialog is gone; the request is not
+    lab.client.stop("biped-sim1")
+    qtbot.waitUntil(lambda: lab_threads() == [], timeout=15000)
+    qtbot.wait(300)                                                    # any queued result is delivered to nobody
+    assert spawner.jobs == []
