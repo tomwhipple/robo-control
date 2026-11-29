@@ -447,6 +447,68 @@ def simulate(w, picture, seconds, *, pan_range=None, hook=None):
     return changes
 
 
+@pytest.mark.parametrize("pan_range,turns_back", [((-70.0, 70.0), True), ((-15.0, 70.0), False)])
+def test_a_turn_that_reaches_something_turns_back_but_never_toward_a_blind_side(pan_range, turns_back):
+    """Turning left, the check finds only the leading side in the way (something from bearing +25 on):
+    the headings the pivot passed were clear, so it turns back. With the head stopped at -15 the
+    trailing watch never saw the right flank of those headings, so it must not turn back that way."""
+    def picture(bearing, t):
+        return 100 if bearing >= 25 else 300
+
+    w = wd.Wander(wd.WanderConfig(settle_s=0, sample_s=0.05))
+    w.attach(pan_range)
+    w._start_turn(0.0, 1, "TURN: test")
+    t, pan, target, yaw, turned = 0.0, 0.0, 0.0, 0.0, []
+    while w.state == wd.TURN and t < 10:        # the head and the pivot as simulate() moves them
+        sp = w.step(obs(t, picture(yaw + pan, t), round(pan)))
+        target = sp.pan if sp.pan is not None else target
+        pan += max(-3.125, min(3.125, target - pan))
+        yaw += sp.angular * 100 * 0.05
+        turned.append(sign_of(sp.angular))
+        t += 0.05
+    assert (-1 in turned) == turns_back, turned
+    assert 1 in turned
+
+
+def test_the_cruise_time_limit_backs_off_and_looks_elsewhere():
+    """Open everywhere and nothing near: only the time limit ends the CRUISE (it might be pushing on
+    something below the beam). It backs up, and the next scan does not choose straight ahead."""
+    w = wd.Wander()
+    changes = simulate(w, lambda bearing, t: 300, 40)
+    states = [(st, s) for _, st, s in changes]
+    i = next(i for i, (st, s) in enumerate(states) if st == wd.ESCAPE)
+    assert states[i - 1][0] == wd.CRUISE and "10 s of cruising" in states[i][1], states
+    assert states[i + 1][0] == wd.SCAN and states[i + 2][0] == wd.TURN, states
+    assert w.escapes["time limit"] >= 1
+
+
+def test_after_a_stuck_escape_the_turn_pivots_a_while_before_it_checks():
+    """Readings that do not change while it drives (pushing on something unseen, a wall near ahead):
+    a stuck ESCAPE, then a TURN that pivots at least unseen_pivot_s, where an open picture would
+    otherwise let it stop at once, nearly where it pushed."""
+    def hook(w, t, pan, r):
+        return 150 if w.state == wd.CRUISE and abs(pan) < 10 else r
+
+    w = wd.Wander()
+    turned = []
+    orig = w._turn
+
+    def spy(t, pan, reading, dt):
+        sp = orig(t, pan, reading, dt)
+        if w.state == wd.TURN and w._phase == "check" and not turned:
+            turned.append((w._min_pivot_s, w._pivot_s))
+        return sp
+    w._turn = spy
+    changes = simulate(w, lambda bearing, t: 300, 60, hook=hook)
+    assert w.escapes["stuck"] >= 1, changes
+    first_after_stuck = [x for x in turned if x[0] > 0]
+    assert first_after_stuck and first_after_stuck[0][1] >= w.cfg.unseen_pivot_s, (turned, changes)
+
+
+def sign_of(x):
+    return (x > 0) - (x < 0)
+
+
 def instant_stops(changes):
     """CRUISEs that the stop rule ended within 1 s: SCAN chose what CRUISE would not drive."""
     return [(t0, s1) for (t0, st0, _), (t1, st1, s1) in zip(changes, changes[1:])

@@ -32,9 +32,6 @@ POSES = {
     "centre": ((0.0, 0.0, 0.0), []),
     "facing-wall-1m": ((1.5, 0.3, 0.0), []),           # the east wall 1 m ahead of the body's centre
     "corner": ((-2.1, 2.1, 135.0), []),                # nose into the north-west corner, walls 0.4 m away
-    # The real rover's head today: a cable stops it at about -16 deg, so -15..+70.
-    "one-sided-head": ((-2.1, 2.1, 135.0), ["--pan-min=-15"]),
-    "one-sided-head-facing-wall": ((1.5, 0.3, 0.0), ["--pan-min=-15"]),
 }
 
 

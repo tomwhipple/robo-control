@@ -37,11 +37,11 @@ robots-test: proto ## each robot repo's own tests (the rover's make test)
 launch-test: proto ## the simulated stack starts and can be driven
 	$(call run_pytest,,tests/test_launch.py)
 
-# One simulated stack per start pose, all at once (5 poses, about 2 min); needs the rover built
+# One simulated stack per start pose, all at once (3 poses, about 2 min); needs the rover built
 # (rover-built, which prepush runs first).
 wander-test: proto ## the wander behaviour in the rover's simulated stack, from several start poses (WANDER_PLOTS=dir keeps the paths)
-	@echo "$(PY) -m pytest -q -n 5 -m wander_sim tests/test_wander_sim.py"; \
-	$(PY) -m pytest -q -s -n 5 -m wander_sim tests/test_wander_sim.py
+	@echo "$(PY) -m pytest -q -n 3 -m wander_sim tests/test_wander_sim.py"; \
+	$(PY) -m pytest -q -s -n 3 -m wander_sim tests/test_wander_sim.py
 
 # A drive recorded by the logger in one simulated stack, replayed into a second (about 1 min).
 playback-test: proto ## a driven session replayed into a fresh rover twin reproduces the path (docs/playback.md)

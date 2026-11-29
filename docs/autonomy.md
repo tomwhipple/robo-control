@@ -53,7 +53,7 @@ way to make progress).
 
 Where the head may point is the `pan` intent channel's `min`..`max` in the robot's `robot.json`,
 within ±70°, narrowed further by `--pan-min`/`--pan-max`. It need not be symmetric: the rover's head
-is stopped near −15° by a cable, so its description can say −15…+75 and the wander scans −15…+70.
+is stopped near −15° by a cable for now, so `--pan-min -15` makes the wander scan −15…+70 there.
 A side the head reaches less than 45° is a *blind side*, and two rules follow from it:
 
 - A heading is eligible only if its blind flank (40° beyond it on that side) was scanned, and is clear
@@ -67,8 +67,8 @@ A side the head reaches less than 45° is a *blind side*, and two rules follow f
 ## The wander
 
 `robo/autonomy/wander.py`. It has no odometry and assumes none: it never turns "90°" or drives
-"1 m". Every transition is decided on range readings; the only timed moves are a short reverse and
-the limits that end a state that is getting nowhere.
+"1 m". Every transition is decided on range readings; the only timed moves are a short reverse, the least
+pivot after pushing on something unseen, and the limits that end a state that is getting nowhere.
 
 **One rule for "can drive this way"** (`Wander.blocking`), used by SCAN, TURN and CRUISE alike. A
 return at angle θ from a heading, at range r, is *in the way* when it lies within `corridor_cm` (30)
@@ -83,8 +83,8 @@ heading it judges is the one CRUISE drives.
 | State | Does | Leaves |
 |---|---|---|
 | SCAN | Stopped. Steps the head across its range (24° apart; 7 positions for ±70°); at each, waits for the reported pan to arrive plus `settle_s` (0.2 s: the report is open-loop and the servo lags it), then takes the median of the readings over `sample_s` (0.2 s). Positions always include straight ahead. Scores each scanned heading by how far it could drive along it (the rule above, with the hysteresis; 0 when its blind flank was not seen), halved when its scanned neighbours are not open too, so a wide opening beats a single long ray. | Best heading straight ahead → CRUISE; to a side → TURN toward it; nothing open → ESCAPE, or after an ESCAPE (or, with a blind side, toward the side the head sees) a TURN that pivots until clear. Near-ties go to the side the last turn went, so it does not dither. |
-| TURN | Pivots toward the chosen side (`--turn`, 0.45) with the head watching one direction, until the reading there is good enough for `confirm_s` (0.2 s); then, stopped, measures the trailing side, straight ahead and the leading side of the arc CRUISE sweeps. First watch: the trailing side, which is the last part of the arc an opening fills. The check applies the rule above with the hysteresis. A failed check watches what failed: straight ahead, until it is as open as 90 % of the chosen opening, or the leading side, until it is clear of the backstop. When only the leading side failed, the pivot has just reached something and the headings it passed were clear: pivoting on would sweep the heading across it, so it turns back instead, once per TURN and for no longer than the pivot that got there (headings the head watched go by), then checks again; if that fails it goes on the way it set out. If a watched reading does not change for 2 s, the motors may be below breakaway: the effort rises by 0.05 up to `--turn-max`. | The check passes → CRUISE. After 4 s any clear heading will do; after 8 s → SCAN. |
-| CRUISE | Straight ahead at `--speed`, slowing toward 85 % of it as the nearest in-the-way return goes from 180 to 110 cm. The head sweeps ±20° (within its range), dwelling `settle_s` at each end so the lagging servo reaches the ends; each 5° bin keeps the median of its last 3 readings, forgotten after 2.5 s. It does not drive until the head is inside the sweep. | Something in the way nearer than `stop_cm` (110), or a backstop return → SCAN. After `cruise_max_s` (10 s) of driving → SCAN: the twin's rover yaws about 1.5°/s with no turn command, enough to bring an obstacle that was beside the path, where the head does not look, into it. The firmware reports BLOCKED → ESCAPE. Stuck → ESCAPE. |
+| TURN | Pivots toward the chosen side (`--turn`, 0.45) with the head watching one direction, until the reading there is good enough for `confirm_s` (0.2 s); then, stopped, measures the trailing side, straight ahead and the leading side of the arc CRUISE sweeps. First watch: the trailing side, which is the last part of the arc an opening fills. The check applies the rule above with the hysteresis. A failed check watches what failed: straight ahead, until it is as open as the chosen opening less 10 % or 50 cm, whichever is more (a narrow margin overshoots the opening and swings the body far past it), or the leading side, until it is clear of the backstop. When only the leading side failed, the pivot has just reached something and the headings it passed were clear: pivoting on would sweep the heading across it, so it turns back instead, once per TURN, for no longer than the pivot that got there (headings the head watched go by) and never toward a blind side, then checks again; if that fails it goes on the way it set out. If a watched reading does not change for 2 s, the motors may be below breakaway: the effort rises by 0.05 up to `--turn-max`. | The check passes → CRUISE. After 4 s any clear heading will do; after 8 s → SCAN. |
+| CRUISE | Straight ahead at `--speed`, slowing toward 85 % of it as the nearest in-the-way return goes from 180 to 110 cm. The head sweeps ±20° (within its range), dwelling `settle_s` at each end so the lagging servo reaches the ends; each 5° bin keeps the median of its last 3 readings, forgotten after 2.5 s. It does not drive until the head is inside the sweep. | Something in the way nearer than `stop_cm` (110), or a backstop return → SCAN. After `cruise_max_s` (10 s) of driving → ESCAPE, and the scan after it does not choose straight ahead: the twin's rover yaws about 1.5°/s with no turn command, enough to bring an obstacle that was beside the path, where the head does not look, into it; and the time limit is all that ends a push on something below the beam when nothing near is ahead, so it backs off over the floor it just drove before looking elsewhere. The firmware reports BLOCKED → ESCAPE. Stuck → ESCAPE. |
 | ESCAPE | Reverses at `--speed` for 1.5 s. Reversing is blind (no rear sensor), so it does so at most once in 15 s; a second ESCAPE within that goes straight to the scan. | → SCAN. |
 
 **Stuck.** While cruising, returns in the way nearer than 2 m are compared bin by bin (and by sweep
@@ -93,8 +93,9 @@ Driving forward brings them nearer; pushing against something the sensor cannot 
 it, does not (the median change stays under 8 cm). Far returns are no evidence: the rover yaws as it
 drives, and on a wall 3 m off 10° of yaw moves the beam half a metre sideways. With nothing near in
 the way, the CRUISE time limit bounds a push on something unseen. A `--speed` below what moves the
-rover on its floor looks like stuck too. After a stuck ESCAPE the next scan does not choose straight
-ahead.
+rover on its floor looks like stuck too. After a stuck or time-limit ESCAPE the next scan does not choose straight
+ahead; after a stuck one, the TURN pivots at least `unseen_pivot_s` (1 s) before it checks, because no
+reading shows where the thing it pushed on ends (and straight past it looks open).
 
 **No progress.** A CRUISE that drove less than 3 s (or ended stuck) made no progress. Three in a row,
 or 45 s without a CRUISE that did: the rover turns the body toward the side the head sees (or the
@@ -110,10 +111,10 @@ sensor jitters by tens of centimetres between samples at one angle.
 ## Evidence in simulation
 
 `make wander-test` (and so `make prepush`) runs the wander for 120 s in the real simulated stack
-(the MuJoCo twin with the firmware core, and roverd) from five start poses at once: the centre, facing
-a wall 1 m away, nose into a corner, and the corner and the wall again with the head limited to
-−15…+70° (the real rover's today). The
-wander finds the simulator through the registry, as `make wander` does. From the twin's pose file and
+(the MuJoCo twin with the firmware core, and roverd) from three start poses at once: the centre, facing
+a wall 1 m away, and nose into a corner. The twin's head is symmetric (the description's ±90°, so the
+wander scans ±70°): the real rover's cable stop is temporary, and the blind-side rules are checked on
+hand-made readings in `tests/test_wander.py`. The wander finds the simulator through the registry, as `make wander` does. From the twin's pose file and
 the bus each run must: keep at least 5 cm between the body and every wall, crate and box the sensor
 can see; not stay in contact with an obstacle below the beam for more than 10 s; drive more than
 2.5 m and reach at least two cells of a 3 × 3 grid over the room; scan and turn at least once; see
@@ -134,7 +135,7 @@ behaviour's decisions on hand-made readings.
   missed surface is caught only by the stuck check, after contact.
 - **Below the beam.** The beam is 28 cm above the floor. The twin's crate2 (20 cm tall) is invisible
   to it; so is anything low in a real room. The rover will touch such things; the stuck check gets it
-  off them when something near is ahead, the CRUISE time limit otherwise.
+  off them when something near is ahead, the CRUISE time limit (a back-off and a turn) otherwise.
 - **Speed and turn rate.** In the twin 0.35 drives at about 8.5 cm/s and a pivot at 0.45 turns about
   45°/s, with a dead band below about 0.25 (friction). On carpet the dead band is likely wider (the
   turn effort ramps up when no rotation shows); on a hard floor the real rover may be much faster, and

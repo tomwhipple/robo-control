@@ -4,13 +4,13 @@
 
 States (docs/autonomy.md): SCAN (stopped, the head steps across its range) -> TURN (pivot until the
 forward range is as open as the chosen opening, then check either side) -> CRUISE (straight ahead, the
-head sweeping +-30 deg) -> SCAN when something in the forward arc comes within the stop distance;
+head sweeping +-20 deg) -> SCAN when something in the forward arc comes within the stop distance;
 ESCAPE (back up a little) when boxed in, when the firmware's stand-off refuses forward motion, or when
 the ranges stop changing while driving (stuck on something the sensor does not see).
 
 The rover has no odometry: nothing here assumes how far a command drives or turns. Every transition is
-decided on range readings; the only timed moves are the short ESCAPE reverse and the limits that end a
-state that is getting nowhere. The head's range comes from the robot description (it need not be
+decided on range readings; the only timed moves are the short ESCAPE reverse, the least pivot after
+pushing on something unseen, and the limits that end a state that is getting nowhere. The head's range comes from the robot description (it need not be
 symmetric): what the head cannot look at, the body turns to see.
 """
 from __future__ import annotations
@@ -69,6 +69,8 @@ class WanderConfig:
     stall_cycles: float = 3      # ... this many in a row: turn the body to look elsewhere ...
     stall_turns: float = 3       # ... and after this many of those, give up
     no_progress_s: float = 45.0  # the same when no CRUISE has driven short_cruise_s for this long
+    unseen_pivot_s: float = 1.0  # TURN after a stuck ESCAPE pivots at least this long before it checks:
+                                 # the sensor cannot see where the thing it pushed on ends
 
 
 class RangeFilter:
@@ -175,7 +177,9 @@ class Wander(Behaviour):
         self.good_cruises = 0
         self.stall_escalations = 0
         self.finished: str | None = None
-        self._avoid_ahead = False   # after a stuck ESCAPE: something unseen is straight ahead
+        self._avoid_ahead = ""      # after a stuck or time-limit ESCAPE ("stuck", "time limit"): something
+                                    # unseen may be straight ahead
+        self._min_pivot_s = 0.0
         # CRUISE
         self._bins: dict[int, deque[tuple[float, float]]] = {}
         self._history: list[tuple[float, tuple[int, int], float]] = []
@@ -270,13 +274,14 @@ class Wander(Behaviour):
         self._enter(SCAN, t, status)
 
     def _start_turn(self, t: float, side: int, status: str, target_cm: float | None = None,
-                    dip: bool = False) -> None:
+                    dip: bool = False, min_pivot_s: float = 0.0) -> None:
         self._side = side
         self._phase = "center"
         self._target_cm = max(self.cfg.clear_cm, target_cm or 0.0)
         # A no-progress turn must first look away (the watched side passing something near) before an
         # open reading can end it, or it would end where it started.
         self._dip_needed = dip
+        self._min_pivot_s = min_pivot_s
         self._turn_side, self._back_s, self._seg_s = side, None, 0.0
         self._watch = (self._clamp_pan(-side * self.cfg.cruise_arc_deg), self.cfg.backstop_cm + self.cfg.hysteresis_cm)
         self._clear_since = None
@@ -346,7 +351,9 @@ class Wander(Behaviour):
             return Setpoint(pan=target)
         results = self._sweep.results
         best = self.choose(results)
-        self._avoid_ahead = False
+        # After pushing on something unseen, the readings cannot tell where it ends: turn a little first.
+        min_pivot = self.cfg.unseen_pivot_s if self._avoid_ahead == "stuck" else 0.0
+        self._avoid_ahead = ""
         if best is None:
             widest = max(self.window(results), key=lambda x: x[1])
             blind = self.blind_side
@@ -365,7 +372,7 @@ class Wander(Behaviour):
                 right = sum(r for a, r in results if a < 0)
                 side = 1 if left >= right else -1
                 self._start_turn(t, side, f"TURN: boxed in (widest opening {widest[1]:.0f} cm), "
-                                          f"pivoting {self._side_name(side)} until clear")
+                                          f"pivoting {self._side_name(side)} until clear", min_pivot_s=min_pivot)
             else:
                 self._start_escape(t, "boxed", f"ESCAPE: boxed in, widest opening {widest[1]:.0f} cm at "
                                                f"{widest[0]:+.0f} deg; backing up")
@@ -378,7 +385,8 @@ class Wander(Behaviour):
         else:
             side = sign(angle)
             self._start_turn(t, side, f"TURN: {self._side_name(side)} toward {angle:+.0f} deg "
-                                      f"(opening {opening:.0f} cm)", target_cm=0.9 * opening)
+                                      f"(opening {opening:.0f} cm)", target_cm=min(0.9 * opening, opening - 50),
+                             min_pivot_s=min_pivot)
         return Setpoint(pan=target)
 
     @staticmethod
@@ -480,11 +488,13 @@ class Wander(Behaviour):
                 self._side = self._turn_side
                 trail, lead = lead, trail
                 lead_ok = ok(lead, got.get(lead, c.far_cm))
-            elif not lead_ok and ahead_ok and ok(trail, got.get(trail, c.far_cm)) and self._back_s is None:
+            elif not lead_ok and ahead_ok and ok(trail, got.get(trail, c.far_cm)) and self._back_s is None \
+                    and -self._side != self.blind_side:
                 # Only the leading side is in the way: the pivot has just reached something, and the
                 # headings it passed were clear. Pivoting on would sweep the heading across it; turn back
                 # instead (once per TURN, and no longer than the pivot that got here: headings the head
-                # has watched go by) until the leading side clears.
+                # has watched go by) until the leading side clears. Never toward a blind side: the
+                # trailing watch did not see that side's flank of the headings it passed.
                 self._back_s = self._seg_s
                 self._side = -self._side
             if self._side != self._turn_side:
@@ -524,7 +534,7 @@ class Wander(Behaviour):
         if reading is not None:
             if self._dip_needed and reading < c.backstop_cm:
                 self._dip_needed = False
-            if reading > need and not self._dip_needed:
+            if reading > need and not self._dip_needed and self._pivot_s >= self._min_pivot_s:
                 self._clear_since = self._clear_since or t
                 if t - self._clear_since >= c.confirm_s:
                     self._phase = "check"
@@ -564,7 +574,12 @@ class Wander(Behaviour):
         if self._drive_start is None:
             self._drive_start = t
         if t - self._drive_start >= c.cruise_max_s:
-            self._start_scan(t, f"SCAN: {c.cruise_max_s:.0f} s of cruising; looking around again", pan)
+            # The time limit is all that bounds a push on something below the beam with nothing near
+            # beyond it (the stuck check needs a near return): back off over the floor just driven, then
+            # look elsewhere than straight on, or the next scan would choose the same push.
+            self._avoid_ahead = "time limit"
+            self._start_escape(t, "time limit", f"ESCAPE: {c.cruise_max_s:.0f} s of cruising; in case it is "
+                                                "pushing on something unseen, backing up, then looking elsewhere")
             return Setpoint(pan=pan)
         if pan is not None:
             # Turn back only after dwelling settle_s at each end: the servo lags the reported angle, and
@@ -593,7 +608,7 @@ class Wander(Behaviour):
                 self._start_scan(t, f"SCAN: {r:.0f} cm at {angle:+.0f} deg, {why}", pan)
                 return Setpoint(pan=pan)
         if self._stuck(t):
-            self._avoid_ahead = True
+            self._avoid_ahead = "stuck"
             self._drive_start = None    # pushing on something unseen is not progress (the guard counts it)
             self._start_escape(t, "stuck", f"ESCAPE: no return got nearer in {c.stuck_s:.0f} s of driving; "
                                            "stuck on something the sensor misses? backing up")
