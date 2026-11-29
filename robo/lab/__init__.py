@@ -37,8 +37,8 @@ def _has_cv2(python: str) -> bool:
 
 def vision_python() -> str | None:
     """An interpreter with OpenCV (cv2.aruco): `ROBO_VISION_PYTHON` if set; else this one if it has it; else the
-    biped repo's venv, whose opencv-python-headless is the reviewed copy on the lab server (robo-control's own venv
-    has none until a dependency review adds it; docs/lab-tags.md)."""
+    biped repo's venv. robo-control's own venv has opencv-python-headless 5.0.0.93 since its dependency review
+    (~/code/claude-runs/reviews/robo-control-42-opencv.review.md on the lab server; docs/lab-tags.md)."""
     env = os.environ.get("ROBO_VISION_PYTHON")
     if env:
         return env if _has_cv2(env) else None
@@ -59,6 +59,9 @@ def vision_env() -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO)
     env.pop("PYTHONHOME", None)
+    # Dependency review (#42) condition 2: the bundled FFmpeg has known CVEs and nothing here needs it; frames
+    # arrive as JPEG over the relay. Keep OpenCV's video I/O off FFmpeg.
+    env["OPENCV_VIDEOIO_PRIORITY_FFMPEG"] = "0"
     return env
 
 

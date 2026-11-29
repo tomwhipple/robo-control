@@ -97,13 +97,15 @@ of the distance from tag 20. On the real 11-16 biped frames (1080p) the pipeline
 numbers: tags 11 and 12 together reproject at 7.7 px under the nominal torso mounts (rejected, as the biped's
 `calibrate.py` warns), tag 11 alone gives the same torso position in two frames of the same scene to 2 mm.
 
-**Where OpenCV comes from.** robo-control's venv has no OpenCV yet. The image work (`robo.lab.vision`, `calibrate`,
+**Where OpenCV comes from.** robo-control's venv has opencv-python-headless 5.0.0.93, added after a dependency
+review (2026-11-29, record on the lab server in `~/code/claude-runs/reviews/robo-control-42-opencv.review.md`; it
+also covers the biped venv's copy of the same wheel). Install only from that review's hash-pinned file. The image work (`robo.lab.vision`, `calibrate`,
 `sheet`, `synth`) imports only the standard library, numpy, OpenCV and each other, and runs as a subprocess under
 the first interpreter that has `cv2.aruco`: `ROBO_VISION_PYTHON` if set, else robo-control's own Python, else the
-biped repo's venv (`../robot/.venv`, opencv-python-headless 5.0.0.93). The bus side stays in robo-control's venv
-and talks to it over a pipe (frames in, JSON out). When opencv-python-headless is added to robo-control's
-requirements (after a dependency review), the same code runs in one venv with no change. The tests that need
-OpenCV are skipped where neither has it.
+biped repo's venv (`../robot/.venv`). The bus side talks to it over a pipe (frames in, JSON out). Review
+conditions: video I/O never goes through OpenCV's bundled FFmpeg (`vision_env()` sets
+`OPENCV_VIDEOIO_PRIORITY_FFMPEG=0`), and a process that has imported `cv2` starts no child processes without a
+cleaned `LD_LIBRARY_PATH` (opencv-python#1268). The tests that need OpenCV are skipped where it is missing.
 
 ## Checks
 
