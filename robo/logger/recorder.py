@@ -395,6 +395,7 @@ class Recorder:
         if s is None:
             return
         self._recording = False
+        self._finish_video(s)
         try:
             s["writer"].finish()
             s["file"].close()
@@ -402,6 +403,25 @@ class Recorder:
             self._write_manifest(final=self.error is None)
             self._sess = None
             self._dirty = False
+
+    @staticmethod
+    def _finish_video(s: dict[str, Any]) -> None:
+        """The session is over, so no camera is still recording: whatever report was lost (the camera side may
+        have been stopped after the logger), take the frame count and end time from the frames file."""
+        for v in s["video"].values():
+            v["active"] = False
+            try:
+                with open(s["dir"] / v["frames_path"], "rb") as f:
+                    size = f.seek(0, 2)
+                    f.seek(max(0, size - 4096))
+                    rows = f.read().decode("ascii", "replace").split("\n")[:-1]  # complete rows only
+                last = rows[-1].split(",") if rows else []
+                if len(last) == 5 and last[0].isdigit() and last[1].isdigit():
+                    v["frames"] = int(last[0]) + 1
+                    v["end_ns"] = max(v["end_ns"], int(last[1]))
+                    s["end_ns"] = max(s["end_ns"], v["end_ns"])
+            except (OSError, ValueError):
+                pass
 
     def _fail(self, exc: Exception) -> None:
         text = f"recording failed: {exc!r}"

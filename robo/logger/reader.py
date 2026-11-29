@@ -153,17 +153,24 @@ class Video:
     _frames: list[Frame] | None = field(default=None, repr=False, compare=False)
 
     def frames(self) -> list[Frame]:
-        """Every frame in the file, in capture order; read from the frames file (which a crash leaves intact)."""
+        """Every frame in the file, in capture order, read from the frames file. A row cut off by a crash, or
+        one that points past the end of the video file, ends the list."""
         if self._frames is None:
             out: list[Frame] = []
             try:
-                with open(self.frames_path, newline="") as f:
-                    for row in csv.DictReader(f):
-                        try:
-                            out.append(Frame(int(row["index"]), int(row["capture_ns"]), int(row["rx_ns"]),
-                                             int(row["offset"]), int(row["length"])))
-                        except (KeyError, ValueError, TypeError):
-                            break  # a row cut off by a crash
+                size = self.path.stat().st_size
+                text = self.frames_path.read_text()
+                lines = text.split("\n")
+                lines = lines[:-1]  # the text after the last newline is an unfinished row
+                for row in csv.DictReader(lines):
+                    try:
+                        fr = Frame(int(row["index"]), int(row["capture_ns"]), int(row["rx_ns"]),
+                                   int(row["offset"]), int(row["length"]))
+                    except (KeyError, ValueError, TypeError):
+                        break
+                    if fr.offset < 0 or fr.length <= 0 or fr.offset + fr.length > size:
+                        break
+                    out.append(fr)
             except OSError:
                 pass
             self._frames = out
@@ -192,10 +199,20 @@ def list_videos(session: str | Path, robot: str | None = None, camera: str | Non
     except (OSError, ValueError):
         return []
     out: list[Video] = []
-    for e in entries:
+    root = d.resolve()
+    for i, e in enumerate(entries):
         if (robot is not None and e.get("robot") != robot) or (camera is not None and e.get("camera") != camera):
             continue
-        out.append(Video(e.get("robot", ""), e.get("camera", ""), d / e["path"], d / e["frames_path"],
+        paths = []
+        for k in ("path", "frames_path"):
+            rel = e.get(k)
+            if not isinstance(rel, str) or not rel:
+                raise ValueError(f"{d / 'manifest.json'}: video entry {i} has no {k!r}")
+            p = (d / rel).resolve()
+            if Path(rel).is_absolute() or not p.is_relative_to(root):
+                raise ValueError(f"{d / 'manifest.json'}: video entry {i}: {k} {rel!r} is outside the session directory")
+            paths.append(d / rel)
+        out.append(Video(e.get("robot", ""), e.get("camera", ""), paths[0], paths[1],
                          e.get("start_ns", 0), e.get("end_ns", 0), e.get("frames", 0),
                          e.get("format", "mjpeg-concat"), e.get("timestamp_source", "camera"),
                          bool(e.get("active"))))

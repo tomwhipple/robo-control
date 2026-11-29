@@ -79,10 +79,9 @@ def test_session_records_camera_with_frame_times(net, tmp_path):
         assert wait_for(lambda: (net.info("sim", {"mast": src.url}), activity(net),
                                  any(s.recording for s in states))[-1])
         time.sleep(2.5)
-        vid.stop()          # the final report goes out before the logger finishes
-        time.sleep(0.5)
     finally:
-        rec.stop()
+        rec.stop()          # the logger goes first, as in a launch's shutdown: its closing report is lost
+        vid.stop()
         src.close()
     (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     m = json.loads((d / "manifest.json").read_text())
@@ -91,13 +90,14 @@ def test_session_records_camera_with_frame_times(net, tmp_path):
     assert (e["robot"], e["camera"]) == ("sim", "mast")
     assert e["path"].startswith("video/") and e["frames_path"].endswith(".frames.csv")
     assert (d / e["path"]).is_file() and (d / e["frames_path"]).is_file()
-    assert e["frames"] >= 20 and not e["active"] and e["timestamp_source"] == "camera"
+    assert e["frames"] >= 6 and not e["active"] and e["timestamp_source"] == "camera"
 
     (v,) = reader.list_videos(d)
     frames = v.frames()
     assert len(frames) == e["frames"]
     times = [f.capture_ns for f in frames]
     assert times == sorted(set(times)), "capture times strictly increase"
+    assert all(b - a >= 0.19e9 for a, b in zip(times, times[1:])), "capped at 5 fps"
     assert m["start_ns"] <= times[0] and times[-1] <= m["end_ns"]
     assert (e["start_ns"], e["end_ns"]) == (times[0], times[-1])
     assert (d / e["path"]).stat().st_size == sum(f.length for f in frames)
@@ -126,10 +126,9 @@ def test_pause_closes_the_file_and_resume_starts_another(net, tmp_path):
         states.clear()
         assert wait_for(lambda: (activity(net), any(s.recording for s in states))[-1])
         time.sleep(1.0)
-        vid.stop()
-        time.sleep(0.5)
     finally:
         rec.stop()
+        vid.stop()
         src.close()
     (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     videos = reader.list_videos(d, "sim", "mast")
@@ -145,13 +144,72 @@ def test_real_robots_are_not_recorded_by_default(net, tmp_path):
         assert wait_for(lambda: (net.info("real", {"bench": src.url}, simulated=False), activity(net, "real"),
                                  any(s.recording for s in states))[-1])
         time.sleep(1.5)
-        vid.stop()
     finally:
         rec.stop()
+        vid.stop()
         src.close()
     (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     assert json.loads((d / "manifest.json").read_text())["video"] == []
     assert not (d / "video").exists()
+
+
+def test_camera_that_never_sends_a_frame_leaves_nothing(net, tmp_path):
+    rec, vid, states = start_stack(net, tmp_path)
+    try:
+        assert wait_for(lambda: (net.info("sim", {"mast": f"http://127.0.0.1:{free_port()}/none"}), activity(net),
+                                 any(s.recording for s in states))[-1])
+        time.sleep(1.5)
+    finally:
+        rec.stop()
+        vid.stop()
+    (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    assert json.loads((d / "manifest.json").read_text())["video"] == []
+    assert not list(d.glob("video/*"))
+
+
+def test_low_disk_stops_recording(net, tmp_path):
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=20).start()
+    rec = Recorder(net.logbus, tmp_path, idle_s=60.0, preroll_s=1.0)
+    rec.start()
+    vid = VideoRecorder(net.cambus, min_free_gb=10**6)   # more than any disk has
+    vid.start()
+    states: list[pb.SessionState] = []
+    net.pub.subscribe(bus.session_key("state"), lambda k, m: states.append(m))
+    try:
+        assert wait_for(lambda: (net.info("sim", {"mast": src.url}), activity(net),
+                                 any(s.recording for s in states))[-1])
+        time.sleep(1.5)
+    finally:
+        rec.stop()
+        vid.stop()
+        src.close()
+    (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    assert json.loads((d / "manifest.json").read_text())["video"] == [] and not list(d.glob("video/*"))
+
+
+def test_bare_x_timestamp_is_receipt_time():
+    from robo.logger.video import capture_ns
+    assert capture_ns({"x-timestamp-ns": "123"}) == 123
+    assert capture_ns({"x-timestamp": "1.5"}) is None
+
+
+def test_reader_rejects_paths_outside_the_session_and_missing_keys(tmp_path):
+    for entry, text in (({"robot": "r", "camera": "c", "path": "../x.mjpg", "frames_path": "v/f.csv"}, "outside"),
+                        ({"robot": "r", "camera": "c", "path": "/etc/passwd", "frames_path": "v/f.csv"}, "outside"),
+                        ({"robot": "r", "camera": "c", "path": "v/a.mjpg"}, "frames_path")):
+        (tmp_path / "manifest.json").write_text(json.dumps({"video": [entry]}))
+        with pytest.raises(ValueError, match=text):
+            reader.list_videos(tmp_path)
+
+
+def test_reader_drops_frames_past_the_end_of_the_file(tmp_path):
+    (tmp_path / "v").mkdir()
+    (tmp_path / "v" / "a.mjpg").write_bytes(b"AABB")
+    (tmp_path / "v" / "a.csv").write_text("index,capture_ns,rx_ns,offset,length\n0,1,1,0,2\n1,2,2,2,2\n2,3,3,4,2\n")
+    (tmp_path / "manifest.json").write_text(json.dumps({"video": [
+        {"robot": "r", "camera": "c", "path": "v/a.mjpg", "frames_path": "v/a.csv"}]}))
+    (v,) = reader.list_videos(tmp_path)
+    assert [f.index for f in v.frames()] == [0, 1]
 
 
 def test_reader_without_video_and_with_a_cut_off_frames_file(tmp_path):

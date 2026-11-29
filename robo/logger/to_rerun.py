@@ -43,6 +43,7 @@ COMMANDED, APPLIED, MEASURED = (31, 119, 180), (255, 127, 14), (44, 160, 44)
 SEVERITY = {pb.SEVERITY_ERROR: "ERROR", pb.SEVERITY_WARNING: "WARN"}
 FLUSH_ROWS = 50_000
 DEFAULT_WINDOW_S = 30.0
+VIDEO_MAX_FPS = 5.0   # frames sent to the viewer per camera, at most
 
 
 def ep(*parts: str) -> str:
@@ -318,7 +319,11 @@ def _log_video(session: str | Path, shape: Shape) -> None:
         _shape_of(v.robot, shape).cameras.add(v.camera)
         path = ep("robots", v.robot, "camera", v.camera)
         with open(v.path, "rb") as f:
+            last = -10**18
             for fr in frames:
+                if fr.capture_ns - last < 1e9 / VIDEO_MAX_FPS:
+                    continue
+                last = fr.capture_ns
                 f.seek(fr.offset)
                 rr.set_time(SRC, timestamp=np.datetime64(fr.capture_ns, "ns"))
                 rr.set_time(LOG, timestamp=np.datetime64(fr.rx_ns, "ns"))

@@ -7,12 +7,14 @@ with its capture time) into the session directory, and reports the file on
 `<ns>/robot/<id>/camera/<name>/video` (`VideoRecording`) so the logger lists it in the manifest. When
 recording pauses or the session ends the files are closed; the next segment starts the next file.
 
-Only cameras of simulated robots are recorded unless `--include-real`.
+Frames are capped at `--max-fps` (5), recording stops when the disk has under `--min-free-gb` (2) free, and the
+files are created at a camera's first frame. Only cameras of simulated robots are recorded unless `--include-real`.
 """
 from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import signal
 import sys
 import threading
@@ -27,8 +29,12 @@ from robo import bus as robo_bus
 FORMAT = "mjpeg-concat"
 FRAMES_HEADER = "index,capture_ns,rx_ns,offset,length\n"
 REPORT_PERIOD_S = 2.0
+DEFAULT_MAX_FPS = 5.0
+DEFAULT_MIN_FREE_GB = 2.0
+RECONNECT_MAX_S = 10.0
+DISK_CHECK_S = 1.0
 STATE_STALE_S = 3.0
-RECONNECT_S = 1.0
+RECONNECT_S = 1.0  # first retry; doubles up to RECONNECT_MAX_S
 READ_TIMEOUT_S = 3.0
 POLL_S = 0.1
 
@@ -66,39 +72,51 @@ def parse_parts(resp: Any, boundary: str | None, stop: threading.Event):
 
 
 def capture_ns(headers: dict[str, str]) -> int | None:
-    """The camera's capture time (UTC ns) from X-Timestamp-Ns, or X-Timestamp (s); None if it sent neither."""
+    """The camera's capture time (UTC ns), from `X-Timestamp-Ns` only; None otherwise.
+
+    A bare `X-Timestamp` (rovercam) is the time it sent the frame, not the capture, so it counts as no stamp."""
     try:
         return int(headers["x-timestamp-ns"])
-    except (KeyError, ValueError):
-        pass
-    try:
-        return int(float(headers["x-timestamp"]) * 1e9)
     except (KeyError, ValueError):
         return None
 
 
+def _log_once(seen: set[str], what: str, exc: BaseException) -> None:
+    kind = f"{what}:{type(exc).__name__}"
+    if kind not in seen:
+        seen.add(kind)
+        print(f"video: {what}: {exc!r} (further errors of this kind are not logged)", file=sys.stderr, flush=True)
+
+
 class CameraRecording:
-    """One camera writing one file pair for one segment of a session."""
+    """One camera writing one file pair for one segment of a session.
+
+    The files are created, and the recording reported, at the first frame: a camera that sends nothing leaves
+    no empty file and no entry."""
 
     def __init__(self, bus: robo_bus.Bus, session_id: str, session_dir: Path, robot: str, camera: str,
-                 url: str, n: int) -> None:
+                 url: str, n: int, max_fps: float = DEFAULT_MAX_FPS,
+                 min_free_bytes: int = int(DEFAULT_MIN_FREE_GB * 1e9)) -> None:
         self.bus, self.session_id, self.robot, self.camera, self.url = bus, session_id, robot, camera, url
+        self.session_dir = session_dir
         stem = f"{_safe(robot)}-{_safe(camera)}-{n}"
         self.rel = f"video/{stem}.mjpg"
         self.frames_rel = f"video/{stem}.frames.csv"
-        (session_dir / "video").mkdir(exist_ok=True)
-        self._video = open(session_dir / self.rel, "wb")
-        self._frames = open(session_dir / self.frames_rel, "w")
-        self._frames.write(FRAMES_HEADER)
-        self._frames.flush()
+        self.min_interval_ns = int(1e9 / max_fps) if max_fps > 0 else 0
+        self.min_free_bytes = min_free_bytes
+        self._video: Any = None
+        self._frames: Any = None
         self._stop = threading.Event()
         self._resp: Any = None
+        self._errors: set[str] = set()
         self.frames = 0
         self.start_ns = 0
         self.end_ns = 0
         self.source = "camera"
+        self.halted = False   # stopped for lack of disk space
         self._offset = 0
         self._last_report = 0.0
+        self._last_disk = 0.0
         self._thread = threading.Thread(target=self._run, name=f"video {robot}/{camera}", daemon=True)
         self._thread.start()
 
@@ -113,10 +131,12 @@ class CameraRecording:
         self._thread.join(timeout=5)
         for f in (self._video, self._frames):
             try:
-                f.close()
+                if f is not None:
+                    f.close()
             except OSError:
                 pass
-        self._report(False)
+        if self.frames:
+            self._report(False)
 
     def _report(self, active: bool) -> None:
         self._last_report = time.monotonic()
@@ -126,11 +146,12 @@ class CameraRecording:
                 start_ns=self.start_ns, end_ns=self.end_ns, frames=self.frames, active=active, format=FORMAT,
                 timestamp_source=self.source))
         except Exception as exc:
-            print(f"video: report failed: {exc!r}", file=sys.stderr, flush=True)
+            _log_once(self._errors, "report failed", exc)
 
     def _run(self) -> None:
-        self._report(True)
-        while not self._stop.is_set():
+        delay = RECONNECT_S
+        while not self._stop.is_set() and not self.halted:
+            got = self.frames
             try:
                 self._resp = urllib.request.urlopen(self.url, timeout=READ_TIMEOUT_S)
                 boundary = None
@@ -140,9 +161,12 @@ class CameraRecording:
                         boundary = part[len("boundary="):].strip('"')
                 for jpeg, headers, rx in parse_parts(self._resp, boundary, self._stop):
                     self._write(jpeg, capture_ns(headers), rx)
-            except Exception:
+                    if self.halted:
+                        break
+            except Exception as exc:
                 if self._stop.is_set():
                     return
+                _log_once(self._errors, f"{self.robot}/{self.camera} {self.url}", exc)
             finally:
                 if self._resp is not None:
                     try:
@@ -150,14 +174,37 @@ class CameraRecording:
                     except Exception:
                         pass
                     self._resp = None
-            self._stop.wait(RECONNECT_S)
+            delay = RECONNECT_S if self.frames > got else min(delay * 2, RECONNECT_MAX_S)
+            self._stop.wait(delay)
+
+    def _open(self) -> None:
+        (self.session_dir / "video").mkdir(exist_ok=True)
+        self._video = open(self.session_dir / self.rel, "wb")
+        self._frames = open(self.session_dir / self.frames_rel, "w")
+        self._frames.write(FRAMES_HEADER)
+        self._frames.flush()
+
+    def _disk_low(self) -> bool:
+        now = time.monotonic()
+        if self.frames and now - self._last_disk < DISK_CHECK_S:
+            return False
+        self._last_disk = now
+        return shutil.disk_usage(self.session_dir).free < self.min_free_bytes
 
     def _write(self, jpeg: bytes, cap: int | None, rx: int) -> None:
         if cap is None:
-            # A camera that sends no capture time is recorded at receipt, and the entry says so.
+            # No capture time from the camera: recorded at receipt, and the entry says so.
             cap, self.source = rx, "receipt"
-        if cap <= self.end_ns:
-            return  # capture times only go forward; a repeated or reordered frame is dropped
+        if cap <= self.end_ns or cap - self.end_ns < self.min_interval_ns:
+            return  # frame-rate cap; capture times only go forward (a repeated or reordered frame is dropped)
+        if self._disk_low():
+            self.halted = True
+            print(f"video: {self.robot}/{self.camera}: free disk space below "
+                  f"{self.min_free_bytes / 1e9:.1f} GB, recording stopped", file=sys.stderr, flush=True)
+            return
+        first = self._video is None
+        if first:
+            self._open()
         self._video.write(jpeg)
         self._video.flush()
         self._frames.write(f"{self.frames},{cap},{rx},{self._offset},{len(jpeg)}\n")
@@ -166,14 +213,17 @@ class CameraRecording:
         self.frames += 1
         self.start_ns = self.start_ns or cap
         self.end_ns = cap
-        if time.monotonic() - self._last_report >= REPORT_PERIOD_S:
+        if first or time.monotonic() - self._last_report >= REPORT_PERIOD_S:
             self._report(True)
 
 
 class VideoRecorder:
-    def __init__(self, bus: robo_bus.Bus, include_real: bool = False) -> None:
+    def __init__(self, bus: robo_bus.Bus, include_real: bool = False, max_fps: float = DEFAULT_MAX_FPS,
+                 min_free_gb: float = DEFAULT_MIN_FREE_GB) -> None:
         self.bus = bus
         self.include_real = include_real
+        self.max_fps = max_fps
+        self.min_free_bytes = int(min_free_gb * 1e9)
         self._lock = threading.Lock()
         self._cameras: dict[tuple[str, str], str] = {}
         self._state: tuple[float, pb.SessionState] | None = None
@@ -239,18 +289,23 @@ class VideoRecorder:
             if (rid, name) not in self._active:
                 n = len(list((session_dir / "video").glob(f"{_safe(rid)}-{_safe(name)}-*.mjpg"))) + 1 \
                     if (session_dir / "video").is_dir() else 1
-                self._active[(rid, name)] = CameraRecording(self.bus, s.session_id, session_dir, rid, name, url, n)
+                self._active[(rid, name)] = CameraRecording(self.bus, s.session_id, session_dir, rid, name, url, n,
+                                                        self.max_fps, self.min_free_bytes)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m robo.logger.video", description=__doc__.split("\n\n")[0])
     ap.add_argument("--include-real", action="store_true", help="also record cameras of robots that are not simulated")
+    ap.add_argument("--max-fps", type=float, default=DEFAULT_MAX_FPS, help="most frames per second recorded per camera")
+    ap.add_argument("--min-free-gb", type=float, default=DEFAULT_MIN_FREE_GB,
+                    help="stop recording when the session's disk has less free space than this")
     args = ap.parse_args(argv)
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     bus = robo_bus.Bus()
-    rec = VideoRecorder(bus, include_real=args.include_real)
+    rec = VideoRecorder(bus, include_real=args.include_real, max_fps=args.max_fps,
+                        min_free_gb=args.min_free_gb)
     rec.start()
     print(f"video: ns={robo_bus.namespace()}", file=sys.stderr, flush=True)
     stop.wait()

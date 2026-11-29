@@ -52,30 +52,45 @@ recording, is printed to stderr, written to the manifest, and announced as a `No
 
 Video does not travel on the bus. The camera records itself and the logger only lists the files.
 
-**Who starts and stops it.** `python -m robo.logger.video` (`robo/logger/video.py`) stands beside the cameras; a
-simulated launch (`make console ROBOT=rover`, `python -m robo.launch --sim`) starts it next to the logger. It follows
+**Who starts and stops it.** `python -m robo.logger.video` (`robo/logger/video.py`) stands beside the cameras. It is
+opt-in, because the twin renders every camera on the CPU while a client is connected (about 1.2 MB/s of JPEG at
+15 fps): a simulated launch starts it next to the logger only with `--video`
+(`make console ROBOT=rover SIM=1 VIDEO=1`, `python -m robo.launch --robot rover --sim --video`). It follows
 `<ns>/session/state`: while the logger is recording (and the state is fresh, under 3 s old) it opens every camera in
 the `Info.cameras` of the robots it has seen and writes into the session directory; when recording pauses
 (idle), the session ends or the logger disappears it closes the files. The next segment of the session starts
-new files (`-2`, ...). Only robots whose `Info.simulated` is set are recorded, unless `--include-real`.
+new files (`-2`, ...). Recording starts about a second after a segment begins (the recorder learns of it from the
+1 Hz `session/state`), so the preroll has no video. The files and the entry are created at a camera's first frame,
+so a camera that sends nothing leaves neither. A connection that fails is retried with a growing delay (1 s up to
+10 s), and the first error of each kind is printed to stderr. Only robots whose `Info.simulated` is set are recorded, unless `--include-real`.
+
+**Cost limits.** At most `--max-fps` (default 5) frames per second are kept per camera (by capture time). Recording
+stops, with a message on stderr, when the disk holding the session has under `--min-free-gb` (default 2) free. The
+History conversion sends the viewer at most 5 frames per second per camera, so the `.rrd` stays a fraction of the
+video.
 
 **Files**, per camera and segment, in `video/`:
 
 - `<robot>-<camera>-<n>.mjpg`: the camera's JPEGs exactly as received, back to back (no new dependency; any
   tool that splits on JPEG start/end markers reads it, or use the offsets below).
 - `<robot>-<camera>-<n>.frames.csv`: `index,capture_ns,rx_ns,offset,length`, one row per frame. `capture_ns` is the
-  camera's `X-Timestamp-Ns` (UTC ns, the telemetry clock; `X-Timestamp` in seconds is accepted), `rx_ns` when the
+  camera's `X-Timestamp-Ns` (UTC ns, the telemetry clock; a bare `X-Timestamp`, which rovercam sends at transmit time,
+is not a capture time and counts as none), `rx_ns` when the
   recorder received it, `offset`/`length` locate the JPEG in the `.mjpg`. Rows are flushed per frame, so a crash
   loses at most the last one. Capture times strictly increase (a repeated or reordered frame is dropped).
 
 **Reporting.** For each file the recorder publishes `VideoRecording` on `<ns>/robot/<id>/camera/<name>/video` (on
 start, every 2 s, and with `active = false` on close). The logger lists it under `video` in the manifest (matched
 to its session by `session_id`; paths are relative to the session directory), widens the session's `end_ns` to cover
-the last frame, and also records the message in the MCAP. `timestamp_source` is `camera`, or `receipt` for a camera
+the last frame, and also records the message in the MCAP. When the session is finalised the logger marks every entry inactive and takes `frames` and `end_ns` from the
+tail of the frames file, so a closing report lost at shutdown costs nothing (a launch also stops the recorder
+first). `timestamp_source` is `camera`, or `receipt` for a camera
 that sends no capture time: its frames are stamped on receipt and the timing error is the stream's latency.
 
 **Reading.** `reader.list_videos(session, robot=None, camera=None)` returns `Video` objects (paths made absolute;
-`frames()`, `nearest(t_ns)`, `jpeg(frame)`); `reader.nearest_frame(session, t_ns, robot, camera)` finds the closest
+`frames()`, `nearest(t_ns)`, `jpeg(frame)`); A frames row cut off by a crash, or pointing past the end of the video file, ends the list; a manifest path that is
+absolute or leaves the session directory, or an entry missing a key, raises `ValueError`.
+`reader.nearest_frame(session, t_ns, robot, camera)` finds the closest
 frame over all of a camera's files. The History conversion logs each frame as a Rerun `EncodedImage` at
 `/robots/<id>/camera/<name>` on `source_time` = capture time, and the robot's tab gets a camera view, so the
 viewer shows the frame at the cursor beside the plots.

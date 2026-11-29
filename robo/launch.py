@@ -99,6 +99,14 @@ class Run:
             time.sleep(0.05)
 
     def stop_all(self) -> None:
+        # The video recorder goes first: it sends its closing report while the logger is still listening.
+        for name, proc in self.procs:
+            if name == "video" and proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         for _, proc in reversed(self.procs):
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
@@ -153,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--robot", help="robot id in robots.json (default: choose in the New Connection dialog)")
     ap.add_argument("--sim", action="store_true", help="run the robot's simulated twin locally")
     ap.add_argument("--no-logger", action="store_true")
+    ap.add_argument("--video", action="store_true",
+                    help="with --sim: the simulated cameras record into the session (renders both cameras; docs/recording.md)")
     ap.add_argument("--no-console", action="store_true", help="run everything but the window, until interrupted")
     ap.add_argument("--bus-port", type=int, help="loopback TCP port for a simulated run's bus (default: a free one)")
     ap.add_argument("--run-dir", type=Path, help="scratch directory for this run (default: a new temp directory)")
@@ -212,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_dir=str(run.run_dir), started=time.time(), description=str(description_path)))
         if not args.no_logger:
             run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []), env, CHECKOUT)
-            if args.sim:  # the simulated cameras record into the logger's session (docs/recording.md)
+            if args.sim and args.video:  # opt in: the twin renders every camera while recording
                 run.start("video", [python, "-m", "robo.logger.video"] + extra.get("video", []), env, CHECKOUT)
         if args.no_console:
             print(f"{description['name']}: running without a console; logs in {run.run_dir}", flush=True)
