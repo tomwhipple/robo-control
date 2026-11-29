@@ -148,6 +148,10 @@ the manifest with `robot: lab` (`robots` then lists `lab` with nothing about it,
 `Info`). History shows them in a `lab` tab. The recorder writes into the session directory, so it runs on the
 machine the logger writes on; a session the logger writes elsewhere gets no bench video.
 
+**Robot poses** from these cameras (the robots' tags relative to the lab's reference tags) are published on
+`<ns>/lab/pose/<robot>` by the tag service while the session records, and recorded like any message, at their
+frames' times ([lab-tags.md](lab-tags.md)).
+
 **Frame times** are `receipt`: the relay passes the camera's JPEGs through but not the camera's timestamps, so each
 frame is stamped when the recorder receives it (mira's NTP clock). That is later than the exposure by the USB
 transfer, ffmpeg and the local HTTP hop: tens of milliseconds, not measured. The EMEET delivers about 20 frames a

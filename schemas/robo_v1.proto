@@ -234,3 +234,54 @@ message LabSimReply {
   string error = 3;               // why not, for the operator
   LabSimulator simulator = 4;     // START: the running simulator; STOP: the one stopped
 }
+
+// lab/pose/<robot>: a robot's pose in the lab frame, from a lab camera's view of the robot's tags and the lab's
+// reference tags (docs/lab-tags.md). One per processed frame in which the robot's tags were seen.
+// header.source_time_ns is the frame's time: the camera's capture time, else its receipt at the lab server.
+message LabPose {
+  Header header = 1;
+  string robot_id = 2;
+  string camera = 3;            // the lab camera (cameras.json name)
+  double x_m = 4;               // the robot's origin in the lab frame (origin at reference tag 20, z up)
+  double y_m = 5;
+  double z_m = 6;
+  double qw = 7;                // the robot frame's orientation in the lab frame (x forward, y left, z up)
+  double qx = 8;
+  double qy = 9;
+  double qz = 10;
+  double yaw_deg = 11;          // heading: the robot's x projected on the floor, from lab x, counter-clockwise
+  repeated uint32 tag_ids = 12; // the robot's tags this pose was solved from
+  double rms_px = 13;           // RMS reprojection error of their corners
+  bool ambiguous = 14;          // a single tag whose two planar solutions fit equally well: the tilt may be wrong
+  repeated uint32 reference_ids = 15; // the reference tags that located the camera
+  double reference_age_s = 16;  // since the reference was last seen (the camera is fixed; it may be hidden)
+  bool calibrated = 17;         // false: the camera's intrinsics are nominal, so distances are approximate
+  string timestamp_source = 18; // "camera" or "receipt" (as VideoRecording)
+}
+
+// One tag in one frame (LabTags).
+message LabTag {
+  uint32 id = 1;
+  string role = 2;              // "reference", "robot:<id>", "unknown"
+  float cx_px = 3;              // its centre in the image
+  float cy_px = 4;
+  float size_px = 5;            // mean edge length
+}
+
+// lab/camera/<name>/tags: every frame the tag service processed from a lab camera, with what it saw.
+message LabTags {
+  Header header = 1;            // source_time_ns = the frame's time (as LabPose)
+  string camera = 2;
+  repeated LabTag tags = 3;
+  bool located = 4;             // the camera's pose in the lab frame is known (a reference tag seen now or before)
+  double camera_x_m = 5;        // the camera's position in the lab frame, when located
+  double camera_y_m = 6;
+  double camera_z_m = 7;
+  double reference_rms_px = 8;
+  bool calibrated = 9;
+  uint32 width = 10;
+  uint32 height = 11;
+  float process_ms = 12;        // detection and solving time for this frame
+  uint32 skipped = 13;          // frames the camera sent that were not processed (busy), since the last LabTags
+  string timestamp_source = 14;
+}

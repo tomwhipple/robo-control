@@ -59,6 +59,16 @@ def camera_video_key(robot_id: str, camera: str) -> str:
     return robot_key(robot_id, f"camera/{camera}/video")
 
 
+def lab_pose_key(robot_id: str) -> str:
+    """`<ns>/lab/pose/<robot>`: the robot's pose in the lab frame from the lab cameras (docs/lab-tags.md)."""
+    return f"{namespace()}/lab/pose/{robot_id}"
+
+
+def lab_tags_key(camera: str) -> str:
+    """`<ns>/lab/camera/<camera>/tags`: what the tag service saw in each frame of a lab camera."""
+    return f"{namespace()}/lab/camera/{camera}/tags"
+
+
 def host_clock_key(host: str | None = None) -> str:
     return f"{namespace()}/host/{host or clock.hostname()}/clock"
 
@@ -75,6 +85,10 @@ def message_type(key: str) -> type | None:
         return pb.VideoRecording
     if host_of_clock_topic(topic):
         return pb.HostClock
+    if topic.startswith("lab/pose/"):
+        return pb.LabPose
+    if topic.startswith("lab/camera/") and topic.endswith("/tags"):
+        return pb.LabTags
     return MESSAGE_TYPES.get(topic)
 
 

@@ -1,0 +1,31 @@
+# The tag service: each robot's pose relative to the lab's reference tags, from the bench cameras, on
+# <ns>/lab/pose/<robot> (instance = the bus namespace, robo-lab-tags@robo for the lab bus). Follows
+# <ns>/session/state: reads the cameras in cameras.json only while the logger records. Publishes poses, never a
+# command. Installed by `make lab-services` (tools/lab_services.py), which fills in the paths; docs/lab-tags.md.
+[Unit]
+Description=robo-control: tag-relative robot poses from the bench cameras (namespace %i)
+After=network-online.target robo-cam-relay.service
+Wants=network-online.target robo-cam-relay.service
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@MAIN@
+Environment=ROBO_NS=%i
+Environment=PYTHONPATH=@MAIN@:@MAIN@/build/gen/py
+Environment=PYTHONUNBUFFERED=1
+# protoc (for `make proto` after a pull changed the schema) is in ~/.local/bin on the lab server.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Bus settings beyond the namespace (ROBO_ZENOH_*), ROBO_CONFIG_DIR, and ROBO_VISION_PYTHON (the interpreter with
+# OpenCV; by default this venv's if it has it, else the biped repo's) may be set here.
+EnvironmentFile=-%h/.config/robo-control/lab.env
+ExecStartPre=/usr/bin/make -C @MAIN@ --no-print-directory proto
+ExecStart=@PY@ -m robo.lab.tags --lab-cameras --max-fps 5
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# Detection runs at most at --max-fps, on a few threads: keep it below the lab's other work.
+Nice=5
+
+[Install]
+WantedBy=default.target

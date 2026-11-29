@@ -1,0 +1,45 @@
+{
+  "_doc": "The lab's AprilTags (docs/lab-tags.md). Family tag36h11, the biped's (its tools/vision/tagdefs.py). Lengths in mm; size = the black square's outer edge. A tag's pose: center, normal (the way its printed face looks) and up (its printed arrow), in its parent frame: the lab frame for reference tags, the robot's frame (x forward, y left, z up) for robot tags. Measured values go in ~/.config/robo-control/lab-tags.json, which replaces entries of this file tag by tag; `measured` says which numbers came from a tape measure.",
+  "family": "tag36h11",
+  "reference": {
+    "_doc": "Fixed tags, flat on the floor or the board. Tag 20 defines the lab frame: origin at its centre, z up out of its face, y along its arrow, x to the arrow's right. 21-23 are optional: each adds to the camera's fix once its centre is measured from tag 20's.",
+    "tags": {
+      "20": {"size": 150.0, "center": [0.0, 0.0, 0.0], "normal": [0, 0, 1], "up": [0, 1, 0], "measured": true}
+    },
+    "spare_ids": [21, 22, 23]
+  },
+  "robots": {
+    "rover": {
+      "_doc": "Robot origin: on the floor, midway between the drive wheels. Tag 30 flat on top, facing up, arrow forward. Nominal height until measured.",
+      "tags": {
+        "30": {"size": 100.0, "center": [0.0, 0.0, 150.0], "normal": [0, 0, 1], "up": [1, 0, 0], "measured": false}
+      },
+      "spare_ids": [31]
+    },
+    "biped": {
+      "_doc": "The biped's own torso tags as its tools/vision/vgeom.py has them (body frame = torso reference point). Its board tags 0-5 are not lab references unless added to reference.tags with measured centres.",
+      "tags": {
+        "11": {"size": 40.0, "center": [-30.0, 0.0, 0.0], "normal": [-1, 0, 0], "up": [0, 0, 1], "measured": false},
+        "12": {"size": 60.0, "center": [0.0, 0.0, 45.0], "normal": [0, 0, 1], "up": [1, 0, 0], "measured": false}
+      },
+      "spare_ids": [10, 13, 14]
+    }
+  },
+  "calibration_board": {
+    "_doc": "ChArUco board for camera intrinsics (python -m robo.lab.calibrate): squares x rows, square and marker size in mm, marker ids from first_id. Never used as a tag elsewhere.",
+    "squares": [5, 7], "square": 33.0, "marker": 25.0, "first_id": 100
+  },
+  "cameras": {
+    "_doc": "Per lab camera (cameras.json name): the nominal diagonal field of view used until the camera is calibrated (~/.config/robo-control/lab-cameras/<name>.json).",
+    "emeet": {"diagonal_fov_deg": 90.0}
+  },
+  "detector": {
+    "min_tag_px": 12.0,
+    "max_tag_rms_px": 4.0,
+    "corner_refinement": "apriltag-roi",
+    "upscale": 1,
+    "reference_hold_s": 60.0,
+    "reference_window": 30,
+    "reference_moved_px": 4.0
+  }
+}

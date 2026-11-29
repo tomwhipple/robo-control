@@ -10,6 +10,7 @@ worktree.*
 | `robo-logger@robo.service` | records the lab bus into `~/lab-sessions/robo` | below |
 | `robo-cam-relay.service`, `robo-bench-video@robo.service` | the bench cameras, recorded with the session | [recording.md](recording.md#bench-cameras-lab-server) |
 | `robo-labsim@robo.service` | simulated robots started on request, for consoles on other machines | [below](#simulator-service) |
+| `robo-lab-tags@robo.service` | each robot's pose relative to the lab's reference tags, from the bench cameras, on `robo/lab/pose/<robot>` while the logger records | [lab-tags.md](lab-tags.md) |
 
 **Install, or reinstall after a change to the code or the units**, as `claw` on the lab server:
 

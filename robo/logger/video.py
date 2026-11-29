@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
+from robo.mjpeg import boundary_of, capture_ns, parse_parts
 
 FORMAT = "mjpeg-concat"
 FRAMES_HEADER = "index,capture_ns,rx_ns,offset,length\n"
@@ -47,44 +48,6 @@ LAB_ID = "lab"  # the robot id lab cameras are recorded and reported under; no r
 
 def _safe(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", s)
-
-
-def parse_parts(resp: Any, boundary: str | None, stop: threading.Event):
-    """Yield `(jpeg, headers, rx_ns)` for each part of a multipart/x-mixed-replace stream."""
-    marker = b"--" + boundary.encode() if boundary else None
-    while not stop.is_set():
-        line = resp.readline()
-        if not line:
-            raise ConnectionError("stream ended")
-        if marker is not None and not line.startswith(marker):
-            continue
-        headers: dict[str, str] = {}
-        while True:
-            h = resp.readline()
-            if not h:
-                raise ConnectionError("stream ended")
-            h = h.strip()
-            if not h:
-                break
-            k, _, v = h.decode("latin-1").partition(":")
-            headers[k.strip().lower()] = v.strip()
-        n = int(headers.get("content-length", "0") or 0)
-        if not n:
-            continue
-        data = resp.read(n)
-        if len(data) != n:
-            raise ConnectionError("stream ended")
-        yield data, headers, time.time_ns()
-
-
-def capture_ns(headers: dict[str, str]) -> int | None:
-    """The camera's capture time (UTC ns), from `X-Timestamp-Ns` only; None otherwise.
-
-    A bare `X-Timestamp` (rovercam) is the time it sent the frame, not the capture, so it counts as no stamp."""
-    try:
-        return int(headers["x-timestamp-ns"])
-    except (KeyError, ValueError):
-        return None
 
 
 def _log_once(seen: set[str], what: str, exc: BaseException) -> None:
@@ -160,11 +123,7 @@ class CameraRecording:
             got = self.frames
             try:
                 self._resp = urllib.request.urlopen(self.url, timeout=READ_TIMEOUT_S)
-                boundary = None
-                for part in self._resp.headers.get("Content-Type", "").split(";"):
-                    part = part.strip()
-                    if part.startswith("boundary="):
-                        boundary = part[len("boundary="):].strip('"')
+                boundary = boundary_of(self._resp.headers.get("Content-Type", ""))
                 for jpeg, headers, rx in parse_parts(self._resp, boundary, self._stop):
                     self._write(jpeg, capture_ns(headers), rx)
                     if self.halted:

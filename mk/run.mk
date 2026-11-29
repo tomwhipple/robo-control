@@ -10,3 +10,10 @@ cameras: venv proto ## open the external-cameras window (cameras.json in the set
 .PHONY: lab-services
 lab-services: venv proto ## on the lab server: install, enable and restart its systemd --user services (lab/systemd; ARGS="--camera NAME=URL")
 	$(PY) tools/lab_services.py install $(ARGS)
+
+.PHONY: lab-tags-sheet lab-calibrate
+lab-tags-sheet: ## the lab's tags and the camera calibration board, print-ready: build/lab-tags/lab-tags.pdf (docs/lab-tags.md)
+	PYTHONPATH=. $(PY) -m robo.lab.sheet -o build/lab-tags
+
+lab-calibrate: ## a lab camera's intrinsics from the printed board shown to it (ARGS="--camera emeet"; docs/lab-tags.md)
+	PYTHONPATH=. $(PY) -m robo.lab.calibrate $(ARGS)

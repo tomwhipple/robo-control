@@ -26,7 +26,7 @@ def exec_start(text):
 def test_every_placeholder_is_filled(tmp_path):
     units = rendered(tmp_path)
     assert set(units) == {"robo-cam-relay.service", "robo-bench-video@.service", "robo-logger@.service",
-                          "robo-labsim@.service"}
+                          "robo-labsim@.service", "robo-lab-tags@.service"}
     for text in units.values():
         assert "@MAIN@" not in text and "@BIPED@" not in text and "@PY@" not in text
         assert "[Install]" in text and "WantedBy=default.target" in text and "Restart=always" in text
@@ -73,9 +73,19 @@ def test_the_simulator_service_unit(tmp_path):
     assert env_files[-1] == "EnvironmentFile=-%h/.config/robo-control/labsim-%i.env"
 
 
+def test_the_tag_service_unit(tmp_path):
+    unit = rendered(tmp_path)["robo-lab-tags@.service"]
+    argv = exec_start(unit)
+    assert argv[:3] == ["/srv/robo-control/.venv/bin/python", "-m", "robo.lab.tags"]
+    args = __import__("robo.lab.tags", fromlist=["parser"]).parser().parse_args(argv[3:])
+    assert args.lab_cameras and not args.always, "the cameras in cameras.json, only while the logger records"
+    assert "Environment=ROBO_NS=%i" in unit and "PYTHONPATH=/srv/robo-control:/srv/robo-control/build/gen/py" in unit
+
+
 def test_namespaced_units_are_enabled_per_namespace():
     names = [lab.instance(t, "robo") for t in lab.templates()]
-    assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-labsim@robo.service",
+    assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-lab-tags@robo.service",
+                             "robo-labsim@robo.service",
                              "robo-logger@robo.service"]
 
 
@@ -85,8 +95,10 @@ def test_systemd_accepts_the_units(tmp_path):
     (tmp_path / "robo-bench-video@robo.service").write_text(units["robo-bench-video@.service"])
     (tmp_path / "robo-logger@robo.service").write_text(units["robo-logger@.service"])
     (tmp_path / "robo-labsim@robo.service").write_text(units["robo-labsim@.service"])
+    (tmp_path / "robo-lab-tags@robo.service").write_text(units["robo-lab-tags@.service"])
     out = subprocess.run(["systemd-analyze", "verify", "--man=no", "robo-cam-relay.service",
-                          "robo-bench-video@robo.service", "robo-logger@robo.service", "robo-labsim@robo.service"],
+                          "robo-bench-video@robo.service", "robo-logger@robo.service", "robo-labsim@robo.service",
+                          "robo-lab-tags@robo.service"],
                          cwd=tmp_path,
                          capture_output=True, text=True)
     # Paths of this test (/srv/...) need not exist; anything else systemd complains about is a unit error.

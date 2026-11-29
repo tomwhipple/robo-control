@@ -108,6 +108,62 @@ class MjpegSource:
         self.server.server_close()
 
 
+class JpegListSource:
+    """Serves the given JPEGs one after another, round and round, at `fps` on 127.0.0.1:<port>/stream, each stamped
+    `X-Timestamp-Ns` with the time it is sent (or no stamp, as the bench relay). `sent` maps each stamp (or, without
+    stamps, nothing) to the index of the JPEG it went with, so a test knows which frame a time belongs to."""
+
+    def __init__(self, jpegs: list[bytes], fps: float = 10.0, stamps: bool = True) -> None:
+        self.jpegs, self.fps, self.stamps = jpegs, fps, stamps
+        self.sent: dict[int, int] = {}
+        self.clients = 0
+        self.connections = 0
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        source = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={BOUNDARY}")
+                self.end_headers()
+                with source._lock:
+                    source.clients += 1
+                    source.connections += 1
+                n = 0
+                try:
+                    while not source._stop.is_set():
+                        i = n % len(source.jpegs)
+                        t = time.time_ns()
+                        with source._lock:
+                            source.sent[t] = i
+                        stamp = f"X-Timestamp-Ns: {t}\r\n" if source.stamps else ""
+                        frame = source.jpegs[i]
+                        self.wfile.write(f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n"
+                                         f"{stamp}\r\n".encode() + frame + b"\r\n")
+                        self.wfile.flush()
+                        n += 1
+                        source._stop.wait(1.0 / source.fps)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    with source._lock:
+                        source.clients -= 1
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/stream"
+        threading.Thread(target=self.server.serve_forever, daemon=True, name="jpeg-list-http").start()
+
+    def close(self) -> None:
+        self._stop.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
 if __name__ == "__main__":
     src = MjpegSource(test_pattern("test")).start()
     print(src.url, flush=True)

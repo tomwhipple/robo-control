@@ -24,6 +24,8 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 | `<ns>/lab/simulators` | `LabSimulators` | the lab simulator service | every 1 s and on each change; reliable (§7) |
 | `<ns>/lab/simulators/request` | `LabSimRequest` → `LabSimReply` | anyone (a Zenoh query) | on demand (§7) |
+| `<ns>/lab/pose/<robot>` | `LabPose` | the tag service (lab server) | per processed bench-camera frame that shows the robot's tags, reliable ([lab-tags.md](lab-tags.md)) |
+| `<ns>/lab/camera/<camera>/tags` | `LabTags` | the tag service | per processed frame of that lab camera, reliable |
 | `<ns>/host/<host>/clock` | `HostClock` | every process that publishes, for its host | with its first message, when `synced` changes, and at most every 10 s with its traffic; reliable |
 
 Robots are discovered by subscribing to `<ns>/robot/*/info`.
@@ -294,7 +296,8 @@ A camera is an MJPEG-over-HTTP stream (`multipart/x-mixed-replace`), announced b
 `Info.cameras`. Video is recorded at the camera with per-frame capture times, not on the bus; the recorder follows
 `session/state` and reports each file it writes as a `VideoRecording` ([recording.md](recording.md#video)).
 The lab's own cameras, which belong to no robot, report under the robot id `lab` (`<ns>/robot/lab/camera/<name>/video`);
-no robot may use that id ([recording.md](recording.md#bench-cameras-lab-server)).
+no robot may use that id ([recording.md](recording.md#bench-cameras-lab-server)). What the lab cameras see of the
+robots' tags is published under `<ns>/lab/pose/…` and `<ns>/lab/camera/…` ([lab-tags.md](lab-tags.md)).
 
 ## 7. Lab simulators
 
