@@ -105,6 +105,30 @@ def test_idle_writes_nothing(net, tmp_path):
     assert net.states and not any(s.recording for s in net.states)
 
 
+def rover_at_rest(mode: str, pan: float) -> pb.State:
+    """What roverd publishes for a linked rover nobody drives: the pan servo is `active` whenever the link is up."""
+    return pb.State(mode=mode, pack_v=10.2, actuators=[
+        pb.Actuator(name="left_wheel"), pb.Actuator(name="right_wheel"),
+        pb.Actuator(name="pan", commanded=pan, applied=pan, active=True)])
+
+
+@pytest.mark.parametrize("mode", ["IDLE", "LOW_PACK", "BLOCKED"])
+def test_a_robot_at_rest_is_not_activity_until_an_actuator_moves(net, tmp_path, mode):
+    rec = make_recorder(net, tmp_path)
+    for _ in range(15):
+        net.send(net.key("rover", "state"), rover_at_rest(mode, 30.0))
+        time.sleep(0.05)
+    time.sleep(0.3)
+    assert session_dirs(tmp_path) == []  # an always-on logger must not record a parked robot all day
+    for pan in (31.0, 33.0, 35.0):
+        net.send(net.key("rover", "state"), rover_at_rest(mode, pan))
+        time.sleep(0.05)
+    time.sleep(0.5)
+    rec.stop()
+    (d,) = session_dirs(tmp_path)
+    assert [r.message.actuators[2].applied for r in recorded(d) if r.key.endswith("/state")][-3:] == [31.0, 33.0, 35.0]
+
+
 def test_activity_starts_recording_with_preroll(net, tmp_path):
     rec = make_recorder(net, tmp_path, preroll_s=1.0)
     for i in range(10):

@@ -32,7 +32,9 @@ STATE_PERIOD_S = 1.0
 QUEUE_SIZE = 20000
 RING_MAX = 50000
 RETRY_AFTER_FAILURE_S = 10.0
-IDLE_MODES = {"", "IDLE", "NO_LINK"}
+# Modes a robot can sit in for hours without anyone driving it (a rover on the bench with a low pack, or
+# parked facing a wall): a State in one of them is activity only when an actuator's value changes.
+RESTING_MODES = {"", "IDLE", "NO_LINK", "LOW_PACK", "BLOCKED"}
 CONTEXT_TOPICS = {"info", "control/state"}
 HOST_CLOCK_FRESH_S = 30
 LOGGER_AUTHOR = "logger"
@@ -109,6 +111,7 @@ class Recorder:
         self._synced: dict[str, bool] = {}
         self._hosts: dict[str, tuple[int, dict[str, Any]]] = {}   # host -> (receipt ns, its latest HostClock)
         self._last_intent: dict[str, dict[str, float]] = {}
+        self._last_actuators: dict[str, list[tuple[str, float, float]]] = {}
         self._last_activity_ns = 0
         self._started_ns = time.time_ns()
 
@@ -179,7 +182,12 @@ class Recorder:
             # A held setpoint (a camera pan) is not activity; steady driving shows in State.
             return changed
         if topic == "state":
-            return msg.mode not in IDLE_MODES or any(a.active for a in msg.actuators)
+            # An actuator's `active` flag is not motion: roverd marks the pan servo active whenever the link is
+            # up, holding still. Motion is a non-resting mode or a commanded or applied value that changed.
+            acts = [(a.name, round(a.commanded, 3), round(a.applied, 3)) for a in msg.actuators]
+            last = self._last_actuators.get(rid or "")
+            self._last_actuators[rid or ""] = acts
+            return msg.mode not in RESTING_MODES or (last is not None and acts != last)
         if topic == "session/note":
             return msg.author != LOGGER_AUTHOR
         return topic in ("cmd/stop", "cmd/home", "control/request", "event")

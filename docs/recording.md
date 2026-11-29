@@ -61,7 +61,9 @@ flushed every second, so a crashed logger leaves a file that reads up to the las
 ## Gating
 
 Activity: an `Intent` whose channel values changed (a held setpoint is not activity); a `State` whose mode is not
-`IDLE`/`NO_LINK` or with an active actuator; any `Stop`, `ControlRequest`, `Event` or `Note` (not the
+a resting one (`IDLE`, `NO_LINK`, `LOW_PACK`, `BLOCKED`), or in which an actuator's commanded or applied value changed
+since that robot's previous `State` (an actuator's `active` flag alone is not motion: roverd sets it on the pan servo
+whenever the link is up); any `Stop`, `ControlRequest`, `Event` or `Note` (not the
 logger's own). While idle nothing is written, but the last `--preroll-s` (5 s) of all messages are held
 in memory and written ahead of the first activity. `--idle-s` (180 s) without activity closes the
 segment and flushes; the next activity opens a new segment in the same session. While paused, `Info`
