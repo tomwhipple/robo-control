@@ -14,6 +14,7 @@ private (loopback, scouting off), so no service can be on it: it always starts i
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -26,7 +27,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from robo import registry
+from robo import registry, robot_lock
 
 CHECKOUT = Path(__file__).resolve().parent.parent
 
@@ -231,11 +232,12 @@ def main(argv: list[str] | None = None) -> int:
     repo = robot_repo(args.robot)
     if not (repo / "robo" / "robot.json").exists():
         sys.exit(f"no robot description at {repo}/robo/robot.json")
-    if not args.no_build:
-        build = subprocess.run(["make", "-C", str(repo), "robo-control",
-                                f"ROBO_CONTROL_DIR={CHECKOUT}", f"PY={python}"])
-        if build.returncode:
-            sys.exit(f"`make robo-control` failed in {repo}")
+    # The robot's checkout is shared with other robo-control checkouts (robo/robot_lock.py): build it alone,
+    # and start the stack from it while no other checkout builds it. Under a gate step that holds the lock
+    # (and built it for this checkout), neither again.
+    lock = None if robot_lock.held(repo) else robot_lock.RobotLock(repo, CHECKOUT, "robo.launch")
+    if lock and not args.no_build and not lock.build(python):
+        sys.exit(f"`make robo-control` failed in {repo}")
     description_path = repo / "robo" / "robot.json"
     description = json.loads(description_path.read_text())
     from robo.controller import RobotDescription
@@ -254,8 +256,9 @@ def main(argv: list[str] | None = None) -> int:
     record = None
     try:
         if args.sim:
-            env = start_sim(run, description, repo, env, subst, home, extra,
-                            listen_host="[::]" if args.listen_all else "127.0.0.1")
+            with lock.shared(python, rebuild=not args.no_build) if lock else contextlib.nullcontext():
+                env = start_sim(run, description, repo, env, subst, home, extra,
+                                listen_host="[::]" if args.listen_all else "127.0.0.1")
             record = registry.write(registry.SIMS, registry.SimRecord(
                 robot_id=description["id"], name=description.get("name", description["id"]),
                 namespace=env.get("ROBO_NS", "robo"), endpoint=env["ROBO_ZENOH_CONNECT"], pid=os.getpid(),
