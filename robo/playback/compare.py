@@ -85,7 +85,11 @@ def best_lag(rec: dict[str, Samples], rep: dict[str, Samples], names: Sequence[s
 
 def compare_states(recorded: Sequence[tuple[float, pb.State]], replayed: Sequence[tuple[float, pb.State]]) -> dict[str, Any]:
     rec, rep = state_series(recorded), state_series(replayed)
-    channels = {name: _stats(_errors(rec[name], rep.get(name, []))) for name in sorted(rec)}
+    channels = {}
+    for name in sorted(rec):
+        st = _stats(_errors(rec[name], rep.get(name, [])))
+        st["recorded"] = len(rec[name])
+        channels[name] = st
     drive = [n for n in rec if n.endswith(".applied") and not n.startswith("pan")]
     lag, rms = best_lag(rec, rep, drive) if drive else (math.nan, math.nan)
     return {"recorded_states": len(recorded), "replayed_states": len(replayed), "channels": channels,
@@ -106,9 +110,9 @@ def _angle_diff(a: float, b: float) -> float:
 
 def compare_paths(recorded: Sequence[Pose], replayed: Sequence[Pose]) -> dict[str, Any]:
     """Position and heading error at each recorded sample (replay interpolated), both paths given as
-    (t, x, y, yaw_deg) with t from the start of the replayed commands. The error is measured between
-
-    the recording's start does."""
+    (t, x, y, yaw_deg) with t from the start of the replayed commands. Both must be in the same
+    frame and start from the same pose, as a twin restarted at the recording's start does. Recorded
+    samples outside the replayed span are not matched; `recorded` and `n` give the coverage."""
     xs = [(t, x) for t, x, _, _ in replayed]
     ys = [(t, y) for t, _, y, _ in replayed]
     errs: list[tuple[float, float, float]] = []      # t, position error, heading error
@@ -119,18 +123,41 @@ def compare_paths(recorded: Sequence[Pose], replayed: Sequence[Pose]) -> dict[st
         j = min(range(len(replayed)), key=lambda k: abs(replayed[k][0] - t))
         errs.append((t, math.hypot(rx - x, ry - y), abs(_angle_diff(replayed[j][3], yaw))))
     if not errs:
-        return {"n": 0}
+        return {"n": 0, "recorded": len(recorded)}
     pe = [e for _, e, _ in errs]
-    return {"n": len(errs), "max_position_error_m": max(pe), "rms_position_error_m": math.sqrt(sum(e * e for e in pe) / len(pe)),
+    return {"n": len(errs), "recorded": len(recorded), "max_position_error_m": max(pe), "rms_position_error_m": math.sqrt(sum(e * e for e in pe) / len(pe)),
             "final_position_error_m": pe[-1], "final_heading_error_deg": errs[-1][2],
             "max_heading_error_deg": max(h for _, _, h in errs),
             "recorded_path_m": path_length(recorded), "replayed_path_m": path_length(replayed)}
+
+
+MIN_SPAN_COVERAGE = 0.95      # of the session's Intent span the replay must have played
+MIN_SAMPLE_COVERAGE = 0.9     # of the recorded samples of each channel the comparison must have matched
+
+
+def coverage(report: dict[str, Any], span_s: float, played_s: float) -> dict[str, Any]:
+    """How much of the recording the comparison covers; `complete` is false when the replay was cut short
+    or too few recorded samples found a replayed one to meet (a short replay otherwise looks like a match)."""
+    span = min(1.0, played_s / span_s) if span_s > 0 else 1.0
+    fractions = [st["n"] / st["recorded"] for st in report.get("states", {}).get("channels", {}).values()
+                 if st.get("recorded")]
+    p = report.get("path")
+    if p and p.get("recorded"):
+        fractions.append(p["n"] / p["recorded"])
+    low = min(fractions) if fractions else 0.0
+    return {"played_s": played_s, "session_span_s": span_s, "span_fraction": span, "min_sample_fraction": low,
+            "complete": span >= MIN_SPAN_COVERAGE and low >= MIN_SAMPLE_COVERAGE}
 
 
 def format_report(report: dict[str, Any]) -> str:
     lines = [f"playback of {report.get('session', '?')} into {report.get('robot', '?')}: "
              f"{report.get('intents', 0)} Intents over {report.get('span_s', 0):.1f} s, "
              f"exit code {report.get('exit_code')}"]
+    c = report.get("coverage")
+    if c:
+        lines.append(f"coverage: replayed {c['played_s']:.1f} of {c['session_span_s']:.1f} s, at least "
+                     f"{c['min_sample_fraction'] * 100:.0f} % of each channel's recorded samples matched: "
+                     + ("complete" if c["complete"] else "INCOMPLETE, do not trust the figures below"))
     s = report.get("states")
     if s:
         lines.append(f"state ({s['recorded_states']} recorded, {s['replayed_states']} replayed samples):")

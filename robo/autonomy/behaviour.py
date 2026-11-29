@@ -54,6 +54,7 @@ class Behaviour:
     each time it changes, so a status carrying a live number would chatter at 20 Hz."""
 
     name = "behaviour"
+    real_option = True      # False: the behaviour has no --real flag (the refusal of a real robot says no more)
 
     def attach(self, pan_range: tuple[float, float] | None) -> None:
         """Before start: where the head may point, (min, max) degrees, from the robot description narrowed

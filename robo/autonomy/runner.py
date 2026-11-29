@@ -147,7 +147,8 @@ def select_target(args: argparse.Namespace, out: Callable[[str], None] = print) 
             if not sims:
                 raise TargetError(f"no running simulator of '{args.robot}' to attach to. Start one "
                                   f"(make console ROBOT={args.robot}), or name a bus with --endpoint and "
-                                  "--namespace; a real robot needs --real.")
+                                  "--namespace" + ("; a real robot needs --real." if not getattr(args, "no_real_option", False)
+                                                   else "."))
             raise TargetError(f"{len(sims)} simulators of '{args.robot}' are running; choose one:\n{listing}")
         sim = sims[0]
         ns, endpoint = sim.namespace, sim.endpoint
@@ -260,7 +261,8 @@ class Runner:
                                               f"{CONNECT_TIMEOUT_S:.0f} s")
         if not c.info.simulated and not self.real:
             return self._refuse(EXIT_TARGET, f"'{rid}' says it is a real robot (Info.simulated = false; "
-                                             f"host {c.info.hostname or '?'}): refusing without --real")
+                                             f"host {c.info.hostname or '?'}): refusing"
+                                             + ("" if not self.behaviour.real_option else " without --real"))
         cs = c.control_state
         if cs.holder_id:
             return self._refuse(EXIT_NO_CONTROL, f"control of '{rid}' is held by {cs.holder_label or cs.holder_id}"

@@ -29,6 +29,7 @@ from robo import bus as busmod
 from robo import launch, registry
 from robo.controller import Controller, RobotDescription
 from robo.logger.reader import list_sessions
+from robo.playback import compare
 from robo.testing.wire import free_port
 
 ROVER = launch.robot_repo("rover")
@@ -49,6 +50,14 @@ FINAL_POSITION_ERROR_M = 0.06
 FINAL_HEADING_ERROR_DEG = 6.0
 MIN_PATH_M = 0.6            # a drive that did not move would "match" anything
 MAX_LAG_S = 0.25
+MAX_HEADING_ERROR_DEG = 10.0   # at any sample; the negative controls use it too
+
+
+def within(p: dict) -> bool:
+    """The path comparison is inside every tolerance."""
+    return (p["max_position_error_m"] <= MAX_POSITION_ERROR_M and p["final_position_error_m"] <= FINAL_POSITION_ERROR_M
+            and p["final_heading_error_deg"] <= FINAL_HEADING_ERROR_DEG
+            and p["max_heading_error_deg"] <= MAX_HEADING_ERROR_DEG)
 
 
 def wait(cond, timeout, what, proc=None):
@@ -177,4 +186,15 @@ def test_a_driven_session_replayed_into_a_fresh_twin_reproduces_the_path(tmp_pat
     s = report["states"]
     assert s["recorded_states"] > 100 and s["replayed_states"] > 100
     assert abs(s["time_alignment"]["best_lag_s"]) <= MAX_LAG_S, s["time_alignment"]
+    assert report["coverage"]["complete"], report["coverage"]
+    assert p["max_heading_error_deg"] <= MAX_HEADING_ERROR_DEG, p
+    assert within(p)
+
+    # Negative controls: the same comparison must fail against a replay that is wrong.
+    replayed = [tuple(x) for x in json.loads((report_dir / "replayed_path.json").read_text())]
+    shifted = compare.compare_paths(recorded_path, [(t + 0.5, x, y, yaw) for t, x, y, yaw in replayed])
+    mirrored = compare.compare_paths(recorded_path, [(t, x, -y, -yaw) for t, x, y, yaw in replayed])   # the other turn
+    print("shifted 0.5 s:", json.dumps(shifted), "\nmirrored:", json.dumps(mirrored))
+    assert not within(shifted), shifted
+    assert not within(mirrored), mirrored
     assert "left_wheel.applied" in s["channels"] and s["channels"]["left_wheel.applied"]["n"] > 100

@@ -37,11 +37,13 @@ def wire(monkeypatch):
 
 
 def script(*steps, robot="rover") -> Script:
-    """steps: (t, channels)"""
+    """steps: (t, channels), each sent at 20 Hz until the next, like a running controller."""
     s = Script(robot=robot, controller_id="recorded")
-    for t, ch in steps:
-        s.times.append(t)
-        s.channels.append(ch)
+    for (t, ch), nxt in zip(steps, [x[0] for x in steps[1:]] + [None]):
+        n = 1 if nxt is None else int(round((nxt - t) * 20))
+        for k in range(n):
+            s.times.append(t + k * 0.05)
+            s.channels.append(ch)
     return s
 
 
@@ -160,7 +162,7 @@ def test_it_refuses_a_robot_that_is_not_simulated(monkeypatch):
     try:
         run = Run(w, LONG)
         assert run.join() == rn.EXIT_TARGET
-        assert "refusing without --real" in run.r.reason
+        assert "refusing" in run.r.reason and "--real" not in run.r.reason
         assert w.adapter.messages("control/request") == [] and w.adapter.messages("cmd/intent") == []
     finally:
         w.close()
@@ -177,6 +179,26 @@ def test_a_robot_unfit_part_way_ends_the_replay_rather_than_resuming():
     r = Replay(LONG)
     r.resume(1.0)
     assert r.step(None).finished       # type: ignore[arg-type]
+
+
+def test_a_gap_in_the_recording_is_replayed_as_stopped_not_as_the_last_command():
+    s = Script(robot="rover", controller_id="c")
+    for k in range(20):                                  # 1 s of heartbeat at 0.3, then nothing for 40 s
+        s.times.append(k * 0.05)
+        s.channels.append({"linear": 0.3, "angular": -0.2, "pan": 15.0})
+    s.times.append(41.0)
+    s.channels.append({"linear": 0.2, "angular": 0.0})
+    assert s.at(0.5) == {"linear": 0.3, "angular": -0.2, "pan": 15.0}
+    held = s.at(0.95 + 0.4)                              # within the gap limit: still the last command
+    assert held is not None and held["linear"] == 0.3
+    gap = s.at(20.0)
+    assert gap == {"linear": 0.0, "angular": 0.0, "pan": 15.0}      # motion zero, the head stays
+    assert s.at(41.2) == {"linear": 0.2, "angular": 0.0}
+    r = Replay(s)
+    r.start(0.0)
+    from robo.autonomy.behaviour import Observation
+    sp = r.step(Observation(t=20.0, state=pb.State(), range_cm=None, pan_deg=None, mode="IDLE", flags=frozenset()))
+    assert sp.linear == 0.0 and sp.angular == 0.0 and sp.pan == 15.0
 
 
 # -- the session reader ---------------------------------------------------------------------------
@@ -222,3 +244,33 @@ def test_path_error_metrics():
     assert m["final_heading_error_deg"] == pytest.approx(3.0)
     assert m["recorded_path_m"] == pytest.approx(0.49, abs=0.01)
     assert "path (50 samples)" in compare.format_report({"path": m})
+
+
+def test_a_cut_short_replay_is_reported_incomplete():
+    rec = states([(i / 10, 50.0) for i in range(100)])
+    short = states([(i / 10, 50.0) for i in range(30)])           # the replay stopped at 3 s of 10
+    report = {"states": compare.compare_states(rec, short)}
+    cov = compare.coverage(report, span_s=9.9, played_s=3.0)
+    assert not cov["complete"] and cov["span_fraction"] < 0.35 and cov["min_sample_fraction"] < 0.35
+    assert "INCOMPLETE" in compare.format_report({**report, "coverage": cov})
+    full = {"states": compare.compare_states(rec, rec)}
+    assert compare.coverage(full, span_s=9.9, played_s=10.9)["complete"]
+    # Matched samples alone are not enough: a full-length replay with half its States missing is flagged too.
+    sparse = states([(i / 10, 50.0) for i in range(0, 100, 7)])
+    assert not compare.coverage({"states": compare.compare_states(rec, sparse[:5])}, 9.9, 10.9)["complete"]
+
+
+def test_bad_input_files_fail_before_the_robot_is_driven(tmp_path, capsys):
+    from robo.playback import __main__ as pm
+    d = write_demo_session(tmp_path / "s", seconds=3.0)
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    assert pm.main([str(d), "--recorded-path", str(bad)]) == pm.EXIT_SESSION
+    assert pm.main([str(d), "--pose-file", str(bad)]) == pm.EXIT_SESSION
+    assert pm.main([str(d), "--pose-file", str(tmp_path / "missing.json")]) == pm.EXIT_SESSION
+    assert pm.main([str(tmp_path / "nothing-here")]) == pm.EXIT_SESSION
+    corrupt = tmp_path / "corrupt"
+    corrupt.mkdir()
+    (corrupt / "bus.mcap").write_bytes(b"\x89MCAP0\r\n garbage that is not a record stream")
+    assert pm.main([str(corrupt)]) == pm.EXIT_SESSION
+    assert "playback:" in capsys.readouterr().err

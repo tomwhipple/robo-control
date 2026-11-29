@@ -21,6 +21,7 @@ TAIL_S = 1.0     # after the last recorded Intent: the robot is left this long t
 
 class Replay(Behaviour):
     name = "playback"
+    real_option = False
 
     def __init__(self, script: Script, pose_file: Path | None = None) -> None:
         self.script = script

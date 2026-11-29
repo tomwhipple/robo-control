@@ -20,7 +20,8 @@ The session's `Intent` messages for one robot, from one controller: the one that
 `Home` and control requests in the recording are not replayed either (the replay makes its own take,
 HOME and RELEASE). The recording's time base is each Intent's receipt time on the logger host
 (`Record.log_time`); the replay's is the moment it holds control. At every 20 Hz tick the Intent in force
-(the last one at or before that offset) is the setpoint, which is how it held on the wire; the Controller
+(the last one at or before that offset; more than 0.5 s after it, motion is zero, as the firmware would have
+stopped, so a gap in the recording is not replayed as motion) is the setpoint; the Controller
 then sends it. Channel values go through the robot description's clamps.
 
 ## Safety rules
@@ -40,7 +41,11 @@ runner's rules without a copy of them:
   `--wait-limit` s.
 - **End.** After the last Intent plus 1 s: motion zero, HOME, RELEASE, exit 0.
 
-Exit 7: the session has no Intent for the robot (or several robots and no `--robot`).
+Exit codes: 0 played to the end and the comparison is complete; 2 no simulator, or a robot that is not
+simulated; 3 pre-empted or STOP; 4 robot unfit for more than `--wait-limit`; 5 control held or refused;
+6 robot unfit part-way; 7 the session cannot be read, has no Intent for the robot (or several robots and no
+`--robot`), or `--recorded-path`/`--pose-file` is not a usable file (all checked before the robot is
+driven); 8 the replay was cut short (SIGINT/SIGTERM) or the comparison is incomplete (below).
 
 ## The comparison
 
@@ -56,7 +61,12 @@ Times in the report are seconds from the first replayed Intent, on both sides.
   something sampled the twin's pose beside it, as the acceptance test does. The twin must start at the
   recording's start pose.
 
-`--report-dir DIR` writes `report.json` and `report.txt`; the text is also printed.
+**Coverage.** The report states how much of the recording it covers: seconds replayed against the session's
+span, and for each channel (and the path) the fraction of recorded samples that found a replayed one. Under 95 %
+of the span or 90 % of any channel's samples the report says INCOMPLETE, `coverage.complete` is false and
+the exit code is 8: a replay cut short must not look like a match.
+
+`--report-dir DIR` writes `report.json`, `report.txt` and (with `--pose-file`) `replayed_path.json`; the text is also printed.
 
 ## Acceptance test
 

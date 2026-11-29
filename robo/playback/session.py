@@ -13,6 +13,13 @@ import robo_v1_pb2 as pb
 from robo.logger.reader import iter_messages
 
 
+# A running controller sends an Intent every 50 ms and the rover's firmware stops 300 ms after the last
+# one it relays. A longer silence in a recording is the robot stopped (a release, a lost link, a paused
+# logger), not the last command still in force.
+GAP_S = 0.5
+MOTION = ("linear", "angular")
+
+
 class SessionError(Exception):
     pass
 
@@ -32,10 +39,17 @@ class Script:
         return self.times[-1] if self.times else 0.0
 
     def at(self, t: float) -> dict[str, float] | None:
-        """The channels in force at `t` (the last Intent at or before it); None before the first."""
+        """The channels in force at `t` (the last Intent at or before it); None before the first.
+        More than GAP_S after that Intent no further one came, so the robot had stopped: motion is zero
+        (the other channels, such as the pan, hold)."""
         from bisect import bisect_right
         i = bisect_right(self.times, t) - 1
-        return self.channels[i] if i >= 0 else None
+        if i < 0:
+            return None
+        ch = self.channels[i]
+        if t - self.times[i] > GAP_S:
+            ch = {k: (0.0 if k in MOTION else v) for k, v in ch.items()}
+        return ch
 
 
 def _active(channels: dict[str, float], motion: set[str]) -> bool:
@@ -47,7 +61,10 @@ def load(path: str | Path, robot: str | None = None, controller: str | None = No
 
     `robot` is needed only when the session recorded several. Of the controllers that sent Intents the
     one that moved the robot most (or `controller`) is replayed; the others are counted, not replayed."""
-    recs = [r for r in iter_messages(path) if isinstance(r.message, (pb.Intent, pb.State, pb.Stop))]
+    try:
+        recs = [r for r in iter_messages(path) if isinstance(r.message, (pb.Intent, pb.State, pb.Stop))]
+    except (OSError, ValueError, KeyError, EOFError) as err:
+        raise SessionError(f"cannot read the session: {err}") from err
     ids = {r.key.split("/robot/", 1)[1].split("/", 1)[0] for r in recs if "/robot/" in r.key}
     if robot is None:
         if len(ids) != 1:
