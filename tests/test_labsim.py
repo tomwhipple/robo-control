@@ -3,7 +3,8 @@ says it is real, and that nothing of a simulator outlives its stop or the servic
 
 The service runs as a process on a private bus (a test namespace, a loopback port, scouting off); its
 simulators listen on loopback (--loopback). Asserted on the wire: its `lab/simulators` announcements, its
-replies, and what a simulator's own bus says; and in /proc: which processes are left.
+replies, and what a simulator's own bus says; and in the process table (/proc, or `ps` where there is none):
+which processes are left.
 """
 import json
 import os
@@ -38,8 +39,23 @@ def wait_until(cond, timeout: float, what: str):
     raise AssertionError(f"timed out waiting for {what}")
 
 
+def _ps() -> list[tuple[int, str, str]]:
+    """This user's processes as (pid, state, command line followed by environment), from `ps`: where there
+    is no /proc (macOS). `e` appends each process's environment to its command."""
+    out = subprocess.run(["ps", "eww", "-x", "-o", "pid=,stat=,command="], capture_output=True, text=True).stdout
+    rows = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit():
+            rows.append((int(parts[0]), parts[1], parts[2]))
+    return rows
+
+
 def procs_of(namespace: str) -> list[int]:
     """Live processes of a simulator: every process of its stack runs with ROBO_NS = its namespace."""
+    if not Path("/proc").is_dir():
+        mark = f"ROBO_NS={namespace}"
+        return [pid for pid, state, text in _ps() if "Z" not in state and mark in text.split()]
     mark = f"ROBO_NS={namespace}".encode()
     out = []
     for p in Path("/proc").iterdir():
@@ -56,6 +72,8 @@ def procs_of(namespace: str) -> list[int]:
 
 
 def cmdline(pid: int) -> bytes:
+    if not Path("/proc").is_dir():
+        return next((text.encode() for p, _, text in _ps() if p == pid), b"")
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
