@@ -145,7 +145,7 @@ by every adapter.
   adds nothing to that; a controller that wants the robot to keep moving keeps sending.
 
 Controller rules, implemented once in `robo/controller.py` and used by the console and the agent
-interface:
+interface (whose own rules on top of them are in [agent.md](agent.md)):
 
 - A controller sends `Intent` at 20 Hz for as long as it holds control, with all motion channels zero
   unless its operator is driving.

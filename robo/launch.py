@@ -47,6 +47,15 @@ def robot_repo(robot_id: str) -> Path:
     return (main_checkout().parent / known[robot_id]).resolve()
 
 
+def default_namespace(env: dict[str, str] | None = None) -> str:
+    """ROBO_NS if set; else `robo` in the main checkout and `robo_dev_<checkout>` in any other, so a
+    development checkout cannot command a robot the main checkout is driving."""
+    env = os.environ if env is None else env
+    if env.get("ROBO_NS"):
+        return env["ROBO_NS"]
+    return "robo" if CHECKOUT == main_checkout() else "robo_dev_" + re.sub(r"\W", "_", CHECKOUT.name)
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -201,9 +210,7 @@ def main(argv: list[str] | None = None) -> int:
         extra.setdefault(name, []).extend(shlex.split(rest))
 
     env = stack_env(dict(os.environ))
-    if CHECKOUT != main_checkout() and "ROBO_NS" not in env:
-        # A development checkout must not command a robot the main checkout is driving.
-        env["ROBO_NS"] = "robo_dev_" + re.sub(r"\W", "_", CHECKOUT.name)
+    env["ROBO_NS"] = default_namespace(env)
     python = sys.executable
     if not args.robot:
         if args.sim or args.no_console:

@@ -1,0 +1,10 @@
+#!/bin/sh
+# The agent interface's MCP server on stdio (docs/agent.md), for an MCP client to start:
+#   claude mcp add robo -- ~/code/robo-control/tools/robo-agent --sim
+# Arguments go to `python -m robo.agent` (--help lists them). stdout carries the protocol only.
+here=$(cd "$(dirname "$0")/.." && pwd)
+main=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && main=$(dirname "$main") || main=$here
+py=${PY:-$main/.venv/bin/python}
+[ -f "$here/build/gen/py/robo_v1_pb2.py" ] || make -s --no-print-directory -C "$here" proto >&2 || exit 1
+export PYTHONPATH="$here:$here/build/gen/py"
+exec "$py" -m robo.agent "$@"

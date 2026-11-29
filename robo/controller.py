@@ -345,13 +345,16 @@ class Controller:
             self._armed = False
         self._request(pb.ControlRequest.ACTION_TAKE)
 
-    def release(self) -> None:
+    def release(self, notify: bool = True) -> None:
+        """Give control up: ACTION_RELEASE. notify=False when control is already lost (pre-empted, expired):
+        stop wanting it without telling the adapter."""
         with self._lock:
             self._want = False
             self._was_holder = False
             for k in self._motion:
                 self._motion[k] = 0.0
-        self._request(pb.ControlRequest.ACTION_RELEASE)
+        if notify:
+            self._request(pb.ControlRequest.ACTION_RELEASE)
 
     def _publish_stop(self, reason: str) -> None:
         self.bus.publish(self._keys["cmd/stop"], pb.Stop(sender_id=self.id, reason=reason))

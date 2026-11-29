@@ -8,3 +8,10 @@ wander: proto ## the rover drives itself around its SIMULATION (ARGS="--for 60 -
 playback: proto ## replay a recorded session into the rover's SIMULATION and compare (SESSION=<session dir>; ARGS="--report-dir out"; docs/playback.md)
 	@test -n "$(SESSION)" || { echo "usage: make playback SESSION=<session directory> [ROBOT=rover] [ARGS=...]"; exit 2; }
 	$(PY) -m robo.playback "$(SESSION)" $(if $(ROBOT),--robot $(ROBOT)) $(ARGS)
+
+# The agent interface (docs/agent.md): an MCP server; MCP clients start tools/robo-agent themselves.
+.PHONY: agent-chat
+BASE_URL ?= http://localhost:11434/v1
+agent-chat: proto ## a model behind an OpenAI-compatible endpoint drives the SIMULATION through the agent interface (MODEL=qwen3.5:ctx96k PROMPT="..." [BASE_URL=...] [ARGS="--images"])
+	@test -n "$(MODEL)" -a -n "$(PROMPT)" || { echo 'usage: make agent-chat MODEL=<model> PROMPT="<what to do>" [BASE_URL=$(BASE_URL)]'; exit 2; }
+	$(PY) -m robo.agent.chat --base-url "$(BASE_URL)" --model "$(MODEL)" $(ARGS) "$(PROMPT)" -- --sim

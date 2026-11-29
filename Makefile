@@ -13,6 +13,7 @@
 ## PYTEST_WORKERS=n  pytest-xdist workers for pytest, console-test, launch-test (default 8, a capped count; 0 = one process)
 ## WANDER_PLOTS=dir wander-test: keep a PNG of each simulated path there
 ## PREPUSH_SERIAL=1  prepush: run the gates one at a time, not side by side
+## MODEL=name PROMPT="..." BASE_URL=url  agent-chat: the model, what it should do, its OpenAI-compatible endpoint (default Ollama here)
 ## PY=path      the Python interpreter (default: the main checkout's .venv)
 ## VENV=dir     the virtual environment venv creates (default: the main checkout's .venv)
 ## ROVER_DIR=dir the rover repo robots-test runs (default: where robots.json or ROBO_ROBOT_PATH_ROVER says)

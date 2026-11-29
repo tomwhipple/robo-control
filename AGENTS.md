@@ -63,7 +63,7 @@ No "was X, now Y" in a design document. History is in git.
 
 | target | covers |
 |---|---|
-| `make pytest` | Python tests: bus, controller and console rules on the wire, logger, crash reporting |
+| `make pytest` | Python tests: bus, controller, console and agent-interface rules on the wire ([docs/agent.md](docs/agent.md)), logger, crash reporting |
 | `make host` | the C++ control lease, under ASan/UBSan |
 | `make robots-test` | each robot repo's own tests (firmware logic, adapter, twin) |
 | `make launch-test` | the simulated stack starts, a test controller drives the twin, everything exits cleanly |
