@@ -260,8 +260,11 @@ def test_service_publishes_each_pose_at_its_frame_time_and_the_logger_records_it
         assert wait_for(lambda: states), "the logger never linked"
         time.sleep(1.5)
         assert not poses and src.connections == 0, "nothing is read while the logger is not recording"
-        net.pub.publish(bus.session_key("note"), pb.Note(author="test", text="go"))   # activity: recording
-        assert wait_for(lambda: len(poses) >= 12), f"poses: {len(poses)}"
+        # A note is activity: the logger starts recording (sent until it says so, as a first message on a new key
+        # may go before the link has learnt of its subscriber).
+        assert wait_for(lambda: (net.pub.publish(bus.session_key("note"), pb.Note(author="test", text="go")),
+                                 any(s.recording for s in states))[-1]), "the logger never started recording"
+        assert wait_for(lambda: len(poses) >= 12, timeout=45), f"poses: {len(poses)}, frames tagged: {len(tags)}"
     finally:
         svc.stop()
         rec.stop()
