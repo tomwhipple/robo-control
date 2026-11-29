@@ -236,6 +236,62 @@ message LabSimReply {
   LabSimulator simulator = 4;     // START: the running simulator; STOP: the one stopped
 }
 
+// Lab sessions (docs/interfaces.md §8): the sessions the lab logger service records, listed and read by consoles
+// on other machines. The query lab/sessions/request carries a LabSessionsRequest; the reply is one
+// LabSessionsReply. The service only reads its sessions directory: it never writes one, and never commands.
+message LabSessionsRequest {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    LIST = 1;                     // the index: every session, newest first
+    FILES = 2;                    // one session's entry and its files
+    READ = 3;                     // a piece of one file
+  }
+  Header header = 1;
+  Action action = 2;
+  string robot = 3;               // LIST: only the sessions that recorded this robot; empty = all
+  string session_id = 4;          // FILES, READ: the session directory's name
+  string path = 5;                // READ: one of FILES' paths ("bus.mcap", "video/lab-emeet-1.mjpg")
+  uint64 offset = 6;              // READ: the first byte
+  uint32 length = 7;              // READ: at most this many bytes (the service caps it at 1 MiB)
+  string requester = 8;           // who asks ("tom@mac"), for the service's log
+}
+
+message LabSession {
+  string id = 1;                  // the session directory's name (= manifest session_id)
+  uint64 start_ns = 2;            // UTC
+  uint64 end_ns = 3;
+  repeated string robots = 4;     // the manifest's robots (a bench camera's "lab" among them)
+  uint64 messages = 5;
+  string label = 6;
+  bool finalized = 7;             // false while recording, or after a logger crash
+  bool recording = 8;             // the logger is writing it now (its files still grow)
+  uint64 bytes = 9;               // every file of the session, video included
+  uint64 video_bytes = 10;        // the files under video/
+  repeated string cameras = 11;   // "<robot>/<camera>" of each camera with video in the session
+  string namespace = 12;          // the bus namespace it recorded
+}
+
+message LabSessionFile {
+  string path = 1;                // relative to the session directory, "/"-separated
+  uint64 size = 2;                // bytes, when listed
+  uint64 mtime_ns = 3;
+  bool video = 4;                 // under video/: fetched only when asked for
+}
+
+message LabSessionsReply {
+  Header header = 1;
+  bool ok = 2;
+  string error = 3;               // why not, for the operator
+  string host = 4;                // the machine the service runs on
+  string sessions_dir = 5;        // the directory it serves, on host
+  repeated LabSession sessions = 6;   // LIST: newest first; FILES: the one session
+  repeated LabSessionFile files = 7;  // FILES
+  bytes data = 8;                 // READ: the bytes from offset; fewer than asked only at the end of the file
+  uint64 offset = 9;              // READ: the offset asked for
+  uint64 size = 10;               // READ: the file's size when it was read (a recording session's files grow)
+  uint32 crc32 = 11;              // READ: zlib CRC-32 of data
+}
+
 // lab/pose/<robot>: a robot's pose in the lab frame, from a lab camera's view of the robot's tags and the lab's
 // reference tags (docs/lab-tags.md). One per processed frame in which the robot's tags were seen.
 // header.source_time_ns is the frame's time: the camera's capture time, else its receipt at the lab server.

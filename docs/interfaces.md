@@ -24,6 +24,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 | `<ns>/lab/simulators` | `LabSimulators` | the lab simulator service | every 1 s and on each change; reliable (§7) |
 | `<ns>/lab/simulators/request` | `LabSimRequest` → `LabSimReply` | anyone (a Zenoh query) | on demand (§7) |
+| `<ns>/lab/sessions/request` | `LabSessionsRequest` → `LabSessionsReply` | anyone (a Zenoh query) | on demand (§8) |
 | `<ns>/lab/pose/<robot>` | `LabPose` | the tag service (lab server) | per processed bench-camera frame that shows the robot's tags, reliable ([lab-tags.md](lab-tags.md)) |
 | `<ns>/lab/camera/<camera>/tags` | `LabTags` | the tag service | per processed frame of that lab camera, reliable |
 | `<ns>/host/<host>/clock` | `HostClock` | every process that publishes, for its host | with its first message, when `synced` changes, and at most every 10 s with its traffic; reliable |
@@ -370,3 +371,61 @@ with labsim.Client(requester="tom@mac console") as lab:
 
 `NoService` (a `LabSimError`) when no service answered. **CLI:** `python -m robo.labsim [--json] [--connect EP]
 list | start ROBOT | stop ID | env ID`; exit 0 done, 1 refused or failed, 3 no service.
+
+## 8. Lab sessions
+
+The lab logger service writes its sessions on the lab server; the session service (`robo/labsessions/service.py`,
+the unit `robo-sessions@robo`, [lab-server.md](lab-server.md#session-service)) serves them to consoles on other
+machines, which copy a session into a local cache when it is opened. Clients use `robo/labsessions` (Python) or its
+CLI.
+
+**On the bus**, in the lab namespace `<ns>`: `<ns>/lab/sessions/request`, a Zenoh query carrying a
+`LabSessionsRequest`, answered with one `LabSessionsReply` (`ok`, else `error` for the operator; always the
+service's `host` and the `sessions_dir` it serves):
+
+| `action` | Asks with | Reply |
+|---|---|---|
+| `LIST` | `robot` (optional) | `sessions`: one `LabSession` per session directory (one holding a `bus.mcap`), newest first; with `robot`, those whose manifest lists it |
+| `FILES` | `session_id` | `sessions`: that session's `LabSession`; `files`: each of its files (`path` relative to the session directory, `size`, `mtime_ns`, `video` for those under `video/`) |
+| `READ` | `session_id`, `path` (one of `FILES`' paths), `offset`, `length` | `data`: up to `length` bytes from `offset`, at most 1 MiB, fewer only at the end of the file; `crc32` of `data` (zlib); the file's `size` now |
+
+A `LabSession` is the manifest's `id`, `start_ns`, `end_ns`, `robots`, `messages`, `label`, `finalized` and
+`namespace`, the `cameras` that have video (`<robot>/<camera>`), the session's `bytes` and `video_bytes` on disk,
+and `recording` when the service logger's `session/state` (fresh, from the same host and directory) names it.
+Dot files and `*.tmp` files are not listed; a `session_id` that is not a directory directly under the sessions
+directory, a `path` that leaves it (`..`, an absolute path, a symbolic link) or is not a regular file, and an
+`offset` past the end are refused. The service only reads: nothing a request carries is written anywhere.
+
+Every file of a session but `manifest.json` only grows (the logger appends to `bus.mcap`, a camera to its files),
+so a copy shorter than the original is a prefix of it; `manifest.json` is replaced as a whole.
+
+**Client API** (`robo.labsessions`), on the bus of the environment or a given `robo.bus.Bus`; every call blocks, so
+a window calls it from a worker thread:
+
+```python
+with labsessions.Client(bus, cache_dir=None, requester="tom@mac console") as lab:
+    sessions = lab.list(robot="rover")    # [RemoteSession], newest first; NoService when none answered within 4 s
+    s = sessions[0]                       # id, start_ns, end_ns, robots, messages, label, finalized, recording,
+                                          # bytes, video_bytes, has_video, cameras, host, duration_s,
+                                          # path: the cached copy or None (the fields of reader.SessionInfo)
+    path = lab.fetch(s.id, progress=cb, cancel=event)   # manifest.json, bus.mcap: an ordinary session directory
+    path = lab.fetch(s.id, video=True)                  # and every video file; video=["lab/emeet"]: that camera's
+    lab.cached(s.id)                      # the cached directory when its bus.mcap is there, else None
+```
+
+`fetch` asks `FILES`, then copies what the cache lacks with up to 4 `READ`s in flight, writing each file in order
+into `<file>.part` and putting it in place when complete, `bus.mcap` last. A file the cache has at the listed size
+is kept, a shorter one (a still-recording session) is extended, a `.part` left by a failed or cancelled fetch is
+resumed; `manifest.json` is copied whole unless its size and time are unchanged. A `READ` whose `crc32` does not
+match, or that goes unanswered for 10 s, is asked again, up to 3 times; then the fetch fails (`LabSessionsError`)
+and the `.part` keeps what was checked. `progress(Progress)` is called on the fetching thread after each piece:
+`done` and `total` bytes of the wanted files (cached ones count as done), the `file` being copied, `finished`.
+`cancel` (a `threading.Event`) stops it with `FetchCancelled`. One fetch of a session at a time (a lock file in its
+cache directory). The cache is `$ROBO_LAB_SESSIONS_CACHE`, else `~/robo-sessions/lab`, as
+`<cache>/<namespace>/<session id>/`, plus `.fetch.json` (the entry and the files of the last fetch); nothing
+evicts it. A fetched session opens like a local one (`python -m robo.logger.to_rerun --session <path>`); one fetched
+without its video opens without camera views.
+
+**CLI:** `python -m robo.labsessions [--json] [--connect EP] [--cache DIR] [--wait S] list [--robot ID] |
+fetch ID [--video | --camera ROBOT/CAMERA ...] | open ID [...]`; `open` fetches, then opens the viewer. Exit 0
+done, 1 refused or failed, 3 no service.

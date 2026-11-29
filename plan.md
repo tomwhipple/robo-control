@@ -260,7 +260,8 @@ session. Then hardware, filmed. Two windows drive both robots at once, one by ke
 ### Phase 7: lab-server functions
 
 - Logger as a service; external cameras (`camd`, `cam_relay`) started and stopped with the session;
-  simulators launchable from the console; tag-relative poses of each robot on the bus.
+  simulators launchable from the console; tag-relative poses of each robot on the bus; the lab's sessions
+  listed and opened from a console on another machine.
 - *Check:* one session holds both robots, the rover's camera and two bench cameras on one timeline.
 
 ### Phase 8: retire what it replaces

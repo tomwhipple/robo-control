@@ -10,6 +10,7 @@ worktree.*
 | `robo-logger@robo.service` | records the lab bus into `~/lab-sessions/robo` | below |
 | `robo-cam-relay.service`, `robo-bench-video@robo.service` | the bench cameras, recorded with the session | [recording.md](recording.md#bench-cameras-lab-server) |
 | `robo-labsim@robo.service` | simulated robots started on request, for consoles on other machines | [below](#simulator-service) |
+| `robo-sessions@robo.service` | serves `~/lab-sessions/robo` to consoles on other machines, read-only, over the bus | [below](#session-service) |
 | `robo-lab-tags@robo.service` | each robot's pose relative to the lab's reference tags, from the bench cameras, on `robo/lab/pose/<robot>` while the logger records | [lab-tags.md](lab-tags.md) |
 
 **Install, or reinstall after a change to the code or the units**, as `claw` on the lab server:
@@ -91,3 +92,44 @@ Where multicast does not get through, add `--connect tcp/192.168.2.5:7449`. The 
 repo beside the main checkout (`make robo-control`) before each start, so a start takes a few seconds more after
 a pull. A restart of the unit stops every simulator. Its log (`journalctl --user -u robo-labsim@robo`) names who
 started and stopped each one.
+
+## Session service
+
+Serves the logger service's sessions to consoles on other machines: the index, and each session's files in pieces,
+which a console copies into a local cache when it opens a session; the contract is
+[interfaces.md §8](interfaces.md#8-lab-sessions).
+
+| | |
+|---|---|
+| command | `.venv/bin/python -m robo.labsessions.service --dir ~/lab-sessions/robo` |
+| bus | `ROBO_NS=robo`, peer mode, multicast scouting on, listening on `tcp/[::]:7450`; answers `robo/lab/sessions/request`, publishes nothing |
+| reads | `~/lab-sessions/robo` only; it never writes there |
+| limits | `Nice=10`, the lowest best-effort I/O priority, `MemoryMax=1G`: copying a session out does not slow the logger |
+| check | `python -m robo.labsessions list` (from any machine on the bus): the sessions, exit 0; exit 3 when no service answers |
+
+From a machine on the lab network, in its main checkout:
+
+```
+PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsessions list
+PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsessions fetch 20261129-224747Z-rover            # manifest + bus.mcap
+PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsessions fetch 20261129-224747Z-rover --video    # and the video
+PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsessions open 20261129-224747Z-rover             # fetch, then Rerun
+```
+
+Where multicast does not get through, add `--connect tcp/192.168.2.5:7450` (or the lab server's Tailscale address).
+Fetched sessions land in `~/robo-sessions/lab/robo/<session>/` (`--cache`, `$ROBO_LAB_SESSIONS_CACHE`); nothing
+deletes them, and deleting one only means the next open copies it again.
+
+**Why the bus, and copy on open.** A console already reaches the lab server over the bus (scouting, or one
+`ROBO_ZENOH_CONNECT` endpoint over Tailscale), so serving sessions there needs no new credentials, account, port
+rule, mount or dependency, works for any console on the lab bus whether or not its user has a login on the lab
+server, and is tested on the wire in the gate like every other service. The other ways were weighed: a read-only
+SMB/NFS mount needs root on both machines and stalls the console when the network drops; rsync over SSH needs each
+console's user to have an account on the lab server and an SSH key the console process can use, and cannot be
+tested in the gate's sandbox. Copying on open, not mirroring: an hour of bench video is about 5 GB, so a console
+fetches a session's manifest and `bus.mcap` (a few MB) to open it and the video only when it is wanted. The
+service is separate from the logger so that serving a large copy never competes with recording. Over the LAN a
+fetch runs at the link's speed (4 pieces of 1 MiB in flight); over Tailscale, at what the tunnel gives.
+
+A session can still be copied by hand by anyone with a login on the lab server (the session files are readable
+by every user there): `rsync -a mira:/home/claw/lab-sessions/robo/<session> ~/robo-sessions/`.

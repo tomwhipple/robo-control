@@ -1,0 +1,36 @@
+# The lab session service: serves the sessions the logger service records in ~/lab-sessions/%i to consoles on
+# other machines, over the bus (%i/lab/sessions/request). Read-only: it never writes a session and never
+# commands a robot. Installed by `make lab-services` (tools/lab_services.py), which fills in the paths;
+# docs/lab-server.md.
+[Unit]
+Description=robo-control: lab session service (namespace %i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@MAIN@
+Environment=ROBO_NS=%i
+Environment=PYTHONPATH=@MAIN@:@MAIN@/build/gen/py
+Environment=PYTHONUNBUFFERED=1
+# protoc (for `make proto` after a pull changed the schema) is in ~/.local/bin on the lab server.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# A fixed port, so a machine that multicast does not reach can connect to tcp/<lab server>:7450.
+Environment=ROBO_ZENOH_LISTEN=tcp/[::]:7450
+# Bus settings shared by the lab units, then this instance's own (another namespace needs another port).
+EnvironmentFile=-%h/.config/robo-control/lab.env
+EnvironmentFile=-%h/.config/robo-control/sessions-%i.env
+ExecStartPre=/usr/bin/make -C @MAIN@ --no-print-directory proto
+ExecStart=@PY@ -m robo.labsessions.service --dir %h/lab-sessions/%i
+Restart=always
+RestartSec=5
+# Reading a session out (video is ~1.4 MB/s of recording) must not slow the logger writing the next one.
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=1G
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

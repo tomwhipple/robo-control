@@ -29,8 +29,10 @@ logger at all; the service records it.
 
 One logger records everything in its namespace, so with the service running one session holds every robot that is
 active at the time (the directory name lists them). The History tab shows `Recording <id> on <host>` when the
-logger is on another machine; its session list shows only this machine's `--dir`, so a session written by the
-service is opened on the lab server or copied from it (`rsync -a mira:lab-sessions/robo/<session> ~/robo-sessions/`).
+logger is on another machine. A console on another machine reaches the service's sessions through the lab's session
+service, which lists them and copies one into a local cache when it is opened, its video only when asked
+(`python -m robo.labsessions list|fetch|open`; [interfaces.md §8](interfaces.md#8-lab-sessions),
+[lab-server.md](lab-server.md#session-service)).
 
 ## MCAP
 

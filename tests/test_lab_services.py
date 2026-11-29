@@ -26,7 +26,7 @@ def exec_start(text):
 def test_every_placeholder_is_filled(tmp_path):
     units = rendered(tmp_path)
     assert set(units) == {"robo-cam-relay.service", "robo-bench-video@.service", "robo-logger@.service",
-                          "robo-labsim@.service", "robo-lab-tags@.service"}
+                          "robo-labsim@.service", "robo-lab-tags@.service", "robo-sessions@.service"}
     for text in units.values():
         assert "@MAIN@" not in text and "@BIPED@" not in text and "@PY@" not in text
         assert "[Install]" in text and "WantedBy=default.target" in text and "Restart=always" in text
@@ -82,11 +82,22 @@ def test_the_tag_service_unit(tmp_path):
     assert "Environment=ROBO_NS=%i" in unit and "PYTHONPATH=/srv/robo-control:/srv/robo-control/build/gen/py" in unit
 
 
+def test_the_session_service_unit(tmp_path):
+    unit = rendered(tmp_path)["robo-sessions@.service"]
+    argv = exec_start(unit)
+    assert argv == ["/srv/robo-control/.venv/bin/python", "-m", "robo.labsessions.service",
+                    "--dir", "%h/lab-sessions/%i"], "the logger service's directory, the same instance's"
+    assert "Environment=ROBO_NS=%i" in unit and "Environment=ROBO_ZENOH_LISTEN=tcp/[::]:7450" in unit
+    assert "Nice=10" in unit, "serving a session must not slow the logger"
+    env_files = [ln for ln in unit.splitlines() if ln.startswith("EnvironmentFile=")]
+    assert env_files[-1] == "EnvironmentFile=-%h/.config/robo-control/sessions-%i.env"
+
+
 def test_namespaced_units_are_enabled_per_namespace():
     names = [lab.instance(t, "robo") for t in lab.templates()]
     assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-lab-tags@robo.service",
                              "robo-labsim@robo.service",
-                             "robo-logger@robo.service"]
+                             "robo-logger@robo.service", "robo-sessions@robo.service"]
 
 
 @pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="no systemd here")
@@ -96,9 +107,10 @@ def test_systemd_accepts_the_units(tmp_path):
     (tmp_path / "robo-logger@robo.service").write_text(units["robo-logger@.service"])
     (tmp_path / "robo-labsim@robo.service").write_text(units["robo-labsim@.service"])
     (tmp_path / "robo-lab-tags@robo.service").write_text(units["robo-lab-tags@.service"])
+    (tmp_path / "robo-sessions@robo.service").write_text(units["robo-sessions@.service"])
     out = subprocess.run(["systemd-analyze", "verify", "--man=no", "robo-cam-relay.service",
                           "robo-bench-video@robo.service", "robo-logger@robo.service", "robo-labsim@robo.service",
-                          "robo-lab-tags@robo.service"],
+                          "robo-lab-tags@robo.service", "robo-sessions@robo.service"],
                          cwd=tmp_path,
                          capture_output=True, text=True)
     # Paths of this test (/srv/...) need not exist; anything else systemd complains about is a unit error.
