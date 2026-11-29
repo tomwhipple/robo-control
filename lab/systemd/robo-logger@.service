@@ -1,0 +1,24 @@
+# The lab server's logger: records bus namespace %i into @SESSIONS@/%i (docs/lab-server.md).
+# Installed by `make lab-logger-install` from the checkout @CHECKOUT@, which fills in the @...@ values.
+# Subscribe-only: it publishes nothing but session/state and its own failure notes.
+[Unit]
+Description=robo-control logger service, namespace %i (docs/lab-server.md)
+
+[Service]
+Type=simple
+WorkingDirectory=@CHECKOUT@
+Environment=ROBO_NS=%i
+Environment=PATH=@PATH@
+Environment=PYTHONPATH=@CHECKOUT@:@CHECKOUT@/build/gen/py
+# Zenoh's default (a free port on every interface) unless the instance's file sets a fixed one.
+EnvironmentFile=-%h/.config/robo-control/logger-%i.env
+# The message classes must match the checkout's schema (a pull may have changed it).
+ExecStartPre=/usr/bin/make -s -C @CHECKOUT@ proto
+ExecStart=@CHECKOUT@/.venv/bin/python -m robo.logger --service --dir @SESSIONS@/%i
+# SIGTERM finalises the session's MCAP and manifest.
+TimeoutStopSec=45
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

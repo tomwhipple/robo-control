@@ -17,6 +17,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--preroll-s", type=float, default=5.0, help="seconds of messages kept in memory while idle")
     ap.add_argument("--session-gap-s", type=float, default=1800.0, help="idle time after which the session ends")
     ap.add_argument("--label", default=os.environ.get("ROBO_SESSION_LABEL", ""), help="label stored in the manifest")
+    ap.add_argument("--service", action="store_true",
+                    help="announce this as the lab server's always-on logger: a launcher that sees it starts none")
     args = ap.parse_args(argv)
 
     stop = threading.Event()
@@ -25,9 +27,10 @@ def main(argv: list[str] | None = None) -> int:
 
     bus = robo_bus.Bus()
     rec = Recorder(bus, args.dir or default_sessions_dir(), idle_s=args.idle_s, preroll_s=args.preroll_s,
-                   session_gap_s=args.session_gap_s, label=args.label)
+                   session_gap_s=args.session_gap_s, label=args.label, service=args.service)
     rec.start()
-    print(f"logger: ns={robo_bus.namespace()} dir={rec.sessions_dir}", file=sys.stderr, flush=True)
+    print(f"logger: ns={robo_bus.namespace()} dir={rec.sessions_dir}{' (service)' if args.service else ''}",
+          file=sys.stderr, flush=True)
     stop.wait()
     rec.stop()
     bus.close()

@@ -10,6 +10,28 @@ session under `--dir`, else `$ROBO_SESSIONS_DIR`, else `~/robo-sessions`:
   video/          camera files and their frame times (below), when a camera recorded
 ```
 
+## The lab logger service
+
+The lab server runs one logger all the time, `python -m robo.logger --service`, which writes on the lab server
+([lab-server.md](lab-server.md) has the unit, the directory and how to run it). `--service` marks its
+`SessionState` (`service = true`); every logger's `SessionState` also carries `host`, `pid` and `sessions_dir`, so
+`path` and `sessions_dir` are paths on `host`.
+
+**The launcher's rule.** Before starting a logger, a launch for a robot on the network
+(`make console ROBOT=<id> SIM=0`, `python -m robo.launch --robot <id>`) looks for the service on its own bus:
+`python -m robo.logger.service`, in the environment the logger would run in, waits up to `--service-wait`
+(4 s) for a `SessionState` with `service` set. If one answers, the launcher starts no logger and prints where the
+session is written (`recording: the logger service on mira (sessions in mira:/home/claw/lab-sessions/robo)`);
+otherwise it starts its own, as before. Only the service counts: another console's logger stops when that console
+closes. A simulated run (`--sim`) always starts its own, without looking: its bus is private (loopback, scouting
+off), so the service cannot be on it. A window the New Connection dialog opens on a robot on the network starts no
+logger at all; the service records it.
+
+One logger records everything in its namespace, so with the service running one session holds every robot that is
+active at the time (the directory name lists them). The History tab shows `Recording <id> on <host>` when the
+logger is on another machine; its session list shows only this machine's `--dir`, so a session written by the
+service is opened on the lab server or copied from it (`rsync -a mira:lab-sessions/robo/<session> ~/robo-sessions/`).
+
 ## MCAP
 
 Channel topic = the full bus key. `log_time` = receipt time on the logger host (ns); `publish_time` =
@@ -25,6 +47,8 @@ flushed every second, so a crashed logger leaves a file that reads up to the las
 | `session_id`, `start_utc`/`start_ns`, `end_utc`/`end_ns` | identity and span |
 | `finalized` | false after a crash or while recording |
 | `label` | `--label` / `$ROBO_SESSION_LABEL` |
+| `namespace` | the bus namespace recorded |
+| `logger` | `{host, pid, service}`: which logger wrote the session |
 | `notes` | `[{time_utc, author, text}]` from `<ns>/session/note` (the logger's own failure notes excluded) |
 | `robots` | per robot id: `kind`, `firmware_version`, `adapter_version`, `description_commit`, `simulated`, `cameras`, `limits` from its latest `Info` |
 | `schema` | `git_commit` of the checkout the logger runs from, `schemas_dirty`, `proto_sha256` of `robo_v1.proto` |
@@ -44,7 +68,8 @@ segment and flushes; the next activity opens a new segment in the same session. 
 and `ControlState` are still written at most every 10 s. After `--session-gap-s` (1800 s) idle the
 session is finalised and the next activity starts a new one.
 
-`<ns>/session/state` (`SessionState`) is published every second. A write error (disk full) stops
+`<ns>/session/state` (`SessionState`: recording, session id and path, idle time, counts, and the logger's
+`service`, `host`, `pid`, `sessions_dir`) is published every second. A write error (disk full) stops
 recording, is printed to stderr, written to the manifest, and announced as a `Note` by author
 `logger`; the process keeps running and retries at the next activity after 10 s.
 

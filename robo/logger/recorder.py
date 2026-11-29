@@ -8,6 +8,7 @@ import json
 import os
 import queue
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -83,14 +84,16 @@ def _sanitize(s: str) -> str:
 
 class Recorder:
     def __init__(self, bus: robo_bus.Bus, sessions_dir: str | Path, idle_s: float = 180.0, preroll_s: float = 5.0,
-                 session_gap_s: float = 1800.0, label: str = "") -> None:
+                 session_gap_s: float = 1800.0, label: str = "", service: bool = False) -> None:
         self.bus = bus
         self.sessions_dir = Path(sessions_dir).expanduser()
         self.idle_ns = int(idle_s * 1e9)
         self.preroll_ns = int(preroll_s * 1e9)
         self.gap_ns = int(session_gap_s * 1e9)
         self.label = label
+        self.service = service
         self.ns = robo_bus.namespace()
+        self.host = socket.gethostname()
 
         self._q: queue.Queue[tuple[str, Any, int]] = queue.Queue(QUEUE_SIZE)
         self._enqueue_lock = threading.Lock()
@@ -261,7 +264,8 @@ class Recorder:
             path=str(s["dir"]) if s else "",
             idle_s=max(0.0, (now - last) / 1e9),
             messages=s["messages"] if s else 0,
-            bytes=s["bytes"] if s else 0))
+            bytes=s["bytes"] if s else 0,
+            service=self.service, host=self.host, pid=os.getpid(), sessions_dir=str(self.sessions_dir)))
 
     def _begin_segment(self, now: int) -> None:
         pending = [e for e in self._ring if not e.written]
@@ -375,6 +379,7 @@ class Recorder:
             "end_utc": utc_iso(s["end_ns"] or s["start_ns"]), "end_ns": s["end_ns"] or s["start_ns"],
             "finalized": final,
             "label": self.label,
+            "logger": {"host": self.host, "pid": os.getpid(), "service": self.service},
             "notes": s["notes"],
             "namespace": self.ns,
             "robots": robots,

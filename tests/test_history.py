@@ -83,7 +83,10 @@ def test_history_tab_lists_sessions_and_shows_status(qtbot, monkeypatch, session
         raise AssertionError(tab.status.text())
 
     publish_until(lambda: "Recording" in tab.status.text(), recording=True, session_id="abc", messages=42)
-    assert "abc" in tab.status.text() and "42" in tab.status.text()
+    assert "abc" in tab.status.text() and "42" in tab.status.text() and " on " not in tab.status.text()
+    # the lab server's logger service: the status says where the session is written
+    publish_until(lambda: "on labhost" in tab.status.text(), recording=True, session_id="abc", service=True,
+                  host="labhost")
     publish_until(lambda: "idle" in tab.status.text(), recording=False, idle_s=200.0)
     qtbot.waitUntil(lambda: "No logger" in tab.status.text(), timeout=6000)
 

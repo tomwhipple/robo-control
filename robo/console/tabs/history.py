@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import socket
 import subprocess
 import sys
 import time
@@ -89,10 +90,15 @@ class HistoryTab(QWidget):
         s = self._last_state
         if s is None or time.monotonic() - self._last_state_at > LOGGER_ABSENT_S:
             text, color = "No logger: nothing is being recorded", "#e5484d"
-        elif s.recording:
-            text, color = f"Recording {s.session_id}: {s.messages} messages, {s.bytes / 1024:.0f} KiB", "#1b5e20"
         else:
-            text, color = f"Logger idle (last activity {s.idle_s:.0f} s ago): not recording until the next command", "#e65100"
+            # A logger on another machine (the lab server's service) writes its sessions there, not in the list below.
+            where = f" on {s.host}" if s.host and s.host != socket.gethostname() else ""
+            if s.recording:
+                text, color = (f"Recording {s.session_id}{where}: {s.messages} messages, {s.bytes / 1024:.0f} KiB",
+                               "#1b5e20")
+            else:
+                text, color = (f"Logger{where} idle (last activity {s.idle_s:.0f} s ago): not recording until the "
+                               "next command", "#e65100")
         self.status.setText(text)
         self.status.setStyleSheet(f"font-weight: bold; color: {color}")
 

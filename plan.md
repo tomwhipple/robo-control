@@ -93,7 +93,8 @@ messages and a manifest (label, notes, robots, firmware/schema/description commi
 each camera's video file with its frame times). Cameras record locally and are told when to start and
 stop. Recording is activity-gated: it stops after 3 min with no command and no motion, and starts again
 on the next command, with a few seconds of pre-roll kept in memory so the start of a motion is not
-lost. A stop-then-start within one sitting is one session with gaps. When no logger is present the
+lost. A stop-then-start within one sitting is one session with gaps. The logger runs as a service on the lab server
+([docs/lab-server.md](docs/lab-server.md)); a launcher starts its own only when that service is not on its bus. When no logger is present the
 safety bar says so and the agent interface reports it in its tool results; nothing is blocked.
 
 **Playback.** (a) History shows the robot model at the selected time. (b) A session's commands can be

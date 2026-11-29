@@ -6,6 +6,10 @@
 Builds what the console needs in the robot's repo, starts the processes its description lists
 (docs/interfaces.md §3), the logger and the console window, and stops them all when the window closes.
 A simulated run is listed in the simulator registry (robo/registry.py) while it runs.
+
+The logger: a run on the network (no --sim) first looks for the lab server's logger service on its bus
+(robo/logger/service.py) and starts a logger of its own only when none answers. A simulated run's bus is
+private (loopback, scouting off), so no service can be on it: it always starts its own.
 """
 from __future__ import annotations
 
@@ -156,11 +160,31 @@ def port_open(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+def find_logger_service(python: str, env: dict[str, str], timeout_s: float) -> dict | None:
+    """The lab logger service on the bus `env` reaches (robo.logger.service), or None."""
+    try:
+        out = subprocess.run([python, "-m", "robo.logger.service", "--timeout", str(timeout_s)], env=env,
+                             cwd=CHECKOUT, capture_output=True, text=True, timeout=timeout_s + 30)
+    except subprocess.TimeoutExpired:
+        return None
+    if out.returncode != 0:
+        if out.returncode != 3:  # 3: none answered; anything else is worth seeing
+            print(f"warning: looking for the logger service failed:\n{out.stderr.strip()}", file=sys.stderr)
+        return None
+    try:
+        return json.loads(out.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--robot", help="robot id in robots.json (default: choose in the New Connection dialog)")
     ap.add_argument("--sim", action="store_true", help="run the robot's simulated twin locally")
-    ap.add_argument("--no-logger", action="store_true")
+    ap.add_argument("--no-logger", action="store_true", help="start no logger, and do not look for the service")
+    ap.add_argument("--service-wait", type=float, default=4.0, metavar="S",
+                    help="without --sim: seconds to wait for the lab logger service before starting a logger "
+                         "of this run's own (default %(default)s)")
     ap.add_argument("--video", action="store_true",
                     help="with --sim: the simulated cameras record into the session (renders both cameras; docs/recording.md)")
     ap.add_argument("--no-console", action="store_true", help="run everything but the window, until interrupted")
@@ -221,7 +245,14 @@ def main(argv: list[str] | None = None) -> int:
                 namespace=env.get("ROBO_NS", "robo"), endpoint=env["ROBO_ZENOH_CONNECT"], pid=os.getpid(),
                 run_dir=str(run.run_dir), started=time.time(), description=str(description_path)))
         if not args.no_logger:
-            run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []), env, CHECKOUT)
+            service = None if args.sim else find_logger_service(python, env, args.service_wait)
+            if service:
+                print(f"recording: the logger service on {service['host']} "
+                      f"(sessions in {service['host']}:{service['sessions_dir']}); starting no logger", flush=True)
+            else:
+                if not args.sim:
+                    print("recording: no logger service on the bus; starting a logger of this run's own", flush=True)
+                run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []), env, CHECKOUT)
             if args.sim and args.video:  # opt in: the twin renders every camera while recording
                 run.start("video", [python, "-m", "robo.logger.video"] + extra.get("video", []), env, CHECKOUT)
         if args.no_console:

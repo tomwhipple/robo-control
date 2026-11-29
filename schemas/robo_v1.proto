@@ -133,6 +133,10 @@ message SessionState {
   float idle_s = 5;         // since the last activity
   uint64 messages = 6;
   uint64 bytes = 7;
+  bool service = 8;         // the lab server's always-on logger (`--service`): a launcher that sees it starts none
+  string host = 9;          // the machine the logger runs on; `path` is a path there
+  uint32 pid = 10;          // the logger's process id on that host (with host: which logger this is)
+  string sessions_dir = 11; // where it writes sessions, on host
 }
 
 // robot/<id>/camera/<name>/video: published by whatever records that camera (docs/recording.md).
