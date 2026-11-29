@@ -233,6 +233,15 @@ def test_stopping_the_service_stops_every_simulator(lab_factory):
     assert any("stopped rover-sim1, rover-sim2" in ln for ln in lab.lines), "".join(lab.lines)
 
 
+def test_console_endpoints_are_the_lan_and_the_tailnet(monkeypatch):
+    from robo.labsim import service
+    monkeypatch.setattr("robo.endpoints.local_ipv4_addresses", lambda: ["192.168.2.5"])
+    info = ["tcp/192.168.2.5:4100", "tcp/172.17.0.1:4100", "tcp/192.168.32.1:4100", "tcp/100.105.166.4:4100",
+            "tcp/100.105.166.4:7447"]
+    assert service.console_endpoints(info, 4100, True) == ["tcp/192.168.2.5:4100", "tcp/100.105.166.4:4100"]
+    assert service.console_endpoints(info, 4100, False) == ["tcp/127.0.0.1:4100"]
+
+
 def test_cli(lab_factory, tmp_path):
     lab = lab_factory()
     env = {**os.environ, "PYTHONPATH": f"{REPO}:{REPO}/build/gen/py", "ROBO_ZENOH_CONNECT": lab.endpoint}

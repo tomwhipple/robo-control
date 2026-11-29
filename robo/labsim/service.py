@@ -16,6 +16,7 @@ robot a command.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -34,7 +35,7 @@ from pathlib import Path
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import labsim
-from robo.endpoints import _listen_host_port
+from robo.endpoints import _listen_host_port, advertised_endpoints
 
 CHECKOUT = Path(__file__).resolve().parents[2]
 DEFAULT_MAX = 3
@@ -68,6 +69,28 @@ def simulatable(robot_id: str, repo: Path) -> dict | None:
     if d.get("id") != robot_id or not (d.get("launch") or {}).get("sim"):
         return None
     return d
+
+
+TAILNET = ipaddress.ip_network("100.64.0.0/10")   # Tailscale's addresses (CGNAT space)
+
+
+def console_endpoints(info_endpoints: list[str], port: int, listen_all: bool) -> list[str]:
+    """Where a console on another machine connects to a simulator's adapter: the lab server's address on its
+    default route (the LAN), then any Tailscale address its adapter reports. Not every address the adapter
+    lists: on the lab server those include a dozen container bridges no other machine can reach."""
+    if not listen_all:
+        return [f"tcp/127.0.0.1:{port}"]
+    out = advertised_endpoints([f"tcp/[::]:{port}"])
+    for e in info_endpoints:
+        parts = _listen_host_port(e)
+        if not parts or parts[2] != str(port):
+            continue
+        try:
+            if ipaddress.ip_address(parts[1]) in TAILNET:
+                out.append(e)
+        except ValueError:
+            continue
+    return list(dict.fromkeys(out))
 
 
 @dataclass
@@ -293,9 +316,7 @@ class Service:
         if not info.simulated:
             raise RuntimeError("its adapter does not say it is simulated (Info.simulated is false): a lab "
                                "simulator must never look like a real robot")
-        # Its own endpoints with concrete addresses (docs/interfaces.md §1, "Where the robot is").
-        ours = [e for e in info.endpoints if (_listen_host_port(e) or ("", "", ""))[2] == str(sim.port)]
-        sim.endpoints = ours or [f"tcp/127.0.0.1:{sim.port}"]
+        sim.endpoints = console_endpoints(list(info.endpoints), sim.port, self.listen_all)
         sim.description_commit = info.description_commit
 
     @staticmethod
