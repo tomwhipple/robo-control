@@ -146,6 +146,7 @@ class Cell(QFrame):
         outer.setContentsMargins(10, 4, 10, 4)
         outer.setSpacing(4)
         cap = ElidedLabel(caption.upper(), min_chars=4)
+        self._caption = cap
         cap.setObjectName("caption")
         outer.addWidget(cap)
         self.body = QHBoxLayout()
@@ -157,7 +158,11 @@ class Cell(QFrame):
     # A floor, unlike setMinimumWidth, cannot undercut what the contents need.
     def sizeHint(self) -> QSize:
         hint = super().sizeHint()
-        return QSize(max(hint.width(), self._floor), hint.height())
+        # The layout's own hint stops at what a short pill in the body can fill, and the caption, which
+        # may shorten, does not hold it open: with room, the cell asks for its whole caption.
+        m = self.layout().contentsMargins()
+        caption = self._caption.sizeHint().width() + m.left() + m.right()
+        return QSize(max(hint.width(), self._floor, caption), hint.height())
 
     def minimumSizeHint(self) -> QSize:
         hint = super().minimumSizeHint()

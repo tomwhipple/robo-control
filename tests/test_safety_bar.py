@@ -97,6 +97,13 @@ def test_with_room_nothing_is_shortened(qtbot):
     assert cut == []
 
 
+def test_a_short_pill_does_not_shorten_its_cells_caption(qtbot):
+    bar = make_bar(qtbot, 1900, dict(TYPICAL, rec="REC"))
+    captions = [w for w in bar.findChildren(ElidedLabel) if w.objectName() == "caption"]
+    assert "RECORDING" in [w.fullText() for w in captions]
+    assert [w.fullText() for w in captions if w.text() != w.fullText()] == []
+
+
 def test_shortened_text_keeps_the_whole_of_it_in_the_tooltip(qtbot):
     bar = make_bar(qtbot, 1000, CROWDED)
     assert bar.holder.text() != bar.holder.fullText() and bar.holder.text().endswith("…")
