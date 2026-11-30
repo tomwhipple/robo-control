@@ -34,8 +34,8 @@ from typing import Callable, Mapping, Protocol, Sequence
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFormLayout, QHBoxLayout,
-                             QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QTreeWidget, QTreeWidgetItem,
-                             QVBoxLayout, QWidget)
+                             QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QTreeWidget,
+                             QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
@@ -157,6 +157,21 @@ def _windows_note(consoles: list[registry.ConsoleRecord], this_pid: int,
     return " · ".join(parts)
 
 
+def _on_lab_sim(c: registry.ConsoleRecord, s: labsim.Simulator) -> bool:
+    return c.namespace == s.namespace and bool(set(c.connect) & set(s.endpoints))
+
+
+def stop_question(sim: labsim.Simulator, consoles: Sequence[registry.ConsoleRecord]) -> str:
+    """What the dialog asks before it stops a lab simulator. The service does not say who is attached to one,
+    so the count is of this machine's console windows (robo/registry.py), and says so."""
+    n = sum(1 for c in consoles if _on_lab_sim(c, sim))
+    here = ("No console window on this machine is attached to it; consoles on other machines may be." if n == 0
+            else f"{n} console window{' is' if n == 1 else 's are'} attached to it on this machine; consoles "
+                 f"on other machines may be too.")
+    return (f"Stop {sim.id} on {sim.host}?\n\nA lab simulator is shared: stopping it stops it for every console "
+            f"attached to it, on this machine and on any other.\n\n{here}")
+
+
 def _robot_matches(c: registry.ConsoleRecord, d: Discovered) -> bool:
     if c.namespace != d.namespace or c.robot_id != d.robot_id:
         return False
@@ -263,8 +278,7 @@ def _lab_entries(lab: labsim.Service | None, absent: tuple[str, str], by_id: Map
             why, short = "the lab server gives no endpoint for it", "no endpoint"
         else:
             why, short = "", ""
-        windows = _windows_note(consoles, this_pid, lambda c, s=s: c.namespace == s.namespace
-                                and bool(set(c.connect) & set(s.endpoints)))
+        windows = _windows_note(consoles, this_pid, lambda c, s=s: _on_lab_sim(c, s))
         started = dt.datetime.fromtimestamp(s.started_ns / 1e9).strftime("%H:%M") if s.started_ns else "?"
         where = _addresses(s.endpoints[:1]) + (" …" if len(s.endpoints) > 1 else "")
         out.append(Entry(LAB, f"lab:{s.id}", f"{name} (simulated on {s.host}) — {s.id}", where or "no endpoint yet",
@@ -617,7 +631,12 @@ class NewConnectionDialog(QDialog):
     """Modeless: the window it was opened from keeps driving (its 20 Hz tick, STOP button and keys work
     while this is open). Opened from a window (`stop` given), Esc sends STOP to that window's robot and
     closes the dialog, and Space outside a text field sends STOP, as everywhere in the console; Cancel
-    closes without stopping. Opened alone (no window yet), Esc cancels."""
+    closes without stopping. Opened alone (no window yet), Esc cancels.
+
+    Stopping a lab simulator asks first (`confirm`, given the question; the default is a message box whose
+    default and Esc button is Cancel). While that question is up and the dialog was opened from a window, Esc
+    sends STOP to the window's robot and answers Cancel (the dialog stays open), and Space sends STOP and
+    presses nothing. Enter answers Cancel whichever button has the focus: only a click stops the simulator."""
 
     opened = pyqtSignal(object)      # the Opening, once its window is up
     handoff = pyqtSignal(object)     # an Opening still in progress when the dialog closed
@@ -626,13 +645,16 @@ class NewConnectionDialog(QDialog):
                  spawner: Callable[[Launch], Child] = spawn, known: Sequence[KnownRobot] | None = None,
                  namespace: str | None = None, stop: Callable[[str], None] | None = None, robot_name: str = "",
                  base_env: Mapping[str, str] | None = None, launcher_extra: Sequence[str] = (),
-                 config_base: Path | None = None, this_pid: int | None = None) -> None:
+                 config_base: Path | None = None, this_pid: int | None = None,
+                 confirm: Callable[[str], bool] | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("New Connection")
         self.setModal(False)
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.sources = (sources or Sources(config_base=config_base)).start()
         self.spawner = spawner
+        self.confirm = confirm or self._confirm_stop
+        self.confirm_box: QMessageBox | None = None      # the question, while it is up
         self.known = list(known) if known is not None else known_robots()
         self.namespace = namespace or busmod.namespace()
         self._stop = stop
@@ -1000,12 +1022,38 @@ class NewConnectionDialog(QDialog):
                                              f"{labsim.START_TIMEOUT_S / 60:g} min)…")
 
     def stop_lab_selected(self) -> None:
-        """Stop the selected lab simulator, off the GUI thread. Its entry goes with the next announcement."""
+        """Stop the selected lab simulator once the operator confirms, off the GUI thread. Its entry goes with
+        the next announcement."""
         e = self.selected()
         sim = e.lab_sim if e is not None else None
         if sim is None or sim.state == "stopping" or ("stop", sim.id) in self._lab_pending.values():
             return
+        ok = self.confirm(stop_question(sim, self.sources.snapshot().consoles))
+        if self._finished or ("stop", sim.id) in self._lab_pending.values():
+            return
+        if not ok:
+            self._lab_msg = (f"Not stopped: {sim.id} keeps running on the lab server ({sim.host})", theme.MUTED)
+            self._say(*self._lab_msg)
+            return
         self._lab_request("stop", sim.id, f"Stopping {sim.id} on the lab server ({sim.host})…")
+
+    def _confirm_stop(self, question: str) -> bool:
+        title, _, rest = question.partition("\n\n")
+        box = QMessageBox(QMessageBox.Icon.Warning, "Stop simulator", title, parent=self)
+        box.setInformativeText(rest)
+        yes = box.addButton("Stop simulator", QMessageBox.ButtonRole.DestructiveRole)
+        no = box.addButton(QMessageBox.StandardButton.Cancel)
+        yes.setAutoDefault(False)
+        box.setDefaultButton(no)
+        box.setEscapeButton(no)
+        no.setFocus()
+        self.confirm_box = box
+        try:
+            box.exec()
+        finally:
+            self.confirm_box = None
+            box.deleteLater()
+        return box.clickedButton() is yes
 
     def _lab_request(self, action: str, arg: str, text: str) -> None:
         lab = self.lab()
@@ -1071,8 +1119,21 @@ class NewConnectionDialog(QDialog):
 
     # -- keys and closing --------------------------------------------------------------------------
     def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
-        if ev.type() == QEvent.Type.KeyPress and isinstance(obj, QWidget) and obj.window() is self \
-                and self._stop is not None and not ev.isAutoRepeat():
+        if ev.type() != QEvent.Type.KeyPress or not isinstance(obj, QWidget) or self._stop is None \
+                or ev.isAutoRepeat():
+            return False
+        box = self.confirm_box
+        if box is not None and obj.window() is box:
+            if ev.key() == Qt.Key.Key_Escape:
+                self._stop("Esc key (Stop simulator question)")
+                box.escapeButton().click()          # Cancel
+                return True
+            if ev.key() == Qt.Key.Key_Space \
+                    and not ev.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+                self._stop("Space key (Stop simulator question)")
+                return True
+            return False
+        if obj.window() is self:
             if ev.key() == Qt.Key.Key_Escape:
                 self._stop("Esc key (New Connection dialog)")
                 self.reject()

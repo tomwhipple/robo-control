@@ -120,8 +120,14 @@ and says *Starting … on the lab server* meanwhile: the service builds the robo
 4 min; the dialog stays usable but opens nothing else until the answer, then opens a console on the new
 simulator as on a running one. A refusal or failure shows in the service's own words (*the lab server already
 runs 3 simulators (at most 3); stop one first*). **Stop simulator** (a button shown with a lab simulator
-selected, also in its context menu) asks the service to stop it, for every console on it; its entry goes with
-the next announcement. Closing a console on a lab simulator does not stop it. The requests run off the GUI
+selected, also in its context menu) first asks: *Stop <id> on <host>?*, that a lab simulator is shared and
+stopping it stops it for every console attached to it, on this machine and on any other, and how many console
+windows on this machine are attached to it (the registry's count; the service does not say who is attached
+from elsewhere, so the question says consoles on other machines may be). **Cancel** is the default button:
+Enter answers Cancel whichever button has the focus, so only a click on **Stop simulator** stops it. Answered
+Cancel, nothing is sent and the status says *Not stopped: <id> keeps running*. Confirmed, the dialog asks the
+service to stop it; its entry goes with the next announcement. Closing a console on a lab simulator does not
+stop it. The requests run off the GUI
 thread; closing the dialog while a start is in flight stops waiting for it, not the start: the simulator comes
 up on the lab server and is listed the next time. `ROBO_DISCOVERY=0` turns the lab group off with the rest of
 discovery.
@@ -130,8 +136,10 @@ The dialog is not modal: while it is open this window keeps sending its Intents 
 and its STOP button and keys work. Opening it sends nothing to the robot; motion keys are released because
 the window loses focus (a bound pad keeps driving, as whenever the window is not focused). In the dialog,
 **Esc is STOP** for this window's robot, as everywhere in the console, and also closes the dialog; Space
-outside the host field is STOP too. **Cancel** (or ⌘W) closes the dialog without stopping. Opened at startup
-with no window (no robot chosen yet), Esc cancels.
+outside the host field is STOP too. **Cancel** (or ⌘W) closes the dialog without stopping. While the *Stop
+simulator* question is up, Esc is STOP for this window's robot and answers the question Cancel (the dialog
+stays open), and Space is STOP and answers nothing. Opened at startup with no window (no robot chosen yet), Esc
+cancels, and in the question answers Cancel.
 
 ## Driving
 

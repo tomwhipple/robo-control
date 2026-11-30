@@ -18,7 +18,8 @@ import uuid
 from pathlib import Path
 
 import pytest
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import QApplication
 
 from robo import bus as busmod
 from robo import labsim, launch
@@ -158,11 +159,24 @@ class Spawner:
         return FakeChild()
 
 
-def make_dialog(qtbot, known, cfg, endpoint: str, spawner=None, namespace: str | None = None):
+class Confirm:
+    """The Stop simulator question's seam: records each question and gives `answer`."""
+
+    def __init__(self, answer: bool = True) -> None:
+        self.answer, self.questions = answer, []
+
+    def __call__(self, question: str) -> bool:
+        self.questions.append(question)
+        return self.answer
+
+
+def make_dialog(qtbot, known, cfg, endpoint: str, spawner=None, namespace: str | None = None, *, stop=None,
+                confirm=None):
     disc = nc.Discovery(connect=[endpoint], scouting=False, enabled=True)
     dlg = nc.NewConnectionDialog(None, sources=nc.Sources(disc, config_base=cfg, period_s=0.1),
                                  spawner=spawner or Spawner(), known=known, namespace=namespace,
-                                 base_env=dict(BASE_ENV), config_base=cfg, this_pid=-1)
+                                 base_env=dict(BASE_ENV), config_base=cfg, this_pid=-1, stop=stop,
+                                 confirm=Confirm() if confirm is None else confirm)
     qtbot.addWidget(dlg)
     dlg.show()
     return dlg
@@ -271,6 +285,89 @@ def test_opening_a_lab_simulator_passes_its_bus_environment_and_stop_removes_it(
     assert "rover-sim1" not in lab.listed()
     assert lab.log("stop 'rover-sim1' asked by") == [f"labsim: stop 'rover-sim1' asked by {nc.lab_requester()}"]
     assert len(spawner.jobs) == 1
+
+
+# -- stopping asks first -------------------------------------------------------------------------------
+def every_console(sim_id: str, host: str) -> str:
+    return (f"Stop {sim_id} on {host}?\n\nA lab simulator is shared: stopping it stops it for every console "
+            f"attached to it, on this machine and on any other.\n\n")
+
+
+def test_stop_asks_first_and_declining_sends_no_stop(qtbot, repos, cfg, lab_factory):
+    lab = lab_factory({"rover": repos["rover"]})
+    sim = lab.client.start("rover")
+    confirm = Confirm(answer=False)
+    dlg = make_dialog(qtbot, repos["known"], cfg, lab.endpoint, confirm=confirm)
+    qtbot.waitUntil(lambda: "lab:rover-sim1" in keys(dlg), timeout=8000)
+    dlg._select("lab:rover-sim1")
+    qtbot.mouseClick(dlg.stop_sim_btn, Qt.MouseButton.LeftButton)
+    assert confirm.questions == [every_console("rover-sim1", sim.host) + "No console window on this machine is "
+                                 "attached to it; consoles on other machines may be."]
+    assert dlg.status.text() == f"Not stopped: rover-sim1 keeps running on the lab server ({sim.host})"
+    assert lab_threads() == []
+    qtbot.wait(int(labsim.ANNOUNCE_PERIOD_S * 2500))
+    assert lab.listed()["rover-sim1"].state == "running"
+    assert lab.log("stop 'rover-sim1'") == [] and lab.log("stopped") == []
+    assert "lab:rover-sim1" in keys(dlg) and dlg.stop_sim_btn.isEnabled()
+
+    confirm.answer = True                              # asked again, and this time yes: one stop request
+    qtbot.mouseClick(dlg.stop_sim_btn, Qt.MouseButton.LeftButton)
+    assert len(confirm.questions) == 2
+    assert dlg.status.text() == f"Stopping rover-sim1 on the lab server ({sim.host})…"
+    qtbot.waitUntil(lambda: "lab:rover-sim1" not in keys(dlg), timeout=30000)
+    assert "rover-sim1" not in lab.listed()
+    assert lab.log("stop 'rover-sim1' asked by") == [f"labsim: stop 'rover-sim1' asked by {nc.lab_requester()}"]
+
+
+def test_the_question_counts_this_machines_windows_on_the_simulator(repos):
+    sim = labsim.Simulator("rover-sim2", "rover", "Rover", "t_labsim2", ["tcp/10.0.0.5:7600", "tcp/100.64.0.5:7600"],
+                           "running", "labbox", 0)
+
+    def console(pid: int, ns: str, connect: list[str]):
+        return nc.registry.ConsoleRecord(pid, 0, "rover", ns, connect, False, 0.0)
+
+    on = [console(1, "t_labsim2", ["tcp/10.0.0.5:7600"]), console(2, "t_labsim2", ["tcp/100.64.0.5:7600"])]
+    off = [console(3, "t_other", ["tcp/10.0.0.5:7600"]), console(4, "t_labsim2", ["tcp/10.0.0.6:7600"])]
+    assert nc.stop_question(sim, on[:1] + off).endswith(
+        "\n\n1 console window is attached to it on this machine; consoles on other machines may be too.")
+    assert nc.stop_question(sim, on + off) == every_console("rover-sim2", "labbox") + (
+        "2 console windows are attached to it on this machine; consoles on other machines may be too.")
+
+
+def test_keys_while_the_question_is_up(qtbot, repos, cfg, lab_factory):
+    """Opened from a window: Space sends STOP and answers nothing, Enter answers Cancel, Esc sends STOP and
+    answers Cancel; the dialog stays open and no stop request is sent."""
+    lab = lab_factory({"biped": repos["biped"]})
+    lab.start_in_background("biped")
+    stops: list[str] = []
+    dlg = make_dialog(qtbot, repos["known"], cfg, lab.endpoint, stop=stops.append)
+    dlg.confirm = dlg._confirm_stop                     # the real question, answered by keys
+    qtbot.waitUntil(lambda: "lab:biped-sim1" in keys(dlg), timeout=8000)
+    dlg._select("lab:biped-sim1")
+    seen: list[tuple] = []
+
+    def press(*keys_) -> None:
+        box = dlg.confirm_box
+        assert box is not None and box.isVisible()
+        seen.append((box.text(), box.defaultButton().text(), box.escapeButton().text()))
+        for k in keys_:
+            qtbot.keyClick(QApplication.focusWidget() or box, k)
+            if k == Qt.Key.Key_Space:
+                assert dlg.confirm_box is box and box.isVisible()      # Space answered nothing
+
+    QTimer.singleShot(300, lambda: press(Qt.Key.Key_Space, Qt.Key.Key_Return))
+    dlg.stop_lab_selected()                            # returns once the question is answered
+    assert stops == ["Space key (Stop simulator question)"] and dlg.confirm_box is None
+    assert dlg.status.text().startswith("Not stopped: biped-sim1")
+
+    QTimer.singleShot(300, lambda: press(Qt.Key.Key_Escape))
+    dlg.stop_lab_selected()
+    assert stops[1:] == ["Esc key (Stop simulator question)"]
+    host = lab.listed()["biped-sim1"].host
+    assert seen == [("Stop biped-sim1 on " + host + "?", "Cancel", "Cancel")] * 2
+    assert dlg.isVisible() and dlg.status.text().startswith("Not stopped: biped-sim1")
+    qtbot.wait(500)
+    assert "biped-sim1" in lab.listed() and lab.log("stop 'biped-sim1'") == [] and lab_threads() == []
 
 
 # -- starting ------------------------------------------------------------------------------------------
