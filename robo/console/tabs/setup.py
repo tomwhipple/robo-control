@@ -1,7 +1,9 @@
-"""Setup tab: game-controller binding, live view and mapping; the keyboard map; the robot connection."""
+"""Setup tab: game-controller binding, live view and mapping; the keyboard map; the robot connection and
+this machine's lab server endpoint."""
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout,
@@ -39,7 +41,7 @@ class SetupTab(QWidget):
 
     def __init__(self, binding: PadBinding, mapping: PadMapping, max_speed: float, controller: Controller,
                  parent: QWidget | None = None, *, layout: str = DEFAULT_LAYOUT, labels: str = DEFAULT_LABELS,
-                 usb_scanner: UsbScanner | None = None) -> None:
+                 usb_scanner: UsbScanner | None = None, config_base: Path | None = None) -> None:
         super().__init__(parent)
         self.binding, self.mapping, self.controller = binding, mapping, controller
         self._pad_keys: list[str] = []
@@ -207,7 +209,8 @@ class SetupTab(QWidget):
                               "text field never drives the robot."))
 
         self.connection = RobotConnectionBox(controller.robot_id, controller.id,
-                                             f"{controller.label} ({role_name(controller.role)})")
+                                             f"{controller.label} ({role_name(controller.role)})",
+                                             config_base=config_base)
         self.connection.setMinimumWidth(380)    # room for the keyboard map's actions below it
         right.addWidget(self.connection)
         right.addWidget(kb)

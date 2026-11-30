@@ -41,6 +41,8 @@ Session configuration comes from the environment, the same in every language:
 | `ROBO_ZENOH_CONNECT` | comma-separated endpoints to connect to | unset |
 | `ROBO_ZENOH_SCOUTING` | `1` multicast scouting on, `0` off | `1` |
 | `ROBO_DISCOVERY` | `0` turns off the console's discovery session (below) | `1` |
+| `ROBO_DISCOVERY_SCOUTING` | `0` turns off the discovery session's multicast scouting, leaving its lab server endpoint | `1` |
+| `ROBO_LAB_SERVER` | comma-separated `tcp/host:port` endpoints the discovery session also connects to, to reach the lab simulator service (§7); set, even empty, it wins over the console's saved *Lab server* | unset: the saved value, else none |
 | `ROBO_CLOCK_LIMIT_MS` | a clock is synchronised only if its offset from its source is known to be within this | `10` |
 | `ROBO_CLOCK_INTERVAL_S` | how often a process re-checks its host's clock | `60` |
 
@@ -87,7 +89,14 @@ drives with (which may have scouting off): peer mode, multicast scouting on, no 
 to `*/robot/*/info` (every namespace), alive only while the dialog is open. It never declares a publisher.
 A robot is listed until 6 s after its last `Info`. The same session is the dialog's `labsim.Client` (§7): it
 subscribes to `<ns>/lab/simulators` of the console's namespace and sends the service its `START` and `STOP`
-queries, with `requester` `<user>@<host> console`.
+queries, with `requester` `<user>@<host> console`. With a lab server endpoint (`ROBO_LAB_SERVER`, else the
+*Lab server* this machine's consoles saved: `lab_server` in `console.json` of the settings directory) the session
+also connects to it, still listening on nothing, so the service is found over a VPN or where multicast is
+dropped; scouting stays on unless `ROBO_DISCOVERY_SCOUTING=0`. A value that is not `tcp/host:port`,
+comma-separated, is never given to Zenoh. The session opens and closes on threads of its own: a peer's open does
+not wait for an endpoint that does not answer (Zenoh keeps retrying it), and closing one still trying an
+unroutable address can take seconds. When the saved value changes while the dialog is open, a new session
+replaces the old one the same way.
 
 **Simulator and console registry** (`robo/registry.py`). One JSON file per process in the settings directory
 (`ROBO_CONFIG_DIR`, default `~/.config/robo-control`), written atomically:
@@ -98,6 +107,9 @@ queries, with `requester` `<user>@<host> console`.
 - `consoles/<pid>.json`, written by a console window when it shows, removed when it closes: `pid`, `ppid`,
   `robot_id`, `namespace`, `connect`, `scouting`, `started`, and from the robot's `Info` once it answers
   `hostname`, `endpoints`, `simulated`, `attached`.
+
+The same directory holds each robot's console settings (`<robot_id>.json`) and this machine's, shared by every
+window (`console.json`: `lab_server`).
 
 A reader deletes a record whose process is gone, and a simulator record whose endpoint no longer accepts a
 TCP connection. The simulator a launcher started stops when that launcher's console closes; a window another
@@ -311,6 +323,10 @@ the unit `robo-labsim@robo`, [lab-server.md](lab-server.md#simulator-service)) s
 (twin, adapter, its own logger) on request and lists what it runs. Clients use `robo/labsim` (Python) or its CLI.
 
 **On the bus**, in the lab namespace `<ns>`:
+
+A client finds the service by multicast scouting on the lab network, or by connecting to its endpoint
+(`tcp/<lab server>:7449`): the CLI's `--connect`, the console's `ROBO_LAB_SERVER` or saved *Lab server* (§1,
+Discovery), which work over a VPN such as Tailscale or where multicast is dropped.
 
 - `<ns>/lab/simulators`: `LabSimulators`, every 1 s and at once on each change: the service's `host` and `pid`,
   `max_running`, the `robots` it can start (robots.json's robots whose description has a `launch.sim`), and one

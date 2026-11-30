@@ -137,7 +137,8 @@ class ConsoleWindow(QMainWindow):
         self.tabs.addTab(self.events_tab, "Events")
         self.setup_tab = SetupTab(self.binding, self.mapping, self.mixer.max_speed, self.controller,
                                   layout=self.settings.get("pad_layout", "xbox"),
-                                  labels=self.settings.get("pad_labels", "xbox"), usb_scanner=usb_scanner)
+                                  labels=self.settings.get("pad_labels", "xbox"), usb_scanner=usb_scanner,
+                                  config_base=self.settings.path.parent)
         self.setup_tab.connection.new_connection_requested.connect(self.open_new_connection)
         self.setup_tab.look_changed.connect(self._set_pad_look)
         self.setup_tab.mapping_changed.connect(lambda: self.settings.set("mapping", self.mapping.to_dict()))

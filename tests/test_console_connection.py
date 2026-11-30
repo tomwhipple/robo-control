@@ -94,3 +94,65 @@ def test_a_saved_robot_host_is_ignored_and_dropped(tmp_path):
     assert s.get("robot_host") is None and s.get("max_speed") == 0.5
     s.set("max_speed", 0.4)
     assert json.loads((tmp_path / "rover.json").read_text()) == {"max_speed": 0.4}
+
+
+# -- the lab server field: this machine's, for every window ------------------------------------------------
+def lab_box(qtbot, cfg, env=None) -> conn.RobotConnectionBox:
+    b = conn.RobotConnectionBox("rover", "human-1", "test console", config_base=cfg, env={} if env is None else env)
+    qtbot.addWidget(b)
+    b.show()
+    return b
+
+
+def saved(cfg) -> dict:
+    try:
+        return json.loads((cfg / "console.json").read_text())
+    except OSError:
+        return {}
+
+
+def test_the_lab_server_field_saves_a_valid_value_for_this_machine(qtbot, tmp_path):
+    from PyQt6.QtCore import Qt
+    b = lab_box(qtbot, tmp_path)
+    assert b.lab_server.text() == "" and b.lab_server_note.text() == (
+        "Empty: New Connection finds the lab server by multicast only.")
+    b.lab_server.setFocus()
+    qtbot.keyClicks(b.lab_server, " tcp/192.168.2.5:7449, tcp/100.105.166.4:7449 ")
+    assert b.lab_server_note.text() == "Enter saves it." and saved(tmp_path) == {}
+    qtbot.keyClick(b.lab_server, Qt.Key.Key_Return)
+    assert saved(tmp_path) == {"lab_server": "tcp/192.168.2.5:7449,tcp/100.105.166.4:7449"}
+    assert b.lab_server.text() == "tcp/192.168.2.5:7449,tcp/100.105.166.4:7449"
+    assert b.lab_server_note.text() == ("Saved for this machine: New Connection also looks for the lab server at "
+                                        "tcp/192.168.2.5:7449, tcp/100.105.166.4:7449.")
+    assert not (tmp_path / "rover.json").exists()                  # not the robot's settings
+    assert lab_box(qtbot, tmp_path).lab_server.text() == "tcp/192.168.2.5:7449,tcp/100.105.166.4:7449"   # any window
+
+    b.lab_server.setText("lab:7449")                                # not valid: shown, not saved
+    assert not b.save_lab_server()
+    assert b.lab_server_note.text() == ("Not saved: 'lab:7449' is not tcp/host:port. Give tcp/host:port, "
+                                        "comma-separated (tcp/192.168.2.5:7449).")
+    assert saved(tmp_path) == {"lab_server": "tcp/192.168.2.5:7449,tcp/100.105.166.4:7449"}
+    b.lab_server.setText("")                                        # empty: multicast only, the key removed
+    assert b.save_lab_server() and saved(tmp_path) == {}
+
+
+def test_the_lab_server_field_says_the_environment_wins(qtbot, tmp_path):
+    (tmp_path / "console.json").write_text(json.dumps({"lab_server": "tcp/192.168.2.5:7449"}))
+    b = lab_box(qtbot, tmp_path, env={"ROBO_LAB_SERVER": "tcp/100.105.166.4:7449"})
+    assert b.lab_server.text() == "tcp/192.168.2.5:7449"
+    assert b.lab_server_note.text() == ("ROBO_LAB_SERVER (tcp/100.105.166.4:7449) in this window's environment "
+                                        "wins over the saved value.")
+    b = lab_box(qtbot, tmp_path, env={"ROBO_LAB_SERVER": "nope"})
+    assert b.lab_server_note.text().startswith("ROBO_LAB_SERVER is not valid: 'nope' is not tcp/host:port.")
+
+
+def test_the_setup_tab_saves_it_beside_the_windows_settings(qtbot, wire, tmp_path):
+    win = make_console(qtbot, wire, tmp_path)
+    try:
+        b = box(win)
+        b.lab_server.setText("tcp/127.0.0.1:7449")
+        assert b.save_lab_server()
+        assert saved(tmp_path / "cfg") == {"lab_server": "tcp/127.0.0.1:7449"}
+    finally:
+        win.shutdown()
+        win.deleteLater()

@@ -10,7 +10,9 @@ What is listed, refreshed while the dialog is open:
 - running simulators: the launcher's records (robo/registry.py);
 - new simulators: robots in robots.json whose description has a `launch.sim` recipe;
 - the lab server's simulators: the latest announcement of the lab simulator service (robo/labsim) in this
-  console's namespace, heard on the discovery session, and one item per robot it can start;
+  console's namespace, heard on the discovery session, and one item per robot it can start. The service is
+  found by multicast, and also through the lab server's endpoint when one is configured (ROBO_LAB_SERVER,
+  else this machine's saved "Lab server" setting: `lab_server_setting`);
 - other: a host typed by hand, and the hosts opened that way before.
 """
 from __future__ import annotations
@@ -20,6 +22,7 @@ import getpass
 import itertools
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -41,7 +44,7 @@ import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo import labsim, launch, registry
 from robo.console import theme
-from robo.console.settings import config_dir
+from robo.console.settings import Settings, config_dir
 from robo.endpoints import ROBO_DEFAULT_PORT, robot_endpoint
 from robo.robots import KnownRobot, known_robots
 
@@ -49,6 +52,7 @@ ROBOTS, SIMS, NEW_SIM, LAB, OTHER = "robots", "sims", "new_sim", "lab", "other"
 GROUPS = {ROBOTS: "ROBOTS ON THE NETWORK", SIMS: "RUNNING SIMULATORS", NEW_SIM: "NEW SIMULATOR",
           LAB: "LAB SERVER", OTHER: "OTHER"}
 LAB_NEW = "labnew:"         # key prefix of the "+ New simulator on the lab server" items
+LAB_SETTING = "labsetting:"  # the lab server setting, listed when it is not valid
 OTHER_KEY = "other:host"
 INFO_STALE_S = 6.0          # an adapter publishes Info every 2 s
 SEARCHING_S = 4.0           # "searching…" until then, "none found" after
@@ -95,6 +99,8 @@ class Entry:
     lab_robot: str = ""     # "+ New simulator on the lab server": the robot to start there
 
     def why_text(self) -> str:
+        if self.key == LAB_SETTING:
+            return self.why_not
         return f"{'Cannot start' if self.key.startswith(LAB_NEW) else 'Not attachable'}: {self.why_not}"
 
 
@@ -188,9 +194,11 @@ def build_entries(*, found: Sequence[Discovered], sims: Sequence[registry.SimRec
                   consoles: Sequence[registry.ConsoleRecord], known: Sequence[KnownRobot], namespace: str,
                   recent: Sequence[dict], base_env: Mapping[str, str], launcher_extra: Sequence[str] = (),
                   this_pid: int | None = None, lab: labsim.Service | None = None,
-                  lab_absent: tuple[str, str] = ("no lab simulator service answers", "no lab server")) -> list[Entry]:
+                  lab_absent: tuple[str, str] = ("no lab simulator service answers", "no lab server"),
+                  lab_setting: "LabServerSetting | None" = None) -> list[Entry]:
     """Every entry of the dialog, group by group. `lab`: the lab service's latest announcement in this
-    console's namespace, or None, and then `lab_absent` says why (long, short)."""
+    console's namespace, or None, and then `lab_absent` says why (long, short). `lab_setting`: the lab server
+    setting, listed first in its group when it is not valid."""
     this_pid = os.getpid() if this_pid is None else this_pid
     consoles = list(consoles)
     by_id = {r.id: r for r in known}
@@ -238,6 +246,9 @@ def build_entries(*, found: Sequence[Discovered], sims: Sequence[registry.SimRec
                              "starts a stack with its own window",
                              launch=new_sim_launch(r, namespace, base_env, launcher_extra)))
 
+    if lab_setting is not None and lab_setting.error:
+        out.append(Entry(LAB, LAB_SETTING, "Lab server setting not valid", lab_setting.text, "", lab_setting.error,
+                         "not valid", tip=f"from {lab_setting.source}; the lab server is looked for by multicast only"))
     out += _lab_entries(lab, lab_absent, by_id, consoles, this_pid, base_env)
 
     for item in recent:
@@ -330,23 +341,102 @@ def remember_host(host: str, robot_id: str, base: Path | None = None) -> None:
         pass
 
 
+# -- the lab server's endpoint -------------------------------------------------------------------------
+LAB_SERVER_ENV = "ROBO_LAB_SERVER"
+LAB_SERVER_KEY = "lab_server"       # in this machine's settings (Settings.machine())
+LAB_SERVER_EXAMPLE = "tcp/192.168.2.5:7449"
+_TCP_HOST_PORT = re.compile(r"tcp/(\[[^\]]*\]|[^:/\[\]]+):([^:/]*)")
+
+
+def parse_lab_server(text: str) -> list[str]:
+    """The endpoints of a lab server setting: `tcp/host:port`, comma-separated; empty: none (multicast only).
+    Raises ValueError with a message for the operator."""
+    if not text.strip():
+        return []
+    out: list[str] = []
+    for item in (x.strip() for x in text.split(",")):
+        if not item:
+            raise ValueError("an empty item between commas")
+        if not _TCP_HOST_PORT.fullmatch(item):
+            raise ValueError(f"'{item}' is not tcp/host:port")
+        try:
+            endpoint = robot_endpoint(item)
+        except ValueError as err:
+            raise ValueError(f"'{item}': {err}") from None
+        if endpoint not in out:
+            out.append(endpoint)
+    return out
+
+
+@dataclass(frozen=True)
+class LabServerSetting:
+    """Where New Connection also looks for the lab server: ROBO_LAB_SERVER when it is set (even empty), else
+    this machine's saved setting. No endpoints: multicast scouting only."""
+    text: str = ""
+    source: str = ""                  # "ROBO_LAB_SERVER" or "the saved setting"; "" when there is none
+    endpoints: tuple[str, ...] = ()
+    error: str = ""                   # not valid: why (and no endpoints)
+
+    @property
+    def short_source(self) -> str:
+        return LAB_SERVER_ENV if self.source == LAB_SERVER_ENV else "saved setting"
+
+
+def lab_server_setting(env: Mapping[str, str] | None = None, config_base: Path | None = None) -> LabServerSetting:
+    env = os.environ if env is None else env
+    if LAB_SERVER_ENV in env:
+        text, source = env[LAB_SERVER_ENV], LAB_SERVER_ENV
+    else:
+        text = str(Settings.machine(config_base).get(LAB_SERVER_KEY) or "")
+        source = "the saved setting" if text else ""
+    try:
+        endpoints = parse_lab_server(text)
+    except ValueError as err:
+        where = LAB_SERVER_ENV if source == LAB_SERVER_ENV else "The saved Lab server setting"
+        return LabServerSetting(text, source, (), f"{where} is not valid: {err}. Give tcp/host:port, "
+                                                  f"comma-separated ({LAB_SERVER_EXAMPLE}).")
+    return LabServerSetting(text, source, tuple(endpoints))
+
+
+def _link_addresses(endpoint: str) -> set[str]:
+    """The `tcp/<address>:<port>` a Zenoh link to endpoint shows as its destination (a host name resolved)."""
+    m = _TCP_HOST_PORT.fullmatch(endpoint)
+    if not m:
+        return set()
+    host, port = m.group(1).strip("[]"), m.group(2)
+    try:
+        infos = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
+    except (OSError, ValueError):
+        return set()
+    return {f"tcp/[{i[4][0]}]:{port}" if i[0] == socket.AF_INET6 else f"tcp/{i[4][0]}:{port}" for i in infos}
+
+
 # -- discovery -----------------------------------------------------------------------------------------
 class Discovery:
     """Robots on the network, from their Info. Its own Zenoh session: peer mode, multicast scouting on,
     listening on nothing, subscribed to `*/robot/*/info` in every namespace. It never declares a publisher.
 
     The same session carries `lab`, a robo.labsim.Client in this process's namespace (ROBO_NS): it subscribes to
-    the lab service's announcements and sends it queries (start, stop), still without a publisher.
+    the lab service's announcements and sends it queries (start, stop), still without a publisher. With a lab
+    server endpoint (`lab_server`) the session also connects there, so the service is found where multicast
+    does not reach; `lab_links()` says which of those endpoints it has a link to.
 
-    The session opens on a thread (zenoh.open blocks for about half a second) and closes on one.
-    ROBO_DISCOVERY=0 turns it off (the tests do: they reach fake adapters by `connect` instead of multicast).
+    The session opens on a thread and closes on one: zenoh.open takes about half a second, and closing a
+    session still trying an unreachable endpoint can take seconds. A peer's open does not wait for its connect
+    endpoints (eclipse-zenoh 1.10.2: a refused or an unroutable one opens in ~0.5 s, and Zenoh keeps retrying
+    it, so a lab server that comes up later is linked to).
+    ROBO_DISCOVERY=0 turns it off (the tests do: they reach fake adapters by `connect` instead of multicast);
+    ROBO_DISCOVERY_SCOUTING=0 turns its multicast scouting off, leaving the configured endpoints.
     """
 
     KEY = "*/robot/*/info"
 
-    def __init__(self, *, connect: Sequence[str] = (), scouting: bool = True, enabled: bool | None = None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
-        self._connect, self._scouting, self._clock = list(connect), scouting, clock
+    def __init__(self, *, connect: Sequence[str] = (), scouting: bool | None = None, enabled: bool | None = None,
+                 clock: Callable[[], float] = time.monotonic, lab_server: LabServerSetting | None = None) -> None:
+        self._connect, self._clock = list(connect), clock
+        self.scouting = os.environ.get("ROBO_DISCOVERY_SCOUTING", "1") != "0" if scouting is None else scouting
+        self.lab_server = lab_server or LabServerSetting()
+        self._lab_addrs: dict[str, set[str]] = {}
         self.enabled = os.environ.get("ROBO_DISCOVERY", "1") != "0" if enabled is None else enabled
         self._lock = threading.Lock()
         self._seen: dict[tuple[str, str, str], tuple[float, Discovered]] = {}
@@ -364,18 +454,25 @@ class Discovery:
         threading.Thread(target=self._open, name="discovery-open", daemon=True).start()
         return self
 
+    def reconfigured(self, lab_server: LabServerSetting) -> "Discovery":
+        """A discovery like this one with another lab server setting (not started)."""
+        return Discovery(connect=self._connect, scouting=self.scouting, enabled=self.enabled, clock=self._clock,
+                         lab_server=lab_server)
+
     def _config(self):
         import zenoh
         cfg = zenoh.Config()
         cfg.insert_json5("mode", '"peer"')
         cfg.insert_json5("listen/endpoints", "[]")
-        if self._connect:
-            cfg.insert_json5("connect/endpoints", json.dumps(self._connect))
-        cfg.insert_json5("scouting/multicast/enabled", "true" if self._scouting else "false")
+        connect = list(dict.fromkeys([*self._connect, *self.lab_server.endpoints]))
+        if connect:
+            cfg.insert_json5("connect/endpoints", json.dumps(connect))
+        cfg.insert_json5("scouting/multicast/enabled", "true" if self.scouting else "false")
         return cfg
 
     def _open(self) -> None:
         import zenoh
+        addrs = {ep: _link_addresses(ep) for ep in self.lab_server.endpoints}    # may ask DNS: on this thread
         try:
             session = zenoh.open(self._config())
             session.declare_subscriber(self.KEY, self._on_sample)
@@ -386,9 +483,21 @@ class Discovery:
         with self._lock:
             closed = self._closed
             if not closed:
-                self._session, self.lab = session, lab
+                self._session, self.lab, self._lab_addrs = session, lab, addrs
         if closed:
             _close_quietly(session)
+
+    def lab_links(self) -> list[str]:
+        """The lab server endpoints this session has a link to."""
+        with self._lock:
+            session, addrs = self._session, self._lab_addrs
+        if session is None or not addrs:
+            return []
+        try:
+            dst = {str(link.dst) for link in session.info.links()}
+        except Exception:
+            return []
+        return [ep for ep, a in addrs.items() if a & dst]
 
     def _on_sample(self, sample) -> None:
         parts = str(sample.key_expr).split("/")
@@ -502,29 +611,56 @@ class Snapshot:
     consoles: list[registry.ConsoleRecord] = field(default_factory=list)
     searching: bool = True
     discovery_error: str = ""
+    scouting: bool = True
+    lab_server: LabServerSetting = field(default_factory=LabServerSetting)
+    lab_links: list[str] = field(default_factory=list)     # lab server endpoints the discovery has a link to
 
 
 class Sources:
-    """Discovery and the registry, read on a thread once a second so the GUI thread never waits on them."""
+    """Discovery and the registry, read on a thread once a second so the GUI thread never waits on them.
+
+    With a Discovery of this module, the lab server setting is read on that thread too (`env`, default the
+    process environment, and this machine's saved setting in config_base): when it changes, the discovery is
+    replaced by one with the new setting, opened and the old one closed on threads of their own."""
 
     def __init__(self, discovery: Discovery | None = None, *, config_base: Path | None = None,
-                 period_s: float = 1.0) -> None:
+                 period_s: float = 1.0, env: Mapping[str, str] | None = None) -> None:
         self.discovery = discovery if discovery is not None else Discovery()
         self.config_base = config_base
+        self._env = env
+        self._watch = isinstance(self.discovery, Discovery)
         self._period = period_s
         self._snap = Snapshot()
         self._stop = threading.Event()
+        self._swap = threading.Lock()       # a replaced discovery is never left open by close()
         self._thread = threading.Thread(target=self._run, name="new-connection-sources", daemon=True)
 
+    def lab_setting(self) -> LabServerSetting:
+        return lab_server_setting(self._env, self.config_base)
+
     def start(self) -> "Sources":
+        if self._watch:
+            self.discovery.lab_server = self.lab_setting()
+            self._snap = Snapshot(scouting=self.discovery.scouting, lab_server=self.discovery.lab_server)
         self.discovery.start()
         self._thread.start()
         return self
 
     def refresh(self) -> Snapshot:
-        self._snap = Snapshot(self.discovery.robots(), registry.running_sims(self.config_base),
-                              registry.open_consoles(self.config_base), self.discovery.searching,
-                              self.discovery.error)
+        disc = self.discovery
+        if self._watch:
+            setting = self.lab_setting()
+            if setting != disc.lab_server:
+                with self._swap:
+                    if self._stop.is_set():
+                        return self._snap
+                    old, disc = disc, disc.reconfigured(setting).start()
+                    self.discovery = disc
+                old.close()
+        self._snap = Snapshot(disc.robots(), registry.running_sims(self.config_base),
+                              registry.open_consoles(self.config_base), disc.searching, disc.error,
+                              getattr(disc, "scouting", True), getattr(disc, "lab_server", LabServerSetting()),
+                              disc.lab_links() if self._watch else [])
         return self._snap
 
     def _run(self) -> None:
@@ -539,8 +675,10 @@ class Sources:
         return self._snap
 
     def close(self) -> None:
-        self._stop.set()
-        self.discovery.close()
+        with self._swap:
+            self._stop.set()
+            disc = self.discovery
+        disc.close()
 
 
 # -- starting a window ---------------------------------------------------------------------------------
@@ -795,8 +933,21 @@ class NewConnectionDialog(QDialog):
         if getattr(self.sources.discovery, "lab_namespace", self.namespace) != self.namespace:
             return (f"the lab server is asked in bus namespace '{self.sources.discovery.lab_namespace}' and this "
                     f"console works in '{self.namespace}'"), "other namespace"
+        ls = snap.lab_server
+        how = "by multicast" if snap.scouting else "(multicast scouting is off)"
+        if ls.endpoints:
+            eps = ", ".join(ls.endpoints)
+            if snap.searching:
+                return (f"looking for the lab server's simulator service at {eps} ({ls.short_source}) "
+                        + ("and by multicast" if snap.scouting else "only: multicast scouting is off")), "searching…"
+            if not snap.lab_links:
+                return (f"the lab server {eps} ({ls.short_source}) does not answer, and no lab simulator service "
+                        f"was found {how}"), f"lab server {eps} does not answer"
+            return (f"the lab server answers at {', '.join(snap.lab_links)} ({ls.short_source}), but no lab "
+                    f"simulator service answers in bus namespace '{self.namespace}' (none heard for "
+                    f"{labsim.ABSENT_AFTER_S:g} s)"), "no lab simulator service"
         if snap.searching:
-            return "looking for the lab server's simulator service", "searching…"
+            return "looking for the lab server's simulator service " + how, "searching…"
         return (f"no lab simulator service answers in bus namespace '{self.namespace}' (none heard for "
                 f"{labsim.ABSENT_AFTER_S:g} s)"), "no lab server"
 
@@ -807,10 +958,11 @@ class NewConnectionDialog(QDialog):
         entries = build_entries(found=snap.found, sims=snap.sims, consoles=snap.consoles, known=self.known,
                                 namespace=self.namespace, recent=recent_hosts(self.config_base),
                                 base_env=self.base_env, launcher_extra=self.launcher_extra, this_pid=self.this_pid,
-                                lab=svc, lab_absent=self._lab_absent(snap))
+                                lab=svc, lab_absent=self._lab_absent(snap), lab_setting=snap.lab_server)
         self.entries = {e.key: e for e in entries}
         placeholders = {
             ROBOTS: (snap.discovery_error if snap.discovery_error
+                     else "multicast scouting is off for discovery" if not snap.scouting
                      else "searching the local network (multicast)…" if snap.searching
                      else "none found on the local network (multicast)"),
             SIMS: "none running on this machine",
@@ -818,6 +970,8 @@ class NewConnectionDialog(QDialog):
             LAB: "",
         }
         title = GROUPS[LAB] + (f" ({svc.host})" if svc is not None else "")
+        if svc is not None and snap.lab_links:
+            title += f"  ·  through {', '.join(snap.lab_links)} ({snap.lab_server.short_source})"
         if self._groups[LAB].text(0) != title:
             self._groups[LAB].setText(0, title)
         self._refreshing = True

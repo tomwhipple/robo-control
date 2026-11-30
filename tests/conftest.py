@@ -18,6 +18,9 @@ os.environ.setdefault("ROBO_SESSIONS_DIR", os.path.join(_scratch, "sessions"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # The New Connection dialog's multicast discovery stays off the network: tests reach fake adapters by endpoint.
 os.environ["ROBO_DISCOVERY"] = "0"
+# A lab server endpoint of the operator's environment is never connected to.
+for _var in ("ROBO_LAB_SERVER", "ROBO_DISCOVERY_SCOUTING"):
+    os.environ.pop(_var, None)
 tempfile.tempdir = os.path.join(_scratch, "tmp")
 os.makedirs(tempfile.tempdir, exist_ok=True)
 os.environ["TMPDIR"] = tempfile.tempdir

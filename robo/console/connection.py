@@ -1,16 +1,24 @@
-"""The Setup tab's "Robot connection" box: what this window is attached to, read-only.
+"""The Setup tab's "Robot connection" box: what this window is attached to, read-only, and this machine's lab
+server endpoint for New Connection.
 
 A window is one connection for its whole life: its bus session comes from the environment it was started
 with (docs/interfaces.md §1). Another robot or a simulator opens in a new window (New Connection…).
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
+from typing import Mapping
+
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QWidget
+from PyQt6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QWidget
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo.console import theme
+from robo.console.new_connection import (LAB_SERVER_ENV, LAB_SERVER_EXAMPLE, LAB_SERVER_KEY, lab_server_setting,
+                                         parse_lab_server)
+from robo.console.settings import Settings
 
 NOT_ATTACHED_S = 3.0
 
@@ -23,13 +31,18 @@ def _mono(lab: QLabel) -> QLabel:
 
 
 class RobotConnectionBox(QGroupBox):
-    """Where the robot is and how this window reached it; New Connection… opens another window."""
+    """Where the robot is and how this window reached it; New Connection… opens another window. Its Lab server
+    field is this machine's (Settings.machine(config_base)), for every window: where New Connection also looks
+    for the lab server's simulator service. ROBO_LAB_SERVER in `env` (default: the process's) wins over it."""
 
     new_connection_requested = pyqtSignal()
 
-    def __init__(self, robot_id: str, controller_id: str, label: str, parent: QWidget | None = None) -> None:
+    def __init__(self, robot_id: str, controller_id: str, label: str, parent: QWidget | None = None, *,
+                 config_base: Path | None = None, env: Mapping[str, str] | None = None) -> None:
         super().__init__("ROBOT CONNECTION", parent)
         self.robot_id = robot_id
+        self._config_base = config_base
+        self._env = os.environ if env is None else env
         form = QFormLayout(self)
         form.setVerticalSpacing(6)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
@@ -51,6 +64,24 @@ class RobotConnectionBox(QGroupBox):
         for k, v in (("Namespace", busmod.namespace()), ("Robot id", robot_id), ("Controller id", controller_id),
                      ("Label", label)):
             form.addRow(k, _mono(QLabel(v)))
+        self.lab_server = QLineEdit(str(Settings.machine(config_base).get(LAB_SERVER_KEY) or ""))
+        self.lab_server.setPlaceholderText(f"{LAB_SERVER_EXAMPLE}  (empty: multicast only)")
+        self.lab_server.setClearButtonEnabled(True)
+        self.lab_server.setToolTip("Where New Connection also looks for the lab server's simulators, besides "
+                                   "multicast: tcp/host:port, comma-separated. Saved for this machine, every "
+                                   f"window. {LAB_SERVER_ENV} in a console's environment wins over it.")
+        self.lab_server.editingFinished.connect(self.save_lab_server)
+        self.lab_server.textEdited.connect(lambda _t: self._lab_note(*self._lab_state(), edited=True))
+        self.lab_server_note = QLabel()
+        self.lab_server_note.setWordWrap(True)
+        lab = QWidget()
+        ll = QFormLayout(lab)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setVerticalSpacing(2)
+        ll.addRow(self.lab_server)
+        ll.addRow(self.lab_server_note)
+        form.addRow("Lab server", lab)
+        self._lab_note(*self._lab_state())
         row = QHBoxLayout()
         self.new_btn = QPushButton("New Connection…")
         self.new_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -60,6 +91,47 @@ class RobotConnectionBox(QGroupBox):
         row.addWidget(self.new_btn)
         row.addStretch(1)
         form.addRow("", row)
+
+    # -- the lab server ----------------------------------------------------------------------------
+    def _lab_state(self) -> tuple[str, str]:
+        """(text, colour) for the field as saved, the environment's value first."""
+        if LAB_SERVER_ENV in self._env:
+            ls = lab_server_setting(self._env, self._config_base)
+            if ls.error:
+                return ls.error + " New Connection looks by multicast only.", theme.BAD
+            what = ", ".join(ls.endpoints) if ls.endpoints else "empty: multicast only"
+            return (f"{LAB_SERVER_ENV} ({what}) in this window's environment wins over the saved value."), theme.WARN
+        ls = lab_server_setting({}, self._config_base)
+        if ls.error:
+            return ls.error + " New Connection looks by multicast only.", theme.BAD
+        if ls.endpoints:
+            return (f"Saved for this machine: New Connection also looks for the lab server at "
+                    f"{', '.join(ls.endpoints)}."), theme.MUTED
+        return "Empty: New Connection finds the lab server by multicast only.", theme.MUTED
+
+    def _lab_note(self, text: str, colour: str, edited: bool = False) -> None:
+        if edited:
+            text, colour = "Enter saves it.", theme.MUTED
+        self.lab_server_note.setText(text)
+        self.lab_server_note.setStyleSheet(f"color:{colour}; font-size:11px;")
+
+    def save_lab_server(self) -> bool:
+        """Save the field for this machine if it is valid; a value that is not stays unsaved and says why."""
+        text = self.lab_server.text().strip()
+        try:
+            endpoints = parse_lab_server(text)
+        except ValueError as err:
+            self._lab_note(f"Not saved: {err}. Give tcp/host:port, comma-separated ({LAB_SERVER_EXAMPLE}).",
+                           theme.BAD)
+            return False
+        value = ",".join(endpoints) or None
+        settings = Settings.machine(self._config_base)
+        if settings.get(LAB_SERVER_KEY) != value:
+            settings.set(LAB_SERVER_KEY, value)
+        if self.lab_server.text() != (value or ""):
+            self.lab_server.setText(value or "")
+        self._lab_note(*self._lab_state())
+        return True
 
     def show_attachment(self, info: pb.Info | None, data_age_s: float | None, since_start_s: float,
                         connect: list[str], scouting: bool) -> None:

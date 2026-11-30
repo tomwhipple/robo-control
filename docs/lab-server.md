@@ -89,7 +89,9 @@ env $(PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsim env rover-sim1) 
 PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsim stop rover-sim1
 ```
 
-Where multicast does not get through, add `--connect tcp/192.168.2.5:7449`. The service builds the robot in its
+Where multicast does not get through, add `--connect tcp/192.168.2.5:7449`; a console's New Connection dialog
+reaches it there with `ROBO_LAB_SERVER=tcp/192.168.2.5:7449` or its Setup tab's **Lab server** field
+([console.md](console.md#new-connection)). The service builds the robot in its
 repo beside the main checkout (`make robo-control`) before each start, so a start takes a few seconds more after
 a pull. A restart of the unit stops every simulator. Its log (`journalctl --user -u robo-labsim@robo`) names who
 started and stopped each one.

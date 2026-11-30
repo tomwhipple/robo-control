@@ -67,7 +67,7 @@ reason, of a window this one is opening after its New Connection dialog was clos
 - **Events.** Robot Events, control changes, Stops and session Notes in source-time order, filterable by
   severity and text; a line to add a Note to the session.
 - **Setup.** Bind a game controller, see its sticks and buttons live, change its mapping, deadzone and the
-  max-speed scale; the keyboard map; the robot connection (below). A banner states that input is not sent to the robot
+  max-speed scale; the keyboard map; the robot connection and this machine's lab server endpoint (below). A banner states that input is not sent to the robot
   while this tab is showing (see Driving). The game-controller box says *No game controller detected.* when
   nothing is attached, and shows an amber notice when a controller is attached that the console cannot
   read (see Game controller).
@@ -75,7 +75,8 @@ reason, of a window this one is opening after its New Connection dialog was clos
 ## Robot connection
 
 The Setup tab's **Robot connection** box shows what this window is attached to. Nothing in it changes the
-connection: another robot or a simulator opens in a new window (**New Connection…**, below it).
+connection: another robot or a simulator opens in a new window (**New Connection…**, below it). Its **Lab
+server** field is the one setting in it, and it is New Connection's, not this window's.
 
 - **Attached to**: the robot's own `Info.hostname` and `Info.endpoints` (where its adapter listens), led by
   *SIMULATOR ·* when `Info.simulated`, and how this window reached it: *direct: tcp/<host>:<port>* or
@@ -83,6 +84,12 @@ connection: another robot or a simulator opens in a new window (**New Connection
   *not attached — no data from <robot id>* (amber), and with a direct endpoint *no robot answered at
   <endpoint>*. A window on a simulator another window started reads so once that simulator stops.
 - Namespace, robot id, controller id and label are listed below it.
+- **Lab server**: where **New Connection** also looks for the lab server's simulator service, besides
+  multicast (`tcp/192.168.2.5:7449`, comma-separated for more than one; empty: multicast only). It is this
+  machine's, for every window and robot: `lab_server` in `console.json` of the settings directory
+  (`~/.config/robo-control`, `ROBO_CONFIG_DIR`). Enter (or leaving the field) saves it; a value that is not
+  `tcp/host:port` is not saved and the line below says why. With `ROBO_LAB_SERVER` in this window's
+  environment, the line says that it wins over the saved value.
 
 ## New Connection
 
@@ -94,7 +101,7 @@ machine could attach a console window to, refreshed while it is open:
 | Robots on the network | each robot whose `Info` a separate discovery session hears (name, id, kind, `Info.hostname` and address; *simulated* if `Info.simulated`); gone 6 s after its last `Info` | a console with multicast scouting on, in the robot's namespace |
 | Running simulators | each simulated stack a launcher started on this machine and that still answers (robot, start time, whether a window is attached) | a console on that simulator's endpoint and namespace |
 | New simulator | **+ New simulator: <Robot>** for each robot in `robots.json` whose repo is present and whose description has `launch.sim` | the launcher, `python -m robo.launch --robot <id> --sim`: it builds if stale, starts the stack and its own console window, and stops the stack when that window closes |
-| Lab server (*host*) | the lab server's simulator service in this console's bus namespace ([interfaces.md §7](interfaces.md#7-lab-simulators)), heard on the discovery session: one entry per simulator it runs, **<Robot> (simulated on <host>) — <id>**, with its state (*starting*, *running*, *stopping*) and who asked for it; then **+ New simulator on the lab server: <Robot>** for each robot it can start. The entries go with the service: none once it has not announced itself for 3 s | a running one: a console on its endpoints and namespace (its `bus_env()`); **+ New simulator…**: asks the service to start one, then opens a console on it |
+| Lab server (*host*) | the lab server's simulator service in this console's bus namespace ([interfaces.md §7](interfaces.md#7-lab-simulators)), heard on the discovery session (by multicast, and through the lab server's endpoint when one is set: below): one entry per simulator it runs, **<Robot> (simulated on <host>) — <id>**, with its state (*starting*, *running*, *stopping*) and who asked for it; then **+ New simulator on the lab server: <Robot>** for each robot it can start. The entries go with the service: none once it has not announced itself for 3 s | a running one: a console on its endpoints and namespace (its `bus_env()`); **+ New simulator…**: asks the service to start one, then opens a console on it |
 | Other | the hosts opened by hand before, newest first, and **Other host…**: a hostname (`rover.local`), an IPv4 address or a bracketed IPv6 address, each optionally with `:port` (default 7447, the adapter's port), or a full endpoint `tcp/host:port`, plus the robot description to use | a console connected to that endpoint, multicast off |
 
 An entry already open in a console window on this machine says *open in this window* or *open in another
@@ -131,6 +138,19 @@ stop it. The requests run off the GUI
 thread; closing the dialog while a start is in flight stops waiting for it, not the start: the simulator comes
 up on the lab server and is listed the next time. `ROBO_DISCOVERY=0` turns the lab group off with the rest of
 discovery.
+
+**Reaching the lab server without multicast.** Over a VPN such as Tailscale, or where multicast is dropped,
+the dialog finds the service through the lab server's endpoint: `ROBO_LAB_SERVER=tcp/host:port[,tcp/host:port]`
+in the console's environment, else the **Lab server** field of the Setup tab (below), saved for this machine.
+The environment wins over the saved value, even when empty; empty means multicast only, the default. The
+discovery session then also connects there (still listening on nothing, never publishing) and keeps scouting
+unless `ROBO_DISCOVERY_SCOUTING=0`. Reached through it, the group's title says so: *LAB SERVER (<host>) ·
+through tcp/192.168.2.5:7449 (ROBO_LAB_SERVER)* or *(saved setting)*. An endpoint that does not answer is
+reported as that, *lab server tcp/… does not answer*, once the 4 s search is over; one that answers without a
+simulator service in this console's namespace, as *no lab simulator service*. A value that is not
+`tcp/host:port`, comma-separated, is not used: the group lists **Lab server setting not valid**, greyed, with
+the reason, and looks by multicast only. A change of the saved value takes effect in an open dialog within a
+second; its new session opens off the GUI thread.
 
 The dialog is not modal: while it is open this window keeps sending its Intents at 20 Hz if it holds control,
 and its STOP button and keys work. Opening it sends nothing to the robot; motion keys are released because

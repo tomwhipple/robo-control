@@ -479,3 +479,183 @@ def test_closing_the_dialog_while_a_start_is_in_flight(qtbot, repos, cfg, lab_fa
     qtbot.waitUntil(lambda: lab_threads() == [], timeout=15000)
     qtbot.wait(300)                                                    # any queued result is delivered to nobody
     assert spawner.jobs == []
+
+
+# -- the lab server's endpoint, multicast off ------------------------------------------------------------
+# The service's bus has scouting off (LabServer) and so has the dialog's discovery session: the service is
+# reached only through a configured endpoint, ROBO_LAB_SERVER or this machine's saved setting.
+def lab_dialog(qtbot, known, cfg, spawner=None, confirm=None, env=None):
+    disc = nc.Discovery(scouting=False, enabled=True)
+    dlg = nc.NewConnectionDialog(None, sources=nc.Sources(disc, config_base=cfg, period_s=0.1, env=env),
+                                 spawner=spawner or Spawner(), known=known, base_env=dict(BASE_ENV),
+                                 config_base=cfg, this_pid=-1, confirm=confirm or Confirm())
+    qtbot.addWidget(dlg)
+    dlg.show()
+    return dlg
+
+
+def save_lab_server(cfg: Path, value: str) -> None:
+    from robo.console.settings import Settings
+    Settings.machine(cfg).set(nc.LAB_SERVER_KEY, value)
+
+
+def ticking(qtbot):
+    """A 50 ms timer on the GUI thread: its count shows the thread never stalled."""
+    from PyQt6.QtCore import QTimer as _T
+    count = [0]
+    t = _T()
+    t.timeout.connect(lambda: count.__setitem__(0, count[0] + 1))
+    t.start(50)
+    return t, count
+
+
+def test_without_an_endpoint_the_service_is_not_found(qtbot, repos, cfg, lab_factory):
+    lab = lab_factory({"rover": repos["rover"]})
+    dlg = lab_dialog(qtbot, repos["known"], cfg)
+    deadline = time.monotonic() + nc.SEARCHING_S + 1.5
+    while time.monotonic() < deadline:
+        qtbot.wait(200)
+        assert keys(dlg) == ["labnew:"] and dlg._groups[nc.LAB].text(0) == "LAB SERVER"
+    assert texts(dlg, 2) == ["no lab server"] and lab.client.service(0) is not None     # it runs, unreached
+    assert keys(dlg, nc.ROBOTS) == [""] and texts(dlg, 0, nc.ROBOTS) == ["multicast scouting is off for discovery"]
+
+
+@pytest.mark.parametrize("source", ["env", "saved"])
+def test_listed_started_and_stopped_through_the_configured_endpoint(qtbot, repos, cfg, lab_factory, monkeypatch,
+                                                                    source):
+    lab = lab_factory({"rover": repos["rover"]})
+    if source == "env":
+        monkeypatch.setenv("ROBO_LAB_SERVER", lab.endpoint)
+        how = "ROBO_LAB_SERVER"
+    else:
+        save_lab_server(cfg, lab.endpoint)
+        how = "saved setting"
+    spawner = Spawner()
+    dlg = lab_dialog(qtbot, repos["known"], cfg, spawner)
+    qtbot.waitUntil(lambda: keys(dlg) == ["labnew:rover"], timeout=8000)
+    host = dlg.lab_service.host
+    qtbot.waitUntil(lambda: dlg._groups[nc.LAB].text(0) == f"LAB SERVER ({host})  ·  through {lab.endpoint} ({how})",
+                    timeout=3000)
+    dlg._select("labnew:rover")
+    dlg.open_selected()
+    qtbot.waitUntil(lambda: len(spawner.jobs) == 1, timeout=60000)
+    sim = lab.listed()["rover-sim1"]
+    assert sim.requester == nc.lab_requester()
+    assert robo_env(spawner.jobs[0].env) == {**sim.bus_env(), "ROBO_ROBOT_PATH_ROVER": "/repos/rover"}
+    qtbot.waitUntil(lambda: "lab:rover-sim1" in keys(dlg), timeout=5000)
+    dlg._select("lab:rover-sim1")
+    qtbot.mouseClick(dlg.stop_sim_btn, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: "lab:rover-sim1" not in keys(dlg), timeout=30000)
+    assert "rover-sim1" not in lab.listed()
+    assert lab.log("stop 'rover-sim1' asked by") == [f"labsim: stop 'rover-sim1' asked by {nc.lab_requester()}"]
+
+
+def test_the_environment_wins_over_the_saved_setting(qtbot, repos, cfg, lab_factory, monkeypatch):
+    lab = lab_factory({"rover": repos["rover"]})
+    dead = f"tcp/127.0.0.1:{free_port()}"
+    save_lab_server(cfg, dead)
+    monkeypatch.setenv("ROBO_LAB_SERVER", lab.endpoint)
+    dlg = lab_dialog(qtbot, repos["known"], cfg)
+    qtbot.waitUntil(lambda: keys(dlg) == ["labnew:rover"], timeout=8000)
+    qtbot.waitUntil(lambda: dlg._groups[nc.LAB].text(0).endswith(f"through {lab.endpoint} (ROBO_LAB_SERVER)"),
+                    timeout=3000)
+    assert dlg.sources.discovery.lab_server.endpoints == (lab.endpoint,)
+    cfg_json = dlg.sources.discovery._config()
+    assert json.loads(cfg_json.get_json("connect/endpoints")) == [lab.endpoint]
+    assert json.loads(cfg_json.get_json("listen/endpoints")) == []                  # still listen-free
+    assert json.loads(cfg_json.get_json("scouting/multicast/enabled")) is False
+
+    lab2 = lab_factory({"rover": repos["rover"]})                 # the saved one: answers, in another namespace
+    save_lab_server(cfg, lab2.endpoint)
+    qtbot.wait(1000)
+    assert dlg.sources.discovery.lab_server.endpoints == (lab.endpoint,)
+    # an empty ROBO_LAB_SERVER wins too: multicast only, whatever is saved
+    assert nc.lab_server_setting({"ROBO_LAB_SERVER": ""}, cfg) == nc.LabServerSetting("", "ROBO_LAB_SERVER")
+    assert nc.lab_server_setting({}, cfg).endpoints == (lab2.endpoint,)
+
+
+def test_an_endpoint_that_does_not_answer_says_so_and_the_dialog_stays_responsive(qtbot, repos, cfg, monkeypatch):
+    monkeypatch.setenv("ROBO_NS", f"t_{uuid.uuid4().hex[:10]}")
+    dead = f"tcp/127.0.0.1:{free_port()}"
+    monkeypatch.setenv("ROBO_LAB_SERVER", dead)
+    timer, ticks = ticking(qtbot)
+    t0 = time.monotonic()
+    dlg = lab_dialog(qtbot, repos["known"], cfg)
+    assert time.monotonic() - t0 < 1.0                               # the session opens on a thread
+    assert texts(dlg, 2) == ["searching…"]
+    qtbot.waitUntil(lambda: texts(dlg, 2) == [f"lab server {dead} does not answer"],
+                    timeout=int((nc.SEARCHING_S + 3) * 1000))
+    elapsed = time.monotonic() - t0
+    assert ticks[0] > elapsed / 0.05 * 0.6                            # the GUI thread kept ticking
+    assert tooltip(dlg, "labnew:") == (f"Cannot start: the lab server {dead} (ROBO_LAB_SERVER) does not answer, "
+                                       f"and no lab simulator service was found (multicast scouting is off)")
+    assert dlg._groups[nc.LAB].text(0) == "LAB SERVER" and not dlg.open_btn.isEnabled()
+    dlg.open_selected()
+    assert lab_threads() == []
+    timer.stop()
+    t1 = time.monotonic()
+    dlg.reject()                                                      # closing does not wait for Zenoh either
+    assert time.monotonic() - t1 < 0.5
+
+
+def test_the_setting_changing_while_the_dialog_is_open(qtbot, repos, cfg, lab_factory):
+    lab = lab_factory({"rover": repos["rover"]})
+    timer, ticks = ticking(qtbot)
+    dlg = lab_dialog(qtbot, repos["known"], cfg)
+    first = dlg.sources.discovery
+    qtbot.waitUntil(lambda: texts(dlg, 2) == ["no lab server"], timeout=int((nc.SEARCHING_S + 2) * 1000))
+    t0, n0 = time.monotonic(), ticks[0]
+    save_lab_server(cfg, lab.endpoint)                               # the Setup tab of any window saves it
+    qtbot.waitUntil(lambda: keys(dlg) == ["labnew:rover"], timeout=8000)
+    assert dlg.sources.discovery is not first and first._closed
+    assert ticks[0] - n0 > (time.monotonic() - t0) / 0.05 * 0.6
+    save_lab_server(cfg, "")                                          # back to multicast only
+    qtbot.waitUntil(lambda: keys(dlg) == ["labnew:"], timeout=8000)
+    timer.stop()
+
+
+@pytest.mark.parametrize("value, why", [
+    ("192.168.2.5:7449", "'192.168.2.5:7449' is not tcp/host:port"),
+    ("tcp/192.168.2.5", "'tcp/192.168.2.5' is not tcp/host:port"),
+    ("udp/192.168.2.5:7449", "'udp/192.168.2.5:7449' is not tcp/host:port"),
+    ("tcp/192.168.2.5:74490", "'tcp/192.168.2.5:74490': '74490' is not a port (1-65535)"),
+    ("tcp/192.168.2.5:7449,", "an empty item between commas"),
+    ("tcp/lab server:7449", "'tcp/lab server:7449': no spaces: a hostname, an IP address, host:port or tcp/host:port"),
+    ("tcp/300.1.1.1:7449", "'tcp/300.1.1.1:7449': '300.1.1.1' is not an IPv4 address"),
+])
+def test_lab_server_values_that_are_not_valid(value, why):
+    with pytest.raises(ValueError) as err:
+        nc.parse_lab_server(value)
+    assert str(err.value) == why
+
+
+def test_lab_server_values_that_are_valid():
+    assert nc.parse_lab_server("") == [] and nc.parse_lab_server("  ") == []
+    assert nc.parse_lab_server(" tcp/192.168.2.5:7449 , tcp/lab.tail1234.ts.net:7449,tcp/[fd7a::4]:7449") == [
+        "tcp/192.168.2.5:7449", "tcp/lab.tail1234.ts.net:7449", "tcp/[fd7a::4]:7449"]
+    assert nc.parse_lab_server("tcp/10.0.0.1:7449,tcp/10.0.0.1:7449") == ["tcp/10.0.0.1:7449"]
+    assert "tcp/127.0.0.1:7449" in nc._link_addresses("tcp/localhost:7449")
+
+
+@pytest.mark.parametrize("source", ["env", "saved"])
+def test_a_malformed_value_is_shown_and_not_given_to_zenoh(qtbot, repos, cfg, monkeypatch, source):
+    monkeypatch.setenv("ROBO_NS", f"t_{uuid.uuid4().hex[:10]}")
+    bad = "192.168.2.5:7449"
+    if source == "env":
+        monkeypatch.setenv("ROBO_LAB_SERVER", bad)
+        why = ("ROBO_LAB_SERVER is not valid: '192.168.2.5:7449' is not tcp/host:port. Give tcp/host:port, "
+               "comma-separated (tcp/192.168.2.5:7449).")
+    else:
+        (cfg / "console.json").write_text(json.dumps({"lab_server": bad}))      # edited by hand
+        why = ("The saved Lab server setting is not valid: '192.168.2.5:7449' is not tcp/host:port. Give "
+               "tcp/host:port, comma-separated (tcp/192.168.2.5:7449).")
+    dlg = lab_dialog(qtbot, repos["known"], cfg)
+    assert keys(dlg) == [nc.LAB_SETTING, "labnew:"]
+    assert texts(dlg) == ["Lab server setting not valid", "+ New simulator on the lab server"]
+    assert texts(dlg, 1)[0] == bad and texts(dlg, 2)[0] == "not valid"
+    assert tooltip(dlg, nc.LAB_SETTING).startswith(why + "\n")
+    assert dlg.status.text() == why and not dlg.open_btn.isEnabled()
+    disc = dlg.sources.discovery
+    assert disc.lab_server.error == why and disc.lab_server.endpoints == ()
+    assert json.loads(disc._config().get_json("connect/endpoints")) == []    # nothing of it reaches Zenoh
+    qtbot.waitUntil(lambda: texts(dlg, 2)[1] == "no lab server", timeout=int((nc.SEARCHING_S + 2) * 1000))
