@@ -1,5 +1,5 @@
 ##@ Tests: prepush runs host, pytest, robots-test, wander-test and playback-test side by side; each runs alone
-.PHONY: test pytest host console-test robots-test launch-test wander-test playback-test prepush rover-built
+.PHONY: test pytest host console-test robots-test launch-test wander-test playback-test prepush rover-built common-rules hooks
 
 # pytest-xdist workers: a capped count, never `-n auto`. PYTEST_WORKERS=0 runs one process.
 # --dist loadgroup keeps each @pytest.mark.xdist_group on one worker. A venv without
@@ -60,5 +60,13 @@ playback-test: proto ## a driven session replayed into a fresh rover twin reprod
 rover-built: generated
 	$(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checkout $(CURDIR) --label $@ --build
 
-prepush: ## every gate before main moves: generated and the rover's build first, then host, pytest, robots-test, wander-test and playback-test at the same time (PREPUSH_SERIAL=1: one at a time)
-	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "generated rover-built" host pytest robots-test wander-test playback-test
+prepush: ## every gate before main moves: common-rules, generated and the rover's build first, then host, pytest, robots-test, wander-test and playback-test at the same time (PREPUSH_SERIAL=1: one at a time)
+	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "common-rules generated rover-built" host pytest robots-test wander-test playback-test
+
+common-rules: ## AGENTS.md's common rules are the ones all three robot repos share (tools/check_common_rules.sh)
+	@sh tools/check_common_rules.sh
+
+# core.hooksPath is relative, so it holds in every worktree of the clone.
+hooks: ## enable the pre-push hook for every worktree of this clone; it runs make prepush (on the lab server through robo-gate)
+	git config core.hooksPath .githooks
+	@echo "pre-push hook enabled (core.hooksPath = .githooks)"

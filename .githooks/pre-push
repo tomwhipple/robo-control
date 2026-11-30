@@ -1,0 +1,28 @@
+#!/bin/sh
+# Pre-push hook: `make prepush` must pass before a push goes out (AGENTS.md, Gates). Enable it once per
+# clone with `make hooks` (core.hooksPath = .githooks; it holds in every worktree).
+#
+# On the lab server the gate runs only inside its sandbox wrapper: a private network namespace (nothing
+# reaches a robot or the lab's bus), one gate at a time, and the reviewed venv only, never the
+# Makefile's unpinned `make venv` install. ROBO_GATE names the wrapper (default
+# ~/code/claude-runs/bin/robo-gate, which takes `-C <checkout> prepush`). Where there is none, the hook
+# runs `make prepush` itself, except on the lab server (host mira), where it refuses the push.
+set -eu
+
+# git runs hooks with GIT_DIR, GIT_INDEX_FILE and friends set. Anything below that runs git in another
+# directory (a test's temporary clone, say) would act on the pushing worktree instead.
+for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+
+cd "$(dirname "$0")/.."
+gate=${ROBO_GATE:-$HOME/code/claude-runs/bin/robo-gate}
+if [ -x "$gate" ]; then
+  echo "pre-push: make prepush, through $gate"
+  exec "$gate" -C "$PWD" prepush
+fi
+if [ "$(hostname -s 2>/dev/null || hostname)" = mira ]; then
+  echo "pre-push: refused. On the lab server the gate runs only through its sandbox wrapper, and $gate" >&2
+  echo "is missing. Set ROBO_GATE to the wrapper's path; a plain make prepush could install an" >&2
+  echo "unreviewed venv and reach the lab's network." >&2
+  exit 1
+fi
+exec make prepush
