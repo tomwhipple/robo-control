@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -400,13 +401,12 @@ def _plot(origin: str, name: str, window: Window) -> rrb.TimeSeriesView:
 
 @dataclass(frozen=True)
 class Window:
-    """The time window every plot shows, relative to the viewer's time cursor."""
+    """The time window every plot shows on `source_time`: `before_s` up to the viewer's time cursor."""
     before_s: float = DEFAULT_WINDOW_S
-    after_s: float = 0.0
 
     def _range(self) -> tuple[rrb.TimeRangeBoundary, rrb.TimeRangeBoundary]:
         return (rrb.TimeRangeBoundary.cursor_relative(seconds=-self.before_s),
-                rrb.TimeRangeBoundary.cursor_relative(seconds=self.after_s))
+                rrb.TimeRangeBoundary.cursor_relative(seconds=0.0))
 
     def visible(self) -> rrb.VisibleTimeRange:
         start, end = self._range()
@@ -442,10 +442,13 @@ def _lab_column(shape: dict[str, RobotShape], window: Window) -> rrb.Container |
     return rrb.Vertical(*views, row_shares=[4] + [1] * (len(views) - 1), name="lab")
 
 
-def build_blueprint(shape: dict[str, RobotShape], window_s: float = DEFAULT_WINDOW_S, raw_messages: bool = True,
-                    live: bool = False) -> rrb.Blueprint:
-    """`live` keeps the cursor at the newest data; a recorded session shows a little of what follows the cursor."""
-    window = Window(window_s, 0.0 if live else window_s / 6)
+def build_blueprint(shape: dict[str, RobotShape], window_s: float = DEFAULT_WINDOW_S,
+                    raw_messages: bool = True) -> rrb.Blueprint:
+    """The same layout for a recorded session and the live bus. The time cursor opens at the newest data and
+    follows it (the time panel's play state is Following on `source_time`, the timeline every plot's window is
+    on): a live stream scrolls by itself; a recorded session opens at its end. Without it the viewer opens a
+    file at its first message and plays it forward (#2). Scrubbing or pausing in the viewer stops following."""
+    window = Window(window_s)
     tabs = []
     for rid in sorted(shape):
         s = shape[rid]
@@ -481,8 +484,8 @@ def build_blueprint(shape: dict[str, RobotShape], window_s: float = DEFAULT_WIND
     lab = _lab_column(shape, window)
     if lab is not None:
         body = rrb.Horizontal(body, lab, column_shares=[3, 2]) if tabs else lab
-    return rrb.Blueprint(body, rrb.TimePanel(timeline=SRC, expanded=True,
-                        **({"play_state": rrb.components.PlayState.Following} if live else {})), rrb.SelectionPanel(state="collapsed"))
+    return rrb.Blueprint(body, rrb.TimePanel(timeline=SRC, expanded=True, play_state=rrb.components.PlayState.Following),
+                         rrb.SelectionPanel(state="collapsed"))
 
 
 def convert_session(path: str | Path, raw_messages: bool = True) -> tuple[Shape, int]:
@@ -525,10 +528,18 @@ def _log_video(session: str | Path, shape: Shape) -> None:
 
 
 def rerun_executable() -> str:
-    found = shutil.which("rerun") or str(Path(sys.executable).parent / "rerun")
-    if not Path(found).exists():
+    """The viewer of the rerun-sdk this process logs with (the venv's, pinned in requirements.txt) before any other
+    `rerun` on PATH: a viewer of another version may not read this SDK's blueprint (window, following)."""
+    own = Path(sys.executable).parent / "rerun"
+    found = str(own) if own.exists() else shutil.which("rerun")
+    if not found:
         raise FileNotFoundError("the rerun viewer executable was not found (pip package rerun-sdk)")
     return found
+
+
+def live_recording_id() -> str:
+    """A new recording for each live view, so no earlier stream's data is ever shown in it."""
+    return f"live-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
 
 
 def resolve_session(arg: str) -> Path:
@@ -562,7 +573,7 @@ def run_live(window_s: float, raw_messages: bool, viewer: str | None = None) -> 
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     proc = subprocess.Popen([exe, "--port", str(port), "--hide-welcome-screen"])
-    rr.init(APP_ID, spawn=False)
+    rr.init(APP_ID, recording_id=live_recording_id(), spawn=False)
     _own_log_time()
     rr.connect_grpc(f"rerun+http://127.0.0.1:{port}/proxy")
     stop = False
@@ -596,7 +607,7 @@ def run_live(window_s: float, raw_messages: bool, viewer: str | None = None) -> 
                 em.flush()
                 last_flush = now
             if dirty and now - last_bp > (0.5 if not sent_bp else 3.0):
-                rr.send_blueprint(build_blueprint(shape, window_s, raw_messages, live=True))
+                rr.send_blueprint(build_blueprint(shape, window_s, raw_messages))
                 sent_bp, dirty, last_bp = True, False, now
     finally:
         b.close()

@@ -204,9 +204,12 @@ again.
 - `make history` opens the newest session; `python -m robo.logger.to_rerun --session DIR`
   converts one and opens the Rerun viewer; `--save out.rrd` writes the file only; `--live` streams the
   bus into a viewer (`--no-raw` drops the per-message text lines). Every plot and the state timeline show the same window
-  relative to the viewer's time cursor on `source_time` (`--window-s`, default 30 s of history before the
-  cursor; a recorded session also shows a sixth of that after it), with their x axes linked to the global
-  time. In `--live` the time panel is set to follow the newest data, so the plots scroll by themselves.
+  on `source_time`, ending at the viewer's time cursor (`--window-s`, default 30 s), with their x axes linked to
+  the global time. The time panel follows the newest data on that timeline, so the viewer opens at the newest
+  data: a live view's plots scroll by themselves, and a recorded session opens at its end rather than playing
+  from its start. Scrubbing or pausing in the viewer stops following. Each live
+  view is a recording of its own (`live-<time>-<id>`) holding only what arrived after it opened. The viewer is
+  the one installed with the SDK in the venv, before any other `rerun` on PATH.
 - The console's History tab lists a robot's sessions, this machine's and the lab server's, and launches the same
   commands; a lab server's session is copied into the local cache first ([console.md](console.md#history)).
 - In Python: `robo.logger.reader.iter_messages(dir)` yields `(key, log_time, publish_time, message)` in

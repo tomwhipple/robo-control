@@ -1,4 +1,5 @@
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -10,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import robo_v1_pb2 as pb
 from robo import bus
+from robo.testing import procs
 from robo.testing.wire import free_port
 from robo.logger import reader
 from robo.logger.synth import write_demo_session
@@ -113,28 +115,133 @@ def _views(container):
             yield from _views(v)
 
 
-def test_blueprint_plots_share_one_cursor_relative_window():
+def test_blueprint_plots_share_one_window_ending_at_a_cursor_that_follows():
+    """#2: the time cursor opens at the newest data and follows it, on the timeline every plot's window is on."""
     from robo.logger import to_rerun as tr
     shape = {"rover": tr.RobotShape({"a": False, "b": True}, {"s"}, {"linear"})}
+    bp = tr.build_blueprint(shape, 20.0)
+    views = [v for v in _views(bp.root_container) if "TimeAxis" in v.properties]
+    series = [v for v in views if v.class_identifier == "TimeSeries"]
+    assert len(series) == 2 + 1 + 1 + 3 and len(views) == len(series) + 1  # plots and the state timeline
+    ranges = {str(v.properties["VisibleTimeRanges"]) for v in views}
+    axes = {str(v.properties["TimeAxis"]) for v in views}
+    assert len(ranges) == 1 and len(axes) == 1
+    (rng,), (axis,) = ranges, axes
+    assert "link=[2]" in axis  # LinkAxis.LinkToGlobal
+    # 20 s up to the cursor, nothing after it, on the timeline the time panel follows
+    assert f"'range': {{'end': 0, 'start': -20000000000}}, 'timeline': '{tr.SRC}'" in rng, rng
+    assert bp.time_panel.timeline == tr.SRC
+    assert str(bp.time_panel.play_state) == "Following"
 
-    def windows(live):
-        bp = tr.build_blueprint(shape, 20.0, live=live)
-        views = [v for v in _views(bp.root_container) if "TimeAxis" in v.properties]
-        series = [v for v in views if v.class_identifier == "TimeSeries"]
-        assert len(series) == 2 + 1 + 1 + 3 and len(views) == len(series) + 1  # plots and the state timeline
-        ranges = {str(v.properties["VisibleTimeRanges"]) for v in views}
-        axes = {str(v.properties["TimeAxis"]) for v in views}
-        assert len(ranges) == 1 and len(axes) == 1
-        return bp, ranges.pop(), axes.pop()
 
-    live_bp, live_range, live_axis = windows(True)
-    rec_bp, rec_range, rec_axis = windows(False)
-    assert "link=[2]" in live_axis and "link=[2]" in rec_axis  # LinkAxis.LinkToGlobal
-    assert "'start': -20000000000" in live_range and "'end': 0," in live_range
-    assert "'end': 0," not in rec_range  # a recorded session also shows what follows the cursor
-    assert live_bp.time_panel.timeline == tr.SRC == rec_bp.time_panel.timeline
-    assert str(live_bp.time_panel.play_state) == "Following"
-    assert rec_bp.time_panel.play_state is None
+def _rrd_reader(path):
+    import warnings
+    from rerun.chunk import RrdReader
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")   # a stream saved as it arrives has no footer: read by a whole-file scan
+        return RrdReader(path)
+
+
+def rrd_blueprints(path):
+    """Each blueprint store in an .rrd: {"play_state": [...], "timeline": [...], "ranges": [(timeline, start, end)]}."""
+    r = _rrd_reader(path)
+    out = []
+    for store in r.blueprints():
+        found = {"play_state": [], "timeline": [], "ranges": []}
+        for ch in r.stream(store=store):
+            b = ch.to_record_batch()
+            for name in b.schema.names:
+                if not name.startswith(("TimePanelBlueprint:", "VisibleTimeRanges:")):
+                    continue
+                rows = b.column(name).to_pylist()
+                if name == "TimePanelBlueprint:play_state":
+                    found["play_state"] += [v for row in rows for v in row]
+                elif name == "TimePanelBlueprint:timeline":
+                    found["timeline"] += [v for row in rows for v in row]
+                elif name == "VisibleTimeRanges:ranges":
+                    found["ranges"] += [(x["timeline"], x["range"]["start"], x["range"]["end"])
+                                        for row in rows for x in row]
+        out.append(found)
+    return out
+
+
+def rrd_source_times(path):
+    """(recording ids, earliest and latest source_time in ns) of an .rrd's recordings, static rows left out."""
+    import pyarrow.compute as pc
+    r = _rrd_reader(path)
+    lo = hi = None
+    for store in r.recordings():
+        for ch in r.stream(store=store):
+            b = ch.to_record_batch()
+            if ch.is_static or "source_time" not in b.schema.names:
+                continue
+            col = b.column("source_time").cast("int64")
+            lo = min(x for x in (lo, pc.min(col).as_py()) if x is not None)
+            hi = max(x for x in (hi, pc.max(col).as_py()) if x is not None)
+    return [s.recording_id for s in r.recordings()], lo, hi
+
+
+FOLLOWING = 3  # rerun.blueprint.components.PlayState.Following
+
+
+def test_saved_session_opens_at_its_newest_data(sessions, tmp_path):
+    """#2: the viewer opens a file at its first message and plays it forward unless the blueprint says Following."""
+    from robo.logger import to_rerun as tr
+    (sess,) = [s.path for s in reader.list_sessions(sessions, robot="rover")]
+    out = tmp_path / "out.rrd"
+    env = {**os.environ, "PYTHONPATH": f"{REPO}:{REPO}/build/gen/py"}
+    r = subprocess.run([sys.executable, "-m", "robo.logger.to_rerun", "--session", str(sess), "--save", str(out),
+                        "--window-s", "20", "--no-raw"], capture_output=True, text=True, env=env, cwd=REPO, timeout=100)
+    assert r.returncode == 0, r.stderr
+    (bp,) = rrd_blueprints(out)
+    assert bp["play_state"] == [FOLLOWING] and bp["timeline"] == [tr.SRC]
+    assert bp["ranges"] and set(bp["ranges"]) == {(tr.SRC, -20_000_000_000, 0)}
+
+
+def test_live_view_is_a_fresh_recording_that_follows(tmp_path, monkeypatch):
+    """#2: each live view is a recording of its own holding only what arrived after it opened, and every blueprint
+    it sends follows the newest data on the plots' timeline. The viewer is a stand-in that saves what it gets."""
+    from robo.logger import to_rerun as tr
+    a, b = tr.live_recording_id(), tr.live_recording_id()
+    assert a != b and a.startswith("live-") and b.startswith("live-")
+    port = free_port()
+    monkeypatch.setenv("ROBO_NS", "t_hist_live")
+    monkeypatch.setenv("ROBO_ZENOH_SCOUTING", "0")
+    monkeypatch.setenv("ROBO_ZENOH_LISTEN", f"tcp/127.0.0.1:{port}")
+    pub = bus.Bus()
+    key = bus.robot_key("rover", "state")
+    state = lambda: pb.State(mode="IDLE", actuators=[pb.Actuator(name="left_wheel", commanded=1.0)])  # noqa: E731
+    pub.publish(key, state())   # before the live view: must not be in it
+    out = tmp_path / "live.rrd"
+    viewer = tmp_path / "viewer"
+    viewer.write_text(f"#!/bin/sh\nexec '{Path(sys.executable).parent / 'rerun'}' --save '{out}' \"$@\"\n")
+    viewer.chmod(0o755)
+    env = {**os.environ, "PYTHONPATH": f"{REPO}:{REPO}/build/gen/py", "ROBO_ZENOH_CONNECT": f"tcp/127.0.0.1:{port}"}
+    env.pop("ROBO_ZENOH_LISTEN")
+    opened = time.time_ns()
+    live = procs.popen([sys.executable, "-c", "import sys; from robo.logger import to_rerun as tr; "
+                        f"sys.exit(tr.run_live(20.0, False, viewer={str(viewer)!r}))"],
+                       env=env, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.time() + 30
+        while time.time() < deadline and not (out.exists() and rrd_blueprints(out)):
+            pub.publish(key, state())
+            time.sleep(0.05)
+        for _ in range(20):   # a little more after the blueprint
+            pub.publish(key, state())
+            time.sleep(0.05)
+    finally:
+        procs.stop(live, signal.SIGTERM)
+        pub.close()
+    output = live.stdout.read()
+    bps = rrd_blueprints(out)
+    assert bps, output
+    for bp in bps:
+        assert bp["play_state"] == [FOLLOWING] and bp["timeline"] == [tr.SRC], bp
+        assert set(bp["ranges"]) == {(tr.SRC, -20_000_000_000, 0)}
+    ids, lo, hi = rrd_source_times(out)
+    assert len(ids) == 1 and ids[0].startswith("live-"), ids
+    assert lo is not None and lo >= opened, "the live recording holds data from before it opened"
 
 
 def test_to_rerun_shows_recorded_camera_frames(sessions, tmp_path):
