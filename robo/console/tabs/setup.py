@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout,
-                             QHeaderView, QLabel, QListWidget, QListWidgetItem, QPushButton, QSlider, QTableWidget,
+                             QHeaderView, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QSlider, QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
 from robo.console import theme
@@ -25,6 +25,9 @@ KEYS = [("W / ↑", "forward"), ("S / ↓", "back"), ("A / ←", "turn left"), (
         ("Space / Esc", "STOP (Esc also while typing)"), ("T", "take control"), ("R", "release control"),
         ("H", "HOME (needs control)"),
         ("⌘N" if sys.platform == "darwin" else "Ctrl+N", "New Connection…")]
+
+
+ROW_H = 22     # a key-table row; compact so the KEYBOARD panel fits the console's minimum window
 
 
 def _caption(text: str) -> QLabel:
@@ -185,17 +188,17 @@ class SetupTab(QWidget):
 
         # -- robot connection and keyboard ---------------------------------------------------------
         right = QVBoxLayout()
-        right.setSpacing(12)
-        kb = QGroupBox("KEYBOARD")
+        right.setSpacing(8)
+        kb = self.keys_panel = QGroupBox("KEYBOARD")
         kl = QVBoxLayout(kb)
-        table = QTableWidget(len(KEYS), 2)
+        table = self.keys_table = QTableWidget(len(KEYS), 2)
         table.horizontalHeader().hide()
         table.verticalHeader().hide()
         table.setShowGrid(False)
         table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.verticalHeader().setDefaultSectionSize(25)
+        table.verticalHeader().setDefaultSectionSize(ROW_H)
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setStretchLastSection(True)
         for r, (k, what) in enumerate(KEYS):
@@ -203,15 +206,23 @@ class SetupTab(QWidget):
             a.setFont(theme.mono_font(12))
             table.setItem(r, 0, a)
             table.setItem(r, 1, QTableWidgetItem(what))
-        table.setFixedHeight(25 * len(KEYS) + 6)
+        # All rows when the panel has room; when it is short (the console's minimum window) the table
+        # shrinks to a few rows and scrolls, and the caption below it in the layout stays clear of it.
+        table.setMaximumHeight(ROW_H * len(KEYS) + 6)
+        table.setMinimumHeight(ROW_H * 4 + 6)
+        table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         kl.addWidget(table)
-        kl.addWidget(_caption("Motion keys drive only while held and while this window is active. Typing in a "
-                              "text field never drives the robot."))
+        self.keys_caption = _caption("Motion keys drive only while held and while this window is active. "
+                                     "Typing in a text field never drives the robot.")
+        kl.addWidget(self.keys_caption)
 
         self.connection = RobotConnectionBox(controller.robot_id, controller.id,
                                              f"{controller.label} ({role_name(controller.role)})",
                                              config_base=config_base)
         self.connection.setMinimumWidth(380)    # room for the keyboard map's actions below it
+        # the connection box keeps its whole height (its wrapped notes get cut off otherwise); the key
+        # table, below it, is what gives way
+        self.connection.setMinimumHeight(self.connection.minimumSizeHint().height())
         right.addWidget(self.connection)
         right.addWidget(kb)
         right.addStretch(1)
