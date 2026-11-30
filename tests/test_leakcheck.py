@@ -89,3 +89,22 @@ def test_a_leaked_process_fails_the_run_and_is_killed(tmp_path):
         assert out.returncode == pytest.ExitCode.TESTS_FAILED, text
         assert "1 passed" in text and "still alive at its end" in text and f"pid {leaked}:" in text, text
         assert wait_gone(leaked, 5), f"{workers}: the leaked process was not killed"
+
+
+def test_marked_lists_the_marked_process_only_and_never_its_environment():
+    """On macOS the listing comes from `ps`, which inherits the mark itself and prints environments: neither
+    the ps process nor any environment may come back."""
+    mark = f"leaktest-{os.getpid()}-{time.monotonic_ns()}"
+    env = dict(os.environ, ROBO_LEAK_MARK=mark, ROBO_LEAK_SECRET="do-not-print-me")
+    child = procs.popen([sys.executable, "-c", "import time; time.sleep(600)"], env=env)
+    os.environ["ROBO_LEAK_MARK"] = mark          # whatever `marked` starts inherits the mark, as in a real run
+    try:
+        found = procs.marked(mark, var="ROBO_LEAK_MARK")
+        assert [pid for pid, _ in found] == [child.pid], found
+        cmd = found[0][1]
+        assert "time.sleep(600)" in cmd
+        assert "do-not-print-me" not in cmd and "ROBO_LEAK_MARK" not in cmd
+    finally:
+        del os.environ["ROBO_LEAK_MARK"]
+        procs.stop(child)
+    assert procs.marked(mark, var="ROBO_LEAK_MARK") == []

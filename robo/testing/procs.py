@@ -113,16 +113,29 @@ def _marked_proc(entry: bytes) -> list[tuple[int, str]]:
 
 def _marked_ps(entry: str) -> list[tuple[int, str]]:
     # macOS: no /proc. `ps eww` prints each command line followed by its environment (own processes only).
-    ps = subprocess.run(["ps", "eww", "-x", "-o", "pid=,stat=,command="], capture_output=True, text=True,
-                        timeout=30)
-    out = []
-    for line in ps.stdout.splitlines():
+    # The ps process itself inherits the mark, so it is left out by its pid.
+    with subprocess.Popen(["ps", "eww", "-x", "-o", "pid=,stat=,command="], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True) as ps:
+        listing, _ = ps.communicate(timeout=30)
+    pids = []
+    for line in listing.splitlines():
         parts = line.split(None, 2)
-        if len(parts) < 3 or not parts[0].isdigit() or parts[1].startswith("Z") or int(parts[0]) == os.getpid():
+        if len(parts) < 3 or not parts[0].isdigit() or parts[1].startswith("Z"):
             continue
-        if f" {entry} " in f" {parts[2]} ":
-            out.append((int(parts[0]), parts[2]))
-    return out
+        if int(parts[0]) not in (os.getpid(), ps.pid) and f" {entry} " in f" {parts[2]} ":
+            pids.append(int(parts[0]))
+    if not pids:
+        return []
+    # Their command lines alone, from a second ps: the first one's text carries each environment, which
+    # holds secrets and must not reach a test report.
+    names = subprocess.run(["ps", "ww", "-o", "pid=,command=", "-p", ",".join(map(str, pids))],
+                           capture_output=True, text=True, timeout=30)
+    cmd = {}
+    for line in names.stdout.splitlines():
+        parts = line.split(None, 1)
+        if parts and parts[0].isdigit():
+            cmd[int(parts[0])] = parts[1] if len(parts) > 1 else ""
+    return [(pid, cmd[pid]) for pid in pids if pid in cmd]      # one gone by now is not left
 
 
 def reap(value: str, grace: float = 10.0, var: str = RUN_VAR) -> list[tuple[int, str]]:
