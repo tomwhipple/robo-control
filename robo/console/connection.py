@@ -1,5 +1,5 @@
 """The Setup tab's "Robot connection" box: what this window is attached to, read-only, and this machine's lab
-server endpoint for New Connection.
+server endpoint for New Connection and the History tab.
 
 A window is one connection for its whole life: its bus session comes from the environment it was started
 with (docs/interfaces.md §1). Another robot or a simulator opens in a new window (New Connection…).
@@ -21,6 +21,7 @@ from robo.console.new_connection import (LAB_SERVER_ENV, LAB_SERVER_EXAMPLE, LAB
 from robo.console.settings import Settings
 
 NOT_ATTACHED_S = 3.0
+NOT_USED = " It is not used: New Connection looks by multicast only, History on this window's bus."
 
 
 def _mono(lab: QLabel) -> QLabel:
@@ -33,7 +34,8 @@ def _mono(lab: QLabel) -> QLabel:
 class RobotConnectionBox(QGroupBox):
     """Where the robot is and how this window reached it; New Connection… opens another window. Its Lab server
     field is this machine's (Settings.machine(config_base)), for every window: where New Connection also looks
-    for the lab server's simulator service. ROBO_LAB_SERVER in `env` (default: the process's) wins over it."""
+    for the lab server's simulator service and the History tab for its session service. ROBO_LAB_SERVER in `env`
+    (default: the process's) wins over it."""
 
     new_connection_requested = pyqtSignal()
 
@@ -67,9 +69,10 @@ class RobotConnectionBox(QGroupBox):
         self.lab_server = QLineEdit(str(Settings.machine(config_base).get(LAB_SERVER_KEY) or ""))
         self.lab_server.setPlaceholderText(f"{LAB_SERVER_EXAMPLE}  (empty: multicast only)")
         self.lab_server.setClearButtonEnabled(True)
-        self.lab_server.setToolTip("Where New Connection also looks for the lab server's simulators, besides "
-                                   "multicast: tcp/host:port, comma-separated. Saved for this machine, every "
-                                   f"window. {LAB_SERVER_ENV} in a console's environment wins over it.")
+        self.lab_server.setToolTip("Where New Connection also looks for the lab server's simulators (port 7449) "
+                                   "and History for its sessions (port 7450), besides multicast: tcp/host:port, "
+                                   "comma-separated, both ports. Saved for this machine, every window. "
+                                   f"{LAB_SERVER_ENV} in a console's environment wins over it.")
         self.lab_server.editingFinished.connect(self.save_lab_server)
         self.lab_server.textEdited.connect(lambda _t: self._lab_note(*self._lab_state(), edited=True))
         self.lab_server_note = QLabel()
@@ -98,16 +101,16 @@ class RobotConnectionBox(QGroupBox):
         if LAB_SERVER_ENV in self._env:
             ls = lab_server_setting(self._env, self._config_base)
             if ls.error:
-                return ls.error + " New Connection looks by multicast only.", theme.BAD
+                return ls.error + NOT_USED, theme.BAD
             what = ", ".join(ls.endpoints) if ls.endpoints else "empty: multicast only"
             return (f"{LAB_SERVER_ENV} ({what}) in this window's environment wins over the saved value."), theme.WARN
         ls = lab_server_setting({}, self._config_base)
         if ls.error:
-            return ls.error + " New Connection looks by multicast only.", theme.BAD
+            return ls.error + NOT_USED, theme.BAD
         if ls.endpoints:
-            return (f"Saved for this machine: New Connection also looks for the lab server at "
+            return (f"Saved for this machine: New Connection and History also look for the lab server at "
                     f"{', '.join(ls.endpoints)}."), theme.MUTED
-        return "Empty: New Connection finds the lab server by multicast only.", theme.MUTED
+        return "Empty: New Connection looks for the lab server by multicast, History on this window's bus.", theme.MUTED
 
     def _lab_note(self, text: str, colour: str, edited: bool = False) -> None:
         if edited:

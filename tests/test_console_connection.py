@@ -115,22 +115,22 @@ def test_the_lab_server_field_saves_a_valid_value_for_this_machine(qtbot, tmp_pa
     from PyQt6.QtCore import Qt
     b = lab_box(qtbot, tmp_path)
     assert b.lab_server.text() == "" and b.lab_server_note.text() == (
-        "Empty: New Connection finds the lab server by multicast only.")
+        "Empty: New Connection looks for the lab server by multicast, History on this window's bus.")
     b.lab_server.setFocus()
     qtbot.keyClicks(b.lab_server, " tcp/192.168.2.5:7449, tcp/100.105.166.4:7449 ")
     assert b.lab_server_note.text() == "Enter saves it." and saved(tmp_path) == {}
     qtbot.keyClick(b.lab_server, Qt.Key.Key_Return)
     assert saved(tmp_path) == {"lab_server": "tcp/192.168.2.5:7449,tcp/100.105.166.4:7449"}
     assert b.lab_server.text() == "tcp/192.168.2.5:7449,tcp/100.105.166.4:7449"
-    assert b.lab_server_note.text() == ("Saved for this machine: New Connection also looks for the lab server at "
-                                        "tcp/192.168.2.5:7449, tcp/100.105.166.4:7449.")
+    assert b.lab_server_note.text() == ("Saved for this machine: New Connection and History also look for the lab "
+                                        "server at tcp/192.168.2.5:7449, tcp/100.105.166.4:7449.")
     assert not (tmp_path / "rover.json").exists()                  # not the robot's settings
     assert lab_box(qtbot, tmp_path).lab_server.text() == "tcp/192.168.2.5:7449,tcp/100.105.166.4:7449"   # any window
 
     b.lab_server.setText("lab:7449")                                # not valid: shown, not saved
     assert not b.save_lab_server()
     assert b.lab_server_note.text() == ("Not saved: 'lab:7449' is not tcp/host:port. Give tcp/host:port, "
-                                        "comma-separated (tcp/192.168.2.5:7449).")
+                                        "comma-separated (tcp/192.168.2.5:7449,tcp/192.168.2.5:7450).")
     assert saved(tmp_path) == {"lab_server": "tcp/192.168.2.5:7449,tcp/100.105.166.4:7449"}
     b.lab_server.setText("")                                        # empty: multicast only, the key removed
     assert b.save_lab_server() and saved(tmp_path) == {}

@@ -131,7 +131,8 @@ class ConsoleWindow(QMainWindow):
         self.state_tab = StateTab(description, self.settings.get("camera_layout", "inset"))
         self.state_tab.perception.layout_changed.connect(lambda m: self.settings.set("camera_layout", m))
         self.tabs.addTab(self.state_tab, "Current state")
-        self.tabs.addTab(self._history_tab(), "History")
+        self.history_tab = self._history_tab()
+        self.tabs.addTab(self.history_tab, "History")
         self.events_tab = EventsTab()
         self.events_tab.note_requested.connect(self.add_note)
         self.tabs.addTab(self.events_tab, "Events")
@@ -183,7 +184,7 @@ class ConsoleWindow(QMainWindow):
     def _history_tab(self) -> QWidget:
         try:
             from robo.console.tabs.history import HistoryTab
-            return HistoryTab(self.d, self.bus)
+            return HistoryTab(self.d, self.bus, config_base=self.settings.path.parent)
         except Exception as err:  # the History tab is optional; the console must still drive
             lab = QLabel(f"History is not available in this build.\n\n{type(err).__name__}: {err}")
             lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -534,6 +535,9 @@ class ConsoleWindow(QMainWindow):
         finally:
             if self.new_connection_dialog is not None:
                 self.new_connection_dialog.reject()
+            shutdown_history = getattr(self.history_tab, "shutdown", None)
+            if shutdown_history is not None:
+                shutdown_history()
             self.bridge.close()
             self.binding.close()
             self.setup_tab.usb.close()

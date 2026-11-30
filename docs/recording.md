@@ -31,8 +31,9 @@ logger at all; the service records it.
 One logger records everything in its namespace, so with the service running one session holds every robot that is
 active at the time (the directory name lists them). The History tab shows `Recording <id> on <host>` when the
 logger is on another machine. A console on another machine reaches the service's sessions through the lab's session
-service, which lists them and copies one into a local cache when it is opened, its video only when asked
-(`python -m robo.labsessions list|fetch|open`; [interfaces.md §8](interfaces.md#8-lab-sessions),
+service, which lists them and copies one into a local cache when it is opened, its video only when asked: the
+console's History tab lists them beside that machine's own ([console.md](console.md#history)), and so does
+`python -m robo.labsessions list|fetch|open` ([interfaces.md §8](interfaces.md#8-lab-sessions),
 [lab-server.md](lab-server.md#session-service)).
 
 ## MCAP
@@ -206,7 +207,8 @@ again.
   relative to the viewer's time cursor on `source_time` (`--window-s`, default 30 s of history before the
   cursor; a recorded session also shows a sixth of that after it), with their x axes linked to the global
   time. In `--live` the time panel is set to follow the newest data, so the plots scroll by themselves.
-- The console's History tab lists a robot's sessions and launches the same commands.
+- The console's History tab lists a robot's sessions, this machine's and the lab server's, and launches the same
+  commands; a lab server's session is copied into the local cache first ([console.md](console.md#history)).
 - In Python: `robo.logger.reader.iter_messages(dir)` yields `(key, log_time, publish_time, message)` in
   time order; `list_sessions(dir)` summarises a directory.
 

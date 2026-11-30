@@ -344,7 +344,7 @@ def remember_host(host: str, robot_id: str, base: Path | None = None) -> None:
 # -- the lab server's endpoint -------------------------------------------------------------------------
 LAB_SERVER_ENV = "ROBO_LAB_SERVER"
 LAB_SERVER_KEY = "lab_server"       # in this machine's settings (Settings.machine())
-LAB_SERVER_EXAMPLE = "tcp/192.168.2.5:7449"
+LAB_SERVER_EXAMPLE = "tcp/192.168.2.5:7449,tcp/192.168.2.5:7450"   # the simulator and session services
 _TCP_HOST_PORT = re.compile(r"tcp/(\[[^\]]*\]|[^:/\[\]]+):([^:/]*)")
 
 
@@ -370,8 +370,9 @@ def parse_lab_server(text: str) -> list[str]:
 
 @dataclass(frozen=True)
 class LabServerSetting:
-    """Where New Connection also looks for the lab server: ROBO_LAB_SERVER when it is set (even empty), else
-    this machine's saved setting. No endpoints: multicast scouting only."""
+    """Where New Connection and the History tab also look for the lab server: ROBO_LAB_SERVER when it is set
+    (even empty), else this machine's saved setting. No endpoints: New Connection looks by multicast scouting only,
+    History on its window's bus."""
     text: str = ""
     source: str = ""                  # "ROBO_LAB_SERVER" or "the saved setting"; "" when there is none
     endpoints: tuple[str, ...] = ()
@@ -411,6 +412,56 @@ def _link_addresses(endpoint: str) -> set[str]:
     return {f"tcp/[{i[4][0]}]:{port}" if i[0] == socket.AF_INET6 else f"tcp/{i[4][0]}:{port}" for i in infos}
 
 
+class QuerySession:
+    """A Zenoh session that only asks: peer mode, listening on nothing, connected to `connect`, multicast scouting
+    as `scouting`; `bus` (a QueryBus) sends its queries and declares its subscribers, never a publisher. The
+    discovery session is one, and so is the History tab's session for the lab server's sessions.
+
+    open() blocks (zenoh.open takes about half a second; a peer's open does not wait for its connect endpoints,
+    and Zenoh keeps retrying one that does not answer): call it off the GUI thread. close() returns at once and
+    closes on a thread of its own, since closing a session still trying an unreachable endpoint can take
+    seconds."""
+
+    def __init__(self, connect: Sequence[str], scouting: bool) -> None:
+        self.connect, self.scouting = list(dict.fromkeys(connect)), scouting
+        self.session = None
+        self.bus: QueryBus | None = None
+        self._addrs: dict[str, set[str]] = {}
+
+    def config(self):
+        import zenoh
+        cfg = zenoh.Config()
+        cfg.insert_json5("mode", '"peer"')
+        cfg.insert_json5("listen/endpoints", "[]")
+        if self.connect:
+            cfg.insert_json5("connect/endpoints", json.dumps(self.connect))
+        cfg.insert_json5("scouting/multicast/enabled", "true" if self.scouting else "false")
+        return cfg
+
+    def open(self) -> "QuerySession":
+        import zenoh
+        self._addrs = {ep: _link_addresses(ep) for ep in self.connect}     # may ask DNS: on this thread
+        self.session = zenoh.open(self.config())
+        self.bus = QueryBus(self.session)
+        return self
+
+    def links(self, endpoints: Sequence[str] | None = None) -> list[str]:
+        """Those of `endpoints` (default: every connect endpoint) this session has a link to."""
+        session = self.session
+        if session is None:
+            return []
+        try:
+            dst = {str(link.dst) for link in session.info.links()}
+        except Exception:
+            return []
+        return [ep for ep in (self.connect if endpoints is None else endpoints) if self._addrs.get(ep, set()) & dst]
+
+    def close(self) -> None:
+        session, self.session = self.session, None
+        if session is not None:
+            threading.Thread(target=_close_quietly, args=(session,), name="query-session-close", daemon=True).start()
+
+
 # -- discovery -----------------------------------------------------------------------------------------
 class Discovery:
     """Robots on the network, from their Info. Its own Zenoh session: peer mode, multicast scouting on,
@@ -436,11 +487,10 @@ class Discovery:
         self._connect, self._clock = list(connect), clock
         self.scouting = os.environ.get("ROBO_DISCOVERY_SCOUTING", "1") != "0" if scouting is None else scouting
         self.lab_server = lab_server or LabServerSetting()
-        self._lab_addrs: dict[str, set[str]] = {}
         self.enabled = os.environ.get("ROBO_DISCOVERY", "1") != "0" if enabled is None else enabled
         self._lock = threading.Lock()
         self._seen: dict[tuple[str, str, str], tuple[float, Discovered]] = {}
-        self._session = None
+        self._query: QuerySession | None = None
         self._closed = False
         self.lab: labsim.Client | None = None
         self.lab_namespace = busmod.namespace()
@@ -459,45 +509,37 @@ class Discovery:
         return Discovery(connect=self._connect, scouting=self.scouting, enabled=self.enabled, clock=self._clock,
                          lab_server=lab_server)
 
+    def _query_session(self) -> QuerySession:
+        return QuerySession([*self._connect, *self.lab_server.endpoints], self.scouting)
+
     def _config(self):
-        import zenoh
-        cfg = zenoh.Config()
-        cfg.insert_json5("mode", '"peer"')
-        cfg.insert_json5("listen/endpoints", "[]")
-        connect = list(dict.fromkeys([*self._connect, *self.lab_server.endpoints]))
-        if connect:
-            cfg.insert_json5("connect/endpoints", json.dumps(connect))
-        cfg.insert_json5("scouting/multicast/enabled", "true" if self.scouting else "false")
-        return cfg
+        return self._query_session().config()
 
     def _open(self) -> None:
-        import zenoh
-        addrs = {ep: _link_addresses(ep) for ep in self.lab_server.endpoints}    # may ask DNS: on this thread
         try:
-            session = zenoh.open(self._config())
-            session.declare_subscriber(self.KEY, self._on_sample)
-            lab = labsim.Client(_LabBus(session), requester=lab_requester())
+            query = self._query_session().open()
         except Exception as err:
+            self.error = f"discovery failed: {type(err).__name__}: {err}"
+            return
+        try:
+            query.session.declare_subscriber(self.KEY, self._on_sample)
+            lab = labsim.Client(query.bus, requester=lab_requester())
+        except Exception as err:
+            query.close()
             self.error = f"discovery failed: {type(err).__name__}: {err}"
             return
         with self._lock:
             closed = self._closed
             if not closed:
-                self._session, self.lab, self._lab_addrs = session, lab, addrs
+                self._query, self.lab = query, lab
         if closed:
-            _close_quietly(session)
+            query.close()
 
     def lab_links(self) -> list[str]:
         """The lab server endpoints this session has a link to."""
         with self._lock:
-            session, addrs = self._session, self._lab_addrs
-        if session is None or not addrs:
-            return []
-        try:
-            dst = {str(link.dst) for link in session.info.links()}
-        except Exception:
-            return []
-        return [ep for ep, a in addrs.items() if a & dst]
+            query = self._query
+        return query.links(self.lab_server.endpoints) if query is not None else []
 
     def _on_sample(self, sample) -> None:
         parts = str(sample.key_expr).split("/")
@@ -526,9 +568,9 @@ class Discovery:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            session, self._session, self.lab = self._session, None, None
-        if session is not None:
-            threading.Thread(target=_close_quietly, args=(session,), name="discovery-close", daemon=True).start()
+            query, self._query, self.lab = self._query, None, None
+        if query is not None:
+            query.close()
 
 
 def _close_quietly(session) -> None:
@@ -547,10 +589,10 @@ def lab_requester() -> str:
     return f"{user}@{socket.gethostname().split('.')[0]} console"
 
 
-class _LabBus:
-    """What labsim.Client uses of a robo.bus.Bus (subscribe, request), over the discovery session: a Bus of
-    its own would listen on an endpoint, which the discovery session must not. It declares subscribers and
-    sends queries, never a publisher. The discovery closes the session."""
+class QueryBus:
+    """What labsim.Client and labsessions.Client use of a robo.bus.Bus (subscribe, request), over a
+    QuerySession: a Bus of its own would listen on an endpoint, which a query session must not. It declares
+    subscribers and sends queries, never a publisher. Its QuerySession closes the Zenoh session."""
 
     def __init__(self, session) -> None:
         self._session = session

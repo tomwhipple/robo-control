@@ -644,11 +644,11 @@ def test_a_malformed_value_is_shown_and_not_given_to_zenoh(qtbot, repos, cfg, mo
     if source == "env":
         monkeypatch.setenv("ROBO_LAB_SERVER", bad)
         why = ("ROBO_LAB_SERVER is not valid: '192.168.2.5:7449' is not tcp/host:port. Give tcp/host:port, "
-               "comma-separated (tcp/192.168.2.5:7449).")
+               "comma-separated (tcp/192.168.2.5:7449,tcp/192.168.2.5:7450).")
     else:
         (cfg / "console.json").write_text(json.dumps({"lab_server": bad}))      # edited by hand
         why = ("The saved Lab server setting is not valid: '192.168.2.5:7449' is not tcp/host:port. Give "
-               "tcp/host:port, comma-separated (tcp/192.168.2.5:7449).")
+               "tcp/host:port, comma-separated (tcp/192.168.2.5:7449,tcp/192.168.2.5:7450).")
     dlg = lab_dialog(qtbot, repos["known"], cfg)
     assert keys(dlg) == [nc.LAB_SETTING, "labnew:"]
     assert texts(dlg) == ["Lab server setting not valid", "+ New simulator on the lab server"]

@@ -41,8 +41,8 @@ Session configuration comes from the environment, the same in every language:
 | `ROBO_ZENOH_CONNECT` | comma-separated endpoints to connect to | unset |
 | `ROBO_ZENOH_SCOUTING` | `1` multicast scouting on, `0` off | `1` |
 | `ROBO_DISCOVERY` | `0` turns off the console's discovery session (below) | `1` |
-| `ROBO_DISCOVERY_SCOUTING` | `0` turns off the discovery session's multicast scouting, leaving its lab server endpoint | `1` |
-| `ROBO_LAB_SERVER` | comma-separated `tcp/host:port` endpoints the discovery session also connects to, to reach the lab simulator service (§7); set, even empty, it wins over the console's saved *Lab server* | unset: the saved value, else none |
+| `ROBO_DISCOVERY_SCOUTING` | `0` turns off the multicast scouting of the console's listen-free sessions (the discovery session, the History tab's lab session), leaving their lab server endpoints | `1` |
+| `ROBO_LAB_SERVER` | comma-separated `tcp/host:port` endpoints the discovery session and the History tab's lab session also connect to, to reach the lab simulator service (§7, port 7449) and the session service (§8, port 7450); set, even empty, it wins over the console's saved *Lab server* | unset: the saved value, else none |
 | `ROBO_CLOCK_LIMIT_MS` | a clock is synchronised only if its offset from its source is known to be within this | `10` |
 | `ROBO_CLOCK_INTERVAL_S` | how often a process re-checks its host's clock | `60` |
 
@@ -97,6 +97,15 @@ comma-separated, is never given to Zenoh. The session opens and closes on thread
 not wait for an endpoint that does not answer (Zenoh keeps retrying it), and closing one still trying an
 unroutable address can take seconds. When the saved value changes while the dialog is open, a new session
 replaces the old one the same way.
+
+**The History tab's lab session.** The History tab asks the lab session service (§8) for the robot's sessions on
+the window's bus, or, with a lab server endpoint set, on a session like the discovery session (the same code,
+`robo/console/new_connection.py` `QuerySession`): peer mode, no listen endpoint, connected to the endpoints,
+multicast scouting unless `ROBO_DISCOVERY_SCOUTING=0`; it sends queries and declares nothing else. It opens on
+the tab's worker thread, is replaced when the setting changes, and closes on a thread of its own once its last
+request is done. An endpoint links the session to the service
+listening there; another service on the same host is reached through it only while the two are linked to each
+other (Zenoh gossip gives the console its address; peers do not relay), so the setting lists both ports.
 
 **Simulator and console registry** (`robo/registry.py`). One JSON file per process in the settings directory
 (`ROBO_CONFIG_DIR`, default `~/.config/robo-control`), written atomically:
@@ -414,6 +423,10 @@ directory, a `path` that leaves it (`..`, an absolute path, a symbolic link) or 
 
 Every file of a session but `manifest.json` only grows (the logger appends to `bus.mcap`, a camera to its files),
 so a copy shorter than the original is a prefix of it; `manifest.json` is replaced as a whole.
+
+A client finds the service by multicast scouting on the lab network, or by connecting to its endpoint
+(`tcp/<lab server>:7450`): the CLI's `--connect`, the console's `ROBO_LAB_SERVER` or saved *Lab server* (§1). The
+console's History tab lists the sessions and opens one ([console.md](console.md#history)).
 
 **Client API** (`robo.labsessions`), on the bus of the environment or a given `robo.bus.Bus`; every call blocks, so
 a window calls it from a worker thread:

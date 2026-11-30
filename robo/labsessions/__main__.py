@@ -23,12 +23,7 @@ from robo import labsessions
 NOT_FOUND = 3
 
 
-def _size(n: int) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if n < 1000 or unit == "GB":
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
-        n /= 1000
-    return str(n)
+_size = labsessions.human_size
 
 
 def _printer(quiet: bool):

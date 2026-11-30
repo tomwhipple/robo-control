@@ -90,8 +90,8 @@ PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsim stop rover-sim1
 ```
 
 Where multicast does not get through, add `--connect tcp/192.168.2.5:7449`; a console's New Connection dialog
-reaches it there with `ROBO_LAB_SERVER=tcp/192.168.2.5:7449` or its Setup tab's **Lab server** field
-([console.md](console.md#new-connection)). The service builds the robot in its
+reaches it there with `ROBO_LAB_SERVER=tcp/192.168.2.5:7449,tcp/192.168.2.5:7450` (the session service's port
+too, for the History tab) or its Setup tab's **Lab server** field ([console.md](console.md#robot-connection)). The service builds the robot in its
 repo beside the main checkout (`make robo-control`) before each start, so a start takes a few seconds more after
 a pull. A restart of the unit stops every simulator. Its log (`journalctl --user -u robo-labsim@robo`) names who
 started and stopped each one.
@@ -119,7 +119,9 @@ PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsessions fetch 20261129-22
 PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsessions open 20261129-224747Z-rover             # fetch, then Rerun
 ```
 
-Where multicast does not get through, add `--connect tcp/192.168.2.5:7450` (or the lab server's Tailscale address).
+Where multicast does not get through, add `--connect tcp/192.168.2.5:7450` (or the lab server's Tailscale address);
+a console's History tab reaches it there through the same `ROBO_LAB_SERVER` or **Lab server** setting as New
+Connection, with both ports ([console.md](console.md#history)).
 Fetched sessions land in `~/robo-sessions/lab/robo/<session>/` (`--cache`, `$ROBO_LAB_SESSIONS_CACHE`); nothing
 deletes them, and deleting one only means the next open copies it again.
 

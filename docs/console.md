@@ -61,9 +61,9 @@ reason, of a window this one is opening after its New Connection dialog was clos
   cameras from `Info.cameras` (MJPEG), one large and one inset, stacked or single, with frame age and the
   range overlaid. Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
   one bar per actuator.
-- **History.** Recorded sessions and the Rerun viewer (`robo/console/tabs/history.py`): per robot its plots,
-  state and messages, and the lab frame from above when the lab tag service saw it
-  ([recording.md](recording.md#opening-a-session)).
+- **History.** The robot's recorded sessions, this machine's and the lab server's (below), and the Rerun viewer
+  (`robo/console/tabs/history.py`): per robot its plots, state and messages, and the lab frame from above when
+  the lab tag service saw it ([recording.md](recording.md#opening-a-session)).
 - **Events.** Robot Events, control changes, Stops and session Notes in source-time order, filterable by
   severity and text; a line to add a Note to the session.
 - **Setup.** Bind a game controller, see its sticks and buttons live, change its mapping, deadzone and the
@@ -72,11 +72,41 @@ reason, of a window this one is opening after its New Connection dialog was clos
   nothing is attached, and shows an amber notice when a controller is attached that the console cannot
   read (see Game controller).
 
+## History
+
+The History tab lists the robot's recorded sessions in one table, newest first: this machine's (the sessions
+directory: `ROBO_SESSIONS_DIR`, else `~/robo-sessions`) and the lab server's, which its session service serves
+([interfaces.md §8](interfaces.md#8-lab-sessions)). A session in both places is listed once, as this machine's.
+The columns: start, duration, messages; **Where** (*this Mac*, *this machine* on other systems, or the lab
+server's host name); **Size**, every file of the session, and **Video**, its video files (*—*: none), in MB and
+GB; **Status**, *recording* while a logger writes the session, *cached* when a copy of a lab session is already
+on this machine; the label.
+
+The lab server's sessions are asked for on a worker thread at each refresh (every 5 s, and **Refresh**): on this
+window's bus, or, with a lab server endpoint set (`ROBO_LAB_SERVER`, else the Setup tab's **Lab server**,
+below), on a session of the tab's own that connects there, listening on nothing and publishing nothing, with
+multicast scouting on unless `ROBO_DISCOVERY_SCOUTING=0`. A changed setting is used at the next refresh. The
+line below the buttons says where it asked and what answered: *Lab server <host>: <n> sessions in <directory>
+(…)*, or *No lab session service answers … : this machine's sessions only*, as for a window on a local
+simulator (its bus is private) or in a namespace no session service serves (a worktree's console, a window on a
+lab simulator).
+
+**Open selected session in Rerun** (or a double-click) opens one of this machine's sessions at once. One of the
+lab server's is first copied into the cache (`~/robo-sessions/lab/<namespace>/<session>`, or
+`ROBO_LAB_SESSIONS_CACHE`): its manifest and `bus.mcap`, only what the cache lacks, so opening it again is quick
+and a session still recording is brought up to date. The copy then opens the same way, without camera views
+unless its video was copied before. **Open with video (<size>)**, shown when the selected lab session has video,
+copies the video files too. Meanwhile a progress bar shows the bytes copied of those wanted and the file being
+copied; **Cancel** stops the copy and keeps what it copied, and the next Open resumes it. One copy runs at a
+time: the Open buttons are off until it ends. A copy that fails shows the service's or the client's words in red
+under the buttons. Closing the window cancels a copy in flight.
+
 ## Robot connection
 
 The Setup tab's **Robot connection** box shows what this window is attached to. Nothing in it changes the
 connection: another robot or a simulator opens in a new window (**New Connection…**, below it). Its **Lab
-server** field is the one setting in it, and it is New Connection's, not this window's.
+server** field is the one setting in it, and it is for New Connection and History, not this window's
+connection.
 
 - **Attached to**: the robot's own `Info.hostname` and `Info.endpoints` (where its adapter listens), led by
   *SIMULATOR ·* when `Info.simulated`, and how this window reached it: *direct: tcp/<host>:<port>* or
@@ -84,12 +114,17 @@ server** field is the one setting in it, and it is New Connection's, not this wi
   *not attached — no data from <robot id>* (amber), and with a direct endpoint *no robot answered at
   <endpoint>*. A window on a simulator another window started reads so once that simulator stops.
 - Namespace, robot id, controller id and label are listed below it.
-- **Lab server**: where **New Connection** also looks for the lab server's simulator service, besides
-  multicast (`tcp/192.168.2.5:7449`, comma-separated for more than one; empty: multicast only). It is this
-  machine's, for every window and robot: `lab_server` in `console.json` of the settings directory
-  (`~/.config/robo-control`, `ROBO_CONFIG_DIR`). Enter (or leaving the field) saves it; a value that is not
-  `tcp/host:port` is not saved and the line below says why. With `ROBO_LAB_SERVER` in this window's
-  environment, the line says that it wins over the saved value.
+- **Lab server**: where **New Connection** also looks for the lab server's simulator service and **History**
+  for its session service, besides multicast and this window's bus: `tcp/host:port`, comma-separated, and
+  for both services both ports, the simulator service's 7449 and the session service's 7450
+  (`tcp/192.168.2.5:7449,tcp/192.168.2.5:7450`, or the lab server's Tailscale address; empty: none). An
+  endpoint reaches the service listening there, and the other only while the two services are linked to each
+  other (on the lab server both scout by multicast): Zenoh's gossip then gives the console the
+  other's address. Zenoh peers do not relay, so with one port only, the other service is reached only through
+  that gossip. The setting is this machine's, for every window and robot: `lab_server` in `console.json` of the
+  settings directory (`~/.config/robo-control`, `ROBO_CONFIG_DIR`). Enter (or leaving the field) saves it; a
+  value that is not `tcp/host:port` is not saved and the line below says why. With `ROBO_LAB_SERVER` in this
+  window's environment, the line says that it wins over the saved value.
 
 ## New Connection
 
@@ -140,8 +175,9 @@ up on the lab server and is listed the next time. `ROBO_DISCOVERY=0` turns the l
 discovery.
 
 **Reaching the lab server without multicast.** Over a VPN such as Tailscale, or where multicast is dropped,
-the dialog finds the service through the lab server's endpoint: `ROBO_LAB_SERVER=tcp/host:port[,tcp/host:port]`
-in the console's environment, else the **Lab server** field of the Setup tab (below), saved for this machine.
+the dialog finds the service through the lab server's endpoints: `ROBO_LAB_SERVER=tcp/host:port[,tcp/host:port]`
+(`tcp/<lab server>:7449,tcp/<lab server>:7450` serves History too) in the console's environment, else the **Lab
+server** field of the Setup tab (above), saved for this machine.
 The environment wins over the saved value, even when empty; empty means multicast only, the default. The
 discovery session then also connects there (still listening on nothing, never publishing) and keeps scouting
 unless `ROBO_DISCOVERY_SCOUTING=0`. Reached through it, the group's title says so: *LAB SERVER (<host>) ·

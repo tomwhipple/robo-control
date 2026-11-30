@@ -57,6 +57,16 @@ class FetchCancelled(LabSessionsError):
     """The caller's cancel event was set; what was fetched so far is kept for the next fetch."""
 
 
+def human_size(n: int) -> str:
+    """Bytes for an operator: 512 B, 12.3 MB, 4.1 GB (powers of 1000)."""
+    x = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if x < 1000 or unit == "GB":
+            return f"{x:.0f} {unit}" if unit == "B" else f"{x:.1f} {unit}"
+        x /= 1000
+    return str(n)
+
+
 def default_cache_dir() -> Path:
     """Where fetched sessions go: $ROBO_LAB_SESSIONS_CACHE, else ~/robo-sessions/lab (beside the local sessions,
     which never collide: a session is a directory holding a bus.mcap, and this one holds namespaces)."""
