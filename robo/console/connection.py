@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Mapping
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QWidget
+from PyQt6.QtWidgets import (QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout,
+                             QWidget)
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
@@ -45,9 +46,21 @@ class RobotConnectionBox(QGroupBox):
         self.robot_id = robot_id
         self._config_base = config_base
         self._env = os.environ if env is None else env
-        form = QFormLayout(self)
-        form.setVerticalSpacing(6)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        # A grid, with plain vertical boxes inside it, not form layouts: a form layout under-measures a row
+        # whose text wraps, and in a narrow column the lines were then drawn over each other.
+        grid = QGridLayout(self)
+        grid.setVerticalSpacing(6)
+        grid.setHorizontalSpacing(8)
+        grid.setColumnStretch(1, 1)
+
+        def add_row(name: str, field) -> None:
+            r = grid.rowCount()
+            if name:
+                grid.addWidget(QLabel(name), r, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+            if isinstance(field, QWidget):
+                grid.addWidget(field, r, 1)
+            else:
+                grid.addLayout(field, r, 1)
 
         self.attached = QLabel()
         self.attached.setWordWrap(True)
@@ -57,15 +70,15 @@ class RobotConnectionBox(QGroupBox):
         self.via.setWordWrap(True)
         self.via.setStyleSheet(f"color:{theme.MUTED};")
         attached = QWidget()
-        al = QFormLayout(attached)
+        al = QVBoxLayout(attached)
         al.setContentsMargins(0, 0, 0, 0)
-        al.setVerticalSpacing(2)
-        al.addRow(self.attached)
-        al.addRow(self.via)
-        form.addRow("Attached to", attached)
+        al.setSpacing(2)
+        al.addWidget(self.attached)
+        al.addWidget(self.via)
+        add_row("Attached to", attached)
         for k, v in (("Namespace", busmod.namespace()), ("Robot id", robot_id), ("Controller id", controller_id),
                      ("Label", label)):
-            form.addRow(k, _mono(QLabel(v)))
+            add_row(k, _mono(QLabel(v)))
         self.lab_server = QLineEdit(str(Settings.machine(config_base).get(LAB_SERVER_KEY) or ""))
         self.lab_server.setPlaceholderText(f"{LAB_SERVER_EXAMPLE}  (empty: multicast only)")
         self.lab_server.setClearButtonEnabled(True)
@@ -78,12 +91,12 @@ class RobotConnectionBox(QGroupBox):
         self.lab_server_note = QLabel()
         self.lab_server_note.setWordWrap(True)
         lab = QWidget()
-        ll = QFormLayout(lab)
+        ll = QVBoxLayout(lab)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.setVerticalSpacing(2)
-        ll.addRow(self.lab_server)
-        ll.addRow(self.lab_server_note)
-        form.addRow("Lab server", lab)
+        ll.setSpacing(2)
+        ll.addWidget(self.lab_server)
+        ll.addWidget(self.lab_server_note)
+        add_row("Lab server", lab)
         self._lab_note(*self._lab_state())
         row = QHBoxLayout()
         self.new_btn = QPushButton("New Connection…")
@@ -93,7 +106,7 @@ class RobotConnectionBox(QGroupBox):
         self.new_btn.clicked.connect(self.new_connection_requested)
         row.addWidget(self.new_btn)
         row.addStretch(1)
-        form.addRow("", row)
+        add_row("", row)
 
     # -- the lab server ----------------------------------------------------------------------------
     def _lab_state(self) -> tuple[str, str]:

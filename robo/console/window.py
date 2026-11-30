@@ -59,7 +59,9 @@ def _since(ns: int) -> str:
 
 
 class ConsoleWindow(QMainWindow):
-    MIN_WIDTH = 1220     # the safety bar's usual content fits at this width (tests/test_safety_bar.py)
+    # The smallest the window may be made. The safety bar's usual content fits at this width
+    # (tests/test_safety_bar.py); a tab that needs more raises the window's minimum (_fit_minimum).
+    MIN_WIDTH, MIN_HEIGHT = 1220, 760
     crash_reported = pyqtSignal(dict)
     # (hostname, endpoints, simulated, attached) from the robot's Info, on change
     attachment_changed = pyqtSignal(object)
@@ -106,7 +108,7 @@ class ConsoleWindow(QMainWindow):
 
         self.setWindowTitle(f"{description.name} — robo-control")
         self.resize(1440, 900)
-        self.setMinimumSize(self.MIN_WIDTH, 760)
+        self.setMinimumSize(self.MIN_WIDTH, self.MIN_HEIGHT)
         central = QWidget()
         lay = QVBoxLayout(central)
         lay.setContentsMargins(10, 10, 10, 10)
@@ -147,6 +149,7 @@ class ConsoleWindow(QMainWindow):
         self.tabs.addTab(self.setup_tab, "Setup")
         lay.addWidget(self.tabs, 1)
         self.setCentralWidget(central)
+        self._fit_minimum()
         self._build_menu()
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self._on_tab_changed()
@@ -279,6 +282,12 @@ class ConsoleWindow(QMainWindow):
     def keyboard_active(self) -> bool:
         return (self.isActiveWindow() and not self.isMinimized()
                 and not is_text_entry(QApplication.focusWidget()))
+
+    def _fit_minimum(self) -> None:
+        """Never smaller than its widest and tallest tab needs: an explicit minimum below that lets the
+        window be squeezed until a tab's controls are drawn over each other."""
+        need = self.minimumSizeHint()
+        self.setMinimumSize(max(self.MIN_WIDTH, need.width()), max(self.MIN_HEIGHT, need.height()))
 
     def window_state(self) -> str:
         """How visible the window is, as far as the operating system's timer throttling cares."""

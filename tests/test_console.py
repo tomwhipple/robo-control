@@ -3,13 +3,14 @@ import os
 import time
 
 import pytest
-from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtCore import QEvent, QPoint, QRect, Qt
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QApplication, QWidget
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo.console.settings import Settings
+from robo.console.tabs.setup import ROW_H
 from robo.console.usb_scan import UsbScanner
 from robo.console.window import ConsoleWindow
 from robo.controller import Controller
@@ -145,6 +146,40 @@ def test_intents_keep_arriving_while_the_window_is_minimised_and_restored(qtbot,
              if r.topic == "cmd/intent" and r.msg.controller_id == console.controller.id and r.t >= t0]
     assert len(times) > 20
     assert max(b - a for a, b in zip(times, times[1:])) < 0.25
+
+
+@pytest.mark.parametrize("size", [(1, 1), (1440, 900)], ids=["minimum", "default"])
+def test_the_keyboard_table_and_its_caption_do_not_overlap(qtbot, console, size):
+    """In a short window the table gives way and scrolls; its caption is never drawn over its rows."""
+    console.resize(*size)           # (1, 1): as small as the window lets itself be made
+    console.tabs.setCurrentWidget(console.setup_tab)
+    qtbot.wait(150)
+    tab = console.setup_tab
+    if size == (1, 1):
+        assert (console.width(), console.height()) == (console.minimumWidth(), console.minimumHeight())
+        need = console.minimumSizeHint()
+        assert console.minimumWidth() >= need.width() and console.minimumHeight() >= need.height(), \
+            "the window cannot be made smaller than its tabs need"
+    table, caption = tab.keys_table, tab.keys_caption
+
+    def rect(w):
+        return QRect(w.mapTo(tab, QPoint(0, 0)), w.size())
+
+    assert not rect(table).intersects(rect(caption))
+    assert rect(caption).bottom() <= tab.height() and rect(table).top() >= 0
+    assert caption.visibleRegion().boundingRect().height() == caption.height(), "the caption is whole"
+    box = tab.connection
+    assert box.height() >= box.heightForWidth(box.width()), "the connection box is not squeezed instead"
+    assert rect(box).bottom() < rect(table).top()
+    lines = [w for w in box.findChildren(QWidget) if w.isVisible() and not w.findChildren(QWidget)]
+    for i, a in enumerate(lines):          # no line of the box drawn over another
+        for b in lines[i + 1:]:
+            assert not rect(a).intersects(rect(b)), (a.metaObject().className(), b.metaObject().className())
+    rows = table.rowCount()
+    all_visible = table.height() >= ROW_H * rows
+    assert all_visible or table.verticalScrollBar().maximum() > 0, "every row is on screen or can be scrolled to"
+    if size[1] >= 900:
+        assert all_visible
 
 
 def test_the_console_measures_its_own_tick(qtbot, request, tmp_path, monkeypatch):

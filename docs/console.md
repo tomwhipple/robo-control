@@ -225,8 +225,10 @@ safety bar's game-controller cell reads *testing — not driving*.
 The safety bar never draws one control over another. Its cells sit in a strip beside HOME and STOP: in a
 narrow window descriptive text is shortened with an ellipsis (the whole of it in the tooltip) while the
 pills that carry a state keep their width, and if the cells still do not fit, the strip is cut off at
-its right edge and HOME and STOP keep their place. The window's minimum width (1220 px) holds the usual
-content without cutting anything off.
+its right edge and HOME and STOP keep their place. The window cannot be made smaller than its tabs need (at least 1220 × 760 px; the Setup tab asks for
+the most), so no tab's controls are squeezed over each other. Within that, the bar's usual content shows
+without anything cut off. In a short window the Setup tab's key table scrolls, and its ROBOT CONNECTION
+box keeps the height its lines need.
 
 ### Keyboard
 

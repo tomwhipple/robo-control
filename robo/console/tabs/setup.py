@@ -5,10 +5,10 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout,
-                             QHeaderView, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QSlider, QTableWidget,
-                             QTableWidgetItem, QVBoxLayout, QWidget)
+                             QHeaderView, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QSlider,
+                             QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from robo.console import theme
 from robo.console.connection import RobotConnectionBox
@@ -35,6 +35,71 @@ def _caption(text: str) -> QLabel:
     lab.setStyleSheet(f"color:{theme.MUTED}; font-size:11px;")
     lab.setWordWrap(True)
     return lab
+
+
+class _AtItsHeight(QWidget):
+    """Holds one widget whose lines wrap at exactly the height it needs for the width it is given. A box
+    layout allots such a widget its smallest height and stretches its neighbours instead, so in a short
+    window its lines ran into each other; this holder has one fixed height at a time, which a layout keeps."""
+
+    def __init__(self, inner: QWidget) -> None:
+        super().__init__()
+        self.inner = inner
+        inner.setParent(self)
+        inner.installEventFilter(self)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._fit()
+
+    def _need(self, width: int) -> int:
+        h = self.inner.heightForWidth(width) if self.inner.hasHeightForWidth() else -1
+        return h if h > 0 else self.inner.sizeHint().height()
+
+    def _fit(self) -> None:
+        width = max(self.width(), self.minimumSizeHint().width())
+        height = self._need(width)
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+        self.inner.setGeometry(0, 0, self.width(), height)
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        self._fit()
+
+    def eventFilter(self, obj, ev) -> bool:
+        if obj is self.inner and ev.type() == QEvent.Type.LayoutRequest:     # its text changed
+            self.updateGeometry()
+            self._fit()
+        return super().eventFilter(obj, ev)
+
+    def sizeHint(self) -> QSize:
+        hint = self.inner.sizeHint()
+        return QSize(max(hint.width(), self.minimumSizeHint().width()), self._need(max(self.width(), 1)))
+
+    def minimumSizeHint(self) -> QSize:
+        width = max(self.inner.minimumSizeHint().width(), self.inner.minimumWidth())
+        return QSize(width, self._need(max(self.width(), width)))
+
+
+class _CanShrink(QWidget):
+    """Holds one widget and hides from the layout around it that its height depends on its width. A box
+    layout takes such a widget's height-for-width as a height it cannot go below, so a panel with a
+    wrapped caption could not give way in a short window, however small its own minimum."""
+
+    def __init__(self, inner: QWidget) -> None:
+        super().__init__()
+        self.inner = inner
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(inner)
+
+    def hasHeightForWidth(self) -> bool:
+        return False
+
+    def sizeHint(self) -> QSize:
+        return self.inner.sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        return self.inner.minimumSizeHint()
 
 
 class SetupTab(QWidget):
@@ -206,26 +271,26 @@ class SetupTab(QWidget):
             a.setFont(theme.mono_font(12))
             table.setItem(r, 0, a)
             table.setItem(r, 1, QTableWidgetItem(what))
-        # All rows when the panel has room; when it is short (the console's minimum window) the table
-        # shrinks to a few rows and scrolls, and the caption below it in the layout stays clear of it.
+        # As tall as its rows when there is room; in a short window it gives way and scrolls, so the
+        # caption below it is never drawn over its last rows.
+        table.setSizeAdjustPolicy(QAbstractItemView.SizeAdjustPolicy.AdjustToContents)
         table.setMaximumHeight(ROW_H * len(KEYS) + 6)
-        table.setMinimumHeight(ROW_H * 4 + 6)
-        table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        kl.addWidget(table)
-        self.keys_caption = _caption("Motion keys drive only while held and while this window is active. "
-                                     "Typing in a text field never drives the robot.")
+        table.setMinimumHeight(ROW_H * 3 + 6)
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        kl.addWidget(table, 1)
+        self.keys_caption = _caption("Motion keys drive only while held and while this window is active. Typing "
+                                     "in a text field never drives the robot.")
         kl.addWidget(self.keys_caption)
+        kl.addStretch(0)
 
         self.connection = RobotConnectionBox(controller.robot_id, controller.id,
                                              f"{controller.label} ({role_name(controller.role)})",
                                              config_base=config_base)
-        self.connection.setMinimumWidth(380)    # room for the keyboard map's actions below it
-        # the connection box keeps its whole height (its wrapped notes get cut off otherwise); the key
-        # table, below it, is what gives way
-        self.connection.setMinimumHeight(self.connection.minimumSizeHint().height())
-        right.addWidget(self.connection)
-        right.addWidget(kb)
-        right.addStretch(1)
+        self.connection.setMinimumWidth(320)    # room for the keyboard map's actions below it
+        # In a short window the key table gives way (it scrolls), not the connection box (_AtItsHeight).
+        right.addWidget(_AtItsHeight(self.connection))
+        right.addWidget(_CanShrink(kb), 1)
         lay.addLayout(right, 5)
 
         self._load(mapping, max_speed)
