@@ -5,8 +5,9 @@
 # On the lab server the gate runs only inside its sandbox wrapper: a private network namespace (nothing
 # reaches a robot or the lab's bus), one gate at a time, and the reviewed venv only, never the
 # Makefile's unpinned `make venv` install. ROBO_GATE names the wrapper (default
-# ~/code/claude-runs/bin/robo-gate, which takes `-C <checkout> prepush`). Where there is none, the hook
-# runs `make prepush` itself, except on the lab server (host mira), where it refuses the push.
+# ~/code/claude-runs/bin/robo-gate, which takes `-C <checkout> prepush`); it is used on host mira, or
+# anywhere ROBO_GATE is set, and the push is refused when it is missing. Elsewhere (the Mac) the hook
+# runs `make prepush` itself.
 set -eu
 
 # git runs hooks with GIT_DIR, GIT_INDEX_FILE and friends set. Anything below that runs git in another
@@ -15,14 +16,14 @@ for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 
 cd "$(dirname "$0")/.."
 gate=${ROBO_GATE:-$HOME/code/claude-runs/bin/robo-gate}
-if [ -x "$gate" ]; then
+if [ -n "${ROBO_GATE:-}" ] || [ "$(hostname -s 2>/dev/null || hostname)" = mira ]; then
+  if [ ! -x "$gate" ]; then
+    echo "pre-push: refused. On the lab server the gate runs only through its sandbox wrapper, and $gate" >&2
+    echo "is missing. Set ROBO_GATE to the wrapper's path; a plain make prepush could install an" >&2
+    echo "unreviewed venv and reach the lab's network." >&2
+    exit 1
+  fi
   echo "pre-push: make prepush, through $gate"
   exec "$gate" -C "$PWD" prepush
-fi
-if [ "$(hostname -s 2>/dev/null || hostname)" = mira ]; then
-  echo "pre-push: refused. On the lab server the gate runs only through its sandbox wrapper, and $gate" >&2
-  echo "is missing. Set ROBO_GATE to the wrapper's path; a plain make prepush could install an" >&2
-  echo "unreviewed venv and reach the lab's network." >&2
-  exit 1
 fi
 exec make prepush
