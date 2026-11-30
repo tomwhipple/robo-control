@@ -199,7 +199,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="without --sim: seconds to wait for the lab logger service before starting a logger "
                          "of this run's own (default %(default)s)")
     ap.add_argument("--video", action="store_true",
-                    help="with --sim: the simulated cameras record into the session (renders both cameras; docs/recording.md)")
+                    help="with --sim: the simulated cameras record into the session (renders both cameras; "
+                         "docs/recording.md); a robot on the network's cameras record without it whenever this run "
+                         "starts its own logger")
     ap.add_argument("--no-console", action="store_true", help="run everything but the window, until interrupted")
     ap.add_argument("--bus-port", type=int, help="TCP port of a simulated run's adapter (default: a free one)")
     ap.add_argument("--listen-all", action="store_true",
@@ -272,8 +274,12 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.sim:
                     print("recording: no logger service on the bus; starting a logger of this run's own", flush=True)
                 run.start("logger", [python, "-m", "robo.logger"] + extra.get("logger", []), env, CHECKOUT)
-            if args.sim and args.video:  # opt in: the twin renders every camera while recording
-                run.start("video", [python, "-m", "robo.logger.video"] + extra.get("video", []), env, CHECKOUT)
+                if args.sim and args.video:  # opt in: the twin renders every camera while recording
+                    run.start("video", [python, "-m", "robo.logger.video"] + extra.get("video", []), env, CHECKOUT)
+                elif not args.sim:
+                    # A real robot's cameras stream anyway; their frames carry capture times (docs/recording.md).
+                    run.start("video", [python, "-m", "robo.logger.video", "--real-only"] + extra.get("video", []),
+                              env, CHECKOUT)
         if args.no_console:
             print(f"{description['name']}: running without a console; logs in {run.run_dir}", flush=True)
             while True:

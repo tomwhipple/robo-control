@@ -57,10 +57,10 @@ def wait_for(cond, timeout=15.0):
     return False
 
 
-def start_stack(net, tmp_path, idle_s=60.0, include_real=False):
+def start_stack(net, tmp_path, idle_s=60.0, include_real=False, real_only=False):
     rec = Recorder(net.logbus, tmp_path, idle_s=idle_s, preroll_s=1.0)
     rec.start()
-    vid = VideoRecorder(net.cambus, include_real=include_real)
+    vid = VideoRecorder(net.cambus, include_real=include_real, real_only=real_only)
     vid.start()
     states: list[pb.SessionState] = []
     net.pub.subscribe(bus.session_key("state"), lambda k, m: states.append(m))
@@ -153,6 +153,46 @@ def test_real_robots_are_not_recorded_by_default(net, tmp_path):
     (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
     assert json.loads((d / "manifest.json").read_text())["video"] == []
     assert not (d / "video").exists()
+
+
+def test_real_only_records_a_real_robots_camera_at_its_capture_times(net, tmp_path):
+    """The rover's mast camera as the lab records it (`--real-only`): rovercam's stream, whose X-Timestamp-Ns is the
+    exposure on the rover's clock and X-Timestamp a later arrival; the frames file holds the capture times as sent. A
+    simulated robot's camera on the same bus is left out."""
+    lag = 0.25
+    real = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=20, capture_lag_s=lag).start()
+    sim = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("sim"), fps=20).start()
+    rec, vid, states = start_stack(net, tmp_path, real_only=True)
+    try:
+        assert wait_for(lambda: (net.info("rover", {"mast": real.url}, simulated=False),
+                                 net.info("sim", {"mast": sim.url}), activity(net, "rover"),
+                                 any(s.recording for s in states))[-1])
+        time.sleep(2.5)
+    finally:
+        real.close()
+        sim.close()
+        time.sleep(0.5)
+        rec.stop()
+        vid.stop()
+    (d,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    m = json.loads((d / "manifest.json").read_text())
+    assert [(e["robot"], e["camera"]) for e in m["video"]] == [("rover", "mast")]
+    assert m["video"][0]["timestamp_source"] == "camera"
+    (v,) = reader.list_videos(d)
+    frames = v.frames()
+    assert len(frames) >= 6
+    # Capture times as the camera sent them, not receipt: each is the lag (and the local hop) before its receipt.
+    assert all(lag * 1e9 <= f.rx_ns - f.capture_ns < (lag + 1.0) * 1e9 for f in frames), \
+        [(f.capture_ns, f.rx_ns) for f in frames]
+    assert (m["video"][0]["start_ns"], m["video"][0]["end_ns"]) == (frames[0].capture_ns, frames[-1].capture_ns)
+
+
+def test_real_only_options():
+    from robo.logger import video
+    args = video.parser().parse_args(["--real-only"])
+    assert args.real_only and not args.include_real
+    with pytest.raises(SystemExit):
+        video.main(["--real-only", "--no-robots", "--camera", "bench=http://127.0.0.1:1/x"])
 
 
 def test_camera_that_never_sends_a_frame_leaves_nothing(net, tmp_path):

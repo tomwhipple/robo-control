@@ -22,7 +22,8 @@ The lab server runs one logger all the time, `python -m robo.logger --service`, 
 `python -m robo.logger.service`, in the environment the logger would run in, waits up to `--service-wait`
 (4 s) for a `SessionState` with `service` set. If one answers, the launcher starts no logger and prints where the
 session is written (`recording: the logger service on mira (sessions in mira:/home/claw/lab-sessions/robo)`);
-otherwise it starts its own, as before. Only the service counts: another console's logger stops when that console
+otherwise it starts its own, as before, and beside it a recorder for the robots' cameras (Real robots' cameras).
+Only the service counts: another console's logger stops when that console
 closes. A simulated run (`--sim`) always starts its own, without looking: its bus is private (loopback, scouting
 off), so the service cannot be on it. A window the New Connection dialog opens on a robot on the network starts no
 logger at all; the service records it.
@@ -100,7 +101,8 @@ recorder prints each file it opens and closes, and why it starts or stops follow
 logger and a console's own). The recorder follows one: among the loggers recording into a directory that exists on
 its machine, a service logger first, else the one it already follows. It keeps that one while it records; the other
 loggers' states never close its files (each is printed once per session as not followed). Loggers are told apart by
-`host`, `pid` and `sessions_dir`, or, for one too old to send them, by its session's directory. Only robots whose `Info.simulated` is set are recorded, unless `--include-real`.
+`host`, `pid` and `sessions_dir`, or, for one too old to send them, by its session's directory. Only robots whose `Info.simulated` is set are recorded, unless `--include-real`
+(both) or `--real-only` (only robots that are not simulated: see Real robots' cameras).
 
 **Cost limits.** At most `--max-fps` (default 5) frames per second are kept per camera (by capture time). Recording
 stops, with a message on stderr, when the disk holding the session has under `--min-free-gb` (default 2) free. The
@@ -112,8 +114,8 @@ video.
 - `<robot>-<camera>-<n>.mjpg`: the camera's JPEGs exactly as received, back to back (no new dependency; any
   tool that splits on JPEG start/end markers reads it, or use the offsets below).
 - `<robot>-<camera>-<n>.frames.csv`: `index,capture_ns,rx_ns,offset,length`, one row per frame. `capture_ns` is the
-  camera's `X-Timestamp-Ns` (UTC ns, the telemetry clock; a bare `X-Timestamp`, which rovercam sends at transmit time,
-is not a capture time and counts as none), `rx_ns` when the
+  camera's `X-Timestamp-Ns` (UTC ns, the telemetry clock; a bare `X-Timestamp`, such as rovercam's time of the frame's
+  arrival there, is not a capture time and counts as none), `rx_ns` when the
   recorder received it, `offset`/`length` locate the JPEG in the `.mjpg`. Rows are flushed per frame, so a crash
   loses at most the last one. Capture times strictly increase (a repeated or reordered frame is dropped).
 
@@ -133,14 +135,30 @@ frame over all of a camera's files. The History conversion logs each frame as a 
 `/robots/<id>/camera/<name>` on `source_time` = capture time, and the robot's tab gets a camera view, so the
 viewer shows the frame at the cursor beside the plots.
 
-**Not done (real cameras; need hardware).**
+## Real robots' cameras
 
-- `rovercam` on the Pi stamps each frame at receipt, not at capture, and serves the stream without recording. It
-  needs to stamp capture time (`X-Timestamp-Ns`, from the NTP-synced clock) and, in `roverd`, to run this
-  recorder's side of the contract (follow `session/state`, write the two files, publish `VideoRecording`). Because
-  the files then live on the Pi, the manifest paths cannot be relative to the session directory on the logger host:
-  the files must be collected into the session afterwards (rsync at session end) or the entry needs a host.
-- The shared `--include-real` path has not been run against a real robot.
+A real robot's camera is recorded from its live stream by this same recorder, beside the logger, at the capture
+times the camera sends; nothing records on the robot. The rover's `rovercam` (rover-bot `pi/rovercam.cpp`) stamps
+each frame with `X-Timestamp-Ns`: the start of its exposure, the sensor's timestamp from `rpicam-vid`'s per-frame
+metadata mapped onto the Pi's wall clock, which is the clock `roverd` stamps `Header.source_time_ns` with and which
+follows the lab server (each host's clock state is in the manifest's `clock`). So the frames and the telemetry share one clock
+however late a frame arrives over Wi-Fi, and the entry's `timestamp_source` is `camera`. A frame `rovercam` could not
+stamp arrives without the header and is recorded at receipt like any unstamped frame (the file's
+`timestamp_source` then says `receipt`).
+
+| Where the session is written | What records the real robots' cameras |
+|---|---|
+| the lab logger service | `robo-robot-video@<ns>.service` on the lab server (`@robo` on the lab bus), installed by `make lab-services`: `python -m robo.logger.video --real-only` |
+| a launch for a robot on the network that starts its own logger (no service on its bus) | the launcher starts `python -m robo.logger.video --real-only` beside that logger |
+
+The camera URL is the one in the robot's `Info.cameras` (`mast=http://<pi>.local:8080/mast.mjpg` for the rover), so
+the recorder's machine must reach it. Each recorder takes at most `--max-fps` (5) frames a second of the 15 the rover
+sends. What Wi-Fi loses is lost: frames dropped on the way leave gaps in the frames file, and a broken connection is
+reconnected into the same file and counted in `drops`. Recording on the robot and copying the files into the session
+afterwards would survive a Wi-Fi gap, but needs a recorder and disk space on the Pi, a copy step at session end and
+manifest paths on another host, and gains nothing on the clock.
+
+Not yet run against the real rover (rover-bot#6).
 
 ## Bench cameras (lab server)
 

@@ -90,8 +90,8 @@ RTC unusable as wired (not confirmed against the aLaMode schematic).
 
 **Recording.** The logger subscribes to everything and writes one session directory: an MCAP of bus
 messages and a manifest (label, notes, robots, firmware/schema/description commits, clock states, and
-each camera's video file with its frame times). Cameras record locally and are told when to start and
-stop. Recording is activity-gated: it stops after 3 min with no command and no motion, and starts again
+each camera's video file with its frame times). Each camera's stream is recorded beside the logger,
+at the capture times the camera stamps, while the logger records. Recording is activity-gated: it stops after 3 min with no command and no motion, and starts again
 on the next command, with a few seconds of pre-roll kept in memory so the start of a motion is not
 lost. A stop-then-start within one sitting is one session with gaps. The logger runs as a service on the lab server
 ([docs/lab-server.md](docs/lab-server.md)); a launcher starts its own only when that service is not on its bus. When no logger is present the
@@ -318,8 +318,10 @@ start. It is also the first robot the console drives.
 2. **`roverd` on the Pi, in C++, replaces `rover`.** A service that owns the serial port and the camera
    and is the rover's adapter: holds the control lease, publishes info, state, health and events, relays
    intent and stop, maps the firmware's `millis()` onto the Pi's clock.
-3. **Camera.** Recorded on the Pi with per-frame capture times, started and stopped by the session, so a
-   fall is captured at full rate whatever Wi-Fi does. A live stream for the console's camera pane.
+3. **Camera.** A live MJPEG stream (`rovercam`) for the console's camera pane, each frame stamped with its
+   capture time on the Pi's clock; the session records that stream beside the logger at those times
+   (docs/recording.md, Real robots' cameras). Recording on the Pi would survive Wi-Fi gaps but gains
+   nothing on the clock; the stream is the simpler path.
 4. **Rover twin** (Phase 2): MuJoCo model, the firmware's serial protocol and limits, rendered mast
    camera. The limits are the same C++ source the sketch compiles, so the twin cannot drift from it.
 5. **Robot description** committed: two wheels, pan servo, range sensor, camera, limits, model. The

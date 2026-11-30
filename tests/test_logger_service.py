@@ -120,6 +120,7 @@ def test_the_launcher_uses_the_service_and_one_session_holds_both_robots(lab):
     _, lines = lab.launcher(run_dir)
     assert any("the logger service on" in ln for ln in lines), lines
     assert not (run_dir / "logger.log").exists()
+    assert not (run_dir / "video.log").exists(), "the lab's own recorder records the cameras into the service's session"
     time.sleep(2.5)  # a logger the launcher started would have announced itself by now
     assert set(lab.heard()) == {(socket.gethostname(), service.pid)}
 
@@ -150,6 +151,7 @@ def test_the_launcher_starts_its_own_logger_without_the_service(lab, other):
     _, lines = lab.launcher(run_dir, "--service-wait", "2")
     assert any("no logger service on the bus" in ln for ln in lines), lines
     assert (run_dir / "logger.log").exists()
+    assert (run_dir / "video.log").exists(), "the robot's camera records with the run's own logger"
     own = wait_until(lambda: set(lab.heard()) - others, 15, "the launcher's own logger")
     (key,) = own
     assert not lab.heard()[key].service

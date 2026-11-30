@@ -13,7 +13,9 @@ follows one, a service logger first, among those recording into a directory on t
 it while it records; the others' states do not touch its files.
 
 Frames are capped at `--max-fps` (5), recording stops when the disk has under `--min-free-gb` (2) free, and the
-files are created at a camera's first frame. Only cameras of simulated robots are recorded unless `--include-real`.
+files are created at a camera's first frame. Only cameras of simulated robots are recorded unless `--include-real`;
+`--real-only` records only those of robots that are not simulated (a real robot's camera stream, stamped with its capture
+times: the rover's `rovercam`).
 
 Lab cameras (the bench cameras, which belong to no robot) are recorded under the robot id `lab`: `--camera NAME=URL`
 names one, `--lab-cameras` takes the list in `cameras.json` (the external-cameras window's list, re-read at each new
@@ -216,9 +218,11 @@ class VideoRecorder:
 
     def __init__(self, bus: robo_bus.Bus, include_real: bool = False, max_fps: float = DEFAULT_MAX_FPS,
                  min_free_gb: float = DEFAULT_MIN_FREE_GB, robots: bool = True,
-                 lab_cameras: dict[str, str] | Callable[[], dict[str, str]] | None = None) -> None:
+                 lab_cameras: dict[str, str] | Callable[[], dict[str, str]] | None = None,
+                 real_only: bool = False) -> None:
         self.bus = bus
-        self.include_real = include_real
+        self.include_real = include_real or real_only
+        self.real_only = real_only
         self.robots = robots
         self._lab_source = lab_cameras if callable(lab_cameras) else (lambda: dict(lab_cameras or {}))
         self._lab: dict[str, str] = {}
@@ -246,7 +250,8 @@ class VideoRecorder:
 
     def _on_info(self, key: str, msg: Any) -> None:
         rid = robo_bus.topic_of(key)[0]
-        if not self.robots or not rid or rid == LAB_ID or (not msg.simulated and not self.include_real):
+        if not self.robots or not rid or rid == LAB_ID or (not msg.simulated and not self.include_real) \
+                or (msg.simulated and self.real_only):
             return
         with self._lock:
             for k in [k for k in self._cameras if k[0] == rid]:
@@ -353,6 +358,8 @@ def _camera_arg(text: str) -> tuple[str, str]:
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m robo.logger.video", description=__doc__.split("\n\n")[0])
     ap.add_argument("--include-real", action="store_true", help="also record cameras of robots that are not simulated")
+    ap.add_argument("--real-only", action="store_true",
+                    help="record the cameras of robots that are not simulated, and none of the simulated ones'")
     ap.add_argument("--camera", action="append", default=[], type=_camera_arg, metavar="NAME=URL",
                     help=f"also record this lab camera (robot id '{LAB_ID}'); repeatable")
     ap.add_argument("--lab-cameras", action="store_true",
@@ -377,15 +384,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.no_robots and not (fixed or args.lab_cameras):
         ap.error("--no-robots records nothing without --camera or --lab-cameras")
+    if args.no_robots and args.real_only:
+        ap.error("--real-only records robots' cameras, which --no-robots leaves out")
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     bus = robo_bus.Bus()
     rec = VideoRecorder(bus, include_real=args.include_real, max_fps=args.max_fps,
-                        min_free_gb=args.min_free_gb, robots=not args.no_robots, lab_cameras=lab_cameras)
+                        min_free_gb=args.min_free_gb, robots=not args.no_robots, lab_cameras=lab_cameras,
+                        real_only=args.real_only)
     rec.start()
     lab = ", ".join(f"{n}={u}" for n, u in lab_cameras().items()) or "none"
-    print(f"video: ns={robo_bus.namespace()} robots={'no' if args.no_robots else 'yes'} lab cameras: {lab}",
+    robots = "no" if args.no_robots else "real only" if args.real_only else "simulated and real" \
+        if args.include_real else "simulated only"
+    print(f"video: ns={robo_bus.namespace()} robots: {robots}; lab cameras: {lab}",
           file=sys.stderr, flush=True)
     stop.wait()
     rec.stop()

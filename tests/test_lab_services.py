@@ -26,7 +26,8 @@ def exec_start(text):
 def test_every_placeholder_is_filled(tmp_path):
     units = rendered(tmp_path)
     assert set(units) == {"robo-cam-relay.service", "robo-bench-video@.service", "robo-logger@.service",
-                          "robo-labsim@.service", "robo-lab-tags@.service", "robo-sessions@.service"}
+                          "robo-labsim@.service", "robo-lab-tags@.service", "robo-sessions@.service",
+                          "robo-robot-video@.service"}
     for text in units.values():
         assert "@MAIN@" not in text and "@BIPED@" not in text and "@PY@" not in text
         assert "[Install]" in text and "WantedBy=default.target" in text and "Restart=always" in text
@@ -44,6 +45,16 @@ def test_units_run_the_main_checkout_and_the_biped_relay(tmp_path):
     assert args.lab_cameras and args.no_robots and args.max_fps == 10, "the relay's rate (the EMEET sends ~20 fps)"
     assert "Environment=ROBO_NS=%i" in video
     assert "PYTHONPATH=/srv/robo-control:/srv/robo-control/build/gen/py" in video
+
+
+def test_the_robot_camera_unit(tmp_path):
+    unit = rendered(tmp_path)["robo-robot-video@.service"]
+    argv = exec_start(unit)
+    assert argv[:3] == ["/srv/robo-control/.venv/bin/python", "-m", "robo.logger.video"]
+    args = __import__("robo.logger.video", fromlist=["parser"]).parser().parse_args(argv[3:])
+    assert args.real_only and not args.no_robots and not args.lab_cameras and not args.camera, \
+        "real robots' cameras only: the simulated ones render on demand, the bench ones have their own unit"
+    assert "Environment=ROBO_NS=%i" in unit and "PYTHONPATH=/srv/robo-control:/srv/robo-control/build/gen/py" in unit
 
 
 def test_the_logger_service_unit(tmp_path):
@@ -97,7 +108,7 @@ def test_namespaced_units_are_enabled_per_namespace():
     names = [lab.instance(t, "robo") for t in lab.templates()]
     assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-lab-tags@robo.service",
                              "robo-labsim@robo.service",
-                             "robo-logger@robo.service", "robo-sessions@robo.service"]
+                             "robo-logger@robo.service", "robo-robot-video@robo.service", "robo-sessions@robo.service"]
 
 
 @pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="no systemd here")
@@ -108,9 +119,10 @@ def test_systemd_accepts_the_units(tmp_path):
     (tmp_path / "robo-labsim@robo.service").write_text(units["robo-labsim@.service"])
     (tmp_path / "robo-lab-tags@robo.service").write_text(units["robo-lab-tags@.service"])
     (tmp_path / "robo-sessions@robo.service").write_text(units["robo-sessions@.service"])
+    (tmp_path / "robo-robot-video@robo.service").write_text(units["robo-robot-video@.service"])
     out = subprocess.run(["systemd-analyze", "verify", "--man=no", "robo-cam-relay.service",
                           "robo-bench-video@robo.service", "robo-logger@robo.service", "robo-labsim@robo.service",
-                          "robo-lab-tags@robo.service", "robo-sessions@robo.service"],
+                          "robo-lab-tags@robo.service", "robo-sessions@robo.service", "robo-robot-video@robo.service"],
                          cwd=tmp_path,
                          capture_output=True, text=True)
     # Paths of this test (/srv/...) need not exist; anything else systemd complains about is a unit error.

@@ -47,7 +47,7 @@ def parse_parts(resp: Any, boundary: str | None, stop: threading.Event) -> Itera
 def capture_ns(headers: dict[str, str]) -> int | None:
     """The camera's capture time (UTC ns), from `X-Timestamp-Ns` only; None otherwise.
 
-    A bare `X-Timestamp` (rovercam) is the time it sent the frame, not the capture, so it counts as no stamp."""
+    A bare `X-Timestamp` (rovercam's: when the frame reached it) is not the capture, so it counts as no stamp."""
     try:
         return int(headers["x-timestamp-ns"])
     except (KeyError, ValueError):
