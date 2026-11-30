@@ -21,11 +21,13 @@ endef
 ROVER_DIR ?= $(shell $(PY) -c "from robo import launch; print(launch.robot_repo('rover'))" 2>/dev/null)
 
 # The rover's checkout is shared by every robo-control checkout on the machine (the main one, each
-# worktree), and its build is for one of them. So each step that builds it or runs from it holds its lock
-# (robo/robot_lock.py): a build alone, and the steps of one checkout together, never another checkout's
-# build while they run. A step run by itself builds the rover for this checkout first; prepush's gates
-# do not (ROBO_ROVER_BUILT=1): rover-built did, before them.
-ROVER_LOCK = $(PY) -m robo.robot_lock --repo $(ROVER_DIR) --checkout $(CURDIR) --label $@ $(if $(ROBO_ROVER_BUILT),,--build) --
+# worktree); what it builds against this one (roverd) goes into ROVER_BUILD, a directory of this checkout
+# (robo/robot_lock.py's build_dir), so other checkouts' gates run from the rover at the same time. Each
+# step that builds ROVER_BUILD or runs from it holds its lock: a build alone, this checkout's steps
+# together. A step run by itself builds the rover for this checkout first; prepush's gates do not
+# (ROBO_ROVER_BUILT=1): rover-built did, before them.
+ROVER_BUILD = $(CURDIR)/build/robots/rover
+ROVER_LOCK = $(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checkout $(CURDIR) --label $@ $(if $(ROBO_ROVER_BUILT),,--build) --
 
 test: host pytest ## every test in this repo: host, then pytest (the robots' own tests: robots-test)
 
@@ -39,7 +41,7 @@ console-test: proto ## the controller, console and crash-reporting tests
 	$(call run_pytest,QT_QPA_PLATFORM=offscreen,tests/test_controller.py tests/test_console*.py tests/test_crash.py)
 
 robots-test: proto ## each robot repo's own tests (the rover's make test)
-	$(ROVER_LOCK) $(MAKE) -C $(ROVER_DIR) test ROBO_CONTROL_DIR=$(CURDIR) PY=$(PY)
+	$(ROVER_LOCK) $(MAKE) -C $(ROVER_DIR) test ROBO_CONTROL_DIR=$(CURDIR) ROBO_CONTROL_BUILD=$(ROVER_BUILD) PY=$(PY)
 
 launch-test: proto ## the simulated stack starts and can be driven
 	$(call run_pytest,$(ROVER_LOCK),tests/test_launch.py)
@@ -54,9 +56,9 @@ playback-test: proto ## a driven session replayed into a fresh rover twin reprod
 	@echo "$(PY) -m pytest -q -s -m playback_sim tests/test_playback_sim.py"; \
 	$(ROVER_LOCK) $(PY) -m pytest -q -s -m playback_sim tests/test_playback_sim.py
 
-# The rover side the gates run from (make robo-control): built once for this checkout, alone, before them.
+# The rover side the gates run from (make robo-control into ROVER_BUILD): built once, alone, before them.
 rover-built: generated
-	$(PY) -m robo.robot_lock --repo $(ROVER_DIR) --checkout $(CURDIR) --label $@ --build
+	$(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checkout $(CURDIR) --label $@ --build
 
 prepush: ## every gate before main moves: generated and the rover's build first, then host, pytest, robots-test, wander-test and playback-test at the same time (PREPUSH_SERIAL=1: one at a time)
 	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "generated rover-built" host pytest robots-test wander-test playback-test

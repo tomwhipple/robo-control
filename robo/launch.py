@@ -234,10 +234,12 @@ def main(argv: list[str] | None = None) -> int:
     repo = robot_repo(args.robot)
     if not (repo / "robo" / "robot.json").exists():
         sys.exit(f"no robot description at {repo}/robo/robot.json")
-    # The robot's checkout is shared with other robo-control checkouts (robo/robot_lock.py): build it alone,
-    # and start the stack from it while no other checkout builds it. Under a gate step that holds the lock
-    # (and built it for this checkout), neither again.
-    lock = None if robot_lock.held(repo) else robot_lock.RobotLock(repo, CHECKOUT, "robo.launch")
+    # The robot's repo builds what depends on this checkout into a directory of this checkout, `{build}` in
+    # its launch commands (robo/robot_lock.py): build it alone among this checkout's runs, and start the
+    # stack from it while nothing rebuilds it. Under a gate step that holds the lock (and built it), neither
+    # again.
+    build = robot_lock.build_dir(args.robot)
+    lock = None if robot_lock.held(build) else robot_lock.RobotLock(repo, args.robot, CHECKOUT, "robo.launch")
     if lock and not args.no_build and not lock.build(python):
         sys.exit(f"`make robo-control` failed in {repo}")
     description_path = repo / "robo" / "robot.json"
@@ -252,13 +254,14 @@ def main(argv: list[str] | None = None) -> int:
         run.ports["bus"] = args.bus_port
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True, text=True)
-    subst = {"repo": str(repo), "python": python, "run_dir": str(run.run_dir),
+    subst = {"repo": str(repo), "build": str(build), "python": python, "run_dir": str(run.run_dir),
              "robot_id": description["id"], "commit": commit.stdout.strip() or "unknown"}
+    env[robot_lock.BUILD_ENV] = str(build)
     code = 1
     record = None
     try:
         if args.sim:
-            with lock.shared(python, rebuild=not args.no_build) if lock else contextlib.nullcontext():
+            with lock.shared() if lock else contextlib.nullcontext():
                 env = start_sim(run, description, repo, env, subst, home, extra,
                                 listen_host="[::]" if args.listen_all else "127.0.0.1")
             record = registry.write(registry.SIMS, registry.SimRecord(

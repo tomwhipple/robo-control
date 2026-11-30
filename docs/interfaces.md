@@ -212,7 +212,14 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
 
 - `robo/robot.json`: the robot description (below), committed.
 - `make robo-control`: builds everything the console needs from that repo (adapter, twin, model), only
-  if stale. Run by `make console ROBOT=<id>` (and by the launcher a New simulator entry starts).
+  if stale. Run by `make console ROBOT=<id>` (and by the launcher a New simulator entry starts), with
+  `ROBO_CONTROL_DIR`, the robo-control checkout, and `ROBO_CONTROL_BUILD`, that checkout's directory for
+  the robot, `build/robots/<id>`. What it builds against the checkout (the rover's `roverd`) goes into
+  `ROBO_CONTROL_BUILD`, so each checkout (the main one, each worktree) has its own, and two checkouts'
+  gates build and run from the robot's repo at the same time. What it builds that does not depend on the
+  checkout is shared by all of them, so a rebuild renames the new file into place.
+- `make test`: the robot's own tests that run off the robot (`make robots-test`), with the same two
+  variables, from the same build.
 
 ```jsonc
 {
@@ -238,9 +245,10 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
 }
 ```
 
-In `launch` commands, `{repo}` is the robot repo, `{python}` the console's interpreter, `{run_dir}` a
-per-run scratch directory, and `{port:<name>}` a free TCP port chosen per run (the same name gives the
-same port in every command), `{home:<channel>}` the channel's value in `home`.
+In `launch` commands, `{repo}` is the robot repo, `{build}` the launching checkout's build of it
+(`ROBO_CONTROL_BUILD` above, which each process also gets in its environment), `{python}` the console's
+interpreter, `{run_dir}` a per-run scratch directory, and `{port:<name>}` a free TCP port chosen per run
+(the same name gives the same port in every command), `{home:<channel>}` the channel's value in `home`.
 
 Every robot has a HOME state ([requirements](../requirements.md), Safety and authority), so every
 description has `home`. A position-like channel missing from it homes to its `default`.
