@@ -133,12 +133,15 @@ def test_a_human_taking_control_ends_it_for_good(wire):
 def test_stop_from_anyone_ends_it_for_good(wire):
     run = Run(wire, LONG)
     assert wait(lambda: any(r.channels.get("linear", 0) > 0 for r in relayed(wire, run.id)), 8)
-    t_stop = time.monotonic()
     wire.bus().publish(busmod.robot_key("rover", "cmd/stop"), pb.Stop(sender_id="bystander", reason="test"))
+    # Intents already in flight are relayed until the adapter handles the Stop (slow under load), so measure
+    # from the moment it latched it, not from the publish.
+    assert wait(lambda: wire.adapter.stopped_at is not None, 8)
+    t_stop = wire.adapter.stopped_at
     assert run.join(5) == rn.EXIT_INTERRUPTED
     time.sleep(1.0)
     assert len(requests(wire, run.id, pb.ControlRequest.ACTION_TAKE)) == 1, "it took control again"
-    assert not [r for r in relayed(wire, run.id) if r.t > t_stop]
+    assert wire.adapter.stopped and not [r for r in relayed(wire, run.id) if r.t > t_stop]
 
 
 def test_it_does_not_start_while_control_is_held(wire):

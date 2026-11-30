@@ -141,6 +141,7 @@ class FakeAdapter:
         self.holder_label = ""
         self.held_since_ns = 0
         self.stopped = False
+        self.stopped_at: float | None = None   # monotonic time the stop latched (for tests; cleared with it)
         self._heartbeat = 0.0
         self._channels: dict[str, float] = {c.name: c.default for c in description.channels}
         self._last_intent_seq = 0
@@ -281,6 +282,7 @@ class FakeAdapter:
             if previous != msg.controller_id:
                 self.held_since_ns = busmod.now_ns()
             self.stopped = False
+            self.stopped_at = None
             self._heartbeat = time.monotonic()
             text = f"{who} took control" + (f" from {prev_who}" if previous and previous != msg.controller_id else "")
             self._event(pb.SEVERITY_INFO, "CONTROL_TAKEN", text)
@@ -307,6 +309,7 @@ class FakeAdapter:
         self._fw("S")
         if not self.stopped:
             self.stopped = True
+            self.stopped_at = time.monotonic()
             self._event(pb.SEVERITY_WARNING, "STOP", f"stop from {msg.sender_id}: {msg.reason}")
             self._publish_control()
 
