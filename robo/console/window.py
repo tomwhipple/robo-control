@@ -10,7 +10,7 @@ import os
 import time
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QKeyEvent, QKeySequence
 from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, QLineEdit, QMainWindow,
                              QPlainTextEdit, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
@@ -287,7 +287,17 @@ class ConsoleWindow(QMainWindow):
         """Never smaller than its widest and tallest tab needs: an explicit minimum below that lets the
         window be squeezed until a tab's controls are drawn over each other."""
         need = self.minimumSizeHint()
-        self.setMinimumSize(max(self.MIN_WIDTH, need.width()), max(self.MIN_HEIGHT, need.height()))
+        size = QSize(max(self.MIN_WIDTH, need.width()), max(self.MIN_HEIGHT, need.height()))
+        if size != self.minimumSize():     # only on a change: setMinimumSize can itself post a layout request
+            self.setMinimumSize(size)
+
+    def event(self, ev: QEvent) -> bool:
+        """What the tabs need changes after construction (fonts and style applied, a tab shown, a box
+        gaining lines), so the minimum follows every layout request, not just the first."""
+        handled = super().event(ev)
+        if ev.type() == QEvent.Type.LayoutRequest and hasattr(self, "tabs"):
+            self._fit_minimum()
+        return handled
 
     def window_state(self) -> str:
         """How visible the window is, as far as the operating system's timer throttling cares."""
