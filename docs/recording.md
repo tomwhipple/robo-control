@@ -182,11 +182,15 @@ machine the logger writes on; a session the logger writes elsewhere gets no benc
 `<ns>/lab/pose/<robot>` by the tag service while the session records, and recorded like any message, at their
 frames' times ([lab-tags.md](lab-tags.md)).
 
-**Frame times** are `receipt`: the relay passes the camera's JPEGs through but not the camera's timestamps, so each
-frame is stamped when the recorder receives it (mira's NTP clock). That is later than the exposure by the USB
-transfer, ffmpeg and the local HTTP hop: tens of milliseconds, not measured. The EMEET delivers about 20 frames a
-second although the relay asks for 10; `--max-fps 10` keeps one frame per 100 ms (about 1.4 MB/s, 5 GB per hour of
-recording). A webcam serves one reader: while a session records it, `tools/vision/camd.py` and `cam_record.sh`
+**Frame times** are the camera's: the relay passes the eMeet's JPEGs through with each frame's capture time
+(`X-Timestamp-Ns`, the kernel's V4L2 buffer time, so the exposure to about a millisecond) and the recorder stamps
+each frame with it (`timestamp_source: camera`). A stream that carries none (the Sony's, re-encoded) is stamped when
+the recorder receives it (`receipt`, mira's NTP clock), late by the USB transfer, ffmpeg and the local HTTP hop:
+40 ms median on the eMeet's path. The EMEET at 1920x1080 delivers about 10 frames a second on average (the relay
+asks for 10; the camera's only interval is 30): a frame every 40-60 ms while it flows, with stalls of a tenth of a
+second to a second (10.6 frames a second over 40 s, 2026-12-03). `--max-fps 10` keeps one frame per 100 ms: about
+224 KB a frame, so 2.2 MB/s and 8 GB per hour of recording at 10 frames a second, less while the stream stalls.
+A webcam serves one reader: while a session records it, `tools/vision/camd.py` and `cam_record.sh`
 cannot open that camera, and while they hold it the recorder retries and records nothing from it. The Sony is not
 in the list by default: reading it holds the camera for the whole session.
 
