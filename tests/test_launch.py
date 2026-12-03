@@ -91,7 +91,7 @@ class Driver:
             time.sleep(0.05)
 
 
-def test_drive_stop_and_standoff(stack):
+def test_drive_stop_and_slow_approach(stack):
     b, run_dir = stack
     seen = {}
     b.subscribe(bus.robot_key("rover", "*"), lambda k, m: seen.__setitem__(bus.topic_of(k)[1], m))
@@ -136,15 +136,21 @@ def test_drive_stop_and_standoff(stack):
     time.sleep(0.5)
     assert abs(pose(run_dir)["x"] - a) < 0.005, "moving while stopped"
 
-    # Re-take, then drive at the wall: the firmware's stand-off stops it short.
+    # Re-take, then drive at the wall: the firmware slows the approach to its creep and keeps driving.
     d2.channels["linear"] = 1.0
     d2.take()
     wait_until(lambda: not seen["control"].stopped, 5, "the latch to clear")
-    wait_until(lambda: seen["state"].mode == "BLOCKED", 30, "the stand-off")
-    time.sleep(1.0)
-    final = pose(run_dir)
-    assert final["x"] < 2.5 - 0.6, f"stopped too close to the wall: x={final['x']:.2f}"
-    assert 0 < final["range_cm"] < 90
+    limits = seen["info"].limits
+    creep_pwm, creep_cm = float(limits["creep_pwm"]), float(limits["creep_cm"])
+
+    def creeping():
+        s = seen["state"]
+        left = next(a for a in s.actuators if a.name == "left_wheel")
+        return "SLOWED" in s.flags and left.commanded > creep_pwm and abs(left.applied - creep_pwm) < 1
+
+    wait_until(creeping, 30, "the creep near the wall")
+    assert seen["state"].mode == "MOVING"
+    assert 0 < pose(run_dir)["range_cm"] < creep_cm + 5
     d2.stop_stream()
 
 
