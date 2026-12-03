@@ -12,7 +12,7 @@
     "rover": {
       "_doc": "Robot origin: on the floor, midway between the drive wheels. Tag 30 flat on top, facing up, arrow forward. Nominal height until measured.",
       "tags": {
-        "30": {"size": 100.0, "center": [0.0, 0.0, 150.0], "normal": [0, 0, 1], "up": [1, 0, 0], "measured": false}
+        "30": {"size": 40.0, "center": [0.0, 0.0, 150.0], "normal": [0, 0, 1], "up": [1, 0, 0], "measured": false}
       },
       "spare_ids": [31]
     },

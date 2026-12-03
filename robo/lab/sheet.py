@@ -28,6 +28,9 @@ from robo.lab import load_layout  # noqa: E402
 from robo.lab.synth import charuco_board  # noqa: E402
 from robo.lab.vision import DICT  # noqa: E402
 
+INCH = 25.4
+LIMIT_MM = 2 * INCH      # the rover's tag, white border included, must fit a 2 in square
+CUT_MM = 2.5             # each forward corner of the rover's piece is cut off by this much
 DPI = 300
 W, H = int(8.5 * DPI), int(11 * DPI)
 MM = DPI / 25.4
@@ -44,10 +47,11 @@ lab's +y; +x is to the arrow's right; z is up. Every robot position is measured 
 Optional 21 (150 mm), same way, flat, far from 20 (across the camera's view): measure the distance from
 20's centre to 21's centre along 20's arrow (y) and across it (x), in mm, and enter them.
 
-ROVER TAG 30, 100 mm: flat on top of the rover, face up, arrow pointing the way the rover drives
-forward, as level and as high as possible, nothing above it. Measure from the point on the floor midway
-between the two drive wheels: how far forward (x) and to the left (y) the tag's centre is, and how high
-above the floor (z), in mm.
+ROVER TAG 30, 40 mm black square, 50 mm with its white border (inside 2 in x 2 in): cut it out along the
+grey line and stick it flat on top of the rover, face up, with the edge between the two cut corners
+pointing the way the rover drives forward, as level and as high as possible, nothing above it. Measure
+from the point on the floor midway between the two drive wheels: how far forward (x) and to the left (y)
+the tag's centre is, and how high above the floor (z), in mm.
 
 CAMERA CALIBRATION BOARD (last page): glue to flat stiff card. With `python -m robo.lab.calibrate`
 running, move it slowly through the camera's whole picture, near and far, tilted each way.
@@ -78,22 +82,42 @@ def page(title: str) -> tuple[Image.Image, ImageDraw.ImageDraw]:
     return p, d
 
 
-def tag_page(tag_id: int, size_mm: float, title: str, role: str) -> Image.Image:
+def tag_page(tag_id: int, size_mm: float, title: str, role: str, limit_mm: float | None = None,
+             forward_cut: bool = False) -> Image.Image:
+    """`limit_mm`: the piece (black square plus one module of white around it) must fit this square.
+    `forward_cut`: the piece's two corners on the arrow side are cut off, so the piece itself says which way is up."""
+    overall = size_mm * 10 / 8
+    if limit_mm is not None and overall > limit_mm:
+        raise ValueError(f"tag {tag_id}: {size_mm:g} mm with its border is {overall:g} mm, over {limit_mm:g} mm")
     p, d = page(title)
     px = mm(size_mm)
     q = mm(size_mm / 8)
     cx, top = W // 2, mm(40)
-    d.text((cx, top), f"ID {tag_id}  ({size_mm:g} mm black square, tag36h11)", fill=0, font=font(36, True),
-           anchor="mt")
+    label = f"ID {tag_id}  ({size_mm:g} mm black square, {overall:g} mm with its border, tag36h11)"
+    d.text((cx, top), label, fill=0, font=font(34, True), anchor="mt")
     d.text((cx, top + 55), role, fill=0, font=font(30), anchor="mt")
     ty = top + 130
     cell = (cx - px // 2 - q, ty, cx + px // 2 + q, ty + px + 2 * q)
-    d.rectangle(cell, outline=170, width=2)   # cut line, outside the white quiet zone
+    if limit_mm is not None:
+        lim = mm(limit_mm)
+        d.rectangle((cx - lim // 2, ty + (cell[3] - ty - lim) // 2, cx + lim // 2, ty + (cell[3] - ty + lim) // 2),
+                    outline=200, width=1)
+        d.text((cx, ty + (cell[3] - ty + lim) // 2 + 14), f"{limit_mm / INCH:g} in = {limit_mm:.1f} mm limit",
+               fill=140, font=font(24), anchor="mt")
+    if forward_cut:
+        c = mm(CUT_MM)
+        x0, y0, x1, y1 = cell
+        d.polygon([(x0 + c, y0), (x1 - c, y0), (x1, y0 + c), (x1, y1), (x0, y1), (x0, y0 + c)], outline=170, width=2)
+    else:
+        d.rectangle(cell, outline=170, width=2)   # cut line, outside the white quiet zone
     p.paste(Image.fromarray(cv2.aruco.generateImageMarker(DICT, tag_id, px, borderBits=1)), (cx - px // 2, ty + q))
     ax = cell[2] + mm(6)                       # the arrow: the tag's up (+y)
     d.line([(ax, ty + q + px), (ax, ty + q)], fill=0, width=6)
     d.polygon([(ax - 16, ty + q + 34), (ax + 16, ty + q + 34), (ax, ty + q)], fill=0)
     d.text((ax, ty + q + px + 20), "arrow", fill=0, font=font(26), anchor="mt")
+    if forward_cut:
+        d.text((cx, cell[3] + mm(14)), "Forward (the arrow) is the edge between the two cut corners.", fill=0,
+               font=font(28), anchor="mt")
     return p
 
 
@@ -132,7 +156,8 @@ def build(outdir: Path) -> Path:
         pages.append(tag_page(int(spare[0]), size, "Lab reference tag (optional second)",
                               "flat on the floor, far from 20; measure its centre from 20's"))
     for i, e in sorted(layout["robots"]["rover"]["tags"].items(), key=lambda kv: int(kv[0])):
-        pages.append(tag_page(int(i), float(e["size"]), "Rover tag", "flat on top of the rover, arrow forward"))
+        pages.append(tag_page(int(i), float(e["size"]), "Rover tag", "flat on top of the rover, arrow forward",
+                              limit_mm=LIMIT_MM, forward_cut=True))
     pages.append(board_page(layout))
     outdir.mkdir(parents=True, exist_ok=True)
     pdf = outdir / "lab-tags.pdf"

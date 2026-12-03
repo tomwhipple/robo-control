@@ -17,7 +17,7 @@ size). The layout is [`lab/tags.json`](../lab/tags.json); measurements of the re
 | 10–14 | the biped's torso and foot tags (biped repo) | 60 / 40 / 25 mm | the biped's pose uses 11 (back) and 12 (top) at the biped's nominal mounts |
 | **20** | **lab reference: the origin** | 150 mm | flat on the floor or the board, in the bench camera's view, never moved |
 | 21–23 | more reference tags (optional) | 150 mm | flat, far from 20; each needs its centre measured from 20's |
-| **30** | **rover** | 100 mm | flat on top of the rover, face up, arrow forward; 31 is a spare id |
+| **30** | **rover** | 40 mm (50 mm with its border) | flat on top of the rover, face up, forward is the edge between the piece's two cut corners; 31 is a spare id |
 | 100–116 | the camera calibration board (ChArUco) | 33 mm squares | never used as a tag |
 
 **The lab frame** is tag 20's own frame: origin at its centre, z up out of its face, y along its printed arrow,
@@ -29,6 +29,13 @@ arrow). **Heading** (`yaw_deg`) is the robot's x axis on the floor, from lab x, 
 `make lab-tags-sheet` writes the print-ready sheet `build/lab-tags/lab-tags.pdf` (US Letter, at 100 %): the
 placement guide, tags 20 and 21, tag 30, and the calibration board. Each page has a 50 mm bar to check the
 printer's scale; if the printed square is not the size above, the measured size goes into `lab-tags.json`.
+
+**The rover's piece** is the black 40 mm square plus the one-module (5 mm) white border the detector needs around
+it: 50 mm square, inside the 2 in (50.8 mm) the rover's top deck allows. The page draws the cut line and the 2 in
+limit; `robo.lab.sheet` refuses a rover tag whose size, times 10/8, is over 50.8 mm. The two corners on the arrow
+side are cut off (2.5 mm legs, which keeps 5 mm of white from the black corner), so the cut-out itself says which
+edge is forward; the arrow printed beside the piece on the page shows the same direction and is not part of it.
+The piece carries no id label: the id is the tag's own code.
 
 ## Cameras
 
@@ -91,8 +98,15 @@ History draws them: the lab frame from above, the paths and the pose plots
 ([recording.md](recording.md#opening-a-session)).
 
 **Accuracy** (synthetic, `tests/test_lab_tags.py`: the eMeet's present view, 1280×720, f = 700 px known, blur and
-noise; 150 mm reference, 100 mm rover tag at 30–40 px): position within 3 mm median, 20 mm worst; heading within
-0.3° median, 1° worst. An 80 mm rover tag doubles the position error. With nominal intrinsics expect a few percent
+noise; 150 mm reference). The 40 mm rover tag along the test's arc (24 poses, about 2.2–2.5 m from the camera) has an
+edge of 11–12.5 px at 1280×720, under the detector's 12 px floor: it is not found. At 1920×1080 (same field of
+view, f = 1050 px) it is found in 23 of 24 poses at 15–19 px: position within 16 mm median, 122 mm worst; heading
+0.35° median, 3.5° worst (the worst positions are along the line of sight). For comparison the same arc with a
+100 mm tag at 1280×720 (28–31 px) gives 3 mm median, 10 mm worst, 0.2° median, 1° worst; an 80 mm tag gives 5 mm
+and 16 mm. The 40 mm tag is seen down to a 12 px edge at f·40/12: about 2.4 m at 1280×720 (nominal f = 734 px),
+about 3.7 m at 1920×1080 (f = 1101 px); its error grows toward that range, so the rover's pose from this tag needs
+the eMeet at 1080p or better (the relay's resolution for the eMeet is set outside this repo, in the relay's
+camera presets). With nominal intrinsics expect a few percent
 of the distance from tag 20. On the real 11-16 biped frames (1080p) the pipeline reproduces the biped tool's
 numbers: tags 11 and 12 together reproject at 7.7 px under the nominal torso mounts (rejected, as the biped's
 `calibrate.py` warns), tag 11 alone gives the same torso position in two frames of the same scene to 2 mm.

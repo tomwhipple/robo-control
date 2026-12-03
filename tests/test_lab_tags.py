@@ -33,6 +33,7 @@ W, H, F = 1280, 720, 700.0
 K = [[F, 0, (W - 1) / 2], [0, F, (H - 1) / 2], [0, 0, 1]]
 # The bench camera as mounted now: above and behind the near end of the board, looking along and down it.
 T_LAB_CAM = g.look_at([0.3, -1.0, 1.4], [0.3, 0.5, 0.0])
+# A pipeline fixture, not the printed tag: large enough for the 720p view to resolve along the whole arc.
 ROVER_TAG = {"size": 100.0, "center": [20.0, -10.0, 150.0], "normal": [0, 0, 1], "up": [1, 0, 0]}
 
 
@@ -56,17 +57,22 @@ def rover_pose(x: float, y: float, yaw: float) -> np.ndarray:
     return g.from_rt(g.rot_z(yaw), [x, y, 0.0])
 
 
-def scene(planes: list[dict], seed: int) -> dict:
-    return {"size": [W, H], "K": K, "blur": 0.8, "noise": 3, "seed": seed, "planes": planes}
+def camera_k(w: int, h: int, f: float) -> list[list[float]]:
+    return [[f, 0, (w - 1) / 2], [0, f, (h - 1) / 2], [0, 0, 1]]
 
 
-def rover_scenes(path: list[tuple[float, float, float]], reference: bool | list[bool] = True) -> list[dict]:
+def scene(planes: list[dict], seed: int, w: int = W, h: int = H, f: float = F) -> dict:
+    return {"size": [w, h], "K": camera_k(w, h, f), "blur": 0.8, "noise": 3, "seed": seed, "planes": planes}
+
+
+def rover_scenes(path: list[tuple[float, float, float]], reference: bool | list[bool] = True, size: float = 100.0,
+                 wh: tuple[int, int] = (W, H), f: float = F) -> list[dict]:
     ref = tag_plane(20, 150.0, g.tag_pose([0, 0, 0], [0, 0, 1], [0, 1, 0]))
     out = []
     for n, (x, y, yaw) in enumerate(path):
         show_ref = reference[n] if isinstance(reference, list) else reference
-        rover = tag_plane(30, 100.0, rover_pose(x, y, yaw) @ g.tag_entry_pose(ROVER_TAG))
-        out.append(scene(([ref] if show_ref else []) + [rover], n))
+        rover = tag_plane(30, size, rover_pose(x, y, yaw) @ g.tag_entry_pose(ROVER_TAG))
+        out.append(scene(([ref] if show_ref else []) + [rover], n, *wh, f))
     return out
 
 
@@ -168,6 +174,53 @@ def test_worker_finds_the_rover_along_its_path(tmp_path):
         assert np.linalg.norm(np.array(r["camera_xyz_m"]) - T_LAB_CAM[:3, 3]) < 0.05, "the camera, located"
         check_pose(r["robots"]["rover"], truth)
         assert not r["robots"]["rover"]["ambiguous"]
+
+
+def rover_tag_run(tmp_path: Path, size: float, wh: tuple[int, int], f: float) -> dict:
+    """The rover's printed tag along the arc: how many poses were found, its edge in px, the errors."""
+    from robo.lab.tags import VisionWorker
+    path = arc(24)
+    entry = {**ROVER_TAG, "size": size}
+    cal = {"camera": "bench", "image_size": list(wh), "K": camera_k(*wh, f), "dist": [0] * 5, "method": "synthetic"}
+    cfg = layout()
+    cfg["robots"]["rover"]["tags"] = {"30": entry}
+    w = VisionWorker(VISION, {"camera": "bench", "layout": cfg, "nominal": {"diagonal_fov_deg": 90.0},
+                              "calibration": cal})
+    try:
+        frames = render(rover_scenes(path, size=size, wh=wh, f=f), tmp_path)
+        res = [w.process(j, 1_000_000_000 * (n + 1)) for n, j in enumerate(frames)]
+    finally:
+        w.close()
+    pos, yaw, px = [], [], []
+    for r, (x, y, a) in zip(res, path):
+        if "rover" in r["robots"]:
+            p = r["robots"]["rover"]
+            pos.append(math.hypot(p["xyz_m"][0] - x, p["xyz_m"][1] - y) * 1000)
+            yaw.append(g.angle_deg(p["yaw_deg"], a))
+            px.append(next(t["size_px"] for t in r["tags"] if t["id"] == 30))
+    return {"poses": len(path), "found": len(pos), "px": px, "pos": pos, "yaw": yaw}
+
+
+@needs_cv
+def test_the_printed_rover_tag_is_accurate_at_1080p_and_not_seen_at_720p(tmp_path, capsys):
+    size = json.loads(lab.TAGS_JSON.read_text())["robots"]["rover"]["tags"]["30"]["size"]
+    assert size * 10 / 8 <= 50.8, "the tag and its one-module white border fit a 2 in square"
+    for sub in ("720", "1080"):
+        (tmp_path / sub).mkdir()
+    low = rover_tag_run(tmp_path / "720", size, (W, H), F)
+    high = rover_tag_run(tmp_path / "1080", size, (1920, 1080), F * 1.5)
+    with capsys.disabled():
+        for name, r in (("1280x720", low), ("1920x1080", high)):
+            if r["found"]:
+                print(f"\nrover tag {size:g} mm at {name}: found {r['found']}/{r['poses']}, edge "
+                      f"{min(r['px']):.1f}-{max(r['px']):.1f} px; position median {np.median(r['pos']):.1f} mm, "
+                      f"worst {max(r['pos']):.1f} mm; heading median {np.median(r['yaw']):.2f} deg, "
+                      f"worst {max(r['yaw']):.2f} deg")
+            else:
+                print(f"\nrover tag {size:g} mm at {name}: found 0/{r['poses']}")
+    assert low["found"] <= low["poses"] // 4, "below the detector's 12 px floor along the arc at 720p"
+    assert high["found"] >= high["poses"] * 0.9
+    assert np.median(high["pos"]) < 30 and max(high["pos"]) < 200 and max(high["yaw"]) < 5.0
 
 
 @needs_cv
