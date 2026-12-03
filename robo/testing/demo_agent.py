@@ -11,6 +11,10 @@ from robo.controller import INTENT_HZ, Controller, RobotDescription
 
 
 class DemoAgent:
+    # Its own stop rule: nothing stops the rover for range (the firmware only slows forward motion), so
+    # the demo turns away when the range sensor, wherever the head points, sees something this near.
+    stop_cm = 60.0
+
     def __init__(self, bus: busmod.Bus, description: RobotDescription) -> None:
         self.c = Controller(bus, description, role=pb.ROLE_AGENT, label="demo agent")
         self._stop = threading.Event()
@@ -20,9 +24,10 @@ class DemoAgent:
         self._thread.start()
         return self
 
-    def _blocked(self) -> bool:
+    def _too_close(self) -> bool:
         st = self.c.state
-        return st is not None and (st.mode == "BLOCKED" or "BLOCKED" in st.flags)
+        rng = next((s.value for s in st.sensors if s.name == "range" and s.valid), None) if st else None
+        return rng is not None and rng < self.stop_cm
 
     def _run(self) -> None:
         turning_until = 0.0
@@ -34,7 +39,7 @@ class DemoAgent:
             if (not self.c.wants_control or free) and now >= next_take:
                 self.c.take()
                 next_take = now + 1.0
-            if self._blocked():  # drive until the firmware's stand-off refuses, then turn away
+            if self._too_close():  # drive until something is this near, then turn away
                 turning_until = now + 1.4
             if now < turning_until:
                 lin, ang = 0.0, 0.7

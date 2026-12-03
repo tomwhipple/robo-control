@@ -22,12 +22,7 @@ class Observation:
     range_cm: float | None      # the latest range reading; None: no echo (999) or not valid
     pan_deg: float | None       # where the pan is (the firmware's report), not where it was told to go
     mode: str
-    flags: frozenset[str]
-
-    @property
-    def blocked(self) -> bool:
-        """The firmware's stand-off refused forward motion."""
-        return self.mode == "BLOCKED" or "BLOCKED" in self.flags
+    flags: frozenset[str]       # the firmware's flags as they came (the rover: SLOWED while range caps it)
 
     @classmethod
     def from_state(cls, t: float, state: pb.State) -> "Observation":

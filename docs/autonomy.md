@@ -39,7 +39,7 @@ Intent stream as heartbeat, the re-arm rule, HOME) are `robo/controller.py`'s.
 |---|---|
 | Takes control once, only when free | Waits for `Info`, `ControlState` and `State`; refuses (code 5) if anyone holds control; one `ACTION_TAKE`, refused (code 5) if not granted within 3 s. A latched stop is cleared by that take, as by any. |
 | Pre-emption and STOP end it for good | Each tick: a latched stop, or a holder other than itself, ends the run: motion zero, `RELEASE` if it still holds, exit code 3. It never sends another take. |
-| Robot unfit to drive | No `State` for 0.5 s, `NO_LINK`, `LOW_PACK`, the pack voltage below the description's `power.min_v` (the firmware reports BLOCKED in preference to LOW_PACK), or a mode other than IDLE, MOVING, BLOCKED: motion zero and the behaviour paused (a WAIT note). When it recovers the behaviour starts over with a scan. After `--wait-limit` s (default 5) unfit, the run ends (code 4). |
+| Robot unfit to drive | No `State` for 0.5 s, `NO_LINK`, `LOW_PACK`, the pack voltage below the description's `power.min_v`, or a mode other than IDLE and MOVING: motion zero and the behaviour paused (a WAIT note). A `SLOWED` flag is not unfit: the firmware is capping forward speed by range, and when to stop is the behaviour's own rule. When it recovers the behaviour starts over with a scan. After `--wait-limit` s (default 5) unfit, the run ends (code 4). |
 | Caps | Linear clamped to `--speed` (default 0.35), angular to `--turn-max` (default 0.55), neither ever above 0.6. The pan is clamped to its range (below). |
 | End | After `--for` s, or on SIGINT/SIGTERM: motion zero, HOME (waits up to 4 s for HOMED), RELEASE, exit 0. |
 | Crash | An unhandled exception: Stop, then RELEASE (the controller rule), and a crash record (`robo/crash.py`). |
@@ -74,8 +74,10 @@ pivot after pushing on something unseen, and the limits that end a state that is
 return at angle θ from a heading, at range r, is *in the way* when it lies within `corridor_cm` (30)
 of the centre line the body sweeps driving straight on (r·|sin θ| < 30 cm); what counts then is its
 distance along the heading, r·cos θ. Any return nearer than `backstop_cm` (95) where CRUISE will
-sweep the head counts too, because the firmware refuses forward motion inside 80 cm in whatever
-direction the head points. The firmware's stand-off is the backstop, never the avoidance. SCAN and
+sweep the head counts too: nothing that near within the sweep is driven at. These margins are the
+wander's own. The firmware never refuses forward motion for range; it only caps forward speed, from
+80 cm down to a creep inside 10 cm, and raises `SLOWED`, which the wander does not act on: what keeps
+the rover off things is this rule, not the firmware. SCAN and
 TURN apply the rule with `hysteresis_cm` (15) more room than CRUISE needs to keep going, so they never
 choose a heading CRUISE would stop on at once; and SCAN always takes a reading straight ahead, so the
 heading it judges is the one CRUISE drives.
@@ -84,7 +86,7 @@ heading it judges is the one CRUISE drives.
 |---|---|---|
 | SCAN | Stopped. Steps the head across its range (24° apart; 7 positions for ±70°); at each, waits for the reported pan to arrive plus `settle_s` (0.2 s: the report is open-loop and the servo lags it), then takes the median of the readings over `sample_s` (0.2 s). Positions always include straight ahead. Scores each scanned heading by how far it could drive along it (the rule above, with the hysteresis; 0 when its blind flank was not seen), halved when its scanned neighbours are not open too, so a wide opening beats a single long ray. | Best heading straight ahead → CRUISE; to a side → TURN toward it; nothing open → ESCAPE, or after an ESCAPE (or, with a blind side, toward the side the head sees) a TURN that pivots until clear. Near-ties go to the side the last turn went, so it does not dither. |
 | TURN | Pivots toward the chosen side (`--turn`, 0.45) with the head watching one direction, until the reading there is good enough for `confirm_s` (0.2 s); then, stopped, measures the trailing side, straight ahead and the leading side of the arc CRUISE sweeps. First watch: the trailing side, which is the last part of the arc an opening fills. The check applies the rule above with the hysteresis. A failed check watches what failed: straight ahead, until it is as open as the chosen opening less 10 % or 50 cm, whichever is more (a narrow margin overshoots the opening and swings the body far past it), or the leading side, until it is clear of the backstop. When only the leading side failed, the pivot has just reached something and the headings it passed were clear: pivoting on would sweep the heading across it, so it turns back instead, once per TURN, for no longer than the pivot that got there (headings the head watched go by) and never toward a blind side, then checks again; if that fails it goes on the way it set out. If a watched reading does not change for 2 s, the motors may be below breakaway: the effort rises by 0.05 up to `--turn-max`. | The check passes → CRUISE. After 4 s any clear heading will do; after 8 s → SCAN. |
-| CRUISE | Straight ahead at `--speed`, slowing toward 85 % of it as the nearest in-the-way return goes from 180 to 110 cm. The head sweeps ±20° (within its range), dwelling `settle_s` at each end so the lagging servo reaches the ends; each 5° bin keeps the median of its last 3 readings, forgotten after 2.5 s. It does not drive until the head is inside the sweep. | Something in the way nearer than `stop_cm` (110), or a backstop return → ESCAPE (a back-off). After `cruise_max_s` (10 s) of driving → ESCAPE, and the scan after it does not choose straight ahead: the twin's rover yaws about 1.5°/s with no turn command, enough to bring an obstacle that was beside the path, where the head does not look, into it; and the time limit is all that ends a push on something below the beam when nothing near is ahead, so it backs off over the floor it just drove before looking elsewhere. The firmware reports BLOCKED → ESCAPE. Stuck → ESCAPE. |
+| CRUISE | Straight ahead at `--speed`, slowing toward 85 % of it as the nearest in-the-way return goes from 180 to 110 cm. The head sweeps ±20° (within its range), dwelling `settle_s` at each end so the lagging servo reaches the ends; each 5° bin keeps the median of its last 3 readings, forgotten after 2.5 s. It does not drive until the head is inside the sweep. | Something in the way nearer than `stop_cm` (110), or a backstop return → ESCAPE (a back-off). After `cruise_max_s` (10 s) of driving → ESCAPE, and the scan after it does not choose straight ahead: the twin's rover yaws about 1.5°/s with no turn command, enough to bring an obstacle that was beside the path, where the head does not look, into it; and the time limit is all that ends a push on something below the beam when nothing near is ahead, so it backs off over the floor it just drove before looking elsewhere. Stuck → ESCAPE. |
 | ESCAPE | Reverses at `--speed`. When a CRUISE ends (stop, time limit) it backs off over the floor it just drove, for 1.5 s and no longer than it drove: whatever below the beam it ran onto is left behind before the scan and the pivot, which would otherwise rub on it for as long as they take. Otherwise reversing is blind (no rear sensor): 1.5 s, at most once in 15 s; a second such ESCAPE within that goes straight to the scan. | → SCAN. |
 
 **Stuck.** While cruising, returns in the way nearer than 2 m are compared bin by bin (and by sweep
@@ -117,8 +119,10 @@ wander scans ±70°): the real rover's cable stop is temporary, and the blind-si
 hand-made readings in `tests/test_wander.py`. The wander finds the simulator through the registry, as `make wander` does. From the twin's pose file and
 the bus each run must: keep at least 5 cm between the body and every wall, crate and box the sensor
 can see; not stay in contact with an obstacle below the beam for more than 12 s (the CRUISE time limit and its back-off); drive more than
-2.5 m and reach at least two cells of a 3 × 3 grid over the room; scan and turn at least once; see
-the firmware's BLOCKED at most twice; not give up; and end at HOME with control released. `WANDER_PLOTS=<dir>`
+2.5 m and reach at least two cells of a 3 × 3 grid over the room; scan and turn at least once; never
+drive into the firmware's slow zone (a valid range below `Info.limits` `slow_cm` with the wheels net-forward:
+the wander's own stop rule, not the firmware's cap, keeps it out); not give up; and end at HOME with control
+released. `WANDER_PLOTS=<dir>`
 keeps a picture of each path. `python -m robo.testing.wander_sim --start X Y YAW --for S --png P` runs
 one by hand.
 

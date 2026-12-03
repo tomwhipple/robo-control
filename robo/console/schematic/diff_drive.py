@@ -2,7 +2,9 @@
 
 Geometry keys (metres; x forward of the body centre; all optional): body_radius_m, wheel_radius_m,
 wheel_width_m, track_m, wheel_x_m, caster_x_m, mast_x_m, mast_fov_deg, range_sensor_x_m, range_fov_deg,
-range_max_cm, standoff_cm, pan_zero_deg (the pan angle that looks straight ahead), pan_positive
+range_max_cm, slow_cm, creep_cm (the firmware's slow zone: forward speed is capped inside slow_cm, down to
+a creep at creep_cm; Info.limits says so too when the adapter does), pan_zero_deg (the pan angle that looks
+straight ahead), pan_positive
 ("left" or "right"), range_on ("pan" when the range sensor rides on the mast and turns with it; then
 range_sensor_x_m is how far its face is ahead of the pan axis). Wheels are the actuators left_wheel and
 right_wheel, the mast is `pan`, the range sensor is `range` (docs/interfaces.md §5).
@@ -41,6 +43,19 @@ def _font(px: int, bold: bool = False) -> QFont:
     return f
 
 
+def _cm(v) -> float | None:
+    """A distance in cm from a description or Info.limits (a number, or its string form); None when
+    absent, not a number or not positive (a 0 is a limit nobody set), so nothing is drawn or said
+    about a zone rather than \"inside 0 cm\"."""
+    if v in (None, ""):
+        return None
+    try:
+        cm = float(v)
+    except (TypeError, ValueError):
+        return None
+    return cm if cm > 0 else None
+
+
 @register("diff_drive")
 class DiffDriveSchematic(QWidget):
     def __init__(self, description: RobotDescription, parent: QWidget | None = None) -> None:
@@ -66,30 +81,50 @@ class DiffDriveSchematic(QWidget):
         self.clock = time.monotonic
         self.range_max = float(g.get("range_max_cm") or (sensor.max if sensor else 400.0))
         self.warn_below = sensor.warn_below if sensor else None
-        self.standoff = g.get("standoff_cm", self.warn_below)
+        # The firmware's slow zone: forward speed is capped inside slow_cm, down to a creep at creep_cm
+        # (its Info.limits; else the description's geometry). Absent: no slow zone is drawn.
+        self.slow_cm = _cm(g.get("slow_cm"))
+        self.creep_cm = _cm(g.get("creep_cm"))
         self.state: pb.State | None = None
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(420, 340)
 
-    def standoff_label(self) -> str:
-        """What the dashed arc is: the distance inside which the firmware refuses to drive forward.
-        Static text, so it neither flickers nor changes width; the arc turns red while it is blocking."""
-        return f"forward stops inside {float(self.standoff):.0f} cm"
+    def slow_zone_label(self) -> str:
+        """What the dashed arc is: the edge of the firmware's slow zone, inside which it caps forward
+        speed (down to a creep at creep_cm when it says where that is). Static text, so it neither
+        flickers nor changes width. Empty when nothing says where the slow zone is."""
+        if not self.slow_cm:
+            return ""
+        creep = f", creeps inside {self.creep_cm:.0f} cm" if self.creep_cm else ""
+        return f"forward slows inside {self.slow_cm:.0f} cm" + creep
 
-    def _draw_standoff_legend(self, p: QPainter, x: float, y: float) -> None:
+    def _slowed(self) -> bool:
+        return bool(self.state and "SLOWED" in self.state.flags)
+
+    def _draw_slow_zone_legend(self, p: QPainter, x: float, y: float) -> None:
         """A legend entry beside "applied"/"commanded": a dashed swatch like the arc, then its meaning."""
-        if not (self.rs and self.standoff):
+        if not (self.rs and self.slow_cm):
             return
-        blocked = bool(self.state and self.state.mode == "BLOCKED") or bool(
-            self.state and "BLOCKED" in self.state.flags)
-        colour = theme.qc(theme.BAD if blocked else theme.WARN)
+        colour = theme.qc(theme.WARN)
         p.save()
         p.setFont(_font(11))
         p.setPen(QPen(colour, 1.5, Qt.PenStyle.DashLine))
         p.drawLine(QPointF(x, y + 5), QPointF(x + 14, y + 5))
         p.setPen(colour)
-        p.drawText(QPointF(x + 20, y + 10), self.standoff_label())
+        p.drawText(QPointF(x + 20, y + 10), self.slow_zone_label())
         p.restore()
+
+    def show_info(self, info: pb.Info | None) -> None:
+        """Info.limits carries the firmware's slow zone (slow_cm, creep_cm) when the adapter says so;
+        else the description's geometry stands."""
+        limits = info.limits if info is not None else {}
+        slow, creep = _cm(limits.get("slow_cm")), _cm(limits.get("creep_cm"))
+        g = self.d.geometry
+        zone = (slow if slow is not None else _cm(g.get("slow_cm")),
+                creep if creep is not None else _cm(g.get("creep_cm")))
+        if zone != (self.slow_cm, self.creep_cm):
+            self.slow_cm, self.creep_cm = zone
+            self.update()
 
     def show_state(self, state: pb.State | None) -> None:
         self.state = state
@@ -146,7 +181,7 @@ class DiffDriveSchematic(QWidget):
         w, h = self.width(), self.height()
         p.fillRect(self.rect(), theme.qc(theme.PANEL))
         draw_legend(p, 16, 14)
-        self._draw_standoff_legend(p, 200, 14)
+        self._draw_slow_zone_legend(p, 200, 14)
 
         d_px = max(90.0, min(w * 0.24, h * 0.30))
         ppm = d_px / self.diameter
@@ -165,8 +200,7 @@ class DiffDriveSchematic(QWidget):
             p.drawText(QRectF(0, 14, w - 16, 20), Qt.AlignmentFlag.AlignRight, "NO DATA")
 
     def _draw_chassis(self, p: QPainter, pt, d_px: float, cx: float, cy: float) -> None:
-        blocked = bool(self.state and self.state.mode == "BLOCKED")
-        p.setPen(QPen(theme.qc(theme.WARN if blocked else "#59627a"), 2))
+        p.setPen(QPen(theme.qc("#59627a"), 2))
         p.setBrush(theme.qc(theme.PANEL_2))
         p.drawEllipse(QPointF(cx, cy), d_px / 2, d_px / 2)
         # front notch
@@ -267,7 +301,7 @@ class DiffDriveSchematic(QWidget):
             aim = self._pan_angle(a.applied) if a is not None else 0.0
             length = min(origin.y() - top - 6, width / 2 - 64)
             offset_cm = self.rs["x_m"] * 100.0
-            need = max([50.0, float(self.standoff or 0)] + [cm for cm, _ in self.returns.values()]
+            need = max([50.0, self.slow_cm or 0.0] + [cm for cm, _ in self.returns.values()]
                        + ([reading.value] if reading is not None and reading.valid else []))
             view = next((v for v in VIEW_STEPS_CM if v >= need and v <= self.range_max), self.range_max)
             step = RING_STEP_CM.get(int(view), 100 if view <= 500 else 200)
@@ -315,13 +349,12 @@ class DiffDriveSchematic(QWidget):
             p.drawText(QPointF(pos.x() + 4, pos.y() - 2), f"{cm} cm" if view <= 100 else f"{cm / 100:g} m")
         wedge(length, theme.INFO, 18)      # field of view, faint
 
-        blocked = bool(self.state and self.state.mode == "BLOCKED") or bool(
-            self.state and "BLOCKED" in self.state.flags)
-        if self.standoff and float(self.standoff) <= view:
-            r = px(float(self.standoff))
-            p.setPen(QPen(theme.qc(theme.BAD if blocked else theme.WARN), 1.5, Qt.PenStyle.DashLine))
+        slowed = self._slowed()
+        if self.slow_cm and self.slow_cm <= view:    # the slow zone; solid while the firmware caps
+            p.setPen(QPen(theme.qc(theme.WARN), 1.5,
+                          Qt.PenStyle.SolidLine if slowed else Qt.PenStyle.DashLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(arc(r, lo, hi))
+            p.drawPath(arc(px(self.slow_cm), lo, hi))
 
         if on_pan:      # what has been seen at each pan angle, oldest first so the newest is on top
             now = self.clock()
@@ -335,14 +368,14 @@ class DiffDriveSchematic(QWidget):
         if reading is not None and reading.valid:
             v = min(reading.value, view)
             r = px(v)
-            colour = theme.BAD if blocked else (theme.WARN if self.warn_below and v < self.warn_below else theme.INFO)
+            colour = theme.WARN if (slowed or (self.warn_below and v < self.warn_below)) else theme.INFO
             wedge(r, colour, 90)
             p.setPen(QPen(theme.qc(colour), 4, cap=Qt.PenCapStyle.RoundCap))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(arc(r, aim - half * 1.8, aim + half * 1.8))
             p.setFont(_font(13, True))
             p.setPen(theme.qc(colour))
-            text = f"{reading.value:.0f} cm" + ("  BLOCKED" if blocked else "")
+            text = f"{reading.value:.0f} cm" + ("  SLOWED" if slowed else "")
             pos = at(aim - half * 1.8, r)
             p.drawText(QPointF(pos.x() + 10, pos.y() + 5), text)
         elif reading is not None:

@@ -5,8 +5,8 @@
 States (docs/autonomy.md): SCAN (stopped, the head steps across its range) -> TURN (pivot until the
 forward range is as open as the chosen opening, then check either side) -> CRUISE (straight ahead, the
 head sweeping +-20 deg) -> SCAN when something in the forward arc comes within the stop distance;
-ESCAPE (back up a little) when boxed in, when the firmware's stand-off refuses forward motion, or when
-the ranges stop changing while driving (stuck on something the sensor does not see).
+ESCAPE (back up a little) when boxed in, when something in the way comes within the stop distance, or
+when the ranges stop changing while driving (stuck on something the sensor does not see).
 
 The rover has no odometry: nothing here assumes how far a command drives or turns. Every transition is
 decided on range readings; the only timed moves are the short ESCAPE reverse, the least pivot after
@@ -34,8 +34,10 @@ class WanderConfig:
     turn_max: float = 0.55
     # Distances are cm. A return is "in the way" when it lies inside the corridor the body sweeps
     # driving straight on (corridor_cm either side of the centre line); its distance along the heading
-    # is what counts then. Any return the swept head sees nearer than backstop_cm counts too: the
-    # firmware refuses forward motion below 80 cm whatever direction the head points.
+    # is what counts then. Any return the swept head sees nearer than backstop_cm counts too: at the
+    # edge of the sweep that is only just outside the corridor, and the body does not drive dead
+    # straight. These margins are the wander's own. The firmware caps forward speed by range and never
+    # refuses motion, so where it acts (its slow zone, from Info.limits) is nothing any rule here needs.
     corridor_cm: float = 30.0    # body radius 10 + margin (it does not drive dead straight)
     backstop_cm: float = 95.0
     stop_cm: float = 110.0       # CRUISE ends when something in the way is nearer than this
@@ -147,8 +149,6 @@ class Wander(Behaviour):
         self.status = ""
         self.entries: Counter[str] = Counter()
         self.escapes: Counter[str] = Counter()
-        self.blocked_seen = 0
-        self._was_blocked = False
         self.last_turn = 0          # -1 right, +1 left, 0 none yet
         self._prev_state = ""
         self._t_state = 0.0
@@ -329,10 +329,6 @@ class Wander(Behaviour):
     def step(self, obs: Observation) -> Setpoint:
         t = obs.t
         reading = self.filter.update(t, obs.range_cm)
-        blocked = obs.blocked
-        if blocked and not self._was_blocked:
-            self.blocked_seen += 1
-        self._was_blocked = blocked
         pan = obs.pan_deg
         if pan is not None and self._prev_pan is not None and abs(pan - self._prev_pan) >= 0.5:
             self._pan_dir = sign(pan - self._prev_pan)
@@ -345,7 +341,7 @@ class Wander(Behaviour):
         elif self.state == TURN:
             sp = self._turn(t, pan, reading, dt)
         elif self.state == CRUISE:
-            sp = self._cruise(t, pan, reading, blocked)
+            sp = self._cruise(t, pan, reading)
         else:
             sp = self._escape(t)
         self._prev_pan = pan
@@ -406,8 +402,9 @@ class Wander(Behaviour):
         """The one rule for "can drive this way", used by SCAN, TURN and CRUISE alike: how far ahead a
         return at offset_deg from a heading lets the rover drive along it. Its distance along the
         heading if it is in the corridor; 0 if it is inside the backstop where CRUISE sweeps the head
-        (the firmware would refuse forward motion); None if it does not matter. SCAN and TURN pass
-        margin = hysteresis_cm, so they never choose what CRUISE would stop on at once."""
+        (the wander's own margin: nothing that near in the sweep is driven at); None if it does not
+        matter. SCAN and TURN pass margin = hysteresis_cm, so they never choose what CRUISE would
+        stop on at once."""
         c = self.cfg
         d = math.radians(offset_deg)
         if r * abs(math.sin(d)) < c.corridor_cm:
@@ -567,15 +564,12 @@ class Wander(Behaviour):
     def _bin(angle: float) -> int:
         return int(round(angle / 5.0))
 
-    def _cruise(self, t: float, pan: float | None, reading: float | None, blocked: bool) -> Setpoint:
+    def _cruise(self, t: float, pan: float | None, reading: float | None) -> Setpoint:
         c = self.cfg
-        if blocked:
-            self._start_escape(t, "blocked", "ESCAPE: the firmware's stand-off refused forward; backing up")
-            return Setpoint(pan=pan)
         lo, hi = self.cruise_arc
         if pan is None or not lo - 2 <= pan <= hi + 2:
-            # The head is still coming back from a scan: what it sees is not what is ahead, and the
-            # firmware's stand-off would act on it. Wait for it before driving.
+            # The head is still coming back from a scan: what it sees is not what is ahead. Wait for
+            # it before driving.
             target = lo if pan is not None and pan < lo else hi
             self._sweep_target = target
             self._t_state = t       # the stuck clock starts once driving does
@@ -613,7 +607,7 @@ class Wander(Behaviour):
         if stops:
             angle, r, nearest = min(stops, key=lambda x: x[2])
             if nearest < c.stop_cm:
-                why = "in the way" if nearest > 0 else "inside the stand-off margin"
+                why = "in the way" if nearest > 0 else "inside the backstop"
                 self._back_off(t, "stop", f"ESCAPE: {r:.0f} cm at {angle:+.0f} deg, {why}; backing off")
                 return Setpoint(pan=pan)
         if self._stuck(t):
@@ -672,7 +666,7 @@ class Wander(Behaviour):
         return out
 
     def summary(self) -> dict[str, Any]:
-        return {"states": dict(self.entries), "escapes": dict(self.escapes), "blocked_seen": self.blocked_seen,
+        return {"states": dict(self.entries), "escapes": dict(self.escapes),
                 "cruises_that_drove": self.good_cruises, "no_progress_turns": self.stall_escalations,
                 "gave_up": self.finished,
                 "dropouts": self.filter.dropouts, "pan_range": [self.pan_lo, self.pan_hi]}

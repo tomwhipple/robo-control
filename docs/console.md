@@ -28,11 +28,11 @@ Always visible above the tabs:
 | Item | Shows |
 |---|---|
 | Robot | name, id and kind; **SIM** when `Info.simulated` |
-| State | `State.mode` (green moving, grey idle, amber blocked, red low pack / no link); **NO DATA** after 1 s without a State; **AT HOME** below it while `State.at_home` |
+| State | `State.mode` (green moving, grey idle, red low pack / no link); **NO DATA** after 1 s without a State; **AT HOME** below it while `State.at_home` |
 | Control | who holds control (**You**, another console or an agent, or Free), role and since when; TAKE CONTROL / RELEASE |
 | Link | time since the last State: green < 250 ms, amber < 1 s, red beyond |
 | Pack | pack voltage and a bar from the description's `min_v` to `max_v`; red below `min_v` |
-| Flags | active `State.flags` |
+| Flags | active `State.flags` as pills: `SLOWED` amber (the firmware capping forward speed by range), `LOW_PACK` red, the rest grey |
 | Game controller | the pad bound to this window and *driving* while a stick is out of its deadzone, else *idle*; **UNPLUGGED** if it went away |
 | Recording | **REC**, *idle — not recording*, or **NO LOGGER** after 3 s without a `SessionState` (nothing is blocked) |
 | HOME | sends `Home` ([interfaces.md](interfaces.md) §2): motion stops and every position channel returns to its home value (the rover: wheels stopped, pan at 0, straight ahead). Teal, smaller than STOP and to its left. Enabled only while this window holds control and no stop is latched; its tooltip says why when it is not |
@@ -52,7 +52,10 @@ reason, of a window this one is opening after its New Connection dialog was clos
 
 - **Current state.** A schematic drawn from the description's `geometry` (for `diff_drive`: chassis,
   wheels with commanded (dashed outline) and applied (filled) bars, pan direction as a cone with the
-  commanded direction dashed, the range beam with the dashed stand-off arc (explained by a legend entry, "forward stops inside N cm", beside "applied" and "commanded"), red when blocked; where the range sensor rides on the mast
+  commanded direction dashed, the range beam with the dashed arc of the firmware's slow zone (`Info.limits`
+  `slow_cm` and `creep_cm`, else the description's geometry; a legend entry beside "applied" and "commanded"
+  says "forward slows inside N cm, creeps inside M cm"), drawn solid and tagged `SLOWED` on the reading while
+  the firmware caps; nothing is drawn when nothing says where the zone is; where the range sensor rides on the mast
   (`"range_on": "pan"`), the beam turns with the pan and the last return seen at each pan angle is drawn
   where it is in the robot's frame, fading over a minute and cleared when a wheel turns); a table of every
   actuator (commanded / applied / measured) and sensor, loop time and deadline misses, and the console's

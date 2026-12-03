@@ -374,14 +374,31 @@ def test_an_unfit_robot_ends_the_drive(wire, agent):
     assert wait(lambda: wire.adapter.holder_id == "")
 
 
-def test_forward_into_the_stand_off_ends_blocked(wire, agent):
-    wire.adapter.set_range(50)
-    r = call(agent, "drive", {"robot": "rover", "linear": 0.3, "seconds": 3.0})
-    assert r.structured["outcome"] == "blocked" and "range 50 cm" in body(r)
-    assert r.structured["ran_s"] < 1.0
-    # Reversing is not blocked.
-    r = call(agent, "drive", {"robot": "rover", "linear": -0.3, "seconds": 0.3})
+def test_forward_near_something_is_capped_never_refused(wire, agent):
+    """The firmware caps forward speed by range and never refuses: the drive runs its time (SLOWED is a
+    flag, the wheels show the cap, no BLOCKED outcome or event); when to stop is the agent's own rule."""
+    wire.adapter.set_range(20)
+    results = {}
+    th = threading.Thread(target=lambda: results.setdefault("r", call(agent, "drive", {
+        "robot": "rover", "linear": 0.5, "seconds": 1.0})))
+    th.start()
+    assert wire.adapter.wait_until(lambda: "SLOWED" in wire.adapter.flags), "the cap never acted"
+    cap = 60 + 90 * (20 - 10) / 70            # the firmware's taper at 20 cm (its rover_core.h): below the 75 asked
+    assert all(abs(x - cap) < 1.0 for x in wire.adapter._target), wire.adapter._target
+    th.join(5)
+    r = results["r"]
+    assert r.structured["outcome"] == "done" and r.structured["ran_s"] >= 0.9, body(r)
+    assert not [e for e in wire.adapter.events if e.code == "BLOCKED"]
+    texts = {t.name: t.description for t in agent.tools()}
+    assert "never refuses motion" in texts["read_state"] and "BLOCKED" not in texts["read_state"]
+    assert "Nothing stops the rover at an obstacle" in texts["drive"] and "BLOCKED" not in texts["drive"]
+
+
+def test_a_reverse_is_never_capped(wire, agent):
+    wire.adapter.set_range(5)
+    r = call(agent, "drive", {"robot": "rover", "linear": -0.5, "seconds": 0.3})
     assert r.structured["outcome"] == "done", body(r)
+    assert "SLOWED" not in wire.adapter.flags
 
 
 def test_cancel_and_shutdown_end_a_drive_and_release(wire, agent):

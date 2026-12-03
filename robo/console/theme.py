@@ -21,7 +21,7 @@ IDLE_FILL = "#4b5263"
 SIM = "#a78bfa"
 HOME = "#2dd4bf"        # the HOME command and the at-home indicator
 
-MODE_COLOURS = {"IDLE": "#64748b", "MOVING": OK, "BLOCKED": WARN, "LOW_PACK": BAD, "NO_LINK": BAD,
+MODE_COLOURS = {"IDLE": "#64748b", "MOVING": OK, "LOW_PACK": BAD, "NO_LINK": BAD,
                 "NO DATA": BAD}
 
 

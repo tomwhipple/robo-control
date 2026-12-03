@@ -1,10 +1,10 @@
 """A test double of a robot adapter on the bus (docs/interfaces.md §2, §5) for a diff-drive robot.
 
-It applies the adapter-side control rules, fakes the firmware (PWM limit, stand-off, 300 ms command
-timeout, low pack; a pan that moves to its target at 62.5 deg/s, stops at its edges and halts on S) and
-publishes State/Info/ControlState/Event, recording everything it received and
-every command it "sent to the firmware" so tests can assert behaviour on the wire. The real rules live
-in core/ (C++); this is only a stand-in for tests and manual console runs:
+It applies the adapter-side control rules, fakes the firmware (PWM limit, the range cap on forward speed,
+300 ms command timeout, low pack; a pan that moves to its target at 62.5 deg/s, stops at its edges and halts
+on S) and publishes State/Info/ControlState/Event, recording everything it received and every command it
+"sent to the firmware" so tests can assert behaviour on the wire. The real rules live in core/ (C++); this
+is only a stand-in for tests and manual console runs:
 
     python -m robo.testing.fake_adapter --robot-id rover [--cameras] [--demo-agent]
 """
@@ -36,6 +36,12 @@ NO_ECHO_CM = 999
 RAMP_PWM_PER_S = 900.0
 PAN_DEG_PER_S = 62.5
 PAN_EDGE_DEG = 75.0    # the rover firmware's pan edges, either side of straight ahead
+# The rover firmware's range cap (its rover_core.h): inside SLOW_CM a net-forward command is scaled so
+# the larger wheel is at most a cap that falls from PWM_MAX at SLOW_CM to CREEP_PWM at CREEP_CM, and stays
+# there below it. Reverse and pivots are not capped; nothing is refused for range.
+SLOW_CM = 80.0
+CREEP_CM = 10.0
+CREEP_PWM = 60.0
 HOME_TIMEOUT_S = 3.0
 COMMAND_TOPICS = ("control/request", "cmd/intent", "cmd/stop", "cmd/home")
 
@@ -119,9 +125,11 @@ class FakeAdapter:
         left = description.actuator("left_wheel")
         self.pwm_max = float(left.max) if left else 150.0
         g = description.geometry
-        range_spec = description.sensor("range")
-        self.standoff_cm = float(g.get("standoff_cm") or (range_spec and range_spec.warn_below) or 80)
         self.sensor_x_m = float(g.get("range_sensor_x_m", 0.1))
+        # The range cap as the description's geometry gives it, else the rover firmware's own constants.
+        self.slow_cm = float(g.get("slow_cm", SLOW_CM))
+        self.creep_cm = float(g.get("creep_cm", CREEP_CM))
+        self.creep_pwm = float(g.get("creep_pwm", CREEP_PWM))
         self.min_pack_v = float(description.power.get("min_v", 10.5))
         self.track_m = float(g.get("track_m", 0.17))
         pan = description.channel("pan")
@@ -385,12 +393,18 @@ class FakeAdapter:
             self.range_cm = self.world.range_cm(self.sensor_x_m)
             if self.range_cm > 400:
                 self.range_cm = None
-        blocked = self.range_cm is not None and self.range_cm < self.standoff_cm and target[0] + target[1] > 0
-        if blocked:
-            target = [0.0, 0.0]
-            self.flags.add("BLOCKED")
+        if target[0] + target[1] > 0 and self.range_cm is not None and self.range_cm < self.slow_cm:
+            cap = (self.creep_pwm if self.range_cm < self.creep_cm else
+                   self.creep_pwm + (self.pwm_max - self.creep_pwm) * (self.range_cm - self.creep_cm)
+                   / (self.slow_cm - self.creep_cm))
+            big = max(abs(target[0]), abs(target[1]))
+            if big > cap:
+                target = [target[0] * cap / big, target[1] * cap / big]
+                self.flags.add("SLOWED")
+            else:
+                self.flags.discard("SLOWED")
         else:
-            self.flags.discard("BLOCKED")
+            self.flags.discard("SLOWED")
         if self.pack_v < self.min_pack_v:
             target = [0.0, 0.0]
             self.flags.add("LOW_PACK")
@@ -405,17 +419,15 @@ class FakeAdapter:
         self.pan_applied += max(-pan_step, min(pan_step, self.pan_cmd - self.pan_applied))
         if self.world is not None:
             self.world.step(self.applied[0], self.applied[1], self.pwm_max, self.track_m, dt)
-        severities = {"BLOCKED": pb.SEVERITY_WARNING, "LOW_PACK": pb.SEVERITY_ERROR}
-        texts = {"BLOCKED": "forward refused by the stand-off", "LOW_PACK": "pack below minimum, drive disabled",
-                 "CMD_TIMEOUT": "motion ended by command timeout"}
-        for flag in sorted(self.flags - before):
+        severities = {"LOW_PACK": pb.SEVERITY_ERROR}
+        texts = {"LOW_PACK": "pack below minimum, drive disabled", "CMD_TIMEOUT": "motion ended by command timeout"}
+        # As the real adapter: a flag that describes how the rover is driving (SLOWED) is no event; a fault is.
+        for flag in sorted(self.flags - before - {"SLOWED"}):
             self._event(severities.get(flag, pb.SEVERITY_INFO), flag, texts.get(flag, flag))
 
     def mode(self) -> str:
         if "LOW_PACK" in self.flags:
             return "LOW_PACK"
-        if "BLOCKED" in self.flags:
-            return "BLOCKED"
         if any(abs(a) > 0.5 for a in self.applied) or abs(self.pan_cmd - self.pan_applied) > 0.5:
             return "MOVING"
         return "IDLE"
@@ -446,7 +458,8 @@ class FakeAdapter:
                        adapter_version="fake-adapter 1", description_commit="fake", simulated=self.simulated,
                        hostname=self.hostname, endpoints=self.endpoints)
         info.cameras.update(self.cameras)
-        info.limits.update({"pwm_max": str(int(self.pwm_max)), "standoff_cm": str(int(self.standoff_cm)),
+        info.limits.update({"pwm_max": str(int(self.pwm_max)), "slow_cm": str(int(self.slow_cm)),
+                            "creep_cm": str(int(self.creep_cm)), "creep_pwm": str(int(self.creep_pwm)),
                             "min_mv": str(int(self.min_pack_v * 1000)), "timeout_ms": str(int(CMD_TIMEOUT_S * 1000))})
         self.bus.publish(self._keys["info"], info)
 

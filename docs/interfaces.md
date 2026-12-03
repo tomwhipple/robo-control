@@ -272,20 +272,21 @@ Firmware → Pi:
 
 | Payload | Meaning |
 |---|---|
-| `H rover <version> pwm_max=<n> standoff_cm=<n> min_mv=<n> timeout_ms=<n>` | Hello: at boot and on `?`. |
+| `H rover <version> pwm_max=<n> slow_cm=<n> creep_cm=<n> creep_pwm=<n> min_mv=<n> timeout_ms=<n>` | Hello: at boot and on `?`. |
 | `T <ms> <mv> <cm> <left> <right> <pan> <flags> <loop_us> <seq>` | State, every 50 ms: `millis()`, pack mV, range cm (999 = no echo), PWM applied per side after limits, pan degrees (where the pan is, not its target), flags, longest loop in the last period in µs, `seq` of the last `V` accepted. |
 | `E <code> <text…>` | A command was refused or malformed. |
 
-Flags (bit mask): 1 `MOVING`, 2 `BLOCKED` (forward refused by the stand-off), 4 `LOW_PACK`,
-8 `CMD_TIMEOUT` (the last motion ended by timeout), 16 `BAD_LINE` (a line failed its checksum since the
-last `T`).
+Flags (bit mask): 1 `MOVING`, 4 `LOW_PACK`, 8 `CMD_TIMEOUT` (the last motion ended by timeout), 16 `BAD_LINE`
+(a line failed its checksum since the last `T`), 32 `SLOWED` (forward speed is being capped by range).
 
 Limits, enforced by the firmware:
 
 - Each side's PWM is clamped to `PWM_MAX = 150`.
-- Stand-off: while range < `STANDOFF_CM = 80`, any command with `left + right > 0` is replaced by
-  stop and `BLOCKED` is set. Reversing and turning on the spot are allowed. The check runs every loop,
-  so driving into range stops the rover.
+- Range cap: for a command with `left + right > 0` while range < `SLOW_CM = 80`, both sides are scaled by
+  the same factor so the larger is at most a cap: `PWM_MAX` at 80 cm, falling linearly to `CREEP_PWM = 60`
+  at `CREEP_CM = 10`, and 60 below that (a range of 0 included); `SLOWED` is set while it acts. Reversing
+  and turning on the spot are not capped. Nothing is refused for range: whatever drives the rover decides
+  when to stop. The adapter copies the hello line into `Info.limits` (`slow_cm`, `creep_cm`, `creep_pwm`).
 - Low pack: below `MIN_PACK_MV = 10500` nothing drives and `LOW_PACK` is set.
 
 The firmware logic is `firmware/rover/rover_core.{h,cpp}` in the rover repo: C++ with no Arduino
@@ -309,8 +310,8 @@ size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the
   again even if it is the same angle.
 - `State.actuators`: `left_wheel`, `right_wheel` (`commanded` = what the intent asked, `applied` = the
   `T` line's value, no `measured`), `pan`. `State.sensors`: `range` (invalid at 999), `pack`.
-  `State.mode`: `NO_LINK` (no `T` for 500 ms), else `LOW_PACK`, `BLOCKED`, `MOVING`, `IDLE` in that
-  priority.
+  `State.mode`: `NO_LINK` (no `T` for 500 ms), else `LOW_PACK`, `MOVING`, `IDLE` in that
+  priority. `SLOWED` is a flag, not a mode, and makes no event (as `MOVING`).
 - Time: `source_time_ns` of a `State` is the firmware's `millis()` mapped onto the host clock (offset
   = minimum of host receive time − `millis()` over a sliding window, which tracks the least-delayed
   line).
