@@ -36,7 +36,7 @@ from robo.controller import INTENT_HZ, Controller, RobotDescription, role_name
 HARD_MAX = 0.6            # no option raises a motion command above this (as robo.autonomy.runner)
 MAX_DRIVE_S = 10.0        # the longest one drive call may run
 STALE_S = 0.5             # State older than this: the drive ends
-OK_MODES = frozenset({"IDLE", "MOVING", "BLOCKED"})
+OK_MODES = frozenset({"IDLE", "MOVING"})
 INFO_STALE_S = 6.0        # a robot is listed until this long after its last Info (Info every 2 s)
 DISCOVER_S = 2.5          # after connecting, wait this long for Info before saying no robot is there
 CONTROL_WAIT_S = 1.2      # ControlState comes every 500 ms
@@ -345,8 +345,9 @@ class AgentInterface:
                  "this agent may drive it, and whether the session is being recorded.",
                  {"type": "object", "properties": {}, "additionalProperties": False}, self.t_list_robots),
             Tool("read_state", "Read robot state",
-                 "Read a robot's latest state: mode (IDLE, MOVING, BLOCKED = the firmware refused forward motion "
-                 "because something is within its stand-off distance, LOW_PACK, NO_LINK), sensors (the rover: "
+                 "Read a robot's latest state: mode (IDLE, MOVING, LOW_PACK, NO_LINK) and flags (the rover: "
+                 "`SLOWED` while its firmware caps forward speed by range; it never refuses motion, and "
+                 "deciding when to stop is yours), sensors (the rover: "
                  "`range` = the distance in cm the range sensor on its camera pan head sees, no reading = no echo "
                  "within 4 m; `pack` = battery volts), actuators (commanded and applied), control holder, recent "
                  "events, recording state.",
@@ -363,11 +364,13 @@ class AgentInterface:
             Tool("drive", "Drive for a bounded time",
                  "Drive a robot for a bounded time, then stop. Takes control (only when nobody else holds it), "
                  "sends the command at 20 Hz for `seconds`, then zeroes motion and releases control. It ends "
-                 "early if anyone sends STOP, a human takes control, the state goes stale or unfit, or forward "
-                 "motion is BLOCKED by the firmware's stand-off. Never retry a drive that was stopped or "
-                 "pre-empted without being asked to. The rover: `linear` forward (+) / back (-), `angular` turn "
+                 "early if anyone sends STOP, a human takes control, or the state goes stale or unfit. Never "
+                 "retry a drive that was stopped or pre-empted without being asked to. The rover: `linear` "
+                 "forward (+) / back (-), `angular` turn "
                  f"left (+) / right (-), each -1..1 but capped at {self.speed_cap:g} and {self.turn_cap:g}; "
-                 "`pan` points the camera head and range sensor, degrees, + = left. The rover's simulated twin covers "
+                 "`pan` points the camera head and range sensor, degrees, + = left. Nothing stops the rover at "
+                 "an obstacle: its firmware only slows forward motion as the range closes (to a creep inside "
+                 "10 cm), so keep drives short and read the range between them. The rover's simulated twin covers "
                  "about 0.05 m/s at linear 0.3, 0.1 at 0.4, 0.15 at 0.5, and turns about 20 deg/s at angular 0.3, "
                  "65 at 0.5, 90 at 0.6 (starting up included; the real rover differs): check progress with "
                  "read_state and camera frames between short drives.",
@@ -593,7 +596,7 @@ class AgentInterface:
         time.sleep(0.1)    # let the final State and events arrive
         events = [{"code": e.code, "text": e.text} for e in link.events_since(t0)]
         st = self.state_summary(link)
-        head = {"done": "DONE", "blocked": "BLOCKED", "stopped": "STOPPED", "preempted": "PRE-EMPTED",
+        head = {"done": "DONE", "stopped": "STOPPED", "preempted": "PRE-EMPTED",
                 "lost": "CONTROL LOST", "unfit": "ENDED", "cancelled": "CANCELLED", "closing": "ENDED"}[outcome]
         lines = [f"{head}: {why}; drove {ran:.2f} of {seconds:g} s ({desc}); motion zero, control released"
                  if outcome not in ("preempted", "lost") else
@@ -639,11 +642,6 @@ class AgentInterface:
                 return "unfit", unfit
             if self.clock() >= t_end:
                 return "done", "the time is up"
-            st = c.state
-            if lin > 0 and st is not None and (st.mode == "BLOCKED" or "BLOCKED" in st.flags):
-                rng = next((s.value for s in st.sensors if s.name == "range" and s.valid), None)
-                return "blocked", ("the firmware's stand-off refused forward motion"
-                                   + (f" (range {rng:g} cm)" if rng is not None else ""))
             for ch in c.description.motion_channels:
                 c.set_motion(ch.name, {"linear": lin, "angular": ang}.get(ch.name, 0.0))
             # The re-arm rule (robo/controller.py): after a take motion stays zero until the input has been

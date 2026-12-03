@@ -8,8 +8,10 @@ The runner owns everything that is not decision logic, so every behaviour is hel
   needs `--real` (the bus environment as usual) and gets a warning banner.
 - **Control.** It takes control once, only if control is free. If a human takes it, the lease is lost,
   or anyone sends STOP, it zeroes motion, never takes control again, and exits EXIT_INTERRUPTED.
-- **Health.** No fresh State (0.5 s), NO_LINK, LOW_PACK or a mode it does not know: motion zero and the
-  behaviour paused; after `--wait-limit` seconds of that it ends the run (EXIT_UNHEALTHY).
+- **Health.** No fresh State (0.5 s), NO_LINK, LOW_PACK, the pack below the description's minimum or a mode
+  it does not know: motion zero and the behaviour paused; after `--wait-limit` seconds of that it ends
+  the run (EXIT_UNHEALTHY). A `SLOWED` flag is not unfit: the firmware is capping forward speed by
+  range, and when to stop is the behaviour's own rule.
 - **Caps.** Linear and angular commands are clamped to `--speed` and `--turn-max`, never above HARD_MAX.
 - **End.** After `--for` seconds, or on SIGINT/SIGTERM: motion zero, HOME, RELEASE, exit 0.
 - **Narration.** Each status change of the behaviour is a `session/note` (author: the behaviour's name)
@@ -42,7 +44,7 @@ STALE_S = 0.5
 CONNECT_TIMEOUT_S = 6.0  # Info comes every 2 s
 TAKE_TIMEOUT_S = 3.0
 HOME_WAIT_S = 4.0
-OK_MODES = frozenset({"IDLE", "MOVING", "BLOCKED"})
+OK_MODES = frozenset({"IDLE", "MOVING"})
 
 EXIT_OK = 0
 EXIT_CRASH = 1
@@ -348,7 +350,7 @@ class Runner:
             return "the adapter has no link to the firmware (NO_LINK)"
         if st.mode == "LOW_PACK" or "LOW_PACK" in st.flags:
             return f"the pack is low (LOW_PACK, {st.pack_v:.2f} V)"
-        # The firmware reports BLOCKED in preference to LOW_PACK, so the voltage is checked as well.
+        # The voltage is checked here as well, whatever the firmware's flag says.
         if 0 < st.pack_v < self._min_pack_v:
             return f"the pack is low ({st.pack_v:.2f} V, below {self._min_pack_v:.2f} V)"
         if st.mode not in OK_MODES:
@@ -411,9 +413,8 @@ class Runner:
             self._trace = None
 
     def summary(self) -> dict[str, Any]:
-        blocked = [e for _, e in self._events if e.code == "BLOCKED"]
         return {"exit_code": self.exit_code, "reason": self.reason, "behaviour": self.behaviour.summary(),
-                "blocked_events": len(blocked), "intents_sent": self.c.intents_sent, "notes": self.notes}
+                "intents_sent": self.c.intents_sent, "notes": self.notes}
 
 
 def build(behaviour: Behaviour, args: argparse.Namespace, *, speed: float, turn_max: float,
@@ -444,8 +445,8 @@ def main(behaviour: Behaviour, args: argparse.Namespace, *, speed: float, turn_m
     try:
         code = runner.run()
         summary = runner.summary()
-        print(f"{behaviour.name}: exit {code}; states entered {summary['behaviour'].get('states', {})}, "
-              f"BLOCKED events {summary['blocked_events']}", flush=True)
+        print(f"{behaviour.name}: exit {code}; states entered {summary['behaviour'].get('states', {})}",
+              flush=True)
         if args.summary:
             args.summary.write_text(json.dumps(summary, indent=1))
         return code

@@ -14,8 +14,8 @@ WINDOW_MARGINS = 20      # the central widget's left and right margins round the
 
 TYPICAL = dict(mode="LOW_PACK", holder=("Free", "nobody holds control"), flags=["LOW_PACK"],
                pad=("none bound", "keyboard only · Setup tab"), rec="idle — not recording")
-CROWDED = dict(mode="BLOCKED", holder=("console tw@Toms-MacBook-Pro-26", "human · since 12:41:07"),
-               flags=["LOW_PACK", "BLOCKED", "CMD_TIMEOUT"],
+CROWDED = dict(mode="LOW_PACK", holder=("console tw@Toms-MacBook-Pro-26", "human · since 12:41:07"),
+               flags=["LOW_PACK", "SLOWED", "CMD_TIMEOUT"],
                pad=("Xbox One Wireless Controller", "bound · dead-man RB"), rec="Recording 20261129-194733Z-rover")
 
 
@@ -73,6 +73,15 @@ def test_nothing_is_drawn_over_anything_else(qtbot, width, content):
     for w, _ in shown(bar):
         if isinstance(w, QPushButton) or (isinstance(w, Pill) and whole(bar, w)):
             assert w.width() >= w.minimumSizeHint().width(), f"{w.text()!r} is squeezed"
+
+
+def test_slowed_is_a_limit_in_amber_not_a_fault_in_red(qtbot):
+    """SLOWED is the firmware capping forward speed by range, not a fault: an amber pill, and a MOVING badge."""
+    bar = make_bar(qtbot, 1000, dict(TYPICAL, mode="MOVING", flags=["MOVING", "SLOWED"]))
+    [pill] = [w for w in bar.findChildren(Pill) if w.text() == "SLOWED"]
+    assert f"background:{theme.WARN}" in pill.styleSheet()
+    assert theme.BAD not in pill.styleSheet()
+    assert bar.mode.text() == "MOVING"
 
 
 def test_the_minimum_window_shows_every_cell(qtbot):

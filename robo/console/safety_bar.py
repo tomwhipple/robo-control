@@ -234,7 +234,8 @@ class SafetyBar(QFrame):
             none.setStyleSheet(f"color:{theme.MUTED}; font-size:13px;")
             self.flags_row.addWidget(none)
         for f in flags:
-            colour = theme.BAD if f in ("LOW_PACK",) or "FAULT" in f else theme.WARN if f == "BLOCKED" else theme.DIM
+            # SLOWED is a limit acting (the firmware caps forward speed by range), not a fault: amber.
+            colour = theme.BAD if f in ("LOW_PACK",) or "FAULT" in f else theme.WARN if f == "SLOWED" else theme.DIM
             self.flags_row.addWidget(Pill(f, colour))
 
     def set_pad(self, text: str, sub: str, colour: str) -> None:

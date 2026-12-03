@@ -9,9 +9,11 @@ from PyQt6.QtWidgets import QApplication, QWidget
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
+from robo.console import theme
 from robo.console.settings import Settings
 from robo.console.tabs.setup import ROW_H
 from robo.console.usb_scan import UsbScanner
+from robo.console.widgets import Pill
 from robo.console.window import ConsoleWindow
 from robo.controller import Controller
 from robo.testing.fake_pad import FakePad, FakePadBackend
@@ -494,12 +496,44 @@ def test_safety_bar_shows_state(qtbot, wire, console):
     qtbot.waitUntil(console.bar.sim.isVisible, timeout=3000)   # Info comes every 2 s
     assert console.bar.pack.text() == "11.80 V"
     assert console.bar.rec.text() == "NO LOGGER"
-    wire.adapter.set_range(40)
+    # The Info said where the firmware's slow zone is: the schematic's legend names it, not a refusal.
+    qtbot.waitUntil(lambda: "forward slows inside 80 cm, creeps inside 10 cm"
+                    in console.state_tab.schematic.slow_zone_label(), timeout=3000)
+    wire.adapter.set_range(15)
     take(qtbot, console)
     qtbot.keyPress(console, K.Key_W)
-    qtbot.waitUntil(lambda: console.bar.mode.text() == "BLOCKED", timeout=2000)
+    qtbot.waitUntil(lambda: console.bar.mode.text() == "MOVING", timeout=2000)
+    qtbot.waitUntil(lambda: "SLOWED" in console.bar._flags, timeout=2000)   # capped: a flag in amber, not a mode
+    assert console.bar.mode.text() == "MOVING"
+    [pill] = [w for w in console.bar.findChildren(Pill) if w.text() == "SLOWED"]
+    assert f"background:{theme.WARN}" in pill.styleSheet()
+    cap = 60 + 90 * (15 - 10) / 70
+    qtbot.waitUntil(lambda: all(abs(a - cap) < 1.0 for a in wire.adapter.applied), timeout=2000)
     qtbot.keyRelease(console, K.Key_W)
-    assert all(a == 0 for a in wire.adapter.applied)
+    qtbot.waitUntil(lambda: all(a == 0 for a in wire.adapter.applied), timeout=2000)
+
+
+def test_the_range_overlay_tags_SLOWED_in_amber(qtbot, console):
+    """The camera overlay follows the firmware's SLOWED flag (the cap acting), in amber, never a refusal."""
+
+    class View(QWidget):                               # what perception.set_overlay needs of a camera view
+        overlay, overlay_colour = "", theme.TEXT
+
+        def set_overlay(self, text, colour):
+            self.overlay, self.overlay_colour = text, colour
+
+    view = View()
+    console.state_tab.perception.stage.main = view       # no camera in this fixture: a stand-in takes the overlay
+    st = pb.State(mode="MOVING")
+    st.sensors.add(name="range", value=100, valid=True)
+    console.state_tab.show_state(st)
+    assert (view.overlay, view.overlay_colour) == ("RANGE  100 cm", theme.TEXT)
+    st.sensors[0].value = 15
+    console.state_tab.show_state(st)
+    assert (view.overlay, view.overlay_colour) == ("RANGE  15 cm", theme.WARN)    # the description's warn_below
+    st.flags.append("SLOWED")
+    console.state_tab.show_state(st)
+    assert (view.overlay, view.overlay_colour) == ("RANGE  15 cm  ·  SLOWED", theme.WARN)
 
 
 # -- the Setup tab: input is tested there, never sent ------------------------------------------------

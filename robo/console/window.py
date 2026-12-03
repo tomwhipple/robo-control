@@ -417,6 +417,7 @@ class ConsoleWindow(QMainWindow):
         self._info, self._info_rx = info, time.monotonic()
         self.bar.set_simulated(info.simulated)
         self.state_tab.perception.set_cameras(dict(info.cameras))
+        self.state_tab.show_info(info)
 
     def _on_session(self, s: pb.SessionState) -> None:
         self._session, self._session_rx = s, time.monotonic()

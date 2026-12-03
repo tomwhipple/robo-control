@@ -121,6 +121,11 @@ class StateTab(QWidget):
              theme.WARN if abs(tick.mean_ms - nominal_ms) > 0.2 * nominal_ms else theme.TEXT)
         _set(self.sensors, self.extra_rows["console tick, worst"], 1, f"{tick.worst_ms:.0f}", colour)
 
+    def show_info(self, info: pb.Info | None) -> None:
+        show = getattr(self.schematic, "show_info", None)    # optional on a schematic
+        if show is not None:
+            show(info)
+
     def show_state(self, st: pb.State | None) -> None:
         self.schematic.show_state(st)
         if st is None:
@@ -155,11 +160,11 @@ class StateTab(QWidget):
         rng = next((s for s in st.sensors if s.name == "range"), None)
         if rng is not None:
             spec = self.d.sensor("range")
-            blocked = "BLOCKED" in st.flags or st.mode == "BLOCKED"
+            slowed = "SLOWED" in st.flags
             if not rng.valid:
                 self.perception.set_overlay("RANGE  no echo", theme.MUTED)
             else:
                 warn = spec and spec.warn_below is not None and rng.value < spec.warn_below
-                colour = theme.BAD if blocked else theme.WARN if warn else theme.TEXT
-                self.perception.set_overlay(f"RANGE  {rng.value:.0f} cm" + ("  ·  BLOCKED" if blocked else ""),
+                colour = theme.WARN if (slowed or warn) else theme.TEXT
+                self.perception.set_overlay(f"RANGE  {rng.value:.0f} cm" + ("  ·  SLOWED" if slowed else ""),
                                             colour)

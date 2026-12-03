@@ -79,8 +79,11 @@ def test_wander_in_the_twin(pose, tmp_path):
     assert m["path_m"] > MIN_PATH_M, (m, rec.output)
     assert len(m["regions"]) >= 2, (m, rec.output)
     assert m["states"]["SCAN"] >= 1 and m["states"]["TURN"] >= 1, m
-    # The firmware's stand-off is the backstop, not the avoidance.
-    assert m["blocked_events"] <= 2, (m, rec.output)
+    # The firmware never refuses forward motion for range; it caps it inside its slow zone, which the
+    # Info names. The wander's own stop rule (110 cm along the heading, 95 cm anywhere in the sweep)
+    # keeps a cruise outside that zone for anything the sensor can see, so its cap never acts.
+    assert m["slow_cm"] is not None, ("no Info said where the slow zone is", m)
+    assert m["slow_zone_entries"] == 0, (m, rec.output)
     # It ends at HOME with control released.
     assert "homed, control released" in rec.output
     assert rec.final_state is not None and rec.final_state.at_home

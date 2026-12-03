@@ -32,7 +32,6 @@
     "range_sensor_x_m": 0.10,
     "range_fov_deg": 15,
     "range_max_cm": 400,
-    "standoff_cm": 80,
     "pan_zero_deg": 0,
     "pan_positive": "left"
   },

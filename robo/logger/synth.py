@@ -57,29 +57,34 @@ def write_demo_session(directory: str | Path, robot: str = "rover", seconds: flo
         s = i / rate_hz
         lin = 0.6 * math.sin(s * 0.8) if s < seconds - 2 else 0.0
         ang = 0.4 * math.cos(s * 0.5) if s < seconds - 2 else 0.0
-        blocked = 6.0 < s < 7.0
         left = (lin - ang) * 150
         right = (lin + ang) * 150
+        rng_cm = 60 + 40 * math.sin(s * 0.7)
+        # The firmware's range cap (its rover_core.h): inside SLOW_CM a net-forward command is scaled so
+        # the larger wheel is at most a cap that falls from PWM_MAX at SLOW_CM to CREEP_PWM at CREEP_CM.
+        # It is a SLOWED flag, not a fault, and makes no event.
+        cap = (150.0 if rng_cm >= 80 else
+               60.0 if rng_cm < 10 else 60.0 + 90.0 * (rng_cm - 10.0) / 70.0)
+        scale = min(1.0, cap / max(abs(left), abs(right))) if left + right > 0 else 1.0
+        slowed = scale < 1.0
         while pending is not None and pending[2] <= t:
             put_key(*pending, latency_ns=30_000_000)
             pending = next(lab_msgs, None)
         put("cmd/intent", pb.Intent(controller_id="console", channels={"linear": lin, "angular": ang, "pan": 0.0}), t)
         put("state", pb.State(
-            mode="BLOCKED" if blocked else ("MOVING" if abs(lin) > 0.01 else "IDLE"),
+            mode="MOVING" if abs(lin) > 0.01 else "IDLE",
             actuators=[
-                pb.Actuator(name="left_wheel", commanded=left, applied=0 if blocked else left * 0.95, active=abs(left) > 1),
-                pb.Actuator(name="right_wheel", commanded=right, applied=0 if blocked else right * 0.95, active=abs(right) > 1),
+                pb.Actuator(name="left_wheel", commanded=left, applied=left * 0.95 * scale, active=abs(left) > 1),
+                pb.Actuator(name="right_wheel", commanded=right, applied=right * 0.95 * scale, active=abs(right) > 1),
                 pb.Actuator(name="pan", commanded=0.0, applied=0.0, measured=math.sin(s), has_measured=True, active=False)],
-            sensors=[pb.Sensor(name="range", value=60 + 40 * math.sin(s * 0.7), valid=True),
+            sensors=[pb.Sensor(name="range", value=rng_cm, valid=True),
                      pb.Sensor(name="pack", value=11800 - 20 * s, valid=True)],
-            pack_v=11.8 - 0.02 * s, flags=["BLOCKED"] if blocked else [],
+            pack_v=11.8 - 0.02 * s, flags=["SLOWED"] if slowed else [],
             loop_time_ms=0.4 + 0.1 * math.sin(s * 3), deadline_misses=0, firmware_link_age_ms=20 + 5 * math.sin(s),
             last_intent_seq=i), t)
         if i % 40 == 0:
             put("info", pb.Info(robot_id=robot, kind="diff_drive", firmware_version="0.3", description_commit="abc1234",
                                 simulated=True), t)
-        if i == int(6 * rate_hz):
-            put("event", pb.Event(severity=pb.SEVERITY_WARNING, code="BLOCKED", text="stand-off"), t)
         if i == int(9 * rate_hz):
             put("cmd/stop", pb.Stop(sender_id="console", reason="demo stop"), t)
             put("event", pb.Event(severity=pb.SEVERITY_ERROR, code="STOP", text="stopped by console"), t + 1_000_000)

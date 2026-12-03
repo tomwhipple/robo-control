@@ -32,9 +32,10 @@ STATE_PERIOD_S = 1.0
 QUEUE_SIZE = 20000
 RING_MAX = 50000
 RETRY_AFTER_FAILURE_S = 10.0
-# Modes a robot can sit in for hours without anyone driving it (a rover on the bench with a low pack, or
-# parked facing a wall): a State in one of them is activity only when an actuator's value changes.
-RESTING_MODES = {"", "IDLE", "NO_LINK", "LOW_PACK", "BLOCKED"}
+# Modes a robot can sit in for hours without anyone driving it (a rover on the bench with a low pack):
+# a State in one of them is activity only when an actuator's value changes. MOVING is never resting, even
+# with a SLOWED flag: the rover is driving.
+RESTING_MODES = {"", "IDLE", "NO_LINK", "LOW_PACK"}
 CONTEXT_TOPICS = {"info", "control/state"}
 HOST_CLOCK_FRESH_S = 30
 LOGGER_AUTHOR = "logger"

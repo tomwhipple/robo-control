@@ -1,5 +1,6 @@
 """The wander runner's rules on the wire, against the fake adapter (docs/autonomy.md), and the wander
 behaviour's decisions on hand-made readings. Fast; the evidence in the real twin is test_wander_sim.py."""
+import json
 import math
 import os
 import signal
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +20,7 @@ from robo.autonomy import wander as wd
 from robo.autonomy.behaviour import Behaviour, Observation, Setpoint
 from robo.controller import Controller
 from robo.testing import procs
+from robo.testing import wander_sim as ws
 from robo.testing.fake_adapter import DEFAULT_DESCRIPTION
 from robo.testing.wire import Wire
 
@@ -280,7 +283,7 @@ def test_an_unfit_robot_gets_zero_motion_then_the_run_ends(wire, fault):
         a.mode = lambda: "NO_LINK"
     elif fault == "low_pack":
         a.set_pack(10.0)
-    else:   # BLOCKED is reported in preference to LOW_PACK: the voltage alone must be enough
+    else:   # below the description's minimum without the firmware's LOW_PACK: the voltage alone must be enough
         a.min_pack_v = 9.0
         a.set_pack(10.2)
     t = time.monotonic()
@@ -329,8 +332,8 @@ def test_the_pan_range_comes_from_the_description_narrowed_by_flags(wire):
 
 
 # -- the behaviour's decisions --------------------------------------------------------------------
-def obs(t, range_cm=None, pan=0.0, mode="IDLE"):
-    st = pb.State(mode=mode)
+def obs(t, range_cm=None, pan=0.0, mode="IDLE", flags=()):
+    st = pb.State(mode=mode, flags=flags)
     st.sensors.add(name="range", value=999 if range_cm is None else range_cm, valid=range_cm is not None)
     st.actuators.add(name="pan", applied=pan)
     return Observation.from_state(t, st)
@@ -384,7 +387,9 @@ def test_nothing_open_where_the_head_can_look_turns_the_body_toward_the_side_it_
     assert w.state == wd.TURN and w._side == 1 and "brings the blind side into view" in w.status
 
 
-def test_cruise_stops_for_a_near_return_before_the_stand_off():
+def test_cruise_stops_for_a_near_return_by_its_own_rule():
+    """105 cm is inside the wander's stop_cm (110) and outside the firmware's slow zone (80): the stop
+    is the wander's rule, not anything the firmware did."""
     w = wd.Wander()
     w._start_cruise(0.0, [(0.0, 300)], "CRUISE: test")
     sp = w.step(obs(0.05, 300, 0.0))
@@ -396,13 +401,120 @@ def test_cruise_stops_for_a_near_return_before_the_stand_off():
     assert w.step(obs(2.20, 125, 10.0)).linear == 0 and w.state == wd.SCAN
 
 
-def test_the_firmware_stand_off_while_cruising_means_escape():
+def test_a_slowed_flag_alone_is_not_a_stop_the_range_rule_is():
+    """The firmware caps forward speed by range and never refuses, so SLOWED is ignored: with nothing
+    near, a SLOWED rover keeps cruising; what ends a cruise is the wander's own stop rule on the range."""
     w = wd.Wander()
     w._start_cruise(0.0, [(0.0, 300)], "CRUISE: test")
-    w.step(obs(0.05, 300, 0.0, mode="BLOCKED"))
-    assert w.state == wd.ESCAPE and w.blocked_seen == 1
-    sp = w.step(obs(0.10, 300, 0.0))
-    assert sp.linear < 0 and sp.angular == 0
+    sp = w.step(obs(0.05, 300, 0.0, mode="MOVING", flags=["SLOWED"]))
+    assert w.state == wd.CRUISE and sp.linear > 0 and w.escapes == {}
+    sp = w.step(obs(1.10, 105, 10.0, mode="MOVING", flags=["SLOWED"]))
+    assert w.state == wd.ESCAPE and "105 cm at +10 deg, in the way" in w.status
+    assert w.step(obs(1.15, 105, 10.0, mode="MOVING")).linear < 0
+
+
+def test_no_escape_happens_without_a_range_to_back_it():
+    """Nothing but the range rule starts an ESCAPE: a flag, a mode or a dropout alone never does."""
+    w = wd.Wander()
+    w._start_cruise(0.0, [(0.0, 300)], "CRUISE: test")
+    for mode, flags in (("MOVING", ["SLOWED"]), ("IDLE", ["SLOWED", "CMD_TIMEOUT"]), ("MOVING", [])):
+        w.step(obs(0.05, 300, 0.0, mode=mode, flags=flags))
+        assert w.state == wd.CRUISE, (mode, flags)
+    w.step(obs(0.10, None, 0.0, mode="MOVING"))
+    assert w.state == wd.CRUISE and w.escapes == {}
+
+
+def test_the_fake_takes_its_range_cap_from_the_description_and_never_a_stand_off(monkeypatch, tmp_path):
+    """The fake firmware caps forward speed by the description's slow zone (slow_cm, creep_cm,
+    creep_pwm; else its own constants) and never refuses for range. A stand-off in the description is
+    not read at all: the real one says 0 now, and a falsy read would quietly fall back to 80."""
+    desc = json.loads(Path(DEFAULT_DESCRIPTION).read_text())
+    desc["geometry"].update({"standoff_cm": 80, "slow_cm": 60, "creep_cm": 12, "creep_pwm": 50})
+    p = tmp_path / "rover.json"
+    p.write_text(json.dumps(desc))
+    w = Wire(monkeypatch, description=str(p)).start()
+    c = Controller(w.bus(), w.description, role=pb.ROLE_HUMAN, label="console")
+    halt = threading.Event()
+
+    def ticks():
+        while not halt.is_set():
+            c.tick()
+            time.sleep(0.05)
+    try:
+        a = w.adapter
+        assert (a.slow_cm, a.creep_cm, a.creep_pwm) == (60.0, 12.0, 50.0)
+        assert wait(lambda: c.control_state is not None and c.state is not None), "no data from the adapter"
+        c.take()
+        assert wait(lambda: c.holds_control), "control not granted"
+        assert wait(lambda: c.info is not None and "slow_cm" in c.info.limits), "no limits in Info"
+        info = c.info
+        assert info is not None
+        assert {k: info.limits[k] for k in ("slow_cm", "creep_cm", "creep_pwm")} == {
+            "slow_cm": "60", "creep_cm": "12", "creep_pwm": "50"}
+        threading.Thread(target=ticks, daemon=True).start()
+        assert wait(lambda: c.armed), "never armed"
+        a.set_range(70)                         # inside a stand-off of 80, outside the slow zone of 60
+        c.set_motion("linear", 1.0)             # full on each wheel: 150
+        c.set_motion_engaged(True)
+        assert wait(lambda: all(abs(x - 150) < 0.5 for x in a._target)), a._target
+        assert "SLOWED" not in a.flags and a.mode() == "MOVING"
+        a.set_range(30)                         # inside the slow zone: the description's taper
+        assert a.wait_until(lambda: "SLOWED" in a.flags), "the cap never acted"
+        cap = 50 + 100 * (30 - 12) / (60 - 12)
+        assert all(abs(x - cap) < 0.5 for x in a._target), a._target
+        a.set_range(5)                          # inside the creep: the description's creep, still driving
+        assert wait(lambda: all(abs(x - 50) < 0.5 for x in a._target)), a._target
+        assert a.mode() == "MOVING"
+        assert not [e for e in a.events if e.code in ("BLOCKED", "SLOWED")], a.events
+    finally:
+        halt.set()
+        if c.holds_control:
+            c.release()
+        w.close()
+
+
+def drive_state(cm, left, right, flags=()):
+    st = pb.State(mode="MOVING", flags=flags)
+    st.sensors.add(name="range", value=999 if cm is None else cm, valid=cm is not None)
+    st.actuators.add(name="left_wheel", applied=left)
+    st.actuators.add(name="right_wheel", applied=right)
+    return st
+
+
+def test_slow_zone_entries_count_driving_into_the_zone_not_the_flag():
+    """In the zone is the firmware's own condition for its cap: a range below slow_cm (Info.limits) with
+    the wheels net-forward, whether or not SLOWED shows (it shows only when the cap bites, and the
+    wander's speed is below the creep). One entry per rising edge, not per State in it, so a zero from
+    the twin (test_wander_sim.py) means the rover never drove into the zone, not that nobody looked."""
+    rec = ws.WanderRun(start=(0.0, 0.0, 0.0), run_dir=Path("."))
+    rec.on_state(drive_state(70, 50, 50))
+    assert rec.slow_zone_entries == 0 and rec.slow_cm is None, "nothing is a zone until an Info says so"
+    rec.on_info(pb.Info(limits={"slow_cm": "80", "creep_cm": "10", "creep_pwm": "60"}))
+    assert rec.slow_cm == 80.0
+    for st, in_zone in [
+            (drive_state(95, 50, 50), False),                   # outside
+            (drive_state(80, 50, 50), False),                   # at the edge: the cap starts below it
+            (drive_state(70, 50, 50), True),                    # forward inside: no SLOWED at this speed
+            (drive_state(70, 50, 50, flags=["SLOWED"]), True),  # the flag changes nothing
+            (drive_state(60, 50, 50), True),                    # still in it: no second entry
+            (drive_state(60, -50, 50), False),                  # a pivot is never capped
+            (drive_state(60, -50, -50), False),                 # nor backing off
+            (drive_state(60, 0, 0), False),                     # stopped
+            (drive_state(999, 50, 50), False),                  # no echo
+            (drive_state(70, 50, 50), True),                    # a second entry
+            (drive_state(None, 50, 50), False),                 # an invalid reading is no range
+    ]:
+        assert rec.in_slow_zone(st) is in_zone, (st, in_zone)
+        rec.on_state(st)
+    assert rec.slow_zone_entries == 2
+
+
+def test_an_unreadable_slow_cm_is_said_and_leaves_no_zone(capsys):
+    rec = ws.WanderRun(start=(0.0, 0.0, 0.0), run_dir=Path("."))
+    rec.on_info(pb.Info(limits={"slow_cm": "soon"}))
+    assert rec.slow_cm is None and "slow_cm 'soon' is not a number" in capsys.readouterr().err
+    rec.on_info(pb.Info(limits={}))
+    assert rec.slow_cm is None
 
 
 def test_driving_with_no_return_coming_nearer_is_stuck():
@@ -517,7 +629,7 @@ def instant_stops(changes):
     """CRUISEs that the stop rule ended within 1 s: SCAN chose what CRUISE would not drive."""
     return [(t0, s1) for (t0, st0, _), (t1, st1, s1) in zip(changes, changes[1:])
             if st0 == wd.CRUISE and st1 == wd.ESCAPE and t1 - t0 < 1.0
-            and ("in the way" in s1 or "stand-off" in s1)]
+            and ("in the way" in s1 or "inside the backstop" in s1)]
 
 
 @pytest.mark.parametrize("pan_range", [(-70.0, 70.0), (-15.0, 70.0)])

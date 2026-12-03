@@ -113,7 +113,7 @@ def rover_at_rest(mode: str, pan: float) -> pb.State:
         pb.Actuator(name="pan", commanded=pan, applied=pan, active=True)])
 
 
-@pytest.mark.parametrize("mode", ["IDLE", "LOW_PACK", "BLOCKED"])
+@pytest.mark.parametrize("mode", ["IDLE", "LOW_PACK", "NO_LINK"])
 def test_a_robot_at_rest_is_not_activity_until_an_actuator_moves(net, tmp_path, mode):
     rec = make_recorder(net, tmp_path)
     for _ in range(15):
@@ -128,6 +128,20 @@ def test_a_robot_at_rest_is_not_activity_until_an_actuator_moves(net, tmp_path, 
     rec.stop()
     (d,) = session_dirs(tmp_path)
     assert [r.message.actuators[2].applied for r in recorded(d) if r.key.endswith("/state")][-3:] == [31.0, 33.0, 35.0]
+
+
+def test_a_rover_creeping_at_the_range_cap_is_activity(net, tmp_path):
+    """MOVING with SLOWED and wheels holding steady at the cap: the rover is driving, not at rest."""
+    rec = make_recorder(net, tmp_path)
+    for _ in range(15):
+        net.send(net.key("rover", "state"), pb.State(
+            mode="MOVING", pack_v=10.2, flags=["MOVING", "SLOWED"], actuators=[
+                pb.Actuator(name="left_wheel", commanded=150, applied=60),
+                pb.Actuator(name="right_wheel", commanded=150, applied=60)]))
+        time.sleep(0.05)
+    time.sleep(0.3)
+    rec.stop()
+    assert len(session_dirs(tmp_path)) == 1, "a rover creeping along must be recorded"
 
 
 def test_activity_starts_recording_with_preroll(net, tmp_path):
@@ -159,7 +173,7 @@ def test_pause_after_idle_and_resume_makes_second_segment(net, tmp_path):
     for i in range(5):  # paused: not written (preroll keeps only the last 0.5 s)
         net.send(net.key("r1", "state"), pb.State(mode="IDLE", pack_v=100.0 + i))
         time.sleep(0.25)
-    net.send(net.key("r1", "event"), pb.Event(code="BLOCKED", severity=pb.SEVERITY_WARNING, text="x"))
+    net.send(net.key("r1", "event"), pb.Event(code="CMD_TIMEOUT", severity=pb.SEVERITY_INFO, text="x"))
     time.sleep(0.6)
     time.sleep(0.8)
     assert net.states[-1].recording is True

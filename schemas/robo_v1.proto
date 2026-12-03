@@ -53,11 +53,11 @@ message Sensor {
 // robot/<id>/state
 message State {
   Header header = 1;
-  string mode = 2;                 // robot's own state name, e.g. "IDLE", "MOVING", "BLOCKED", "LOW_PACK", "NO_LINK"
+  string mode = 2;                 // robot's own state name, e.g. "IDLE", "MOVING", "LOW_PACK", "NO_LINK"
   repeated Actuator actuators = 3;
   repeated Sensor sensors = 4;
   float pack_v = 5;
-  repeated string flags = 6;       // active limit/fault flags, e.g. "BLOCKED", "LOW_PACK", "CMD_TIMEOUT"
+  repeated string flags = 6;       // active limit/fault flags, e.g. "SLOWED", "LOW_PACK", "CMD_TIMEOUT"
   float loop_time_ms = 7;          // firmware loop time
   uint32 deadline_misses = 8;
   float firmware_link_age_ms = 9;  // since the adapter last heard the firmware
@@ -76,7 +76,7 @@ enum Severity {
 message Event {
   Header header = 1;
   Severity severity = 2;
-  string code = 3;   // stable, e.g. "CONTROL_TAKEN", "CONTROL_DENIED", "STOP", "HOME", "BLOCKED", "FIRMWARE_ERROR"
+  string code = 3;   // stable, e.g. "CONTROL_TAKEN", "CONTROL_DENIED", "STOP", "HOME", "FIRMWARE_ERROR"
   string text = 4;
 }
 

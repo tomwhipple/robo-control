@@ -47,12 +47,42 @@ class WanderRun:
     final_state: pb.State | None = None
     final_control: pb.ControlState | None = None
     controller_id: str = ""
+    # Entries into the firmware's slow zone: a State whose range reads below slow_cm (Info.limits, the
+    # firmware's Hello) while its applied wheels are net-forward, which is the condition of its cap.
+    # Counted on the rising edge. The SLOWED flag is not what is counted: it shows only when the cap
+    # bites, and the wander's speed is below the creep. The wander's own stop distances lie beyond the
+    # zone, so a cruise should never enter it.
+    slow_cm: float | None = None     # from Info.limits; None until an Info says
+    slow_zone_entries: int = 0
+    _in_zone: bool = False           # the last State seen was in the zone
 
     def count_notes(self, prefix: str) -> int:
         return sum(1 for _, n in self.notes if n.startswith(prefix))
 
     def count_events(self, code: str) -> int:
         return sum(1 for _, c, _ in self.events if c == code)
+
+    def on_info(self, m: pb.Info) -> None:
+        raw = m.limits.get("slow_cm")
+        if not raw:
+            return
+        try:
+            self.slow_cm = float(raw)
+        except ValueError:
+            print(f"wander_sim: Info.limits slow_cm {raw!r} is not a number; no slow zone is counted",
+                  file=sys.stderr, flush=True)
+
+    def in_slow_zone(self, m: pb.State) -> bool:
+        rng = next((s for s in m.sensors if s.name == "range"), None)
+        if self.slow_cm is None or rng is None or not rng.valid or not rng.value < self.slow_cm:
+            return False
+        return sum(a.applied for a in m.actuators if a.name in ("left_wheel", "right_wheel")) > 0
+
+    def on_state(self, m: pb.State) -> None:
+        zone = self.in_slow_zone(m)
+        if zone and not self._in_zone:
+            self.slow_zone_entries += 1
+        self._in_zone = zone
 
     def metrics(self, room: Room) -> dict[str, Any]:
         xy = [(x, y) for _, x, y, _ in self.path]
@@ -71,7 +101,7 @@ class WanderRun:
             "quadrants": sorted({room.quadrant(x, y) for x, y in xy} - {""}),
             "regions": sorted({room.region(x, y) for x, y in xy} - {""}),
             "states": {s: self.count_notes(s + ":") for s in ("SCAN", "TURN", "CRUISE", "ESCAPE", "WAIT")},
-            "blocked_events": self.count_events("BLOCKED"),
+            "slow_cm": self.slow_cm, "slow_zone_entries": self.slow_zone_entries,
         }
 
 
@@ -128,8 +158,19 @@ def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wa
                     lambda k, m: rec.notes.append((time.monotonic() - t0, m.text)) if m.author == "wander" else None)
         b.subscribe(f"{ns}/robot/rover/event",
                     lambda k, m: rec.events.append((time.monotonic() - t0, m.code, m.text)))
-        b.subscribe(f"{ns}/robot/rover/state", lambda k, m: last.__setitem__("state", m))
+        def on_info(_key: str, m: pb.Info) -> None:
+            last["info"] = m
+            rec.on_info(m)
+
+        b.subscribe(f"{ns}/robot/rover/info", on_info)
+
+        def on_state(_key: str, m: pb.State) -> None:
+            last["state"] = m
+            rec.on_state(m)
+
+        b.subscribe(f"{ns}/robot/rover/state", on_state)
         b.subscribe(f"{ns}/robot/rover/control/state", lambda k, m: last.__setitem__("control", m))
+        _wait(lambda: last.get("info") is not None, 30, "an Info", launcher)   # the slow zone, from its limits
         _wait(lambda: last.get("state") is not None and last["state"].mode == "IDLE", 30, "an IDLE State")
         summary = run_dir / "summary.json"
         wenv = launch.stack_env(dict(clean, ROBO_CONFIG_DIR=str(cfg)))
@@ -183,7 +224,7 @@ def report(rec: WanderRun, room: Room, png: Path | None, title: str) -> dict[str
                  f"below-sensor crate: {m['min_clearance_hidden_m'] * 100:.0f} cm",
                  f"quadrants {' '.join(m['quadrants'])}; 3x3 regions {' '.join(m['regions'])}",
                  "states entered: " + ", ".join(f"{k} {v}" for k, v in m["states"].items() if v),
-                 f"BLOCKED events {m['blocked_events']}", f"exit code {rec.exit_code}"]
+                 f"in the firmware's slow zone {m['slow_zone_entries']} times", f"exit code {rec.exit_code}"]
         plot(room, [(x, y, yaw) for _, x, y, yaw in rec.path], png, title, lines)
     return m
 
