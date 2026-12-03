@@ -41,7 +41,7 @@ The piece carries no id label: the id is the tag's own code.
 
 The lab cameras are the ones in `cameras.json` in the settings directory (the bench cameras of
 [recording.md](recording.md#bench-cameras-lab-server)), read from the relay on mira. The bench camera for poses is
-the **eMeet** (`emeet`, 1280×720 through the relay), mounted above and behind the near end of the board, looking
+the **eMeet** (`emeet`, 1920×1080 through the relay), mounted above and behind the near end of the board, looking
 down along it. The Brio is not connected at present; the Sony is context video only.
 
 **Intrinsics.** A camera's focal length, principal point and lens distortion are in
@@ -73,8 +73,8 @@ stream; when recording pauses or ends it lets go of it, so the relay can close t
 
 1. **Detection**: OpenCV's aruco module (tag36h11, the biped's detector settings) over the whole frame without
    corner refinement, then each tag's corners refined by the AprilTag method in a window around it. On the
-   synthetic tests this is as accurate as refining over the whole frame (which costs ~100 ms per 720p frame on
-   mira whether or not a tag is in it) at about 20 ms. Tags with an edge under 12 px are ignored.
+   synthetic tests this is as accurate as refining over the whole frame (which costs about 170 ms per 1080p frame on
+   mira whether or not a tag is in it) at about 15 ms. Tags with an edge under 12 px are ignored.
 2. **The camera's pose** in the lab frame from the reference tags' corners averaged over the last 30 frames that
    showed them (the camera is fixed; the average starts again when they jump by more than 4 px, i.e. the camera
    moved). It is kept while a robot hides the references, for up to 60 s (`reference_age_s` says how long).
@@ -90,10 +90,11 @@ stream; when recording pauses or ends it lets go of it, so the relay can close t
 | `<ns>/lab/camera/<camera>/tags` | `LabTags`: every tag in the frame (id, role, centre, size in px), whether the camera is located and where (m), `calibrated`, frame size, processing time, skipped frames | each processed frame |
 
 **Times.** A message's `header.source_time_ns` is its frame's: the camera's capture time when the stream carries
-one (`X-Timestamp-Ns`), else its receipt at the lab server (`timestamp_source: receipt`), as for the bench video.
-The relay passes no camera times, so bench poses are late by the USB, ffmpeg and HTTP latency (tens of ms, not
-measured), like the bench video's frame times. The logger records both keys (it records everything; these are not
-activity), so a session holds the pose track with its frames' times; `bus.mcap`'s `publish_time` is that time.
+one (`X-Timestamp-Ns`; the relay stamps each of the eMeet's frames with the kernel's V4L2 buffer time, so the bench
+poses carry their frames' times, as the bench video does), else its receipt at the lab server (`timestamp_source:
+receipt`: the Sony's re-encoded stream, late by the USB, ffmpeg and HTTP latency). The logger records both keys (it
+records everything; these are not activity), so a session holds the pose track with its frames' times;
+`bus.mcap`'s `publish_time` is that time.
 History draws them: the lab frame from above, the paths and the pose plots
 ([recording.md](recording.md#opening-a-session)).
 
@@ -104,9 +105,9 @@ view, f = 1050 px) it is found in 23 of 24 poses at 15–19 px: position within 
 0.35° median, 3.5° worst (the worst positions are along the line of sight). For comparison the same arc with a
 100 mm tag at 1280×720 (28–31 px) gives 3 mm median, 10 mm worst, 0.2° median, 1° worst; an 80 mm tag gives 5 mm
 and 16 mm. The 40 mm tag is seen down to a 12 px edge at f·40/12: about 2.4 m at 1280×720 (nominal f = 734 px),
-about 3.7 m at 1920×1080 (f = 1101 px); its error grows toward that range, so the rover's pose from this tag needs
-the eMeet at 1080p or better (the relay's resolution for the eMeet is set outside this repo, in the relay's
-camera presets). With nominal intrinsics expect a few percent
+about 3.7 m at 1920×1080 (f = 1101 px), which is what the relay delivers the eMeet at (its presets are the biped
+repo's `tools/cam_relay.py`); its error grows toward that range, so the rover's pose from this tag wants the camera
+kept at 1080p or better. With nominal intrinsics expect a few percent
 of the distance from tag 20. On the real 11-16 biped frames (1080p) the pipeline reproduces the biped tool's
 numbers: tags 11 and 12 together reproject at 7.7 px under the nominal torso mounts (rejected, as the biped's
 `calibrate.py` warns), tag 11 alone gives the same torso position in two frames of the same scene to 2 mm.
