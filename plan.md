@@ -83,10 +83,11 @@ records each host's state. Every message has a source time; the logger adds rece
 
 The rover's microcontroller: each state line carries the ATmega's `millis()`, and `roverd` maps that
 onto the Pi's clock, which is better than stamping at receipt. The aLaMode's battery-backed RTC is a
-DS3234 (an SPI part) whose job is to give the Pi the date when it boots without a network; it is not a
-source of millisecond timestamps, and the Pi gets time from NTP whenever it is on the lab network. The
-rover's design also keeps SPI off because D12 is shared with the motor shield, which likely makes the
-RTC unusable as wired (not confirmed against the aLaMode schematic).
+DS3231 on the Pi's I2C bus (0x68, through the board's level translator; checked on the rover
+2026-12-04, where an earlier note here had it as an SPI part that the rover's wiring ruled out). Its
+job is to give the Pi the right time from boot, before NTP answers or with no network: the rover's
+`make deploy` enables it, the kernel sets the system clock from it when its driver loads and writes
+NTP time back to it while the Pi is synchronised. It is not a source of millisecond timestamps.
 
 **Recording.** The logger subscribes to everything and writes one session directory: an MCAP of bus
 messages and a manifest (label, notes, robots, firmware/schema/description commits, clock states, and

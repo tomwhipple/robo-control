@@ -108,7 +108,7 @@ duplicated without a requirement.
     advertises it over DHCP. The lab server's chrony follows public pools instead, and nothing there
     configures the server or the Pi. Whether the router play has been applied was not confirmed.
     Correction to the above: the ATmega does have a clock of sorts (`millis()`), and the aLaMode has
-    a DS3234 RTC; see plan.md §2, Time.
+    a DS3231 RTC; see plan.md §2, Time.
 
 12. **Video timestamps: SHOULD is too weak for the stated use.** Showing a bus event beside the nearest
     frame needs a capture time per frame. The bench webcams have it (per-frame `.pts`, kernel stamps);
