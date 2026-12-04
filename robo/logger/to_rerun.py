@@ -10,7 +10,13 @@ Entity layout, per robot `<id>`:
   /robots/<id>/camera/<name>                                 the recorded camera frame at the cursor (SourceTime = capture time)
   /robots/<id>/log, /session/log                             events, stops, control changes, notes
   /robots/<id>/lab/position/{x_m,y_m}, .../lab/heading/{yaw_deg,ambiguous}   the robot's lab pose (LabPose)
+  /robots/<id>/slam/{x_m,y_m,yaw_rad}                        the robot's own estimate in its map frame (PoseEstimate)
   /bus/...                                                   every message as one text line, by message type
+The robot's own map (docs/interfaces.md §9), in the map frame, z up, drawn from above, one per robot that has one:
+  /map/<id>/grid                                             the occupancy grid as a textured quad, redrawn per revision
+  /map/<id>/path/<k>, .../position, .../heading              its estimated path (pieces as in the lab frame), the robot
+  /map/<id>/stations, .../edges                              the station graph, redrawn when poses are corrected
+  /map/<id>/objects                                          the labelled objects' footprints, with label and confidence
 The lab frame (docs/lab-tags.md), shared by all robots, z up, drawn from above:
   /lab/tag20, /lab/tag20/arrow                               the origin tag (static)
   /lab/robots/<id>/{position,heading}                        the robot at the cursor
@@ -46,6 +52,7 @@ from google.protobuf import text_format
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
+from robo import slam
 from robo.logger import reader
 
 APP_ID = "robo-control history"
@@ -80,6 +87,7 @@ class RobotShape:
     channels: set[str] = field(default_factory=set)
     cameras: set[str] = field(default_factory=set)
     lab: bool = False  # has a lab pose (LabPose)
+    slam: bool = False  # publishes its own pose estimate or map (PoseEstimate, MapTiles, ...)
 
 
 class Shape(dict[str, RobotShape]):
@@ -145,6 +153,9 @@ def update_shape(shape: Shape, key: str, msg: Any) -> bool:
             if c not in s.channels:
                 s.channels.add(c)
                 new = True
+    elif topic == "pose" or topic.startswith("map/"):
+        if not s.slam:
+            s.slam = new = True
     return new
 
 
@@ -213,6 +224,13 @@ class Converter:
         self._note = ""
         self._located: dict[str, bool] = {}
         self._camera_at: dict[str, tuple[float, float, float]] = {}
+        self._map: dict[str, slam.MapMirror] = {}
+        self._stations: dict[str, slam.SnapshotAssembler] = {}
+        self._objects: dict[str, slam.SnapshotAssembler] = {}
+        self._map_static: set[str] = set()
+        self._map_path: dict[str, tuple[int, list[tuple[float, float, float]], int]] = {}
+        self._pose_state: dict[str, str] = {}
+        self._need_full: dict[str, bool] = {}
 
     @staticmethod
     def _summary(msg: Any) -> str:
@@ -253,6 +271,23 @@ class Converter:
             self._control_state(rid or "", msg, src, log_ns)
         elif topic == "session/note":
             e.text(ep("session", "log"), src, log_ns, f"[{msg.author}] {msg.text}")
+        elif rid and topic == "pose":
+            level = "TRACE"
+            self._slam_pose(rid, msg, src, log_ns)
+        elif rid and topic == "map/tiles":
+            level = "TRACE"
+            self._slam_tiles(rid, msg, src, log_ns)
+        elif rid and topic == "map/stations":
+            level = "TRACE"
+            self._slam_stations(rid, msg, src, log_ns)
+        elif rid and topic == "map/objects":
+            level = "TRACE"
+            self._slam_objects(rid, msg, src, log_ns)
+        elif rid and topic == "map/keyframe":
+            level = "TRACE"
+            e.text(ep("robots", rid, "log"), src, log_ns,
+                   f"keyframe {msg.id} at station {msg.station_id}, pan {math.degrees(msg.pan_rad):.0f} deg: "
+                   f"{msg.image_url}", "TRACE")
         elif rid is None and (lab := _lab_topic(topic)):
             level = "TRACE"
             if lab[0] == "pose":
@@ -313,6 +348,112 @@ class Converter:
         for path, arch in items:
             rr.log(path, arch)
         rr.reset_time()
+
+    @staticmethod
+    def _stamp(msg: Any, src: int) -> int:
+        """The time a message's own stamp gives, when it is on UTC (else the header's time)."""
+        ns = int(getattr(msg, "stamp_ns", 0))
+        return ns if ns and msg.stamp_clock != pb.TIME_BASE_BOOT else src
+
+    def _map_setup(self, rid: str) -> None:
+        if rid not in self._map_static:
+            self._map_static.add(rid)
+            rr.log(ep("map", rid), rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+
+    def _slam_pose(self, rid: str, m: pb.PoseEstimate, src: int, log: int) -> None:
+        e = self.e
+        self._map_setup(rid)
+        t = self._stamp(m, src)
+        base = ("robots", rid, "slam")
+        e.scalar(ep(*base, "x_m"), t, log, m.map_pose.x_m, COMMANDED, "x_m")
+        e.scalar(ep(*base, "y_m"), t, log, m.map_pose.y_m, APPLIED, "y_m")
+        e.scalar(ep(*base, "yaw_rad"), t, log, m.map_pose.yaw_rad, MEASURED, "yaw_rad")
+        flags = ",".join(m.flags)
+        state = pb.PoseState.Name(m.state).removeprefix("POSE_") + (f" ({flags})" if flags else "")
+        if self._pose_state.get(rid) != state:
+            self._pose_state[rid] = state
+            e.state(ep("robots", rid, "status", "pose"), t, log, state)
+        p = (m.map_pose.x_m, m.map_pose.y_m, 0.01)
+        color = robot_color(rid)
+        k, pts, last = self._map_path.get(rid, (0, [], t))
+        if pts and t - last > PATH_BREAK_NS:
+            k, pts = k + 1, []
+        pts.append(p)
+        self._map_path[rid] = (k + 1, [p], t) if len(pts) >= PATH_PIECE * 6 else (k, pts, t)
+        self._log_at(t, log,
+                     (ep("map", rid, "path", str(k)), rr.LineStrips3D([pts], colors=[color])),
+                     (ep("map", rid, "position"),
+                      rr.Points3D([p], radii=[0.03], colors=[color], labels=[rid], show_labels=True)),
+                     (ep("map", rid, "heading"),
+                      rr.Arrows3D(origins=[p], vectors=[(HEADING_M * math.cos(m.map_pose.yaw_rad),
+                                                         HEADING_M * math.sin(m.map_pose.yaw_rad), 0.0)],
+                                  colors=[color])))
+
+    def _slam_tiles(self, rid: str, m: pb.MapTiles, src: int, log: int) -> None:
+        self._map_setup(rid)
+        mirror = self._map.setdefault(rid, slam.MapMirror())
+        rev = mirror.revision
+        if not mirror.apply(m):
+            # A gap (a revision lost, or a recording that began after the map did): the next full message
+            # settles it; say so once, and draw nothing from a map known to be incomplete.
+            if not self._need_full.get(rid):
+                self._need_full[rid] = True
+                self.e.text(ep("robots", rid, "log"), src, log,
+                            f"map revision {m.revision} does not follow {rev}: waiting for a full map", "WARN")
+            return
+        self._need_full[rid] = False
+        if mirror.revision == rev:
+            return                                      # a part: the revision is not complete yet
+        got = mirror.array("occupancy")
+        if got is None:
+            return
+        raw, x0, y0 = got
+        v = np.clip(128 - raw.astype(np.int16) * 4, 0, 255).astype(np.uint8)      # unknown grey, free white, occupied black
+        img = np.stack([v, v, v], axis=-1)
+        stuck = mirror.array("stuck")
+        if stuck is not None:
+            sx0, sy0 = (stuck[1] - x0), (stuck[2] - y0)
+            h, w = stuck[0].shape
+            if 0 <= sx0 and 0 <= sy0 and sy0 + h <= img.shape[0] and sx0 + w <= img.shape[1]:
+                region = img[sy0:sy0 + h, sx0:sx0 + w]
+                region[stuck[0] > 0] = (214, 39, 40)
+        cell = mirror.cell_m
+        xa, ya, xb, yb = x0 * cell, y0 * cell, (x0 + raw.shape[1]) * cell, (y0 + raw.shape[0]) * cell
+        quad = rr.Mesh3D(vertex_positions=[(xa, ya, 0.0), (xb, ya, 0.0), (xb, yb, 0.0), (xa, yb, 0.0)],
+                         triangle_indices=[(0, 1, 2), (0, 2, 3)], vertex_texcoords=[(0, 0), (1, 0), (1, 1), (0, 1)],
+                         albedo_texture=img, vertex_normals=[(0.0, 0.0, 1.0)] * 4)
+        self._log_at(self._stamp(m, src), log, (ep("map", rid, "grid"), quad))
+
+    def _slam_stations(self, rid: str, m: pb.MapStations, src: int, log: int) -> None:
+        whole = self._stations.setdefault(rid, slam.SnapshotAssembler("stations", "edges")).add(m)
+        if whole is None:
+            return
+        self._map_setup(rid)
+        at = {s.id: (s.pose.x_m, s.pose.y_m, 0.02) for s in whole.stations}
+        edges = [[at[x.from_id], at[x.to_id]] for x in whole.edges if x.from_id in at and x.to_id in at]
+        color = robot_color(rid)
+        items: list[tuple[str, Any]] = [(ep("map", rid, "stations"), rr.Points3D(
+            list(at.values()), radii=[0.025], colors=[color], labels=[f"station {i}" for i in at], show_labels=False))]
+        items.append((ep("map", rid, "edges"), rr.LineStrips3D(edges, colors=[GREY]) if edges
+                      else rr.Clear(recursive=False)))
+        self._log_at(src, log, *items)
+
+    def _slam_objects(self, rid: str, m: pb.MapObjects, src: int, log: int) -> None:
+        whole = self._objects.setdefault(rid, slam.SnapshotAssembler("objects")).add(m)
+        if whole is None:
+            return
+        self._map_setup(rid)
+        strips, labels = [], []
+        for o in whole.objects:
+            c, s_ = math.cos(o.yaw_rad), math.sin(o.yaw_rad)
+            hx, hy = o.size_x_m / 2, o.size_y_m / 2
+            ring = [(o.x_m + c * px - s_ * py, o.y_m + s_ * px + c * py, 0.03)
+                    for px, py in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy), (-hx, -hy))]
+            strips.append(ring)
+            labels.append(f"{o.label} {o.confidence:.2f}")
+        self._log_at(src, log, (ep("map", rid, "objects"), rr.LineStrips3D(strips, colors=[ORANGE], labels=labels,
+                                                                         show_labels=True)
+                                if strips else rr.Clear(recursive=False)))
 
     def _lab_setup(self) -> None:
         """The lab frame and tag 20, once the first lab message arrives (a session without any has no /lab)."""
@@ -442,6 +583,16 @@ def _lab_column(shape: dict[str, RobotShape], window: Window) -> rrb.Container |
     return rrb.Vertical(*views, row_shares=[4] + [1] * (len(views) - 1), name="lab")
 
 
+def _map_views(shape: dict[str, RobotShape]) -> list[rrb.View]:
+    """Each robot's own map from above (its map frame, not the lab's: the two are not related)."""
+    return [rrb.Spatial3DView(
+        origin=ep("map", rid), name=f"{rid}: its map from above (m), x right, y up",
+        line_grid=rrb.LineGrid3D(visible=True, spacing=0.5, plane=rr.components.Plane3D.XY),
+        eye_controls=rrb.EyeControls3D(kind=rrb.components.Eye3DKind.Orbital, position=(0.0, 0.0, 6.0),
+                                       look_target=(0.0, 0.0, 0.0), eye_up=(0.0, 1.0, 0.0)))
+        for rid in sorted(shape) if shape[rid].slam]
+
+
 def build_blueprint(shape: dict[str, RobotShape], window_s: float = DEFAULT_WINDOW_S,
                     raw_messages: bool = True) -> rrb.Blueprint:
     """The same layout for a recorded session and the live bus. The time cursor opens at the newest data and
@@ -460,6 +611,8 @@ def build_blueprint(shape: dict[str, RobotShape], window_s: float = DEFAULT_WIND
         if s.lab:
             plots += [_plot(ep(*base, "lab", "position"), "lab position: x_m / y_m", window),
                       _plot(ep(*base, "lab", "heading"), "lab heading: yaw_deg (x: ambiguous)", window)]
+        if s.slam:
+            plots += [_plot(ep(*base, "slam"), "map pose: x_m / y_m / yaw_rad", window)]
         plots += [_plot(ep(*base, "health", h), h, window) for h in ("pack_v", "loop_time_ms", "link_age_ms")]
         timelines = rrb.StateTimelineView(
             origin="/", name="mode, flags, control, actuator activity", time_ranges=window.visible(),
@@ -484,6 +637,9 @@ def build_blueprint(shape: dict[str, RobotShape], window_s: float = DEFAULT_WIND
     lab = _lab_column(shape, window)
     if lab is not None:
         body = rrb.Horizontal(body, lab, column_shares=[3, 2]) if tabs else lab
+    maps = _map_views(shape)
+    if maps:
+        body = rrb.Horizontal(body, *maps, column_shares=[3] + [2] * len(maps))
     return rrb.Blueprint(body, rrb.TimePanel(timeline=SRC, expanded=True, play_state=rrb.components.PlayState.Following),
                          rrb.SelectionPanel(state="collapsed"))
 

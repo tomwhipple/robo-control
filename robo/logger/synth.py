@@ -23,10 +23,11 @@ def _hdr(t: int, seq: int) -> pb.Header:
 
 
 def write_demo_session(directory: str | Path, robot: str = "rover", seconds: float = 12.0, rate_hz: float = 20.0,
-                       t0_ns: int = T0_NS, lab: bool = False) -> Path:
+                       t0_ns: int = T0_NS, lab: bool = False, slam: bool = False) -> Path:
     """Write one finalised session directory (no bus needed) and return its path.
 
-    `lab`: the tag service's messages too (`lab_messages`), the robot driving one lap of a circle in the lab frame."""
+    `lab`: the tag service's messages too (`lab_messages`), the robot driving one lap of a circle in the lab frame.
+    `slam`: the robot's own pose and map too (robo/testing/slam_fake.py: a small room, stations, keyframes, objects)."""
     rec = Recorder(_NullBus(), directory, idle_s=1e6, preroll_s=0.0)  # type: ignore[arg-type]
     rec.sessions_dir.mkdir(parents=True, exist_ok=True)
     key = lambda topic: robo_bus.robot_key(robot, topic)  # noqa: E731
@@ -50,7 +51,12 @@ def write_demo_session(directory: str | Path, robot: str = "rover", seconds: flo
     put("event", pb.Event(severity=pb.SEVERITY_INFO, code="CONTROL_TAKEN", text="console"), t0_ns + 21_000_000)
     put("!note", pb.Note(author="tw", text="demo run start"), t0_ns + 30_000_000)
     n = int(seconds * rate_hz)
-    lab_msgs = iter(lab_messages(robot, t0_ns + 100_000_000, seconds) if lab else ())
+    extra = lab_messages(robot, t0_ns + 100_000_000, seconds) if lab else []
+    if slam:
+        from robo.testing.slam_fake import FakeSlam
+        extra = sorted(extra + FakeSlam(robot).messages(seconds, t0_ns + 100_000_000, full_period_s=seconds / 3,
+                                                        snapshot_period_s=seconds / 3), key=lambda m: m[2])
+    lab_msgs = iter(extra)
     pending = next(lab_msgs, None)
     for i in range(n):
         t = t0_ns + 100_000_000 + int(i * 1e9 / rate_hz)

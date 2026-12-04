@@ -342,3 +342,222 @@ message LabTags {
   uint32 skipped = 13;          // frames the camera sent that were not processed (busy), since the last LabTags
   string timestamp_source = 14;
 }
+
+// ---- A robot's own map and pose (docs/interfaces.md section 9; design: rover-bot docs/slam.md) ----------------
+// Not specific to one robot: any robot that localises itself and maps its surroundings publishes these on its
+// own keys. All coordinates are metres and radians in a 2-D map frame, x forward at yaw 0, y left, yaw
+// counter-clockwise, as for LabPose's floor view. Additive: nothing above this line changed.
+
+// Which clock a stamp inside a message is on. Header.source_time_ns is always UTC (the publisher's wall clock);
+// a stamp that says BOOT is on the publisher's monotonic clock since boot instead and is related to UTC only by
+// the Header of the same message (it was taken a moment before that Header's time).
+enum TimeBase {
+  TIME_BASE_UNSPECIFIED = 0;   // not stated: read as UTC
+  TIME_BASE_UTC = 1;           // nanoseconds since the Unix epoch; whether it is synchronised is Header.synced
+  TIME_BASE_BOOT = 2;          // nanoseconds since the publisher booted
+}
+
+message Pose2D {
+  float x_m = 1;
+  float y_m = 2;
+  float yaw_rad = 3;           // counter-clockwise from x, in (-pi, pi]
+}
+
+enum PoseState {
+  POSE_STATE_UNSPECIFIED = 0;
+  POSE_TRACKING = 1;           // the estimate is being corrected by measurements
+  POSE_SLIPPING = 2;           // driven harder than the motion seen explains; the uncertainty has been raised
+  POSE_STUCK = 3;              // driven, but not moving
+  POSE_LOST = 4;               // the estimate cannot be trusted; map_pose is the last good one
+}
+
+// robot/<id>/pose: the robot's estimate of where it is. Best effort, drop on congestion; 15 Hz.
+// Each message stands alone: the newest replaces the last.
+message PoseEstimate {
+  Header header = 1;
+  string map_id = 2;              // the map frame map_pose is in; a new map is a new id, and the frame jumps
+  uint64 map_revision = 3;        // the map's revision the pose was corrected against (MapTiles.revision)
+  uint64 stamp_ns = 4;            // the moment the estimate is for (the newest measurement in it), not publication
+  TimeBase stamp_clock = 5;       // the clock stamp_ns is on
+  Pose2D map_pose = 6;            // in the map frame: corrected, so it can jump when the map is corrected
+  Pose2D odom_pose = 7;           // in the odometry frame: continuous, drifts, restarts at zero with the robot
+  // 3x3 covariance of (x, y, yaw) of map_pose, row-major, nine values (m^2, m*rad, rad^2); empty = not known.
+  repeated float covariance = 8;
+  float forward_mps = 9;          // speed along the robot's heading
+  float turn_radps = 10;          // turn rate, counter-clockwise positive
+  // What the robot has learned about the floor under it, by stable name: the rover publishes "gain_left",
+  // "gain_right" (m/s per volt) and "deadband_v". A robot adds names; a consumer ignores those it does not know.
+  map<string, float> surface_gains = 11;
+  PoseState state = 12;           // the worst of `flags`: LOST, else STUCK, else SLIPPING, else TRACKING
+  // Active conditions, stable codes: "STUCK", "SLIP", "VISION_LOST" (no usable camera: the wheels carry the pose),
+  // "LOST". A robot may add codes.
+  repeated string flags = 13;
+  // Which measurements contributed to this estimate, from "wheels", "camera", "sonar", "imu", "tag"; the
+  // docs write them joined: "camera+sonar+imu".
+  repeated string sources = 14;
+}
+
+// One layer of a map: a name, how its cells are stored, and what the numbers mean. A new layer is a new name
+// and a LayerSpec; nothing in the schema changes. Layers the rover publishes: "occupancy" (int8 log-odds of
+// occupied, scale 0.1: 0 = unknown, + occupied, - free), "surface_gain" (uint8, scale 0.01 of the forward gain
+// in m/s per volt, 0 = not known), "stuck" (uint8, 0 = none, 1 = an obstacle found by getting stuck) and
+// "seen" (uint8 count of how often a cell was in view, saturating at 255).
+enum CellType {
+  CELL_TYPE_UNSPECIFIED = 0;
+  CELL_INT8 = 1;
+  CELL_UINT8 = 2;
+  CELL_INT16 = 3;              // little-endian
+  CELL_UINT16 = 4;
+  CELL_FLOAT32 = 5;
+}
+
+message LayerSpec {
+  string name = 1;
+  CellType type = 2;
+  float scale = 3;             // value = raw * scale + offset; 0 is read as 1
+  float offset = 4;
+  string unit = 5;             // "log-odds", "m/s/V", "count", "" for a flag
+  // The raw value of a cell nobody has written (a tile that is absent is all this). 0 for every layer above.
+  int32 unknown_raw = 6;
+}
+
+message MapTile {
+  sint32 tx = 1;               // tile column and row: cell (cx, cy) of the map is in tile (floor(cx/n), floor(cy/n))
+  sint32 ty = 2;               // for n = MapTiles.tile_cells; negative tiles exist (the map grows every way)
+  string layer = 3;            // a LayerSpec.name of the same message
+  // tile_cells * tile_cells cells, row-major with x fastest and y = the tile's lowest row first, each cell as its
+  // LayerSpec.type, then compressed as MapTiles.compression says.
+  bytes cells = 4;
+}
+
+enum TileCompression {
+  TILE_COMPRESSION_UNSPECIFIED = 0;   // read as NONE
+  TILE_NONE = 1;
+  TILE_ZLIB = 2;                      // zlib (RFC 1950) of the cell bytes
+}
+
+// robot/<id>/map/tiles: the map's grid in tiles of tile_cells x tile_cells cells, changed tiles only. Cell (cx, cy)
+// covers x in [cx, cx+1) * cell_m, y likewise, in the map frame; the origin is where the map began. A tile
+// exists once the robot has reached it; a missing tile is unknown.
+//
+// Revisions. The map has a revision that rises with every change. A message brings the map from `base_revision`
+// to `revision`; a `full` one has base_revision 0 and carries every tile of every layer, replacing the whole
+// map. A holder of any other revision than base_revision has missed something and asks (below) or waits for the
+// next full message, which the robot sends every 60 s. A revision too big for one message is sent in `parts` of
+// them, all with the same base_revision and revision; the holder moves to `revision` when it has every part.
+//
+// Delivery: reliable, dropped (never blocking the publisher) on congestion; at most one revision a second.
+// Query: a Zenoh query on this key with a MapRequest is answered with the whole map as one or more `full`
+// MapTiles, each the size of any other.
+message MapTiles {
+  Header header = 1;
+  string map_id = 2;
+  uint64 revision = 3;
+  uint64 base_revision = 4;
+  bool full = 5;
+  float cell_m = 6;               // 0.05 on the rover
+  uint32 tile_cells = 7;          // 64 on the rover
+  TileCompression compression = 8;
+  repeated LayerSpec layers = 9;  // every layer the tiles below use, and, in a full message, every layer there is
+  repeated MapTile tiles = 10;
+  uint32 part = 11;               // 1-based; 0 is read as 1
+  uint32 parts = 12;              // 0 is read as 1
+  uint64 stamp_ns = 13;           // when the newest change in this revision was made
+  TimeBase stamp_clock = 14;
+}
+
+// The query on robot/<id>/map/tiles (and, with the same meaning, on map/stations and map/objects).
+message MapRequest {
+  Header header = 1;
+  string map_id = 2;              // empty = the map the robot is on
+  repeated string layers = 3;     // tiles only: just these layers; empty = all
+}
+
+message StationEdge {
+  uint32 from_id = 1;
+  uint32 to_id = 2;
+  string kind = 3;                // "odometry" (consecutive stations), "match" (the same place seen again)
+  Pose2D relative = 4;            // `to` in the frame of `from`, as measured
+  float sigma_m = 5;              // how far the measurement may be off
+}
+
+message Station {
+  uint32 id = 1;                  // rising, never reused within a map
+  Pose2D pose = 2;                // map frame, as corrected as of MapStations.revision
+  uint64 stamp_ns = 3;            // when the robot stopped there (MapStations.stamp_clock)
+  repeated uint32 keyframe_ids = 4;  // the Keyframes taken there
+}
+
+// robot/<id>/map/stations: the skeleton of the map, the whole graph every time (so a late subscriber needs
+// nothing else, and a correction redraws the path). Sent when a station is added or poses are corrected, and
+// every 30 s. Reliable, dropped on congestion. A graph too big for one message is sent in `parts`, as MapTiles.
+message MapStations {
+  Header header = 1;
+  string map_id = 2;
+  uint64 revision = 3;            // the map revision the poses were corrected against
+  repeated Station stations = 4;
+  repeated StationEdge edges = 5;
+  uint32 part = 6;
+  uint32 parts = 7;
+  TimeBase stamp_clock = 8;       // the clock of every Station.stamp_ns
+}
+
+// The camera a Keyframe was taken with, enough to turn a pixel into a bearing and, with the mount, a floor point.
+message CameraModel {
+  string name = 1;                // as Info.cameras
+  uint32 width = 2;
+  uint32 height = 3;
+  float fx = 4;                   // pixels
+  float fy = 5;
+  float cx = 6;
+  float cy = 7;
+  string distortion_model = 8;    // "" = none, "plumb_bob" (k1 k2 p1 p2 k3), "equidistant"
+  repeated float distortion = 9;
+  float mount_x_m = 10;           // the optical centre, forward of the robot's origin
+  float mount_height_m = 11;      // above the floor
+  float mount_pitch_rad = 12;     // below the horizontal, positive down, with the head at pan 0
+}
+
+// robot/<id>/map/keyframe: a keyframe exists. Once per keyframe, a few a minute; the image itself stays on HTTP.
+// Reliable, dropped on congestion: a lost keyframe is not resent.
+message Keyframe {
+  Header header = 1;
+  string map_id = 2;
+  uint32 id = 3;                  // rising within a map
+  uint32 station_id = 4;
+  Pose2D pose = 5;                // the robot in the map frame when it was taken, before any later correction
+  float pan_rad = 6;              // the head's pan relative to the body, counter-clockwise, 0 = straight ahead
+  uint64 capture_ns = 7;          // the sensor's exposure start
+  TimeBase capture_clock = 8;
+  CameraModel camera = 9;
+  string image_url = 10;          // the JPEG, e.g. "http://rover.local:8081/keyframes/12.jpg"
+  uint64 map_revision = 11;
+}
+
+message MapObject {
+  uint32 id = 1;                  // rising within a map; stable once given
+  string label = 2;               // open vocabulary
+  float confidence = 3;           // 0..1
+  float x_m = 4;                  // the centre of its footprint, map frame
+  float y_m = 5;
+  float size_x_m = 6;             // its footprint's extent along its own x and y
+  float size_y_m = 7;
+  float yaw_rad = 8;              // the footprint's x axis, from the map x
+  float height_m = 9;             // 0 = not known
+  repeated uint32 keyframe_ids = 10;  // the keyframes it was seen in
+  uint64 first_seen_ns = 11;      // UTC, MapObjects.stamp_clock
+  uint64 last_seen_ns = 12;
+}
+
+// robot/<id>/map/objects: the labelled objects on the map, the whole list every time. Published by the labeller
+// (an agent on the lab server, not the robot) on change and every 30 s. Reliable, dropped on congestion.
+message MapObjects {
+  Header header = 1;
+  string map_id = 2;
+  uint64 revision = 3;            // the map revision the positions were placed against
+  repeated MapObject objects = 4;
+  string labeller = 5;            // who made the labels: the model and version, for the record
+  uint32 part = 6;
+  uint32 parts = 7;
+  TimeBase stamp_clock = 8;       // the clock of first_seen_ns and last_seen_ns
+}

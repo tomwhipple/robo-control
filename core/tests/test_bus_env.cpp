@@ -29,6 +29,19 @@ int main() {
     CHECK(robot_key("rover", "cmd/intent") == "t42/robot/rover/cmd/intent");
     CHECK(best_effort("state"));
     CHECK(best_effort("cmd/intent"));
+    CHECK(best_effort("pose"));
+    CHECK(!best_effort("map/tiles"));
+    for (const char* t : {TOPIC_MAP_TILES, TOPIC_MAP_STATIONS, TOPIC_MAP_KEYFRAME, TOPIC_MAP_OBJECTS, TOPIC_POSE}) {
+        CHECK(drop_on_congestion(t));
+    }
+    ::unsetenv("ROBO_NS");
+    CHECK(robot_key("rover", TOPIC_POSE) == "robo/robot/rover/pose");
+    CHECK(robot_key("rover", TOPIC_MAP_TILES) == "robo/robot/rover/map/tiles");
+    CHECK(robot_key("rover", TOPIC_MAP_STATIONS) == "robo/robot/rover/map/stations");
+    CHECK(robot_key("rover", TOPIC_MAP_KEYFRAME) == "robo/robot/rover/map/keyframe");
+    CHECK(robot_key("rover", TOPIC_MAP_OBJECTS) == "robo/robot/rover/map/objects");
+    CHECK(!drop_on_congestion("event"));
+    CHECK(!drop_on_congestion("cmd/stop"));
     CHECK(!best_effort("event"));
     CHECK(!best_effort("cmd/stop"));
     CHECK(!best_effort("cmd/home"));

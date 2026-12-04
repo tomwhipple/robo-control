@@ -233,4 +233,8 @@ floor below it, its height in the label), and an orange note below tag 20 while 
 uncalibrated (nominal intrinsics); then a state timeline of each camera's `located`, and per camera the tags
 its frame at the cursor showed. The lab entities are under `/lab` and `/robots/<id>/lab`; a session without
 lab messages has none of them and no lab column. The live view shows the same.
+A robot that published its own pose or map ([interfaces.md §9](interfaces.md)) also gets plots of its `map_pose`
+(`/robots/<id>/slam`), a state timeline of its pose state, and a view of its own map frame from above (a 0.5 m grid,
+not the lab's frame): the occupancy grid as a textured quad redrawn per map revision (`stuck` cells red), its path so
+far, the stations and edges as of the cursor, and the labelled objects' footprints. These are under `/map/<id>`.
 `rerun bus.mcap` also loads the file directly, but only as raw decoded messages (no per-actuator plots).

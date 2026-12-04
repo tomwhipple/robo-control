@@ -20,6 +20,12 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/cmd/stop` | `Stop` | anyone | on demand, reliable; sent 3 times 50 ms apart |
 | `<ns>/robot/<id>/cmd/home` | `Home` | the controller holding control | on demand, reliable |
 | `<ns>/robot/<id>/camera/<name>/video` | `VideoRecording` | whatever records that camera | on start, every 2 s while recording, on close; reliable |
+| `<ns>/robot/<id>/pose` | `PoseEstimate` | the robot's own localisation (the rover's `roverd`/`roverslam`) | 15 Hz, best effort, drop (§9) |
+| `<ns>/robot/<id>/map/tiles` | `MapTiles` | the same | changed tiles at most once a second, a full map every 60 s; reliable, dropped on congestion (§9) |
+| `<ns>/robot/<id>/map/tiles` | `MapRequest` → `MapTiles` (one or more) | anyone (a Zenoh query) | on demand: the whole map (§9) |
+| `<ns>/robot/<id>/map/stations` | `MapStations` | the same | on change and every 30 s; reliable, dropped on congestion (§9) |
+| `<ns>/robot/<id>/map/keyframe` | `Keyframe` | the same | one per keyframe, a few a minute; reliable, dropped on congestion (§9) |
+| `<ns>/robot/<id>/map/objects` | `MapObjects` | the labeller (lab server) | on change and every 30 s; reliable, dropped on congestion (§9) |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 | `<ns>/lab/simulators` | `LabSimulators` | the lab simulator service | every 1 s and on each change; reliable (§7) |
@@ -467,3 +473,105 @@ without its video opens without camera views.
 **CLI:** `python -m robo.labsessions [--json] [--connect EP] [--cache DIR] [--wait S] list [--robot ID] |
 fetch ID [--video | --camera ROBOT/CAMERA ...] | open ID [...]`; `open` fetches, then opens the viewer. Exit 0
 done, 1 refused or failed, 3 no service.
+
+## 9. A robot's own pose and map
+
+What a robot that localises itself and maps its surroundings publishes: `PoseEstimate`, `MapTiles`, `MapStations`,
+`Keyframe` and `MapObjects` (`schemas/robo_v1.proto`, after `LabTags`). They are not specific to the rover (the
+rover's design is rover-bot `docs/slam.md`); the lab cameras' `LabPose` (§1, [lab-tags.md](lab-tags.md)) is a
+different thing, the lab's view of where a robot is. The keys are built by `bus.pose_key`, `map_tiles_key`,
+`map_stations_key`, `map_keyframe_key`, `map_objects_key` (C++: `robot_key(id, TOPIC_POSE)` and the other
+`TOPIC_MAP_*` names in `bus_env.hpp`); `bus.message_type(key)` knows each. The recorder takes them like any message
+(`<ns>/**`), and none of them is activity: a pose stream alone does not start a recording, as for `LabPose`.
+`robo/slam.py` holds the rules below once for Python publishers and consumers (building and splitting messages,
+`MapMirror`, `SnapshotAssembler`); `robo/testing/slam_fake.py` is a fake robot that publishes all of them.
+
+**Frames and units.** One 2-D map frame per map: metres, radians, x forward at yaw 0, y left, yaw counter-clockwise.
+Its origin is where the map began. `PoseEstimate` carries the pose in that frame (`map_pose`, which jumps when the map
+is corrected) and in the odometry frame (`odom_pose`, continuous, drifting). `map_id` names the frame: a new map is a
+new id, and a consumer drops what it holds for the old one. The map frame and the lab frame (`LabPose`) are not
+related by anything on the bus, so History draws them in separate views.
+
+**Time.** `Header.source_time_ns` is UTC where the message was made, as everywhere (`Header.synced` says whether that
+clock is synchronised). A stamp inside a message (`PoseEstimate.stamp_ns`, `MapTiles.stamp_ns`, `Keyframe.capture_ns`,
+`Station.stamp_ns`, `MapObject.first_seen_ns`) is on the clock its message's `*_clock` field names, a `TimeBase`:
+`TIME_BASE_UTC` (the default), or `TIME_BASE_BOOT`, nanoseconds on the publisher's monotonic clock, which only the same
+message's `Header` relates to UTC. The rover fuses on its boot clock and puts UTC on what leaves it, so it publishes
+`UTC`; `BOOT` is for a publisher with no wall clock. A pose's `stamp_ns` is the moment of its newest measurement (the
+frame's exposure start), a little before the Header's time.
+
+**`PoseEstimate`** (`robot/<id>/pose`). `map_pose`, `odom_pose`; `covariance`, the 3x3 of (x, y, yaw) of `map_pose`
+row-major, nine floats (empty = not known; `LOST` then); `forward_mps`, `turn_radps`; `surface_gains` by name (the
+rover: `gain_left`, `gain_right` in m/s per volt, `deadband_v`; others add names); `state` (`POSE_TRACKING`,
+`POSE_SLIPPING`, `POSE_STUCK`, `POSE_LOST`: the worst of the flags: LOST, else STUCK, else SLIPPING, else TRACKING);
+`flags`, which can hold several (`STUCK`, `SLIP`, `VISION_LOST`, `LOST`); `sources`, the measurements that contributed
+(`wheels`, `camera`, `sonar`, `imu`, `tag`; written joined, "camera+sonar+imu"); `map_id` and `map_revision`. Every
+message stands alone: the newest replaces the last, and a lost one costs nothing. Best effort, dropped on congestion
+(the same as `state`).
+
+**`MapTiles`** (`robot/<id>/map/tiles`). The grid is `cell_m` (0.05 on the rover) cells in tiles of `tile_cells` (64)
+square, a tile `(tx, ty)` holding cells `tx*n .. tx*n+n-1` by `ty*n ..`; both can be negative, because the map grows
+every way. A tile that does not exist is unknown. Each tile is one layer of one tile: `MapTile{tx, ty, layer, cells}`,
+`cells` being `n*n` values row-major (x fastest, the lowest y row first) of the layer's `CellType`, little-endian,
+zlib-compressed (`compression`). What a layer's numbers mean is a `LayerSpec` in the same message (`value = raw *
+scale + offset`, unit, the raw value of an unwritten cell), so **a new layer is a new name and a spec, with no schema
+change**; a consumer ignores layers it does not know. The rover's:
+
+| layer | type | scale | meaning |
+|---|---|---|---|
+| `occupancy` | int8 | 0.1 | log-odds that the cell is occupied: 0 unknown, positive occupied, negative free |
+| `surface_gain` | uint8 | 0.01 | the forward gain (m/s per volt) seen on the cell; 0 = not known |
+| `stuck` | uint8 | 1 | 1 = an obstacle found by getting stuck (the sonar could not see it) |
+| `seen` | uint8 | 1 | how often the cell was in view, saturating at 255 |
+
+*Revisions.* The map has a `revision` that rises with every change. A message takes the map from `base_revision` to
+`revision`; a `full` one has `base_revision` 0 and every tile of every layer, and replaces whatever the consumer held.
+A consumer whose revision is not the message's `base_revision` (or whose `map_id` differs) has missed one: it keeps what
+it has, and either sends the query below or waits for the next full message, which the robot sends every 60 s, so a
+recording that begins late settles within a minute with nobody asking. A revision too big for one message is sent in
+`parts` of them (`part` 1..n, the same `base_revision` and `revision`); the consumer moves to `revision` once it has all
+n. `MapMirror.apply` does exactly this and says when it needs a full map.
+
+*Query.* A Zenoh query on the same key with a `MapRequest` (`map_id` empty = the map the robot is on; `layers` to ask for
+some) is answered with the whole map as one or more `full` `MapTiles`, each within the size limit below (`Bus.serve`
+returns a list to send several; `Bus.request_all` collects them). The same query on `map/stations` and `map/objects` is
+answered with the snapshot in its parts.
+
+**`MapStations`** (`robot/<id>/map/stations`): the station graph, whole every time: `Station{id, pose, stamp_ns,
+keyframe_ids}` and `StationEdge{from_id, to_id, kind, relative, sigma_m}` (`kind` "odometry" for consecutive stations,
+"match" for the same place seen again). It is sent when a station is added or a correction moves poses, and every 30 s,
+so a late subscriber waits at most 30 s and a correction redraws the path. `revision` is the map revision the poses
+were corrected against. **`MapObjects`** (`robot/<id>/map/objects`), from the labeller on the lab server: the whole
+list, `MapObject{id, label, confidence, x_m, y_m, size_x_m, size_y_m, yaw_rad, height_m, keyframe_ids, first_seen_ns,
+last_seen_ns}`, the footprint a box at (x, y) of that size turned by `yaw_rad`; on change and every 30 s. A snapshot
+too big for one message is sent in `parts`, as above (`SnapshotAssembler`).
+
+**`Keyframe`** (`robot/<id>/map/keyframe`): a keyframe exists, once: `id`, `station_id`, `pose` (the robot when it was
+taken, before later corrections), `pan_rad`, `capture_ns` (the exposure start; `capture_clock`), the `CameraModel`
+(intrinsics, distortion and the mount: forward offset, height, pitch, which with the pose and pan turn a pixel into a
+bearing and a floor point) and `image_url`, the JPEG on HTTP. Images do not travel on the bus. A keyframe lost to
+congestion is not resent; the station that took it lists its ids, so a consumer can tell.
+
+**Delivery, sizes and rates.** Nothing here may block a robot's publisher, and the Wi-Fi to the rover is the narrowest
+link. `pose` is best effort and dropped on congestion; the four `map/` keys are reliable but also dropped, not blocked,
+on congestion (`bus.DROP_ON_CONGESTION`; C++ `drop_on_congestion()`), because each repairs itself: a gap in the revisions
+is seen and a full map follows, and the snapshots are republished. Every message of `map/` stays at or under
+**32 KiB serialised** (`slam.MAX_MESSAGE_BYTES`), split into parts if need be; a tile of cells that is all unknown
+compresses to about 100 bytes, a tile of a mapped room to about 0.2-1 KiB. Expected, for the rover:
+
+| message | rate | size |
+|---|---|---|
+| `PoseEstimate` | 15 Hz | about 200 bytes: 3 KB/s |
+| `MapTiles`, changed | at most 1/s, only while the map changes | 1-4 KiB with a few tiles; 32 KiB at most |
+| `MapTiles`, full | every 60 s, and on a query | a house (about 12 x 12 m, 16 tiles x 4 layers): an estimate of 30-60 KiB with real, noisier cells (the fake room's whole map is 1 KiB), in a few parts |
+| `MapStations` | on change and every 30 s | 30 bytes a station and an edge: under 32 KiB up to a few hundred stations |
+| `Keyframe` | a few a minute | about 250 bytes |
+| `MapObjects` | on change and every 30 s | about 60 bytes an object |
+
+Together the rover's steady load is a few KB/s, far below its Wi-Fi; a full map is a burst of tens of KiB once a minute.
+`roverd` publishes `pose` from the thread that has the estimate and never waits on a subscriber.
+
+**History** ([recording.md](recording.md)) draws each robot with a pose or a map in a view of its own map frame:
+the occupancy grid (a textured quad per revision, the `stuck` cells red), the estimated path, the stations and their
+edges, the objects with label and confidence; and plots the estimate and its state. A recording whose first tiles
+are deltas draws nothing until a full map arrives.
