@@ -188,6 +188,7 @@ class Runner:
                 raise ValueError(f"the pan range {lo:g}..{hi:g} does not include straight ahead (0)")
             self.pan_range = (lo, hi)
         behaviour.attach(self.pan_range)
+        behaviour.attach_description(description.geometry)
         self._min_pack_v = float(description.power.get("min_v", 0.0))
         self._wake = threading.Event()
         self._stop_reason: str | None = None

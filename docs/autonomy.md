@@ -64,6 +64,35 @@ A side the head reaches less than 45° is a *blind side*, and two rules follow f
   that brings the blind side into view, and every heading it stops at has had its blind flank looked
   at on the way. (Turning toward the blind side would drive into what nothing has seen.)
 
+## The beam
+
+The range sensor is not a ray. The head sweep at a calibration board (rover-bot
+`docs/2026-12-04-slam-measurements.md`) held a 30 cm board 0.87 m off in the reading across 82° of
+pan: the beam reaches about 30° each side of its axis, and the axis points 8° left of the pan's. The
+wander is told that (`--beam-half-deg`, `--beam-axis-deg`; else the robot description's `geometry`
+`range_beam_half_deg` and `range_beam_axis_deg`; else those measured values) and reads a sweep with it
+(`Wander.cleared`):
+
+- A reading r at pan p says nothing is nearer than r *anywhere within the cone*, not that something
+  is r away at p. Where several cones cover a bearing the farthest reading counts (a near thing one
+  beam saw is in the rest of its cone, not in the part another beam covered at a longer range), so a
+  short reading does not condemn the heading at the centre of its cone when only the cone's far edge
+  holds a wall. The worst case for each bearing, something at exactly that range along it, goes
+  through the one rule below. A bearing no reading covers says nothing, as before.
+- Beside a wall the cone's edge meets the wall: a wall 45 cm off the centre line reads at most
+  45 / sin 30° = 90 cm however long the lane. `stop_cm`, `backstop_cm`, `clear_cm` and the hysteresis are
+  cut to what the narrowest lane the rover drives along (`lane_cm`, 45 from the centre line) can show,
+  and the corridor narrowed to leave `lane_slack_cm` (15) to that wall. A beam narrower than that (15°,
+  or a ray) changes nothing.
+- A TURN with such a beam watches straight ahead, where the cone covers the whole arc CRUISE sweeps,
+  stops for a reading over the backstop, and checks with five readings (the trailing side, between,
+  straight ahead, between, the leading side) so that the bearings are narrowed; if the check fails it
+  pivots on (at least `recheck_s`) and checks again, rather than watching a side.
+- The stuck check counts only returns that are in the corridor wherever in the beam they are.
+
+The tests in `tests/test_wander.py` feed hand-made readings and take a beam of no width; the cone is in
+`tests/test_wander_beam.py`.
+
 ## The wander
 
 `robo/autonomy/wander.py`. It has no odometry and assumes none: it never turns "90°" or drives
@@ -131,10 +160,11 @@ behaviour's decisions on hand-made readings.
 
 ## What the simulation cannot tell
 
-- **The cone.** The twin's range is one ideal ray. A real ultrasonic sensor has a wide cone (a 30 cm
-  box at 30 cm fills −15…+30° of pan) and misses thin or angled surfaces: chair legs, a wall met at a
-  shallow angle, soft fabric. A wide cone makes the rover more cautious near walls than in the twin; a
-  missed surface is caught only by the stuck check, after contact.
+- **The cone.** The twin's range is the cone measured on the real sensor (rover-bot#53; before it, one
+  ideal ray), nearest hit wins and every surface returns at every angle in it. The one head sweep
+  that measured it was a diffuse board at 0.87 m; how the width changes with range and with the
+  surface is not measured (rover-bot#39), and a real surface met at a shallow angle, a thin one or a
+  soft one is missed. A missed surface is caught only by the stuck check, after contact.
 - **Below the beam.** The beam is 28 cm above the floor. The twin's crate2 (20 cm tall) is invisible
   to it; so is anything low in a real room. The rover will touch such things; the stuck check gets it
   off them when something near is ahead, the CRUISE time limit (a back-off and a turn) otherwise.

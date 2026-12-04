@@ -347,8 +347,14 @@ def test_a_lone_dropout_is_ignored_and_a_lasting_one_is_far():
     assert [f.update(t, None) for t in (0.2, 0.3, 0.4)] == [None, None, 400]
 
 
+def ray_wander(**config) -> "wd.Wander":
+    """A wander whose range sensor is a single ray (a beam of no width), for the tests below that feed it
+    hand-made readings: each reading is then what is at that pan angle. The cone is in test_wander_beam.py."""
+    return wd.Wander(wd.WanderConfig(beam_half_deg=0.0, beam_axis_deg=0.0, **config))
+
+
 def test_choose_prefers_a_wide_opening_over_one_long_ray():
-    w = wd.Wander()
+    w = ray_wander()
     # A single long ray at -23 between near readings, a wide opening on the left.
     results = [(-70, 90), (-47, 90), (-23, 390), (0, 90), (23, 260), (47, 270), (70, 250)]
     assert w.window(results)[2] == (-23, 375.0)      # passable (390 less the hysteresis): the 90s are off the corridor
@@ -357,7 +363,7 @@ def test_choose_prefers_a_wide_opening_over_one_long_ray():
 
 
 def test_choose_breaks_ties_toward_the_last_turn():
-    w = wd.Wander()
+    w = ray_wander()
     results = [(-70, 300), (-47, 300), (-23, 300), (0, 100), (23, 300), (47, 300), (70, 300)]
     w.last_turn = 1
     assert w.choose(results)[0] > 0
@@ -366,7 +372,7 @@ def test_choose_breaks_ties_toward_the_last_turn():
 
 
 def test_scan_angles_follow_an_asymmetric_head():
-    w = wd.Wander()
+    w = ray_wander()
     w.attach((-15.0, 70.0))
     angles = w.scan_angles(0.0)
     assert angles[0] == -15 and angles[-1] == 70 and all(b - a <= 24 for a, b in zip(angles, angles[1:]))
@@ -374,7 +380,7 @@ def test_scan_angles_follow_an_asymmetric_head():
 
 
 def test_nothing_open_where_the_head_can_look_turns_the_body_toward_the_side_it_sees():
-    w = wd.Wander(wd.WanderConfig(settle_s=0, sample_s=0))
+    w = ray_wander(settle_s=0, sample_s=0)
     w.attach((-15.0, 70.0))
     w.start(0.0)
     t, pan = 0.0, 0.0
@@ -390,7 +396,7 @@ def test_nothing_open_where_the_head_can_look_turns_the_body_toward_the_side_it_
 def test_cruise_stops_for_a_near_return_by_its_own_rule():
     """105 cm is inside the wander's stop_cm (110) and outside the firmware's slow zone (80): the stop
     is the wander's rule, not anything the firmware did."""
-    w = wd.Wander()
+    w = ray_wander()
     w._start_cruise(0.0, [(0.0, 300)], "CRUISE: test")
     sp = w.step(obs(0.05, 300, 0.0))
     assert sp.linear > 0
@@ -404,7 +410,7 @@ def test_cruise_stops_for_a_near_return_by_its_own_rule():
 def test_a_slowed_flag_alone_is_not_a_stop_the_range_rule_is():
     """The firmware caps forward speed by range and never refuses, so SLOWED is ignored: with nothing
     near, a SLOWED rover keeps cruising; what ends a cruise is the wander's own stop rule on the range."""
-    w = wd.Wander()
+    w = ray_wander()
     w._start_cruise(0.0, [(0.0, 300)], "CRUISE: test")
     sp = w.step(obs(0.05, 300, 0.0, mode="MOVING", flags=["SLOWED"]))
     assert w.state == wd.CRUISE and sp.linear > 0 and w.escapes == {}
@@ -415,7 +421,7 @@ def test_a_slowed_flag_alone_is_not_a_stop_the_range_rule_is():
 
 def test_no_escape_happens_without_a_range_to_back_it():
     """Nothing but the range rule starts an ESCAPE: a flag, a mode or a dropout alone never does."""
-    w = wd.Wander()
+    w = ray_wander()
     w._start_cruise(0.0, [(0.0, 300)], "CRUISE: test")
     for mode, flags in (("MOVING", ["SLOWED"]), ("IDLE", ["SLOWED", "CMD_TIMEOUT"]), ("MOVING", [])):
         w.step(obs(0.05, 300, 0.0, mode=mode, flags=flags))
@@ -518,7 +524,7 @@ def test_an_unreadable_slow_cm_is_said_and_leaves_no_zone(capsys):
 
 
 def test_driving_with_no_return_coming_nearer_is_stuck():
-    w = wd.Wander()
+    w = ray_wander()
     w._start_cruise(0.0, [], "CRUISE: test")
     t = 0.0
     while w.state == wd.CRUISE and t < 10:
@@ -528,7 +534,7 @@ def test_driving_with_no_return_coming_nearer_is_stuck():
 
 
 def test_far_returns_that_do_not_come_nearer_are_not_evidence_of_stuck():
-    w = wd.Wander()
+    w = ray_wander()
     w._start_cruise(0.0, [], "CRUISE: test")
     t = 0.0
     while t < 9.5:              # under the CRUISE time limit
@@ -570,7 +576,7 @@ def test_a_turn_that_reaches_something_turns_back_but_never_toward_a_blind_side(
     def picture(bearing, t):
         return 100 if bearing >= 25 else 300
 
-    w = wd.Wander(wd.WanderConfig(settle_s=0, sample_s=0.05))
+    w = ray_wander(settle_s=0, sample_s=0.05)
     w.attach(pan_range)
     w._start_turn(0.0, 1, "TURN: test")
     t, pan, target, yaw, turned = 0.0, 0.0, 0.0, 0.0, []
@@ -588,7 +594,7 @@ def test_a_turn_that_reaches_something_turns_back_but_never_toward_a_blind_side(
 def test_the_cruise_time_limit_backs_off_and_looks_elsewhere():
     """Open everywhere and nothing near: only the time limit ends the CRUISE (it might be pushing on
     something below the beam). It backs up, and the next scan does not choose straight ahead."""
-    w = wd.Wander()
+    w = ray_wander()
     changes = simulate(w, lambda bearing, t: 300, 40)
     states = [(st, s) for _, st, s in changes]
     i = next(i for i, (st, s) in enumerate(states) if st == wd.ESCAPE)
@@ -605,7 +611,7 @@ def test_after_a_stuck_escape_the_turn_pivots_a_while_before_it_checks():
     def hook(w, t, pan, r):
         return 150 if w.state == wd.CRUISE and abs(pan) < 10 else r
 
-    w = wd.Wander()
+    w = ray_wander()
     turned = []
     orig = w._turn
 
@@ -640,7 +646,7 @@ def test_the_reported_livelock_picture(pan_range):
     def picture(bearing, t):       # in the corner: 85 cm on the right, 120 cm from +20 deg left
         return 85 if bearing <= -12 else 120 if bearing >= 20 else 300
 
-    w = wd.Wander()
+    w = ray_wander()
     changes = simulate(w, picture, 60, pan_range=pan_range)
     assert instant_stops(changes) == [], changes
     assert w.entries[wd.CRUISE] >= 1
@@ -652,7 +658,7 @@ def test_whatever_scan_chooses_straight_ahead_cruise_drives(pan_range):
     import random
     rng = random.Random(7)
     for _ in range(300):
-        w = wd.Wander()
+        w = ray_wander()
         w.attach(pan_range)
         results = [(a, rng.choice([60, 90, 100, 120, 160, 250, 400])) for a in w.scan_angles(0.0)]
         best = w.choose(results)
@@ -677,7 +683,7 @@ def test_no_progress_turns_the_body_then_gives_up():
         driving = w.state == wd.CRUISE and w._drive_start is not None and t - w._drive_start > 0.5
         return 100 if driving else r
 
-    w = wd.Wander(wd.WanderConfig(pivot_max_s=3))
+    w = ray_wander(pivot_max_s=3)
     changes = simulate(w, picture, 600, hook=hook)
     statuses = [s for _, _, s in changes]
     assert sum(s.startswith("TURN: no progress") for s in statuses) == 3, statuses

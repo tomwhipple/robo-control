@@ -7,6 +7,7 @@ Set WANDER_PLOTS=<dir> to keep a PNG of each path (wander_path_<pose>.png) and a
 """
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,21 @@ pytestmark = [
     pytest.mark.timeout(DURATION_S + 150),
     pytest.mark.skipif(not (ROVER / "robo" / "robot.json").exists(), reason=f"no rover repo at {ROVER}"),
 ]
+
+
+def twin_beam() -> list[str]:
+    """The wander arguments that tell it the beam the twin's range sensor has: the rover repo's twin names
+    it (BEAM_HALF_ANGLE_DEG, BEAM_AXIS_OFFSET_DEG; before it had a beam at all, one ray along the pan). On the
+    real rover the robot description gives these (geometry range_beam_half_deg, range_beam_axis_deg); the
+    rover repo does not yet, so the test reads them where the twin has them, to keep the two the same."""
+    src = (ROVER / "sim" / "rover_twin.py").read_text()
+
+    def const(name: str) -> float:
+        m = re.search(rf"^{name}\s*=\s*(-?[0-9.]+)", src, re.M)
+        return float(m.group(1)) if m else 0.0
+
+    return ["--beam-half-deg", str(const("BEAM_HALF_ANGLE_DEG")), "--beam-axis-deg", str(const("BEAM_AXIS_OFFSET_DEG"))]
+
 
 POSES = {
     # name: (x, y, yaw_deg), extra wander arguments
@@ -53,6 +69,7 @@ def contact_spells(rec, room: Room, name: str) -> list[float]:
 @pytest.mark.parametrize("pose", list(POSES))
 def test_wander_in_the_twin(pose, tmp_path):
     start, extra = POSES[pose]
+    extra = extra + twin_beam()
     room = Room.from_model(ROVER / "sim" / "rover.xml")
     plots = os.environ.get("WANDER_PLOTS")
     run_dir = Path(plots) / f"wander_run_{pose}" if plots else tmp_path / "run"   # trace.jsonl, path.json, logs
@@ -83,7 +100,12 @@ def test_wander_in_the_twin(pose, tmp_path):
     # Info names. The wander's own stop rule (110 cm along the heading, 95 cm anywhere in the sweep)
     # keeps a cruise outside that zone for anything the sensor can see, so its cap never acts.
     assert m["slow_cm"] is not None, ("no Info said where the slow zone is", m)
-    assert m["slow_zone_entries"] == 0, (m, rec.output)
+    assert m["slow_zone_ahead_entries"] == 0, (m, rec.output)
+    if float(extra[extra.index("--beam-half-deg") + 1]) == 0:
+        # One ray: the range is what is at the pan's angle, so the range inside the zone is something there.
+        # A wide beam also reads a wall beside the path (at its edge), which holds the range in the zone
+        # with nothing ahead: the check above counts what is ahead, which is what the cap is for.
+        assert m["slow_zone_entries"] == 0, (m, rec.output)
     # It ends at HOME with control released.
     assert "homed, control released" in rec.output
     assert rec.final_state is not None and rec.final_state.at_home

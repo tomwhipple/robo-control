@@ -29,6 +29,21 @@ class Box:
         ox, oy = max(abs(lx) - self.hx, 0.0), max(abs(ly) - self.hy, 0.0)
         return math.hypot(ox, oy)
 
+    def ray(self, ox: float, oy: float, dx: float, dy: float) -> float | None:
+        """Distance along the ray from (ox, oy) in direction (dx, dy) (a unit vector) to the box's
+        footprint; None if it misses (0 if the origin is inside)."""
+        c, s = math.cos(-self.yaw), math.sin(-self.yaw)
+        lo, hi = -math.inf, math.inf
+        for o, d, h in ((c * (ox - self.cx) - s * (oy - self.cy), c * dx - s * dy, self.hx),
+                        (s * (ox - self.cx) + c * (oy - self.cy), s * dx + c * dy, self.hy)):
+            if abs(d) < 1e-12:
+                if abs(o) > h:
+                    return None
+            else:
+                t1, t2 = sorted(((-h - o) / d, (h - o) / d))
+                lo, hi = max(lo, t1), min(hi, t2)
+        return None if lo > hi or hi < 0 else max(lo, 0.0)
+
     def corners(self) -> list[tuple[float, float]]:
         c, s = math.cos(self.yaw), math.sin(self.yaw)
         return [(self.cx + c * px - s * py, self.cy + s * px + c * py)
@@ -86,6 +101,23 @@ class Room:
     def clearances(self, x: float, y: float) -> dict[str, float]:
         """Gap between the rover's body and each obstacle, m (negative: overlapping)."""
         return {b.name: b.distance(x, y) - self.body_radius for b in self.obstacles}
+
+    def ahead_m(self, x: float, y: float, yaw_deg: float, sensor_ahead: float = 0.135) -> float:
+        """How far ahead of the sensor straight on, within the body's width, the nearest obstacle the
+        sensor can see is, m (inf: none). The sensor sits `sensor_ahead` m ahead of the body's centre (the
+        twin's: the pan axis 8 cm out and the sensor 5.5 cm beyond it). This is what the firmware's slow
+        zone is there for, whatever the beam: the range's own value also counts what is beside the path."""
+        yaw = math.radians(yaw_deg)
+        c, s = math.cos(yaw), math.sin(yaw)
+        best = math.inf
+        for lateral in (-self.body_radius, 0.0, self.body_radius):
+            ox, oy = x + sensor_ahead * c - lateral * s, y + sensor_ahead * s + lateral * c
+            for b in self.obstacles:
+                if self.visible(b):
+                    t = b.ray(ox, oy, c, s)
+                    if t is not None:
+                        best = min(best, t)
+        return best
 
     def region(self, x: float, y: float, inside: float = 0.15) -> str:
         """The room as a 3 x 3 grid: "r<row>c<col>" (row 0 south, col 0 west); "" within `inside` m of a

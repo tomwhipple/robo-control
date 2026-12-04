@@ -19,12 +19,20 @@ import math
 import statistics
 import sys
 from collections import Counter, deque
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from robo.autonomy.behaviour import Behaviour, Observation, Setpoint
 
 CRUISE, SCAN, TURN, ESCAPE = "CRUISE", "SCAN", "TURN", "ESCAPE"
+
+# The range sensor's beam as measured on the rover (rover-bot docs/2026-12-04-slam-measurements.md, the
+# head sweep at a calibration board): it held a 30 cm board 0.87 m off across 82 degrees of pan, so it
+# reaches about 30 degrees to each side of its axis, and the axis points 8 degrees left of the pan's
+# (positive = left, like the pan). The robot description may say otherwise (geometry
+# "range_beam_half_deg", "range_beam_axis_deg"), and so may the command line.
+BEAM_HALF_DEG = 30.0
+BEAM_AXIS_DEG = 8.0
 
 
 @dataclass
@@ -51,7 +59,8 @@ class WanderConfig:
     sample_s: float = 0.2        # then the median of the readings over this long (about 5)
     reading_ttl_s: float = 2.5   # a CRUISE reading older than this is forgotten
     bin_samples: float = 3       # CRUISE: the median of a bin's last readings
-    confirm_s: float = 0.2       # TURN: the forward range must stay open this long
+    confirm_s: float = 0.1       # TURN: the watched range must stay open this long (a pivot passes a lane's
+                                 # few degrees of open heading in under 0.2 s)
     pivot_max_s: float = 8.0     # TURN: give up and rescan
     spin_check_s: float = 2.0    # TURN: forward reading unchanged this long = not rotating: more effort
     stuck_s: float = 5.0         # CRUISE: no return got nearer in this long while driving = stuck
@@ -73,6 +82,16 @@ class WanderConfig:
     no_progress_s: float = 45.0  # the same when no CRUISE has driven short_cruise_s for this long
     unseen_pivot_s: float = 1.0  # TURN after a stuck ESCAPE pivots at least this long before it checks:
                                  # the sensor cannot see where the thing it pushed on ends
+    # The sensor's beam. A reading r at pan p says nothing is nearer than r anywhere within beam_half_deg
+    # of the beam's axis (p + beam_axis_deg), not that something is r away at p. None: the robot
+    # description's value (geometry range_beam_half_deg / range_beam_axis_deg), else the measured one.
+    beam_half_deg: float | None = None
+    beam_axis_deg: float | None = None
+    # The narrowest lane the rover drives along, as the distance from its centre line to the wall (the
+    # body's radius 10 + the corridor's margin 30 would be 40): see Wander.set_beam().
+    recheck_s: float = 0.25      # TURN, wide beam: pivot at least this long (some 13 degrees) after a failed check
+    lane_cm: float = 45.0
+    lane_slack_cm: float = 15.0   # the corridor stays this far from the wall of that lane
 
 
 class RangeFilter:
@@ -142,8 +161,12 @@ class Wander(Behaviour):
     name = "wander"
 
     def __init__(self, cfg: WanderConfig | None = None) -> None:
-        self.cfg = cfg or WanderConfig()
+        self.configured = cfg or WanderConfig()
+        self.cfg = self.configured                  # with the distances the beam allows: set_beam()
         self.pan_lo, self.pan_hi = -70.0, 70.0
+        c = self.configured
+        self.set_beam(BEAM_HALF_DEG if c.beam_half_deg is None else c.beam_half_deg,
+                      BEAM_AXIS_DEG if c.beam_axis_deg is None else c.beam_axis_deg)
         self.filter = RangeFilter(self.cfg.dropout_s, self.cfg.far_cm)
         self.state = SCAN
         self.status = ""
@@ -192,7 +215,58 @@ class Wander(Behaviour):
         if pan_range is not None:
             self.pan_lo, self.pan_hi = pan_range
 
+    def attach_description(self, geometry: dict[str, Any]) -> None:
+        """The sensor's beam, where the robot description gives it (an explicit option wins)."""
+        c = self.configured
+        half = c.beam_half_deg if c.beam_half_deg is not None else float(geometry.get("range_beam_half_deg", BEAM_HALF_DEG))
+        axis = c.beam_axis_deg if c.beam_axis_deg is not None else float(geometry.get("range_beam_axis_deg", BEAM_AXIS_DEG))
+        self.set_beam(half, axis)
+
+    def set_beam(self, half_deg: float, axis_deg: float) -> None:
+        """Set the sensor's beam (half-width, and the axis's offset from the pan, degrees; positive left)
+        and the distances the wander works to with it.
+
+        A reading from a wide cone beside a wall is held down by the wall at the cone's edge: a wall
+        lane_cm off the centre line reads at most lane_cm / sin(half-width), however long the lane runs.
+        Distances that ask for more than that (stop, backstop, clear) are cut to what the narrowest lane
+        the rover will drive along can show, the hysteresis with them, and the corridor is narrowed to
+        leave lane_slack_cm to that wall. A beam narrower than that changes nothing."""
+        self._beam_half_deg, self._beam_axis_deg = half_deg, axis_deg
+        c = self.configured
+        cap = c.lane_cm / math.sin(math.radians(half_deg)) if 0 < half_deg < 90 else math.inf
+        if cap >= c.stop_cm:
+            self.cfg = c
+            return
+        s = cap / c.stop_cm
+        self.cfg = replace(c, stop_cm=cap, backstop_cm=c.backstop_cm * s, clear_cm=min(c.clear_cm, cap),
+                           hysteresis_cm=c.hysteresis_cm * s, corridor_cm=min(c.corridor_cm, c.lane_cm - c.lane_slack_cm))
+
     # -- geometry of the head -------------------------------------------------------------------
+    @property
+    def beam(self) -> tuple[float, float]:
+        """(half-width, axis offset from the pan) of the range sensor's beam, degrees."""
+        return self._beam_half_deg, self._beam_axis_deg
+
+    def cleared(self, readings: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        """Readings (pan, range) as what they say about each bearing from the body's heading: (bearing,
+        the range within which nothing is), one per degree.
+
+        A reading r at pan p says nothing is nearer than r anywhere within the beam's half-width of its
+        axis. It does not say what is at p. Where several beams cover a bearing the farthest reading
+        counts: a near thing seen by one is not in the bearings another beam covered at a longer range,
+        so it lies in the rest of the first one's cone. The worst case for a bearing is then something
+        at exactly that range along it, which is what blocking() judges. A bearing no reading covers
+        says nothing, as the bearings between readings never did."""
+        half, axis = self.beam
+        if half <= 0:                  # a ray: the reading is what is at that bearing
+            return sorted((pan + axis, r) for pan, r in readings)
+        out: dict[int, float] = {}
+        for pan, r in readings:
+            for k in range(math.ceil(pan + axis - half), math.floor(pan + axis + half) + 1):
+                if r > out.get(k, 0.0):
+                    out[k] = r
+        return sorted(out.items())
+
     def _clamp_pan(self, a: float) -> float:
         return max(self.pan_lo, min(self.pan_hi, a))
 
@@ -283,7 +357,7 @@ class Wander(Behaviour):
         self._dip_needed = dip
         self._min_pivot_s = min_pivot_s
         self._turn_side, self._back_s, self._seg_s = side, None, 0.0
-        self._watch = (self._clamp_pan(-side * self.cfg.cruise_arc_deg), self.cfg.backstop_cm + self.cfg.hysteresis_cm)
+        self._watch = (self._first_watch(side), self._watch_need)
         self._clear_since = None
         self._pivot_s = 0.0
         self._effort = self.cfg.turn
@@ -291,6 +365,27 @@ class Wander(Behaviour):
         self._pan_ok_since = None
         self.last_turn = side
         self._enter(TURN, t, status)
+
+    @property
+    def wide_beam(self) -> bool:
+        """The beam, pointed straight ahead, covers the whole arc CRUISE sweeps."""
+        half, axis = self.beam
+        return axis - half <= -self.cfg.cruise_arc_deg and axis + half >= self.cfg.cruise_arc_deg
+
+    @property
+    def _watch_need(self) -> float:
+        """The reading that makes a pivot stop and check. backstop_cm plus the hysteresis, for a narrow
+        beam. A wide one, near a wall, reads little more than the backstop in the lane that is open (the
+        wall at the cone's edge), for a few degrees of pivot: the check decides, with every bearing."""
+        c = self.cfg
+        return c.backstop_cm if self.wide_beam else c.backstop_cm + c.hysteresis_cm
+
+    def _first_watch(self, side: int) -> float:
+        """Where the head looks while the body pivots toward `side`. The trailing side of the arc: an
+        opening fills the arc last there. A wide beam is watched straight ahead: the reading then speaks
+        for the whole arc, and it is open across more of the pivot than the trailing side's, which near a
+        wall is held down by the wall at the cone's far edge."""
+        return self._clamp_pan(0.0 if self.wide_beam else -side * self.cfg.cruise_arc_deg)
 
     def _start_cruise(self, t: float, seed: list[tuple[float, float]], status: str) -> None:
         self._bins = {}
@@ -423,18 +518,19 @@ class Wander(Behaviour):
         lo, hi = self.cruise_arc
         blind = self.blind_side
         out = []
+        seen = self.cleared(results)
         for a, _ in results:
             if blind and (a + blind * c.flank_deg > self.pan_hi if blind > 0 else a - c.flank_deg < self.pan_lo):
                 out.append((a, 0.0))          # its blind flank has not been seen
                 continue
             stops = []
-            for a2, r2 in results:
+            for a2, r2 in seen:
                 off = a2 - a
                 if lo - 10 <= off <= hi + 10:
                     stops.append(self.blocking(off, r2, c.hysteresis_cm))
                 elif blind and 0 < blind * off <= c.flank_deg and r2 * abs(math.sin(math.radians(off))) < c.flank_cm:
                     stops.append(max(0.0, r2 * math.cos(math.radians(off)) - c.hysteresis_cm))
-            out.append((a, min(x for x in stops if x is not None)))
+            out.append((a, min((x for x in stops if x is not None), default=c.far_cm)))
         return out
 
     def choose(self, results: list[tuple[float, float]]) -> tuple[float, float] | None:
@@ -479,38 +575,54 @@ class Wander(Behaviour):
             ahead = got.get(0.0, 0.0)
             if self._pivot_s > c.pivot_max_s / 2:
                 self._target_cm = c.clear_cm      # the chosen opening was not found again: any clear one
-            # The same rule CRUISE stops on (blocking()), with the hysteresis margin.
-            def ok(a: float, r: float) -> bool:
-                f = self.blocking(a, r, c.hysteresis_cm)
-                return f is None or f > (self._target_cm if a == 0.0 else c.stop_cm)
+            # The same rule CRUISE stops on (blocking()), with the hysteresis margin, applied to what the
+            # three readings say of each bearing (cleared()). The bearings it fails on tell which side of
+            # the arc to watch: ahead (within 3 degrees of straight on), or one side.
+            failing = []
+            for k, r in self.cleared(list(got.items())):
+                f = self.blocking(k, r, c.hysteresis_cm)
+                if f is not None and f <= (self._target_cm if k == 0 else c.stop_cm):
+                    failing.append(k)
 
-            if all(ok(a, r) for a, r in got.items()):
+            def ok(a: float) -> bool:
+                """Nothing fails on the side of the arc the head looks at at pan a (ahead: pan 0)."""
+                return not any((abs(k) <= 3) if a == 0.0 else (sign(a) * k > 3) for k in failing)
+
+            if not failing:
                 self._start_cruise(t, self._sweep.results, f"CRUISE: clear ahead ({ahead:.0f} cm)")
                 return Setpoint(pan=target)
-            side_need = c.backstop_cm + c.hysteresis_cm
-            lead_ok, ahead_ok = ok(lead, got.get(lead, c.far_cm)), ok(0.0, ahead)
-            if self._side != self._turn_side:
-                # Turning back did not find the arc clear: on the way it set out, as before.
-                self._side = self._turn_side
-                trail, lead = lead, trail
-                lead_ok = ok(lead, got.get(lead, c.far_cm))
-            elif not lead_ok and ahead_ok and ok(trail, got.get(trail, c.far_cm)) and self._back_s is None \
-                    and -self._side != self.blind_side:
-                # Only the leading side is in the way: the pivot has just reached something, and the
-                # headings it passed were clear. Pivoting on would sweep the heading across it; turn back
-                # instead (once per TURN, and no longer than the pivot that got here: headings the head
-                # has watched go by) until the leading side clears. Never toward a blind side: the
-                # trailing watch did not see that side's flank of the headings it passed.
-                self._back_s = self._seg_s
-                self._side = -self._side
-            if self._side != self._turn_side:
-                self._watch = (lead, side_need)
-            elif not lead_ok:
-                self._watch = (lead, side_need)
-            elif not ahead_ok:
-                self._watch = (0.0, self._target_cm + c.hysteresis_cm)
+            side_need = self._watch_need
+            ahead_ok = ok(0.0)
+            if self.wide_beam:
+                # The watch straight ahead speaks for the whole arc, so there is no side to watch or to
+                # turn back from: pivot on and check again when it is open (the check came a little
+                # early, or what failed it is real and the pivot carries the heading past it).
+                self._watch = (self._clamp_pan(0.0), side_need)
+                self._min_pivot_s = self._pivot_s + c.recheck_s
             else:
-                self._watch = (trail, side_need)
+                lead_ok = ok(lead)
+                if self._side != self._turn_side:
+                    # Turning back did not find the arc clear: on the way it set out, as before.
+                    self._side = self._turn_side
+                    trail, lead = lead, trail
+                    lead_ok = ok(lead)
+                elif not lead_ok and ahead_ok and ok(trail) and self._back_s is None \
+                        and -self._side != self.blind_side:
+                    # Only the leading side is in the way: the pivot has just reached something, and the
+                    # headings it passed were clear. Pivoting on would sweep the heading across it; turn
+                    # back instead (once per TURN, and no longer than the pivot that got here: headings
+                    # the head has watched go by) until the leading side clears. Never toward a blind
+                    # side: the trailing watch did not see that side's flank of the headings it passed.
+                    self._back_s = self._seg_s
+                    self._side = -self._side
+                if self._side != self._turn_side:
+                    self._watch = (lead, side_need)
+                elif not lead_ok:
+                    self._watch = (lead, side_need)
+                elif not ahead_ok:
+                    self._watch = (0.0, self._target_cm + c.hysteresis_cm)
+                else:
+                    self._watch = (trail, side_need)
             self._phase = "center"
             self._clear_since = None
             self._pan_ok_since = None
@@ -544,7 +656,12 @@ class Wander(Behaviour):
                 self._clear_since = self._clear_since or t
                 if t - self._clear_since >= c.confirm_s:
                     self._phase = "check"
-                    near = sorted([trail, 0.0, lead], key=lambda a: abs(a - watch))
+                    pans = [trail, 0.0, lead]
+                    if self.beam[0] > 15.0:
+                        # A wide beam cannot say where in its cone the near thing is; readings between
+                        # the three narrow the bearings it may be at (cleared()).
+                        pans += [trail / 2, lead / 2]
+                    near = sorted(pans, key=lambda a: abs(a - watch))
                     self._sweep = StepSweep(list(dict.fromkeys(near)), c, t)
                     return Setpoint(pan=watch)
             else:
@@ -602,7 +719,7 @@ class Wander(Behaviour):
             if recent and lo - 5 <= k * 5.0 <= hi + 5:
                 fresh.append((k * 5.0, statistics.median(recent)))
         nearest = c.far_cm
-        stops = [(a, r, self.blocking(a, r)) for a, r in fresh]
+        stops = [(a, r, self.blocking(a, r)) for a, r in self.cleared(fresh)]
         stops = [(a, r, f) for a, r, f in stops if f is not None]
         if stops:
             angle, r, nearest = min(stops, key=lambda x: x[2])
@@ -636,7 +753,12 @@ class Wander(Behaviour):
             return False
 
         def near_ahead(key: tuple[int, int], r: float) -> bool:
-            return r < c.stuck_range_cm and r * abs(math.sin(math.radians(key[0] * 5.0))) < c.corridor_cm
+            # Evidence the thing is in the way wherever in the beam it is: the cone's bearing farthest from
+            # straight ahead is still inside the corridor. (Beside a wall that runs along the path a wide
+            # beam reads the wall at its edge, and that return does not get nearer as the rover drives.)
+            half, axis = self.beam
+            edge = max(abs(key[0] * 5.0 + axis - half), abs(key[0] * 5.0 + axis + half))
+            return r < c.stuck_range_cm and r * abs(math.sin(math.radians(min(edge, 90.0)))) < c.corridor_cm
 
         old: dict[tuple[int, int], list[float]] = {}
         new: dict[tuple[int, int], list[float]] = {}

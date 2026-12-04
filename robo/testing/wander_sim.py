@@ -54,6 +54,11 @@ class WanderRun:
     # zone, so a cruise should never enter it.
     slow_cm: float | None = None     # from Info.limits; None until an Info says
     slow_zone_entries: int = 0
+    # The same, for what is ahead: the poses at which a State had the range inside the zone and the wheels
+    # net-forward are kept, and metrics() counts the entries where an obstacle really is ahead of the body
+    # within the zone (Room.ahead_m). A beam wide enough to read a wall beside the path holds the range
+    # inside the zone without anything ahead; the firmware's cap reacts to that too, harmlessly.
+    _zone_poses: list[tuple[bool, tuple[float, float, float]]] = field(default_factory=list)
     _in_zone: bool = False           # the last State seen was in the zone
 
     def count_notes(self, prefix: str) -> int:
@@ -83,6 +88,20 @@ class WanderRun:
         if zone and not self._in_zone:
             self.slow_zone_entries += 1
         self._in_zone = zone
+        if self.path:
+            _, x, y, yaw = self.path[-1]
+            self._zone_poses.append((zone, (x, y, yaw)))
+
+    def slow_zone_ahead_entries(self, room: Room) -> int:
+        """Entries into the slow zone with an obstacle ahead of the body inside it."""
+        if self.slow_cm is None:
+            return 0
+        n, was = 0, False
+        for zone, (x, y, yaw) in self._zone_poses:
+            ahead = zone and room.ahead_m(x, y, yaw) * 100 < self.slow_cm
+            n += ahead and not was
+            was = ahead
+        return n
 
     def metrics(self, room: Room) -> dict[str, Any]:
         xy = [(x, y) for _, x, y, _ in self.path]
@@ -102,6 +121,7 @@ class WanderRun:
             "regions": sorted({room.region(x, y) for x, y in xy} - {""}),
             "states": {s: self.count_notes(s + ":") for s in ("SCAN", "TURN", "CRUISE", "ESCAPE", "WAIT")},
             "slow_cm": self.slow_cm, "slow_zone_entries": self.slow_zone_entries,
+            "slow_zone_ahead_entries": self.slow_zone_ahead_entries(room),
         }
 
 
@@ -224,7 +244,7 @@ def report(rec: WanderRun, room: Room, png: Path | None, title: str) -> dict[str
                  f"below-sensor crate: {m['min_clearance_hidden_m'] * 100:.0f} cm",
                  f"quadrants {' '.join(m['quadrants'])}; 3x3 regions {' '.join(m['regions'])}",
                  "states entered: " + ", ".join(f"{k} {v}" for k, v in m["states"].items() if v),
-                 f"in the firmware's slow zone {m['slow_zone_entries']} times", f"exit code {rec.exit_code}"]
+                 f"in the firmware's slow zone {m['slow_zone_entries']} times ({m['slow_zone_ahead_entries']} with something ahead)", f"exit code {rec.exit_code}"]
         plot(room, [(x, y, yaw) for _, x, y, yaw in rec.path], png, title, lines)
     return m
 
