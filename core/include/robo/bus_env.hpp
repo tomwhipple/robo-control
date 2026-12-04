@@ -40,10 +40,24 @@ inline std::string robot_key(const std::string& robot_id, const std::string& top
 
 inline std::string session_key(const std::string& topic) { return ns() + "/session/" + topic; }
 
-// Topics published best effort with congestion control DROP; everything else is reliable/BLOCK.
+// Topics published best effort with congestion control DROP.
 inline bool best_effort(const std::string& topic) {
-    return topic == "state" || topic == "cmd/intent";
+    return topic == "state" || topic == "cmd/intent" || topic == "pose";
 }
+
+// Topics that never block their publisher: the best-effort ones, and a robot's map messages (reliable, but
+// dropped on congestion; each repairs itself, docs/interfaces.md section 9). Everything else is reliable/BLOCK.
+inline bool drop_on_congestion(const std::string& topic) {
+    return best_effort(topic) || topic == "map/tiles" || topic == "map/stations" ||
+           topic == "map/keyframe" || topic == "map/objects";
+}
+
+// Topics of a robot's own pose and map (docs/interfaces.md section 9); a key is robot_key(id, topic).
+inline constexpr const char* TOPIC_POSE = "pose";
+inline constexpr const char* TOPIC_MAP_TILES = "map/tiles";
+inline constexpr const char* TOPIC_MAP_STATIONS = "map/stations";
+inline constexpr const char* TOPIC_MAP_KEYFRAME = "map/keyframe";
+inline constexpr const char* TOPIC_MAP_OBJECTS = "map/objects";
 
 // True only when this host's clock is known to be synchronised. Linux: the kernel's NTP flag, which
 // chrony and systemd-timesyncd both keep (adjtimex with no modes only reads it; cheap enough to call per
@@ -245,7 +259,8 @@ inline std::string host_name() {
 inline zenoh::Session::PublisherOptions publisher_options(const std::string& topic) {
     auto opts = zenoh::Session::PublisherOptions::create_default();
     const bool be = best_effort(topic);
-    opts.congestion_control = be ? Z_CONGESTION_CONTROL_DROP : Z_CONGESTION_CONTROL_BLOCK;
+    opts.congestion_control =
+        drop_on_congestion(topic) ? Z_CONGESTION_CONTROL_DROP : Z_CONGESTION_CONTROL_BLOCK;
 #if defined(Z_FEATURE_UNSTABLE_API)
     opts.reliability = be ? Z_RELIABILITY_BEST_EFFORT : Z_RELIABILITY_RELIABLE;
 #endif

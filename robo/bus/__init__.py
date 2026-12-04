@@ -27,8 +27,17 @@ MESSAGE_TYPES: dict[str, type] = {
     "session/state": pb.SessionState,
     "session/note": pb.Note,
     "lab/simulators": pb.LabSimulators,
+    "pose": pb.PoseEstimate,
+    "map/tiles": pb.MapTiles,
+    "map/stations": pb.MapStations,
+    "map/keyframe": pb.Keyframe,
+    "map/objects": pb.MapObjects,
 }
-BEST_EFFORT = {"state", "cmd/intent"}
+# Published best effort (a lost message is replaced by the next) and dropped on congestion.
+BEST_EFFORT = {"state", "cmd/intent", "pose"}
+# Reliable, but dropped rather than blocking the publisher when the link is congested: a robot's map messages
+# must never stall its control loop. Each repairs itself (a revision gap, a periodic full message, a query).
+DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects"}
 
 
 def namespace() -> str:
@@ -57,6 +66,31 @@ def topic_of(key: str) -> tuple[str | None, str]:
 
 def camera_video_key(robot_id: str, camera: str) -> str:
     return robot_key(robot_id, f"camera/{camera}/video")
+
+
+def pose_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/pose`: the robot's own pose estimate (`PoseEstimate`, docs/interfaces.md §9)."""
+    return robot_key(robot_id, "pose")
+
+
+def map_tiles_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/tiles`: `MapTiles`; a query here answers with the whole map."""
+    return robot_key(robot_id, "map/tiles")
+
+
+def map_stations_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/stations`: `MapStations`, the station graph."""
+    return robot_key(robot_id, "map/stations")
+
+
+def map_keyframe_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/keyframe`: `Keyframe`, one per keyframe taken."""
+    return robot_key(robot_id, "map/keyframe")
+
+
+def map_objects_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/objects`: `MapObjects`, the labelled objects."""
+    return robot_key(robot_id, "map/objects")
 
 
 def lab_pose_key(robot_id: str) -> str:
@@ -194,11 +228,12 @@ class Bus:
         with self._lock:
             pub = self._pubs.get(key)
         if pub is None:
-            best_effort = topic_of(key)[1] in BEST_EFFORT
+            topic = topic_of(key)[1]
             pub = self._session.declare_publisher(
                 key,
-                reliability=zenoh.Reliability.BEST_EFFORT if best_effort else zenoh.Reliability.RELIABLE,
-                congestion_control=zenoh.CongestionControl.DROP if best_effort else zenoh.CongestionControl.BLOCK,
+                reliability=zenoh.Reliability.BEST_EFFORT if topic in BEST_EFFORT else zenoh.Reliability.RELIABLE,
+                congestion_control=(zenoh.CongestionControl.DROP if topic in DROP_ON_CONGESTION
+                                    else zenoh.CongestionControl.BLOCK),
             )
             with self._lock:
                 pub = self._pubs.setdefault(key, pub)
@@ -227,15 +262,16 @@ class Bus:
 
     def serve(self, key: str, handler: Callable[[M], object], cls: Type[M]) -> None:
         """Answer the Zenoh queries on key: handler(request) runs on a thread of its own per query and returns
-        the reply message, which is sent once (its header stamped). A request that does not parse is not
-        answered."""
+        the reply message, which is sent once (its header stamped), or a list of reply messages, each sent in turn
+        (a whole map in parts: `request_all` collects them). A request that does not parse is not answered."""
 
         def run(query: zenoh.Query, req: M) -> None:
             try:
-                reply = handler(req)
-                if not reply.header.source_time_ns:
-                    reply.header.CopyFrom(self.header(key))
-                query.reply(query.key_expr, reply.SerializeToString())
+                result = handler(req)
+                for reply in (result if isinstance(result, (list, tuple)) else [result]):
+                    if not reply.header.source_time_ns:
+                        reply.header.CopyFrom(self.header(key))
+                    query.reply(query.key_expr, reply.SerializeToString())
             except Exception as exc:  # the asker gets no reply and times out; say why here
                 print(f"bus: answering {key} failed: {exc!r}", flush=True)
             finally:
@@ -269,6 +305,24 @@ class Bus:
                 continue
             return out
         return None
+
+    def request_all(self, key: str, msg, reply_cls: Type[M], timeout_s: float) -> list[M]:
+        """Like `request`, but every reply that parses as reply_cls, in arrival order, until the query ends or
+        timeout_s passes (an answerer that sends several messages, a map in parts)."""
+        if not msg.header.source_time_ns:
+            msg.header.CopyFrom(self.header(key))
+        out: list[M] = []
+        for r in self._session.get(key, payload=msg.SerializeToString(), timeout=timeout_s,
+                                       consolidation=zenoh.ConsolidationMode.NONE):
+            if r.ok is None:
+                continue
+            m = reply_cls()
+            try:
+                m.ParseFromString(r.ok.payload.to_bytes())
+            except Exception:
+                continue
+            out.append(m)
+        return out
 
     def close(self, timeout_s: float = 3.0) -> None:
         """Close the session. Waits at most timeout_s for Zenoh (a session still trying to reach an
