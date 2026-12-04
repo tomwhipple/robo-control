@@ -55,6 +55,9 @@ class Behaviour:
         """Before start: where the head may point, (min, max) degrees, from the robot description narrowed
         by the runner; None when the robot has no pan. Need not be symmetric."""
 
+    def attach_description(self, geometry: dict[str, Any]) -> None:
+        """Before start: the robot description's `geometry` (sensor facts such as the range beam)."""
+
     def start(self, t: float) -> None:
         """Control has just been taken; the robot is stopped."""
 
