@@ -128,3 +128,21 @@ def test_the_beam_comes_from_the_options_then_the_description_then_the_measureme
     w = wd.Wander(wd.WanderConfig(beam_half_deg=0.0))         # an option wins, and only for what it names
     w.attach_description({"range_beam_half_deg": 15, "range_beam_axis_deg": -3})
     assert w.beam == (0.0, -3.0)
+
+
+def test_a_short_reading_far_off_the_heading_is_the_wall_beside_not_something_ahead():
+    """Cruising 40 cm off a wall the cone reads 80 cm at most, and the sweep's end beams show it at 15 to 20
+    degrees off the heading: that must not stop the rover, which is what kept the corner start in place
+    (robo-control#102). The same 80 cm straight ahead stops it, as the firmware's slow zone starts there."""
+    w = make(WIDE)
+    stop = w.cfg.stop_cm
+    assert w.blocking(0.0, 85.0) < stop                    # straight ahead: stop
+    assert w.blocking(-19.0, 88.0) >= stop                  # 19 degrees off, a wall 40 cm off reads this
+    assert w.blocking(-19.0, 70.0) < stop                   # nearer than a wall that far off can read: stop
+    assert make(RAY).blocking(-19.0, 88.0) < make(RAY).cfg.stop_cm   # a ray has no such wall at its edge
+
+
+def test_a_return_near_the_heading_is_never_relieved():
+    w = make(WIDE)
+    assert w.blocking(0.0, 89.0) < w.cfg.stop_cm
+    assert w.blocking(-4.0, 89.0) < w.cfg.stop_cm

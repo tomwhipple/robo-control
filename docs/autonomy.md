@@ -82,8 +82,13 @@ wander is told that (`--beam-half-deg`, `--beam-axis-deg`; else the robot descri
 - Beside a wall the cone's edge meets the wall: a wall 45 cm off the centre line reads at most
   45 / sin 30° = 90 cm however long the lane. `stop_cm`, `backstop_cm`, `clear_cm` and the hysteresis are
   cut to what the narrowest lane the rover drives along (`lane_cm`, 45 from the centre line) can show,
-  and the corridor narrowed to leave `lane_slack_cm` (15) to that wall. A beam narrower than that (15°,
+  and the corridor narrowed to leave `lane_slack_cm` (15), to that wall. A beam narrower than that (15°,
   or a ray) changes nothing.
+- The corner start leaves the rover about 40 cm off a wall (`narrow_lane_cm`, 41: the body's radius and the 30 cm
+  margin), where the cone reads at most 82 cm and the sweep's end beams show it 15° to 20° off the
+  heading. A stop at 90 cm there would hold the rover in place for good, but the stop cannot be cut to
+  80 cm: the firmware's slow zone starts there, and straight ahead the rover stops outside it. So a return
+  counts farther by the difference (`blocking()`), from nothing at 5° off the heading to all of it at 15°.
 - A TURN with such a beam watches straight ahead, where the cone covers the whole arc CRUISE sweeps,
   stops for a reading over the backstop, and checks with five readings (the trailing side, between,
   straight ahead, between, the leading side) so that the bearings are narrowed; if the check fails it
