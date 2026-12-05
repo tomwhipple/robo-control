@@ -91,6 +91,11 @@ class WanderConfig:
     # body's radius 10 + the corridor's margin 30 would be 40): see Wander.set_beam().
     recheck_s: float = 0.25      # TURN, wide beam: pivot at least this long (some 13 degrees) after a failed check
     lane_cm: float = 45.0
+    # The lane the rover may be left in by a start beside a wall, 41 cm off its centre line (the body's
+    # radius and the corridor's margin). A wall there reads 40 / sin(half-width) at most. Straight ahead
+    # that is not enough to stop on (the stop must stay outside the firmware's slow zone), but a short
+    # reading far off the heading is that wall: such returns count this much farther (see blocking()).
+    narrow_lane_cm: float = 41.0
     lane_slack_cm: float = 15.0   # the corridor stays this far from the wall of that lane
 
 
@@ -233,6 +238,9 @@ class Wander(Behaviour):
         leave lane_slack_cm to that wall. A beam narrower than that changes nothing."""
         self._beam_half_deg, self._beam_axis_deg = half_deg, axis_deg
         c = self.configured
+        self._relief_cm = 0.0
+        if 0 < half_deg < 90 and c.lane_cm > c.narrow_lane_cm > 0:
+            self._relief_cm = (c.lane_cm - c.narrow_lane_cm) / math.sin(math.radians(half_deg))
         cap = c.lane_cm / math.sin(math.radians(half_deg)) if 0 < half_deg < 90 else math.inf
         if cap >= c.stop_cm:
             self.cfg = c
@@ -503,7 +511,9 @@ class Wander(Behaviour):
         c = self.cfg
         d = math.radians(offset_deg)
         if r * abs(math.sin(d)) < c.corridor_cm:
-            return r * math.cos(d) - margin
+            # Off the heading, by 5 degrees up to 15, more and more of a short reading is the wall beside.
+            relief = self._relief_cm * min(1.0, max(0.0, (abs(offset_deg) - 5.0) / 10.0))
+            return r * math.cos(d) - margin + relief
         lo, hi = self.cruise_arc
         if lo - 1 <= offset_deg <= hi + 1 and r < c.backstop_cm + margin:
             return 0.0
