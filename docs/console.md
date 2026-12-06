@@ -11,6 +11,16 @@ uses too.
 first; choosing an entry opens that window and the chooser exits once it is up; Cancel exits (0).
 `--new-connection` opens a window with its New Connection dialog already showing.
 
+`make install`, in the main checkout, installs the console as an application that runs that checkout
+(`robo/console/install.py`; `make uninstall` removes it). On macOS it is `/Applications/Robo Control.app`
+(`APPS=dir` elsewhere): opening it brings the checkout's venv and message classes up to date
+(`make venv proto`) and opens the New Connection dialog, as `make console` does; its output goes to
+`~/Library/Logs/Robo Control.log`, and a failure to start shows an alert. On Linux it is a desktop menu
+entry (XDG: `robo-control.desktop` and its icon under `$XDG_DATA_HOME`, the launcher
+`~/.local/bin/robo-control`), logging to `$XDG_STATE_HOME/robo-control/launch.log`. The launcher keeps the
+PATH `make install` ran with, so `make`, `uv` and `protoc` resolve as in that terminal; install again after
+moving the checkout.
+
 Every console window (the chooser and the external-cameras window too) carries the robot-head icon
 (`robo/console/assets/icon.svg`). On macOS they also run as the application **Robo Control** in the menu
 bar, Cmd-Tab, the Dock and Activity Monitor. macOS names a process after the app bundle its executable lies
