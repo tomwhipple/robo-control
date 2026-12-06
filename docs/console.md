@@ -45,8 +45,12 @@ reason, of a window this one is opening after its New Connection dialog was clos
 
 ## Menu
 
-**File** (the native menu bar on macOS): **New Connection…** (⌘N; Ctrl+N elsewhere) and **Close Window**
-(⌘W). ⌘N works from every tab and in text fields, as everywhere on the platform; it is never a driving key.
+**File** (the native menu bar on macOS): **New Connection…** (⌘N; Ctrl+N elsewhere), **Lab Cameras** (⌘L;
+Ctrl+L) and **Close Window** (⌘W). ⌘N and ⌘L work from every tab and in text fields, as everywhere on the
+platform; they are never driving keys. **Lab Cameras** opens the [external cameras](#external-cameras)
+window inside this console's process, one per console window: a second ⌘L raises it, ⌘W closes it, and
+it closes with the console. It reads `cameras.json` afresh each time it opens, only views, and sends
+nothing to the robot.
 
 ## Tabs
 
@@ -257,6 +261,7 @@ box keeps the height its lines need.
 | Space | STOP (not while typing in a text field) |
 | Esc | STOP, always (in the New Connection dialog too, which it also closes) |
 | ⌘N (Ctrl+N) | New Connection… |
+| ⌘L (Ctrl+L) | Lab Cameras |
 | T / R | take / release control |
 | H | HOME (while holding control; not while typing in a text field) |
 
@@ -333,7 +338,8 @@ the code stays a local record.
 
 ## External cameras
 
-`make cameras` opens a second window showing cameras that belong to the lab, not to one robot: one
+`make cameras`, or **File › Lab Cameras** (⌘L) in a console, opens a window showing cameras that belong to
+the lab, not to one robot: one
 tile per camera, with its name and the age of its newest frame. A camera is an MJPEG-over-HTTP stream.
 The list is `cameras.json` in the settings directory:
 

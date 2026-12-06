@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, 
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
-from robo.console import theme
+from robo.console import cameras, theme
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
 from robo.console.inputs import InputMixer, KeyboardState
@@ -93,6 +93,7 @@ class ConsoleWindow(QMainWindow):
         self._attachment: tuple | None = None
         self._new_connection = new_connection or default_new_connection
         self.new_connection_dialog: NewConnectionDialog | None = None
+        self.lab_cameras_window: QWidget | None = None
         self.openings: list[Opening] = []
         self._session: pb.SessionState | None = None
         self._session_rx: float | None = None
@@ -234,6 +235,10 @@ class ConsoleWindow(QMainWindow):
         self.new_connection_action.setShortcut(QKeySequence(QKeySequence.StandardKey.New))
         self.new_connection_action.triggered.connect(self.open_new_connection)
         menu.addAction(self.new_connection_action)
+        self.lab_cameras_action = QAction("Lab Cameras", self)
+        self.lab_cameras_action.setShortcut(QKeySequence("Ctrl+L"))     # Qt's Ctrl is ⌘ on macOS
+        self.lab_cameras_action.triggered.connect(self.open_lab_cameras)
+        menu.addAction(self.lab_cameras_action)
         menu.addSeparator()
         self.close_action = QAction("Close Window", self)
         self.close_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Close))
@@ -253,6 +258,24 @@ class ConsoleWindow(QMainWindow):
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+
+    def open_lab_cameras(self) -> None:
+        """Show the lab cameras (cameras.json, read again at each opening) in a window of this process,
+        one per console window. It only views: nothing reaches the robot, and the tick goes on."""
+        if self._closed:
+            return
+        win = self.lab_cameras_window
+        if win is None:
+            win = self.lab_cameras_window = cameras.build_window(cameras.load_cameras(), parent=self)
+            win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            win.destroyed.connect(self._on_lab_cameras_closed)
+            win.resize(1280, 760)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _on_lab_cameras_closed(self) -> None:
+        self.lab_cameras_window = None
 
     def _on_new_connection_closed(self, _result: int) -> None:
         dlg, self.new_connection_dialog = self.new_connection_dialog, None
@@ -578,6 +601,8 @@ class ConsoleWindow(QMainWindow):
         finally:
             if self.new_connection_dialog is not None:
                 self.new_connection_dialog.reject()
+            if self.lab_cameras_window is not None:
+                self.lab_cameras_window.close()
             shutdown_history = getattr(self.history_tab, "shutdown", None)
             if shutdown_history is not None:
                 shutdown_history()

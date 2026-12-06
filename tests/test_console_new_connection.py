@@ -13,11 +13,13 @@ from PyQt6.QtCore import Qt
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo import launch, registry
+from robo.console import cameras
 from robo.console import new_connection as nc
 from robo.console.settings import Settings
 from robo.console.usb_scan import UsbScanner
 from robo.console.window import ConsoleWindow
 from robo.robots import known_robots
+from robo.testing import mjpeg_source
 from robo.testing.fake_pad import FakePad, FakePadBackend
 from robo.testing.wire import Wire, free_port
 
@@ -446,7 +448,39 @@ def test_the_setup_button_and_the_menu_open_the_same_dialog(qtbot, console):
     assert console.new_connection_dialog is first
     assert [a.text() for a in console.menuBar().actions()] == ["&File"]
     assert [a.text() for a in console.menuBar().actions()[0].menu().actions() if a.text()] == [
-        "New Connection…", "Close Window"]
+        "New Connection…", "Lab Cameras", "Close Window"]
+
+
+def cameras_open(win) -> bool:
+    return win.lab_cameras_window is not None and win.lab_cameras_window.isVisible()
+
+
+def test_cmd_l_opens_the_lab_cameras_window_and_sends_nothing(qtbot, wire, console, tmp_path, monkeypatch):
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "settings"))
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("bench")).start()
+    try:
+        cameras.save_cameras({"bench": src.url})
+        console.tabs.setCurrentWidget(console.events_tab)
+        console.events_tab.note.setFocus()                             # from a text field too
+        qtbot.waitUntil(console.events_tab.note.hasFocus, timeout=1000)
+        qtbot.keyClick(console.events_tab.note, K.Key_L, CTRL)
+        qtbot.waitUntil(lambda: cameras_open(console), timeout=2000)
+        first = console.lab_cameras_window
+        assert list(first.views) == ["bench"] and console.events_tab.note.text() == ""
+        qtbot.waitUntil(lambda: first.views["bench"].image is not None, timeout=10000)
+        console.lab_cameras_action.trigger()                           # one window per console: raised again
+        assert console.lab_cameras_window is first
+        first.close()                                                  # closed: gone, and opens afresh
+        qtbot.waitUntil(lambda: console.lab_cameras_window is None, timeout=2000)
+        console.lab_cameras_action.trigger()
+        qtbot.waitUntil(lambda: cameras_open(console), timeout=2000)
+        assert console.lab_cameras_window is not first
+        assert from_me(wire, console, "cmd/stop") == [] and from_me(wire, console, "control/request") == []
+        second = console.lab_cameras_window
+        console.close()                                                # the console takes its cameras with it
+        qtbot.waitUntil(lambda: not second.isVisible(), timeout=2000)
+    finally:
+        src.close()
 
 
 def intents_gap(rs) -> float:
