@@ -48,8 +48,11 @@ def parse_camera(text: str) -> tuple[str, str]:
     return name, url
 
 
-def build_window(cameras: dict[str, str]):
-    from PyQt6.QtCore import QTimer
+def build_window(cameras: dict[str, str], parent=None):
+    """The cameras window. With a parent (a console window) it is still a window of its own, closed with
+    its parent; ⌘W (Ctrl+W) closes it."""
+    from PyQt6.QtCore import Qt, QTimer
+    from PyQt6.QtGui import QKeySequence, QShortcut
     from PyQt6.QtWidgets import QGridLayout, QLabel, QWidget
 
     from robo.console import theme
@@ -57,8 +60,9 @@ def build_window(cameras: dict[str, str]):
 
     class CamerasWindow(QWidget):
         def __init__(self) -> None:
-            super().__init__()
-            self.setWindowTitle("Cameras — robo-control")
+            super().__init__(parent, Qt.WindowType.Window)
+            self.setWindowTitle("Lab Cameras — robo-control")
+            QShortcut(QKeySequence(QKeySequence.StandardKey.Close), self, activated=self.close)
             grid = QGridLayout(self)
             grid.setContentsMargins(8, 8, 8, 8)
             grid.setSpacing(8)
