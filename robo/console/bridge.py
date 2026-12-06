@@ -1,11 +1,17 @@
 """Bus messages into the GUI thread: Zenoh callbacks emit Qt signals, delivered as queued calls."""
 from __future__ import annotations
 
+import threading
+
 from PyQt6.QtCore import QObject, pyqtSignal
 
+import robo_v1_pb2 as pb
 from robo import bus as busmod
 
 ROBOT_TOPICS = ("state", "info", "event", "control/state", "control/request", "cmd/stop")
+# A robot's own pose and map (docs/interfaces.md section 9); the Map tab shows once any of them arrives.
+MAP_TOPICS = ("pose", "map/tiles", "map/stations", "map/keyframe", "map/objects")
+FETCH_TIMEOUT_S = 4.0
 SESSION_TOPICS = ("state", "note")
 
 
@@ -18,16 +24,28 @@ class BusBridge(QObject):
     stop = pyqtSignal(object)
     session = pyqtSignal(object)
     note = pyqtSignal(object)
+    pose = pyqtSignal(object)
+    map_tiles = pyqtSignal(object)
+    map_stations = pyqtSignal(object)
+    map_keyframe = pyqtSignal(object)
+    map_objects = pyqtSignal(object)
+    lab_pose = pyqtSignal(object)
 
     def __init__(self, bus: busmod.Bus, robot_id: str, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._closed = False
+        self._bus, self._robot_id = bus, robot_id
+        self._fetching = False
         signals = {"state": self.state, "info": self.info, "event": self.event, "control/state": self.control,
                    "control/request": self.request, "cmd/stop": self.stop}
         for topic in ROBOT_TOPICS:
             bus.subscribe(busmod.robot_key(robot_id, topic), self._forward(signals[topic]))
         for topic, sig in zip(SESSION_TOPICS, (self.session, self.note)):
             bus.subscribe(busmod.session_key(topic), self._forward(sig))
+        for topic, sig in zip(MAP_TOPICS, (self.pose, self.map_tiles, self.map_stations, self.map_keyframe,
+                                           self.map_objects)):
+            bus.subscribe(busmod.robot_key(robot_id, topic), self._forward(sig))
+        bus.subscribe(busmod.lab_pose_key(robot_id), self._forward(self.lab_pose))
 
     def _forward(self, signal):
         def cb(_key: str, msg: object) -> None:
@@ -38,6 +56,26 @@ class BusBridge(QObject):
             except RuntimeError:  # the window is gone
                 self._closed = True
         return cb
+
+    def fetch_map(self) -> bool:
+        """Ask the robot for its whole map (a query on map/tiles); the replies come back through `map_tiles` like any
+        other. On a thread of its own, one at a time; False when one is already out."""
+        if self._closed or self._fetching:
+            return False
+        self._fetching = True
+
+        def run() -> None:
+            try:
+                for msg in self._bus.request_all(busmod.map_tiles_key(self._robot_id), pb.MapRequest(),
+                                                 pb.MapTiles, FETCH_TIMEOUT_S):
+                    self._forward(self.map_tiles)(busmod.map_tiles_key(self._robot_id), msg)
+            except Exception:
+                pass                       # nobody answered or the bus closed: the next full message settles it
+            finally:
+                self._fetching = False
+
+        threading.Thread(target=run, name="map-fetch", daemon=True).start()
+        return True
 
     def close(self) -> None:
         self._closed = True

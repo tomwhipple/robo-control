@@ -1,0 +1,396 @@
+"""The Map tab's state, with no Qt: what a robot's pose and map messages (docs/interfaces.md §9) add up to.
+
+`MapModel` takes the messages as they arrive, in any order, and holds the grid (per tile and layer, with the
+revision it came from), the station graph, objects, keyframes, the latest pose and the lab's pose of the robot.
+`apply_tiles` returns the tiles that changed, so a view redraws only those; `tile_rgba` turns one tile into pixels
+for the layers switched on. The tab (robo/console/tabs/map.py) only paints.
+
+Tiles are applied one at a time by revision: a tile of a message older than the one that last wrote it is dropped,
+so a late or repeated message cannot undo a newer one, and a delta needs no base revision to be useful (a base that
+does not match only says that something was missed and a full map is wanted: `needs_full`).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+import robo_v1_pb2 as pb
+from robo import slam
+
+LAYERS = ("occupancy", "surface_gain", "stuck", "seen")
+LAYER_LABELS = {"occupancy": "occupancy", "surface_gain": "surface gain", "stuck": "stuck here", "seen": "seen how often"}
+DEFAULT_LAYERS = frozenset({"occupancy", "stuck"})
+FLAG_ORDER = ("LOST", "STUCK", "SLIP", "VISION_LOST")
+GAIN_RANGE = (0.0, 0.6)      # m/s per volt, the ends of the surface-gain colour ramp
+OCC_FULL = 3.0               # log-odds at which a cell is drawn as sure
+
+TileKey = tuple[int, int]
+
+
+def _ramp(t: np.ndarray, stops: list[tuple[float, tuple[int, int, int]]]) -> np.ndarray:
+    xs = [s[0] for s in stops]
+    return np.stack([np.interp(t, xs, [s[1][c] for s in stops]) for c in range(3)], axis=-1)
+
+
+GAIN_STOPS = [(0.0, (124, 58, 237)), (0.5, (20, 184, 166)), (1.0, (250, 204, 21))]
+
+
+@dataclass
+class Cone:
+    """The range sensor's view in the map frame: its origin, the direction it points, its half-angle and reach."""
+    x: float
+    y: float
+    yaw: float
+    half_angle: float
+    reach_m: float
+    hit_m: float | None        # the reading, when there is one
+
+
+@dataclass
+class Aligned:
+    """A rigid map <- lab transform found from one pair of poses (Align)."""
+    dyaw: float
+    tx: float
+    ty: float
+
+    def apply(self, x: float, y: float, yaw: float) -> tuple[float, float, float]:
+        c, s = math.cos(self.dyaw), math.sin(self.dyaw)
+        return c * x - s * y + self.tx, s * x + c * y + self.ty, _wrap(yaw + self.dyaw)
+
+
+def _wrap(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+@dataclass
+class _FullInProgress:
+    parts: set[int] = field(default_factory=set)
+    keys: set[tuple[str, int, int]] = field(default_factory=set)
+
+
+class MapModel:
+    def __init__(self) -> None:
+        self.lab: pb.LabPose | None = None
+        self.reset("")
+
+    def reset(self, map_id: str) -> None:
+        """A new map is a new frame: nothing of the old one stays (the lab pose and its alignment do not belong to it
+        and are kept only as far as the alignment goes, which is dropped)."""
+        self.map_id = map_id
+        self.revision = 0
+        self.cell_m = slam.CELL_M
+        self.tile_cells = slam.TILE_CELLS
+        self.specs: dict[str, pb.LayerSpec] = {}
+        self.tiles: dict[tuple[str, int, int], tuple[int, np.ndarray]] = {}   # (layer, tx, ty) -> (revision, cells)
+        self._extent: dict[tuple[str, int, int], tuple[int, int, int, int]] = {}   # the cells of a tile written to
+        self._fulls: dict[int, _FullInProgress] = {}
+        self.needs_full = False
+        self.stations: dict[int, pb.Station] = {}
+        self.edges: list[pb.StationEdge] = []
+        self.stations_revision = -1
+        self.objects: dict[int, pb.MapObject] = {}
+        self.objects_revision = -1
+        self.keyframes: dict[int, pb.Keyframe] = {}
+        self.pose: pb.PoseEstimate | None = None
+        self.align = None
+        self.stations_asm = slam.SnapshotAssembler("stations", "edges")
+        self.objects_asm = slam.SnapshotAssembler("objects")
+
+    # -- messages ---------------------------------------------------------------------------------------
+    def _enter(self, map_id: str) -> bool:
+        """Switch to `map_id` when it is a new map; True when that dropped what was held."""
+        if map_id != self.map_id:
+            self.reset(map_id)
+            return True
+        return False
+
+    def apply_pose(self, msg: pb.PoseEstimate) -> bool:
+        """True when the pose belongs to a new map (the whole picture is to be redrawn)."""
+        switched = bool(msg.map_id) and self._enter(msg.map_id)
+        self.pose = msg
+        return switched
+
+    def apply_tiles(self, msg: pb.MapTiles) -> set[TileKey] | None:
+        """The tiles whose pixels changed, as (tx, ty); None when the message switched to another map (all tiles are
+        new then: `tile_keys()` lists them)."""
+        switched = self._enter(msg.map_id)
+        n = msg.tile_cells or slam.TILE_CELLS
+        if switched or not self.tiles:
+            self.cell_m, self.tile_cells = msg.cell_m or slam.CELL_M, n
+        elif n != self.tile_cells:
+            return set()                          # a tile size that changes mid-map is not a thing we draw
+        for s in msg.layers:
+            self.specs[s.name] = s
+        rev = msg.revision
+        if not msg.full and rev > self.revision and msg.base_revision != self.revision:
+            self.needs_full = True       # a revision was missed (a later part of the same revision is not a gap)
+        dirty: set[TileKey] = set()
+        full = self._fulls.setdefault(rev, _FullInProgress()) if msg.full else None
+        for t in msg.tiles:
+            spec = self.specs.get(t.layer)
+            if spec is None or t.layer not in LAYERS:
+                continue                          # a layer nobody described, or one this tab does not know
+            key = (t.layer, t.tx, t.ty)
+            if full is not None:
+                full.keys.add(key)
+            held = self.tiles.get(key)
+            if held is not None and held[0] > rev:
+                continue                          # a newer message already wrote this tile
+            try:
+                cells = slam.decode_cells(t.cells, spec, msg.compression, n)
+            except Exception:
+                continue
+            if held is not None and held[0] == rev and np.array_equal(held[1], cells):
+                continue
+            self.tiles[key] = (rev, cells)
+            self._note_extent(key, cells, spec.unknown_raw)
+            dirty.add((t.tx, t.ty))
+        if full is not None:
+            full.parts.add(msg.part or 1)
+            if len(full.parts) >= (msg.parts or 1):
+                dirty |= self._finish_full(rev, full)
+        self.revision = max(self.revision, rev)
+        return None if switched else dirty
+
+    def _note_extent(self, key: tuple[str, int, int], cells: np.ndarray, unknown: int) -> None:
+        known = cells != unknown
+        cols, rows = np.flatnonzero(known.any(axis=0)), np.flatnonzero(known.any(axis=1))
+        if len(cols):
+            self._extent[key] = (int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1)
+        else:
+            self._extent.pop(key, None)
+
+    def _finish_full(self, rev: int, full: _FullInProgress) -> set[TileKey]:
+        """A full map's last part arrived: tiles older than it that it does not carry are gone."""
+        gone = [k for k, (r, _) in self.tiles.items() if r < rev and k not in full.keys]
+        dirty = set()
+        for k in gone:
+            del self.tiles[k]
+            self._extent.pop(k, None)
+            dirty.add((k[1], k[2]))
+        for r in [r for r in self._fulls if r <= rev]:
+            del self._fulls[r]
+        if rev >= self.revision:
+            self.needs_full = False
+        return dirty
+
+    def apply_stations(self, msg: pb.MapStations) -> bool:
+        """True when the station graph changed (a station added, a pose moved by a correction)."""
+        self._enter(msg.map_id)
+        whole = self.stations_asm.add(msg)
+        if whole is None or whole.revision < self.stations_revision:
+            return False
+        stations = {s.id: s for s in whole.stations}
+        edges = list(whole.edges)
+        changed = (self.stations_revision != whole.revision or
+                   {i: s.SerializeToString() for i, s in stations.items()} !=
+                   {i: s.SerializeToString() for i, s in self.stations.items()} or
+                   [e.SerializeToString() for e in edges] != [e.SerializeToString() for e in self.edges])
+        self.stations, self.edges, self.stations_revision = stations, edges, whole.revision
+        return changed
+
+    def apply_objects(self, msg: pb.MapObjects) -> bool:
+        self._enter(msg.map_id)
+        whole = self.objects_asm.add(msg)
+        if whole is None or whole.revision < self.objects_revision:
+            return False
+        self.objects = {o.id: o for o in whole.objects}
+        self.objects_revision = whole.revision
+        return True
+
+    def apply_keyframe(self, msg: pb.Keyframe) -> None:
+        self._enter(msg.map_id)
+        self.keyframes[msg.id] = msg
+
+    def apply_lab_pose(self, msg: pb.LabPose) -> None:
+        self.lab = msg
+
+    # -- what there is ---------------------------------------------------------------------------------
+    @property
+    def has_data(self) -> bool:
+        return self.pose is not None or bool(self.tiles) or bool(self.stations)
+
+    def tile_keys(self) -> set[TileKey]:
+        return {(k[1], k[2]) for k in self.tiles}
+
+    def bounds_m(self) -> tuple[float, float, float, float] | None:
+        """(x0, y0, x1, y1) in metres of the cells that hold something, the stations and the pose together; None
+        when there is nothing."""
+        xs: list[float] = []
+        ys: list[float] = []
+        n = self.tile_cells
+        for (_, tx, ty), (cx0, cy0, cx1, cy1) in self._extent.items():
+            xs += [(tx * n + cx0) * self.cell_m, (tx * n + cx1) * self.cell_m]
+            ys += [(ty * n + cy0) * self.cell_m, (ty * n + cy1) * self.cell_m]
+        for s in self.stations.values():
+            xs.append(s.pose.x_m)
+            ys.append(s.pose.y_m)
+        if self.pose is not None:
+            xs.append(self.pose.map_pose.x_m)
+            ys.append(self.pose.map_pose.y_m)
+        return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+    def flags(self) -> list[str]:
+        """The pose's active flags in the order they matter, then any a robot added."""
+        if self.pose is None:
+            return []
+        have = list(self.pose.flags)
+        return [f for f in FLAG_ORDER if f in have] + [f for f in have if f not in FLAG_ORDER]
+
+    def uncertainty(self) -> tuple[float, float, float] | None:
+        """The pose's position covariance as an ellipse (semi-major, semi-minor, angle of the major axis) at one
+        sigma, in metres and radians; None without a covariance."""
+        if self.pose is None or len(self.pose.covariance) != 9:
+            return None
+        c = self.pose.covariance
+        a, b, d = float(c[0]), 0.5 * float(c[1] + c[3]), float(c[4])
+        mean, diff = (a + d) / 2, math.hypot((a - d) / 2, b)
+        lam1, lam2 = max(mean + diff, 0.0), max(mean - diff, 0.0)
+        return math.sqrt(lam1), math.sqrt(lam2), 0.5 * math.atan2(2 * b, a - d)
+
+    def path(self) -> list[tuple[float, float]]:
+        """The stations in order, as the path the robot took through them."""
+        return [(s.pose.x_m, s.pose.y_m) for _, s in sorted(self.stations.items())]
+
+    def match_edges(self) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        """Pairs of station positions the robot recognised as the same place (a loop closure)."""
+        out = []
+        for e in self.edges:
+            a, b = self.stations.get(e.from_id), self.stations.get(e.to_id)
+            if e.kind == "match" and a is not None and b is not None:
+                out.append(((a.pose.x_m, a.pose.y_m), (b.pose.x_m, b.pose.y_m)))
+        return out
+
+    def lab_in_map(self) -> tuple[float, float, float] | None:
+        """The lab cameras' pose of the robot in the map frame; None until `align_lab` has related the frames
+        (nothing on the bus does: the lab frame has its own origin)."""
+        if self.lab is None or self.align is None:
+            return None
+        return self.align.apply(self.lab.x_m, self.lab.y_m, math.radians(self.lab.yaw_deg))
+
+    def align_lab(self) -> bool:
+        """Take the lab pose and the map pose as the same place, now: the transform that carries the one onto the
+        other. False without both."""
+        if self.lab is None or self.pose is None:
+            return False
+        lyaw = math.radians(self.lab.yaw_deg)
+        dyaw = _wrap(self.pose.map_pose.yaw_rad - lyaw)
+        c, s = math.cos(dyaw), math.sin(dyaw)
+        self.align = Aligned(dyaw, self.pose.map_pose.x_m - (c * self.lab.x_m - s * self.lab.y_m),
+                             self.pose.map_pose.y_m - (s * self.lab.x_m + c * self.lab.y_m))
+        return True
+
+    def object_at(self, x: float, y: float, slack_m: float) -> pb.MapObject | None:
+        """The object whose footprint (grown by slack_m) holds the point, the nearest centre first."""
+        best, best_d = None, float("inf")
+        for o in self.objects.values():
+            c, s = math.cos(-o.yaw_rad), math.sin(-o.yaw_rad)
+            dx, dy = x - o.x_m, y - o.y_m
+            lx, ly = c * dx - s * dy, s * dx + c * dy
+            if abs(lx) <= o.size_x_m / 2 + slack_m and abs(ly) <= o.size_y_m / 2 + slack_m:
+                d = math.hypot(dx, dy)
+                if d < best_d:
+                    best, best_d = o, d
+        return best
+
+    def describe_object(self, o: pb.MapObject) -> str:
+        """What a click on an object shows: label, confidence, and the keyframes it was seen in (with where each
+        was taken and the picture's address)."""
+        lines = [f"{o.label or '(no label)'}  {o.confidence * 100:.0f}%",
+                 f"at {o.x_m:.2f}, {o.y_m:.2f} m   {o.size_x_m:.2f} x {o.size_y_m:.2f} m"]
+        if not o.keyframe_ids:
+            lines.append("from: no keyframe")
+        for kid in o.keyframe_ids[:4]:
+            kf = self.keyframes.get(kid)
+            if kf is None:
+                lines.append(f"from keyframe {kid} (not received)")
+            else:
+                lines.append(f"from keyframe {kid}, station {kf.station_id}, pan {math.degrees(kf.pan_rad):+.0f} deg")
+                if kf.image_url:
+                    lines.append(f"  {kf.image_url}")
+        if len(o.keyframe_ids) > 4:
+            lines.append(f"and {len(o.keyframe_ids) - 4} more")
+        return "\n".join(lines)
+
+    # -- the sonar --------------------------------------------------------------------------------------
+    def sonar_cone(self, geometry: dict, state: pb.State | None, has_pan: bool, has_range: bool) -> Cone | None:
+        """The range sensor's cone in the map frame from the pose and the State (the pan actuator's applied angle, the
+        range sensor's reading in cm) and the description's geometry keys; None when the robot has no pose, no range
+        sensor, or no State. A sensor that does not ride on the pan points straight ahead."""
+        if self.pose is None or state is None or not has_range:
+            return None
+        pan_rad = 0.0
+        on_pan = geometry.get("range_on") == "pan" and has_pan
+        if on_pan:
+            act = next((a for a in state.actuators if a.name == "pan"), None)
+            if act is None:
+                return None
+            sign = -1.0 if geometry.get("pan_positive", "left") == "right" else 1.0
+            pan_rad = math.radians((act.applied - float(geometry.get("pan_zero_deg", 90))) * sign)
+        reading = next((s for s in state.sensors if s.name == "range"), None)
+        reach = float(geometry.get("range_max_cm") or 400.0) / 100.0
+        hit = reading.value / 100.0 if reading is not None and reading.valid and reading.value > 0 else None
+        mp = self.pose.map_pose
+        yaw = mp.yaw_rad + pan_rad
+        face = float(geometry.get("range_sensor_x_m", geometry.get("body_radius_m", 0.1)))
+        if on_pan:        # the face is `face` ahead of the pan axis, which is `mast_x_m` ahead of the origin
+            mast = float(geometry.get("mast_x_m", 0.0))
+            x = mp.x_m + math.cos(mp.yaw_rad) * mast + math.cos(yaw) * face
+            y = mp.y_m + math.sin(mp.yaw_rad) * mast + math.sin(yaw) * face
+        else:
+            x, y = mp.x_m + math.cos(mp.yaw_rad) * face, mp.y_m + math.sin(mp.yaw_rad) * face
+        return Cone(x, y, yaw, math.radians(float(geometry.get("range_fov_deg", 15))) / 2, reach, hit)
+
+    # -- pixels -----------------------------------------------------------------------------------------
+    def tile_rgba(self, tx: int, ty: int, layers: frozenset[str] | set[str]) -> np.ndarray | None:
+        """One tile as RGBA uint8 (n x n x 4), image row 0 at the top (the highest y), for the layers switched on;
+        None when none of those layers has this tile. Cells nothing is known about are transparent."""
+        n = self.tile_cells
+        out = np.zeros((n, n, 4), dtype=np.float32)
+        any_layer = False
+
+        def get(layer: str) -> np.ndarray | None:
+            held = self.tiles.get((layer, tx, ty)) if layer in layers else None
+            return held[1] if held is not None else None
+
+        def phys(layer: str, raw: np.ndarray) -> np.ndarray:
+            sp = self.specs[layer]
+            return raw.astype(np.float32) * (sp.scale or 1.0) + sp.offset
+
+        def blend(mask: np.ndarray, rgb: np.ndarray | tuple, alpha: np.ndarray | float) -> None:
+            a = np.broadcast_to(np.asarray(alpha, dtype=np.float32), mask.shape) * mask
+            a = a[..., None]
+            out[..., :3] = out[..., :3] * (1 - a) + np.asarray(rgb, dtype=np.float32) * a
+            out[..., 3:] = np.maximum(out[..., 3:], a * 255)
+
+        occ = get("occupancy")
+        if occ is not None:
+            any_layer = True
+            v = phys("occupancy", occ)
+            known = occ != self.specs["occupancy"].unknown_raw
+            t = np.clip(np.abs(v) / OCC_FULL, 0, 1)[..., None]
+            free_rgb = np.array([34, 42, 56], np.float32) * (1 - t) + np.array([56, 72, 98], np.float32) * t
+            occ_rgb = np.array([128, 138, 158], np.float32) * (1 - t) + np.array([214, 220, 232], np.float32) * t
+            blend(known & (v <= 0), free_rgb, 1.0)
+            blend(known & (v > 0), occ_rgb, 1.0)
+        gain = get("surface_gain")
+        if gain is not None:
+            any_layer = True
+            g = phys("surface_gain", gain)
+            known = (gain != self.specs["surface_gain"].unknown_raw) & (g > 0)
+            lo, hi = GAIN_RANGE
+            blend(known, _ramp(np.clip((g - lo) / (hi - lo), 0, 1), GAIN_STOPS), 0.8)
+        seen = get("seen")
+        if seen is not None:
+            any_layer = True
+            s = phys("seen", seen)
+            blend(s > 0, (251, 146, 60), np.clip(np.log1p(np.maximum(s, 0)) / math.log(256), 0, 1) * 0.65)
+        stuck = get("stuck")
+        if stuck is not None:
+            any_layer = True
+            blend(stuck != self.specs["stuck"].unknown_raw, (239, 68, 68), 1.0)
+        if not any_layer:
+            return None
+        return np.ascontiguousarray(np.flipud(np.clip(out, 0, 255).astype(np.uint8)))
