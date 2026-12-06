@@ -64,6 +64,19 @@ reason, of a window this one is opening after its New Connection dialog was clos
   cameras from `Info.cameras` (MJPEG), one large and one inset, stacked or single, with frame age and the
   range overlaid. Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
   one bar per actuator.
+- **Map.** Shown, after Current state, once the robot publishes a pose or a map (docs/interfaces.md §9; no robot
+  is named in it): the occupancy grid drawn from the tiles as they arrive (pan by dragging, zoom with the wheel,
+  *Follow robot*, *Fit map*), the robot with its heading, its position uncertainty (2 sigma, from the covariance) and
+  the range sensor's cone at the head's pan (from the State and the description's geometry), the path through the
+  stations (redrawn when a correction moves them, the places recognised again dashed), the labelled objects (a click
+  shows label, confidence and the keyframes it was seen in), and switchable layers: surface gain, obstacles found
+  by getting stuck, how often a cell was seen. The pose's state and flags (`STUCK`, `SLIP`, `VISION_LOST`, `LOST`)
+  are in the header. The lab cameras' pose of the robot (`LabPose`; in simulation the twin's true pose) is listed
+  in the side panel; the lab frame and the map frame are not related on the bus, so *Draw on the map* takes the
+  two poses as the same place now and draws it with that offset. A tile is used when its revision is not older
+  than the one that last wrote it, so tiles in any order give the same map; a gap in the revisions asks the robot for
+  the whole map. The grid is cached as one image of a pixel a cell and only changed tiles are painted again
+  (`robo/console/mapmodel.py` holds the state without Qt; `tabs/map.py` paints).
 - **History.** The robot's recorded sessions, this machine's and the lab server's (below), and the Rerun viewer
   (`robo/console/tabs/history.py`): per robot its plots, state and messages, and the lab frame from above when
   the lab tag service saw it ([recording.md](recording.md#opening-a-session)).
@@ -310,7 +323,8 @@ both animations.
 `make console-fake [DEMO=1]` opens the console against a fake rover (`robo/testing/fake_adapter.py`)
 with generated camera streams; `DEMO=1` adds an agent that drives until you take control. From any window,
 New Connection → **+ New simulator** starts the robot's simulated twin in a window of its own.
-`make console-shots` writes screenshots of the tabs to `build/console-shots/`.
+`make console-shots` writes screenshots of the tabs to `build/console-shots/`, the Map tab (a fake pose and map
+from `robo/testing/slam_fake.py`, `fake_session --slam`) at the window's smallest and largest size.
 
 Crash records go to `crashes/` in the checkout (`robo/crash.py`). A new fingerprint is filed as a GitHub
 issue with `gh`, but only for a crash in published code: a clean checkout of a commit that is on the

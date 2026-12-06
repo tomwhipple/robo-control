@@ -1,0 +1,692 @@
+"""Map tab: the map a robot builds, drawn from its pose and map messages (docs/interfaces.md section 9).
+
+Nothing here knows a robot: it shows what `robot/<id>/pose` and `robot/<id>/map/*` carry (a robot that publishes none
+never gets the tab). The state is `robo.console.mapmodel.MapModel`; this file only paints it.
+
+Drawing stays cheap. The grid lives in one cached image (`TileAtlas`, a pixel a cell); a tile that changes is
+painted into it alone, and a repaint is that image drawn once with the view's transform plus a few shapes on top.
+A 15 Hz pose therefore costs a blit and some vector drawing, never a pass over the map.
+"""
+from __future__ import annotations
+
+import math
+import time
+
+from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF, QTransform
+from PyQt6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+                             QVBoxLayout, QWidget)
+
+import robo_v1_pb2 as pb
+from robo.console import theme
+from robo.console.mapmodel import DEFAULT_LAYERS, FLAG_ORDER, LAYER_LABELS, LAYERS, MapModel, TileKey
+from robo.console.widgets import Pill
+from robo.controller import RobotDescription
+
+STALE_S = 2.0              # a pose older than this is shown as stale
+FULL_REQUEST_EVERY_S = 10.0
+MIN_SCALE, MAX_SCALE = 4.0, 3000.0     # pixels per metre
+FLAG_COLOURS = {"LOST": theme.BAD, "STUCK": theme.BAD, "SLIP": theme.WARN, "VISION_LOST": theme.WARN}
+STATE_PILLS = {pb.POSE_TRACKING: ("TRACKING", theme.OK), pb.POSE_SLIPPING: ("SLIPPING", theme.WARN),
+               pb.POSE_STUCK: ("STUCK", theme.BAD), pb.POSE_LOST: ("LOST", theme.BAD)}
+PATH_COLOUR = theme.INFO
+OBJECT_COLOUR = "#f59e0b"
+LAB_COLOUR = theme.HOME
+BAND_STEPS_M = (0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50)
+
+
+class TileAtlas:
+    """The grid as one image, a pixel a cell, covering the tiles seen so far plus a margin of one tile.
+
+    `paint(model, keys, layers)` draws the given tiles into it (growing it when one falls outside: rare, and then
+    everything is drawn again). `transform(scale, ...)` gives what `drawImage(0, 0, image)` needs."""
+
+    def __init__(self) -> None:
+        self.image: QImage | None = None
+        self.tx0 = self.ty1 = 0
+        self.cols = self.rows = 0
+        self.n = 64
+        self.cell_m = 0.05
+        self.painted = 0             # tiles painted so far (tests: only changed tiles are painted again)
+
+    def _covers(self, k: TileKey) -> bool:
+        return (self.image is not None and self.tx0 <= k[0] < self.tx0 + self.cols
+                and self.ty1 - self.rows < k[1] <= self.ty1)
+
+    def reset(self) -> None:
+        self.image = None
+
+    def paint(self, model: MapModel, keys: set[TileKey], layers: frozenset[str]) -> None:
+        if model.tile_cells != self.n or model.cell_m != self.cell_m:
+            self.n, self.cell_m = model.tile_cells, model.cell_m
+            self.image = None
+        all_keys = model.tile_keys()
+        if not all_keys:
+            self.image = None
+            return
+        if self.image is None or any(not self._covers(k) for k in all_keys):
+            xs, ys = [k[0] for k in all_keys], [k[1] for k in all_keys]
+            self.tx0, self.ty1 = min(xs) - 1, max(ys) + 1
+            self.cols, self.rows = max(xs) + 1 - self.tx0 + 1, self.ty1 - (min(ys) - 1) + 1
+            self.image = QImage(self.cols * self.n, self.rows * self.n, QImage.Format.Format_RGBA8888)
+            self.image.fill(Qt.GlobalColor.transparent)
+            keys = all_keys
+        p = QPainter(self.image)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        for tx, ty in keys:
+            rgba = model.tile_rgba(tx, ty, layers)
+            x, y = (tx - self.tx0) * self.n, (self.ty1 - ty) * self.n
+            if rgba is None:
+                p.fillRect(x, y, self.n, self.n, Qt.GlobalColor.transparent)
+            else:
+                tile = QImage(rgba.data, self.n, self.n, 4 * self.n, QImage.Format.Format_RGBA8888).copy()
+                p.drawImage(x, y, tile)
+            self.painted += 1
+        p.end()
+
+    def origin_m(self) -> tuple[float, float]:
+        """The map position of the image's top-left corner."""
+        return self.tx0 * self.n * self.cell_m, (self.ty1 + 1) * self.n * self.cell_m
+
+
+def nice_step(target_m: float) -> float:
+    for s in BAND_STEPS_M:
+        if s >= target_m:
+            return s
+    return BAND_STEPS_M[-1]
+
+
+class MapCanvas(QWidget):
+    """The picture: grid, path, objects, the robot. Pan by dragging, zoom with the wheel, click an object."""
+    view_moved_by_user = pyqtSignal()
+    object_clicked = pyqtSignal(int)          # a MapObject id, 0 for a click on nothing
+
+    def __init__(self, model: MapModel, body_radius_m: float, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.model = model
+        self.body_radius_m = body_radius_m
+        self.atlas = TileAtlas()
+        self.layers = frozenset(DEFAULT_LAYERS)
+        self.scale = 80.0
+        self.centre = (0.0, 0.0)
+        self.auto_fit = True
+        self.follow = False
+        self.cone = None
+        self.selected = 0
+        self.simulated = False
+        self._press: QPointF | None = None
+        self._dragged = False
+        self.setMinimumSize(360, 300)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys keep driving the robot
+        self.setMouseTracking(False)
+
+    # -- the view ---------------------------------------------------------------------------------------
+    def to_screen(self, x: float, y: float) -> QPointF:
+        return QPointF(self.width() / 2 + (x - self.centre[0]) * self.scale,
+                       self.height() / 2 - (y - self.centre[1]) * self.scale)
+
+    def to_map(self, p: QPointF) -> tuple[float, float]:
+        return (self.centre[0] + (p.x() - self.width() / 2) / self.scale,
+                self.centre[1] - (p.y() - self.height() / 2) / self.scale)
+
+    def fit(self) -> None:
+        """Frame everything known (the grid, the stations, the robot)."""
+        b = self.model.bounds_m()
+        if b is None or self.width() < 20:
+            return
+        w, h = max(b[2] - b[0], 0.5), max(b[3] - b[1], 0.5)
+        margin = 0.92
+        self.scale = min(MAX_SCALE, max(MIN_SCALE, min(self.width() * margin / w, self.height() * margin / h)))
+        self.centre = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+        self.update()
+
+    def follow_pose(self) -> None:
+        if self.follow and self.model.pose is not None:
+            self.centre = (self.model.pose.map_pose.x_m, self.model.pose.map_pose.y_m)
+
+    def zoom_at(self, factor: float, at: QPointF) -> None:
+        before = self.to_map(at)
+        self.scale = min(MAX_SCALE, max(MIN_SCALE, self.scale * factor))
+        if self.follow:
+            self.follow_pose()
+        else:
+            after = self.to_map(at)
+            self.centre = (self.centre[0] + before[0] - after[0], self.centre[1] + before[1] - after[1])
+        self.update()
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        if self.auto_fit and not self.follow:
+            self.fit()
+
+    def wheelEvent(self, ev) -> None:
+        dy = ev.angleDelta().y()
+        if dy:
+            self._user_moved()
+            self.zoom_at(1.0015 ** dy, ev.position())
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._press, self._dragged = ev.position(), False
+
+    def mouseMoveEvent(self, ev) -> None:
+        if self._press is None:
+            return
+        d = ev.position() - self._press
+        if not self._dragged and math.hypot(d.x(), d.y()) < 4:
+            return
+        self._dragged = True
+        self._user_moved(pan=True)
+        self.centre = (self.centre[0] - d.x() / self.scale, self.centre[1] + d.y() / self.scale)
+        self._press = ev.position()
+        self.update()
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton and self._press is not None and not self._dragged:
+            self.click_at(ev.position())
+        self._press = None
+
+    def click_at(self, p: QPointF) -> None:
+        x, y = self.to_map(p)
+        o = self.model.object_at(x, y, 8.0 / self.scale)
+        self.selected = o.id if o else 0
+        self.object_clicked.emit(self.selected)
+        self.update()
+
+    def _user_moved(self, pan: bool = False) -> None:
+        self.auto_fit = False
+        if pan and self.follow:
+            self.follow = False
+        self.view_moved_by_user.emit()
+
+    # -- painting ---------------------------------------------------------------------------------------
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), theme.qc("#0f1115"))
+        self._grid(p)
+        self._atlas(p)
+        self._paths(p)
+        self._objects(p)
+        self._lab(p)
+        self._robot(p)
+        self._scale_bar(p)
+        self._legend(p)
+        if self.model.pose is None and not self.model.tiles:
+            p.setPen(theme.qc(theme.MUTED))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "waiting for the robot's pose and map")
+        p.end()
+
+    def _grid(self, p: QPainter) -> None:
+        step = nice_step(60.0 / self.scale)
+        x0, y1 = self.to_map(QPointF(0, 0))
+        x1, y0 = self.to_map(QPointF(self.width(), self.height()))
+        p.setPen(QPen(theme.qc("#1c2029"), 1))
+        for i in range(math.floor(x0 / step), math.ceil(x1 / step) + 1):
+            a = self.to_screen(i * step, 0).x()
+            p.drawLine(QPointF(a, 0), QPointF(a, self.height()))
+        for j in range(math.floor(y0 / step), math.ceil(y1 / step) + 1):
+            b = self.to_screen(0, j * step).y()
+            p.drawLine(QPointF(0, b), QPointF(self.width(), b))
+        o = self.to_screen(0, 0)                                 # the origin: where the map began
+        p.setPen(QPen(theme.qc("#2b3140"), 1.5))
+        p.drawLine(QPointF(o.x() - 7, o.y()), QPointF(o.x() + 7, o.y()))
+        p.drawLine(QPointF(o.x(), o.y() - 7), QPointF(o.x(), o.y() + 7))
+
+    def _atlas(self, p: QPainter) -> None:
+        img = self.atlas.image
+        if img is None:
+            return
+        ox, oy = self.atlas.origin_m()
+        top_left = self.to_screen(ox, oy)
+        k = self.atlas.cell_m * self.scale
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, k < 1.0)
+        p.setTransform(QTransform().translate(top_left.x(), top_left.y()).scale(k, k))
+        p.drawImage(0, 0, img)
+        p.restore()
+
+    def _paths(self, p: QPainter) -> None:
+        m = self.model
+        for a, b in m.match_edges():
+            p.setPen(QPen(theme.qc(LAB_COLOUR, 200), 1.5, Qt.PenStyle.DashLine))
+            p.drawLine(self.to_screen(*a), self.to_screen(*b))
+        pts = [self.to_screen(*s) for s in m.path()]
+        if len(pts) > 1:
+            p.setPen(QPen(theme.qc(PATH_COLOUR, 220), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                          Qt.PenJoinStyle.RoundJoin))
+            p.drawPolyline(QPolygonF(pts))
+        f = p.font()
+        f.setPixelSize(10)
+        p.setFont(f)
+        for sid, s in sorted(m.stations.items()):
+            c = self.to_screen(s.pose.x_m, s.pose.y_m)
+            p.setPen(QPen(theme.qc("#0d0f12"), 1))
+            p.setBrush(theme.qc(PATH_COLOUR))
+            p.drawEllipse(c, 4, 4)
+            p.setPen(theme.qc(theme.MUTED))
+            p.drawText(QPointF(c.x() + 6, c.y() - 5), str(sid))
+
+    def _objects(self, p: QPainter) -> None:
+        f = p.font()
+        f.setPixelSize(11)
+        f.setBold(True)
+        p.setFont(f)
+        for o in self.model.objects.values():
+            c = self.to_screen(o.x_m, o.y_m)
+            w, h = max(o.size_x_m * self.scale, 6.0), max(o.size_y_m * self.scale, 6.0)
+            sel = o.id == self.selected
+            p.save()
+            p.translate(c)
+            p.rotate(-math.degrees(o.yaw_rad))
+            p.setPen(QPen(theme.qc(OBJECT_COLOUR), 3 if sel else 1.5, Qt.PenStyle.SolidLine if o.height_m else
+                          Qt.PenStyle.DotLine))
+            p.setBrush(theme.qc(OBJECT_COLOUR, 55 if sel else 25))
+            p.drawRect(QRectF(-w / 2, -h / 2, w, h))
+            p.restore()
+            text = f"{o.label} {o.confidence * 100:.0f}%"
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(text)
+            tx = min(max(c.x() - tw / 2, 4), max(self.width() - tw - 4, 4))
+            ty = c.y() - max(w, h) / 2 - 6
+            if ty < fm.height():
+                ty = c.y() + max(w, h) / 2 + fm.ascent() + 2
+            p.setPen(theme.qc("#0f1115"))
+            for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+                p.drawText(QPointF(tx + dx, ty + dy), text)
+            p.setPen(theme.qc(OBJECT_COLOUR))
+            p.drawText(QPointF(tx, ty), text)
+
+    def _lab(self, p: QPainter) -> None:
+        got = self.model.lab_in_map()
+        if got is None:
+            return
+        x, y, yaw = got
+        c = self.to_screen(x, y)
+        r = max(self.body_radius_m * self.scale, 7.0)
+        colour = theme.SIM if self.simulated else LAB_COLOUR
+        p.save()
+        p.translate(c)
+        p.rotate(-math.degrees(yaw))
+        p.setPen(QPen(theme.qc(colour), 2, Qt.PenStyle.DashLine))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(0, 0), r, r)
+        p.drawLine(QPointF(0, 0), QPointF(r * 1.4, 0))
+        p.restore()
+
+    def _robot(self, p: QPainter) -> None:
+        m = self.model
+        if m.pose is None:
+            return
+        mp = m.pose.map_pose
+        c = self.to_screen(mp.x_m, mp.y_m)
+        if self.cone is not None:
+            self._cone(p, self.cone)
+        ell = m.uncertainty()
+        r = max(self.body_radius_m * self.scale, 9.0)
+        lost = "LOST" in m.pose.flags or m.pose.state == pb.POSE_LOST
+        colour = theme.BAD if lost else theme.OK
+        p.save()
+        p.translate(c)
+        p.rotate(-math.degrees(mp.yaw_rad))
+        p.setPen(QPen(theme.qc("#0d0f12"), 1.5))
+        p.setBrush(theme.qc(colour, 170))
+        p.drawEllipse(QPointF(0, 0), r, r)
+        head = QPolygonF([QPointF(r * 1.45, 0), QPointF(r * 0.55, -r * 0.5), QPointF(r * 0.55, r * 0.5)])
+        p.setPen(QPen(theme.qc("#0d0f12"), 1.5))
+        p.setBrush(theme.qc(theme.TEXT))
+        p.drawPolygon(head)
+        p.restore()
+        if ell is not None:
+            ang = ell[2]
+            major, minor = 2 * ell[0] * self.scale, 2 * ell[1] * self.scale
+            p.save()
+            p.translate(c)
+            p.rotate(-math.degrees(ang))
+            p.setPen(QPen(theme.qc(theme.WARN), 1.5))
+            p.setBrush(theme.qc(theme.WARN, 60))
+            p.drawEllipse(QPointF(0, 0), max(major, 3.0), max(minor, 3.0))
+            p.restore()
+
+    def _cone(self, p: QPainter, cone) -> None:
+        o = self.to_screen(cone.x, cone.y)
+        reach = cone.reach_m * self.scale
+        deg = math.degrees(cone.yaw)
+        half = math.degrees(cone.half_angle)
+        rect = QRectF(o.x() - reach, o.y() - reach, 2 * reach, 2 * reach)
+        path = QPainterPath(o)
+        path.arcTo(rect, deg - half, 2 * half)
+        path.closeSubpath()
+        fade = QRadialGradient(o, reach)               # strongest at the sensor, gone at its reach
+        fade.setColorAt(0.0, theme.qc(theme.COMMANDED, 110))
+        fade.setColorAt(1.0, theme.qc(theme.COMMANDED, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(fade)
+        p.drawPath(path)
+        if cone.hit_m is not None and cone.hit_m < cone.reach_m:
+            hit = cone.hit_m * self.scale
+            arc = QPainterPath()
+            arc.arcMoveTo(QRectF(o.x() - hit, o.y() - hit, 2 * hit, 2 * hit), deg - half)
+            arc.arcTo(QRectF(o.x() - hit, o.y() - hit, 2 * hit, 2 * hit), deg - half, 2 * half)
+            p.setPen(QPen(theme.qc(theme.COMMANDED), 3))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(arc)
+
+    def _legend(self, p: QPainter) -> None:
+        rows = [(theme.OK, "robot"), (theme.WARN, "position, 2 sigma"), (theme.COMMANDED, "sonar cone"),
+                (PATH_COLOUR, "path through stations"), (OBJECT_COLOUR, "labelled object"),
+                (theme.BAD, "found by getting stuck")]
+        f = p.font()
+        f.setPixelSize(11)
+        f.setBold(False)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        w = max(fm.horizontalAdvance(t) for _, t in rows) + 30
+        h = len(rows) * 16 + 10
+        x, y = self.width() - w - 10, self.height() - h - 10
+        p.setPen(QPen(theme.qc(theme.BORDER), 1))
+        p.setBrush(theme.qc(theme.PANEL, 215))
+        p.drawRoundedRect(QRectF(x, y, w, h), 5, 5)
+        for i, (colour, text) in enumerate(rows):
+            yy = y + 9 + i * 16
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.qc(colour))
+            p.drawRect(QRectF(x + 9, yy, 9, 9))
+            p.setPen(theme.qc(theme.TEXT))
+            p.drawText(QPointF(x + 24, yy + 9), text)
+
+    def _scale_bar(self, p: QPainter) -> None:
+        step = nice_step(80.0 / self.scale)
+        px = step * self.scale
+        x, y = 14.0, self.height() - 16.0
+        p.setPen(QPen(theme.qc(theme.TEXT), 2))
+        p.drawLine(QPointF(x, y), QPointF(x + px, y))
+        p.drawLine(QPointF(x, y - 4), QPointF(x, y + 4))
+        p.drawLine(QPointF(x + px, y - 4), QPointF(x + px, y + 4))
+        f = p.font()
+        f.setPixelSize(11)
+        f.setBold(False)
+        p.setFont(f)
+        label = f"{step:g} m"
+        p.setPen(theme.qc("#0f1115"))
+        p.drawText(QPointF(x + 1, y - 7), label)
+        p.setPen(theme.qc(theme.TEXT))
+        p.drawText(QPointF(x, y - 8), label)
+
+
+class MapTab(QWidget):
+    """The Map tab: a header with the pose's state and flags, the picture, and a side panel (view, layers, lab pose,
+    what a click selected)."""
+    first_data = pyqtSignal()           # the robot published a pose or a map: the window shows the tab
+    full_requested = pyqtSignal()       # the tiles show a gap: ask the robot for the whole map
+
+    def __init__(self, description: RobotDescription, parent: QWidget | None = None,
+                 clock=time.monotonic) -> None:
+        super().__init__(parent)
+        self.d = description
+        self.model = MapModel()
+        self.clock = clock
+        self._pose_rx: float | None = None
+        self._state: pb.State | None = None
+        self._announced = False
+        self._last_full_request = -FULL_REQUEST_EVERY_S
+        g = description.geometry
+        self.canvas = MapCanvas(self.model, float(g.get("body_radius_m", 0.1)))
+        self.canvas.view_moved_by_user.connect(self._sync_follow)
+        self.canvas.object_clicked.connect(self._show_object)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 8, 0, 0)
+        root.setSpacing(8)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        title = QLabel("MAP")
+        title.setObjectName("caption")
+        head.addWidget(title)
+        self.state_pill = Pill("NO POSE", theme.DIM, floor=84)
+        head.addWidget(self.state_pill)
+        self.flag_pills: dict[str, Pill] = {}
+        for flag in FLAG_ORDER:
+            self.flag_pills[flag] = pill = Pill(flag, theme.DIM, size=10)
+            pill.set(flag, theme.DIM, filled=False)
+            head.addWidget(pill)
+        self.pose_text = QLabel("")
+        self.pose_text.setFont(theme.mono_font(12))
+        self.pose_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        head.addSpacing(8)
+        head.addWidget(self.pose_text, 1)
+        root.addLayout(head)
+        self.info_text = QLabel("")
+        self.info_text.setStyleSheet(f"color:{theme.MUTED};")
+        self.info_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        root.addWidget(self.info_text)
+
+        body = QHBoxLayout()
+        body.setSpacing(10)
+        body.addWidget(self.canvas, 1)
+        side = QVBoxLayout()
+        side.setSpacing(6)
+
+        view = QGroupBox("View")
+        vl = QHBoxLayout(view)
+        self.follow_box = QCheckBox("Follow robot")
+        self.follow_box.toggled.connect(self._set_follow)
+        vl.addWidget(self.follow_box)
+        self.fit_button = QPushButton("Fit map")
+        self.fit_button.clicked.connect(self._fit)
+        vl.addWidget(self.fit_button)
+        side.addWidget(view)
+
+        layers = QGroupBox("Layers")
+        ll = QVBoxLayout(layers)
+        self.layer_boxes: dict[str, QCheckBox] = {}
+        for name in LAYERS:
+            box = QCheckBox(LAYER_LABELS[name])
+            box.setChecked(name in DEFAULT_LAYERS)
+            box.toggled.connect(self._layers_changed)
+            self.layer_boxes[name] = box
+            ll.addWidget(box)
+        side.addWidget(layers)
+
+        lab = QGroupBox("Lab pose")
+        lb = QVBoxLayout(lab)
+        self.lab_text = QLabel("none")
+        self.lab_text.setWordWrap(True)
+        self.lab_text.setStyleSheet(f"color:{theme.MUTED};")
+        lb.addWidget(self.lab_text)
+        self.align_button = QPushButton("Draw on the map")
+        self.align_button.setToolTip("The lab frame and the map frame are not related by anything on the bus. "
+                                     "This takes the lab pose and the map pose as the same place, now, and draws "
+                                     "the lab pose with that offset.")
+        self.align_button.setEnabled(False)
+        self.align_button.clicked.connect(self._align)
+        lb.addWidget(self.align_button)
+        side.addWidget(lab)
+
+        sel = QGroupBox("Selected")
+        sl = QVBoxLayout(sel)
+        self.selected_text = QLabel("click an object")
+        self.selected_text.setWordWrap(True)
+        self.selected_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.selected_text.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.selected_text.setStyleSheet(f"color:{theme.MUTED};")
+        sl.addWidget(self.selected_text)
+        side.addWidget(sel, 1)
+
+        sidew = QWidget()
+        sidew.setLayout(side)
+        sidew.setFixedWidth(230)
+        side.setContentsMargins(0, 0, 0, 0)
+        body.addWidget(sidew)
+        root.addLayout(body, 1)
+
+    # -- messages ---------------------------------------------------------------------------------------
+    def _available(self) -> None:
+        if not self._announced and self.model.has_data:
+            self._announced = True
+            self.first_data.emit()
+
+    def show_pose(self, msg: pb.PoseEstimate) -> None:
+        switched = self.model.apply_pose(msg)
+        self._pose_rx = self.clock()
+        if switched:
+            self._new_map()
+        self.canvas.follow_pose()
+        self._update_cone()
+        self._header()
+        self.canvas.update()
+        self._available()
+
+    def show_tiles(self, msg: pb.MapTiles) -> None:
+        dirty = self.model.apply_tiles(msg)
+        if dirty is None:
+            self._new_map()
+            dirty = self.model.tile_keys()
+        if dirty:
+            self.canvas.atlas.paint(self.model, dirty, self.canvas.layers)
+        if self.canvas.auto_fit and not self.canvas.follow:
+            self.canvas.fit()
+        self.canvas.update()
+        self._header()
+        if self.model.needs_full and self.clock() - self._last_full_request >= FULL_REQUEST_EVERY_S:
+            self._last_full_request = self.clock()
+            self.full_requested.emit()
+        self._available()
+
+    def show_stations(self, msg: pb.MapStations) -> None:
+        before = self.model.map_id
+        changed = self.model.apply_stations(msg)
+        if self.model.map_id != before:
+            self._new_map()
+        if changed:
+            if self.canvas.auto_fit and not self.canvas.follow:
+                self.canvas.fit()
+            self.canvas.update()
+            self._header()
+        self._available()
+
+    def show_keyframe(self, msg: pb.Keyframe) -> None:
+        self.model.apply_keyframe(msg)
+        if self.canvas.selected:
+            self._show_object(self.canvas.selected)
+
+    def show_objects(self, msg: pb.MapObjects) -> None:
+        before = self.model.map_id
+        if self.model.apply_objects(msg):
+            if self.model.map_id != before:
+                self._new_map()
+            self.canvas.update()
+            self._header()
+            if self.canvas.selected:
+                self._show_object(self.canvas.selected)
+
+    def show_lab_pose(self, msg: pb.LabPose) -> None:
+        self.model.apply_lab_pose(msg)
+        who = "twin (true pose)" if self.canvas.simulated else "lab cameras"
+        text = f"{who}: {msg.x_m:.2f}, {msg.y_m:.2f} m  {msg.yaw_deg:+.0f} deg"
+        if self.model.align is None:
+            text += "\nnot on the map: its frame is the lab's"
+        self.lab_text.setText(text)
+        self.align_button.setEnabled(self.model.pose is not None)
+        if self.model.align is not None:
+            self.canvas.update()
+
+    def show_state(self, st: pb.State) -> None:
+        self._state = st
+        if self._update_cone():
+            self.canvas.update()
+
+    def set_simulated(self, simulated: bool) -> None:
+        self.canvas.simulated = simulated
+
+    def tick(self) -> None:
+        """Called by the window a few times a second: marks a pose that stopped arriving."""
+        self._header()
+
+    # -- the view ---------------------------------------------------------------------------------------
+    def _update_cone(self) -> bool:
+        g = self.d.geometry
+        new = self.model.sonar_cone(g, self._state, self.d.actuator("pan") is not None,
+                                    self.d.sensor("range") is not None)
+        changed = new != self.canvas.cone
+        self.canvas.cone = new
+        return changed
+
+    def _new_map(self) -> None:
+        """The robot is on another map: nothing drawn of the last one remains."""
+        self.canvas.atlas.reset()
+        self.canvas.selected = 0
+        self.selected_text.setText("click an object")
+        self.canvas.auto_fit = not self.canvas.follow
+
+    def _header(self) -> None:
+        m = self.model
+        pose = m.pose
+        stale = pose is not None and self._pose_rx is not None and self.clock() - self._pose_rx > STALE_S
+        if pose is None:
+            self.state_pill.set("NO POSE", theme.DIM, filled=False)
+        elif stale:
+            self.state_pill.set("STALE", theme.WARN)
+        else:
+            text, colour = STATE_PILLS.get(pose.state, ("POSE", theme.DIM))
+            self.state_pill.set(text, colour)
+        active = set(m.flags()) if pose is not None and not stale else set()
+        for flag, pill in self.flag_pills.items():
+            if flag in active:
+                pill.set(flag, FLAG_COLOURS[flag])
+            else:
+                pill.set(flag, theme.DIM, filled=False)
+        if pose is not None:
+            mp = pose.map_pose
+            text = f"x {mp.x_m:+.2f} m   y {mp.y_m:+.2f} m   heading {math.degrees(mp.yaw_rad):+.0f} deg"
+            extra = sorted(f for f in active if f not in FLAG_ORDER)
+            if extra:
+                text += "   " + " ".join(extra)
+            self.pose_text.setText(text)
+        else:
+            self.pose_text.setText("")
+        bits = [f"map {m.map_id or '?'}", f"revision {m.revision}", f"{len(m.stations)} stations",
+                f"{len(m.objects)} objects"]
+        if pose is not None and pose.sources:
+            bits.append("from " + "+".join(pose.sources))
+        if m.needs_full:
+            bits.append("waiting for the whole map")
+        self.info_text.setText("   ·   ".join(bits))
+
+    def _set_follow(self, on: bool) -> None:
+        self.canvas.follow = on
+        if on:
+            self.canvas.auto_fit = False
+            self.canvas.follow_pose()
+        self.canvas.update()
+
+    def _sync_follow(self) -> None:
+        if self.follow_box.isChecked() and not self.canvas.follow:
+            self.follow_box.setChecked(False)
+
+    def _fit(self) -> None:
+        self.follow_box.setChecked(False)
+        self.canvas.auto_fit = True
+        self.canvas.fit()
+
+    def _layers_changed(self) -> None:
+        on = frozenset(n for n, b in self.layer_boxes.items() if b.isChecked())
+        self.canvas.layers = on
+        self.canvas.atlas.paint(self.model, self.model.tile_keys(), on)
+        self.canvas.update()
+
+    def _align(self) -> None:
+        if self.model.align_lab():
+            self.show_lab_pose(self.model.lab)
+            self.align_button.setText("Draw on the map (again)")
+            self.canvas.update()
+
+    def _show_object(self, oid: int) -> None:
+        o = self.model.objects.get(oid)
+        if o is None:
+            self.selected_text.setText("click an object")
+            self.selected_text.setStyleSheet(f"color:{theme.MUTED};")
+        else:
+            self.selected_text.setText(self.model.describe_object(o))
+            self.selected_text.setStyleSheet(f"color:{theme.TEXT};")

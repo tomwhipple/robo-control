@@ -1,7 +1,7 @@
 """Open one robot's console window, or with no robot the New Connection dialog to choose one.
 
     python -m robo.console --robot rover --description PATH [--screenshot OUT.png --screenshot-after S]
-                           [--exit-after S] [--tab state|history|events|setup] [--new-connection]
+                           [--exit-after S] [--tab state|map|history|events|setup] [--new-connection]
     python -m robo.console [--screenshot OUT.png --screenshot-after S] [--exit-after S]
 
 A window's bus session comes from its environment (ROBO_NS, ROBO_ZENOH_*), set by whoever started it: the
@@ -18,7 +18,8 @@ import sys
 import time
 from pathlib import Path
 
-TABS = {"state": 0, "history": 1, "events": 2, "setup": 3}
+TABS = {"state": "state_tab", "map": "map_tab", "history": "history_tab", "events": "events_tab",
+        "setup": "setup_tab"}     # the window attribute of each tab
 
 
 def _app(title: str):
@@ -116,7 +117,9 @@ def main(argv: list[str] | None = None) -> int:
 
     w, h = (int(v) for v in args.size.lower().split("x"))
     win.resize(w, h)
-    win.tabs.setCurrentIndex(TABS[args.tab])
+    if args.tab == "map":
+        win.show_map_tab(True)         # otherwise it joins when the robot publishes a pose or a map
+    win.tabs.setCurrentWidget(getattr(win, TABS[args.tab]))
     win.show()
     win.raise_()
     win.activateWindow()
