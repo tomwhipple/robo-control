@@ -26,6 +26,7 @@ from robo.console.pad_binding import PadBinding
 from robo.console.safety_bar import SafetyBar
 from robo.console.settings import Settings
 from robo.console.tabs.events import EventsTab
+from robo.console.tabs.map import MapTab
 from robo.console.tabs.setup import SetupTab
 from robo.console.tabs.state import StateTab
 from robo.console.tick_stats import TickLog, TickStats
@@ -133,6 +134,9 @@ class ConsoleWindow(QMainWindow):
         self.state_tab = StateTab(description, self.settings.get("camera_layout", "inset"))
         self.state_tab.perception.layout_changed.connect(lambda m: self.settings.set("camera_layout", m))
         self.tabs.addTab(self.state_tab, "Current state")
+        # The Map tab joins the others once the robot publishes a pose or a map (and leaves with a new robot's window).
+        self.map_tab = MapTab(description)
+        self.map_tab.first_data.connect(lambda: self.show_map_tab(True))
         self.history_tab = self._history_tab()
         self.tabs.addTab(self.history_tab, "History")
         self.events_tab = EventsTab()
@@ -168,6 +172,13 @@ class ConsoleWindow(QMainWindow):
         self.bridge.stop.connect(self._on_stop)
         self.bridge.session.connect(self._on_session)
         self.bridge.note.connect(self.events_tab.add_note)
+        self.bridge.pose.connect(self.map_tab.show_pose)
+        self.bridge.map_tiles.connect(self.map_tab.show_tiles)
+        self.bridge.map_stations.connect(self.map_tab.show_stations)
+        self.bridge.map_keyframe.connect(self.map_tab.show_keyframe)
+        self.bridge.map_objects.connect(self.map_tab.show_objects)
+        self.bridge.lab_pose.connect(self.map_tab.show_lab_pose)
+        self.map_tab.full_requested.connect(self.bridge.fetch_map)
 
         app = QApplication.instance()
         app.installEventFilter(self)
@@ -183,6 +194,14 @@ class ConsoleWindow(QMainWindow):
         self.ui_timer.start(UI_REFRESH_MS)
         self.refresh()
         self.setup_tab.refresh_pads()
+
+    def show_map_tab(self, show: bool) -> None:
+        """The Map tab sits after Current state while there is a map to show."""
+        shown = self.tabs.indexOf(self.map_tab) >= 0
+        if show and not shown:
+            self.tabs.insertTab(1, self.map_tab, "Map")
+        elif not show and shown:
+            self.tabs.removeTab(self.tabs.indexOf(self.map_tab))
 
     def _history_tab(self) -> QWidget:
         try:
@@ -412,10 +431,12 @@ class ConsoleWindow(QMainWindow):
     def _on_state(self, st: pb.State) -> None:
         self._state, self._state_rx = st, time.monotonic()
         self.state_tab.show_state(st)
+        self.map_tab.show_state(st)
 
     def _on_info(self, info: pb.Info) -> None:
         self._info, self._info_rx = info, time.monotonic()
         self.bar.set_simulated(info.simulated)
+        self.map_tab.set_simulated(info.simulated)
         self.state_tab.perception.set_cameras(dict(info.cameras))
         self.state_tab.show_info(info)
 
@@ -528,6 +549,8 @@ class ConsoleWindow(QMainWindow):
         else:
             self.bar.set_recording("idle — not recording", theme.MUTED, False)
         self.state_tab.perception.tick()
+        if self.tabs.currentWidget() is self.map_tab:
+            self.map_tab.tick()
         rx = [t for t in (self._state_rx, self._info_rx) if t is not None]
         age = now - max(rx) if rx else None
         self.setup_tab.connection.show_attachment(self._info, age, now - self._started_t, self.bus.connect,

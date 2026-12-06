@@ -1,0 +1,375 @@
+"""The Map tab against the fake publisher (robo/testing/slam_fake.py): what it shows, when it shows, what it redraws."""
+from __future__ import annotations
+
+import os
+import time
+
+import numpy as np
+import pytest
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QImage
+
+import robo_v1_pb2 as pb
+from robo import bus as busmod
+from robo import slam
+from robo.console.settings import Settings
+from robo.console.tabs.map import MapTab
+from robo.console.usb_scan import UsbScanner
+from robo.console.window import ConsoleWindow
+from robo.testing.fake_pad import FakePadBackend
+from robo.testing.slam_fake import MAP_ID, OBJECTS, FakeSlam
+from robo.testing.wire import Wire
+from tests.test_schematic import description, state
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytestmark = pytest.mark.timeout(90)
+T0 = 1_700_000_000_000_000_000
+OCC = slam.layer_spec("occupancy")
+
+
+@pytest.fixture(scope="module")
+def run():
+    return FakeSlam(robot="rover").messages(40.0, T0)
+
+
+def feed(tab: MapTab, msgs) -> None:
+    for _, msg, _ in msgs:
+        {pb.PoseEstimate: tab.show_pose, pb.MapTiles: tab.show_tiles, pb.MapStations: tab.show_stations,
+         pb.Keyframe: tab.show_keyframe, pb.MapObjects: tab.show_objects}[type(msg)](msg)
+
+
+@pytest.fixture
+def tab(qtbot):
+    t = MapTab(description(range_on="pan", range_sensor_x_m=0.02, pan_zero_deg=0, mast_x_m=0.08))
+    qtbot.addWidget(t)
+    t.resize(1180, 640)
+    t.show()
+    return t
+
+
+def noise(seed: int) -> np.ndarray:
+    return np.random.default_rng(seed).integers(-100, 100, (64, 64)).astype(np.int8)
+
+
+def tile_msg(revision, base, tiles, full=False, map_id=MAP_ID):
+    return slam.tile_messages(map_id, revision, base, [(tx, ty, "occupancy", c) for tx, ty, c in tiles], [OCC],
+                              full=full)[0]
+
+
+def pixels(tab: MapTab) -> np.ndarray:
+    img = tab.canvas.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    return np.frombuffer(img.constBits().asstring(img.sizeInBytes()), dtype=np.uint8).reshape(
+        img.height(), img.width(), 4).copy()
+
+
+# -- what it draws ----------------------------------------------------------------------------------------
+def test_the_fake_room_is_drawn_with_its_path_and_objects(tab, run):
+    feed(tab, run)
+    px = pixels(tab)
+    bg = px[2, px.shape[1] - 3]
+    assert (np.abs(px.astype(int) - bg.astype(int)).sum(axis=2) > 40).mean() > 0.12      # the room fills the picture
+    assert len(tab.model.stations) == 7 and len(tab.model.objects) == len(OBJECTS)
+    assert tab.model.path()[0] == pytest.approx((1.2, 0.0))
+    assert tab.canvas.atlas.image is not None
+
+
+def test_nothing_shows_until_something_is_published(tab):
+    assert not tab.model.has_data
+    assert tab.state_pill.text() == "NO POSE"
+
+
+def test_the_robot_is_drawn_where_the_pose_says(tab, run):
+    feed(tab, [m for m in run if isinstance(m[1], pb.MapTiles)][:1])
+    tab.canvas.auto_fit = False
+    tab.canvas.scale, tab.canvas.centre = 100.0, (0.0, 0.0)
+    before = pixels(tab)
+    tab.show_pose(pb.PoseEstimate(map_id=MAP_ID, map_pose=pb.Pose2D(x_m=0.5, y_m=0.25, yaw_rad=0.0),
+                                  covariance=[0.0025, 0, 0, 0, 0.0025, 0, 0, 0, 0.01]))
+    after = pixels(tab)
+    c = tab.canvas.to_screen(0.5, 0.25)
+    changed = np.argwhere(np.abs(after.astype(int) - before.astype(int)).sum(axis=2) > 60)
+    assert len(changed) > 200
+    assert abs(changed[:, 1].mean() - c.x()) < 8 and abs(changed[:, 0].mean() - c.y()) < 8
+
+
+def test_the_sonar_cone_follows_the_pan(tab):
+    tab.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D()))
+    tab.show_state(state(0, 150))
+    straight = tab.canvas.cone
+    tab.show_state(state(40, 150))
+    assert tab.canvas.cone.yaw == pytest.approx(np.radians(40)) and straight.yaw == 0.0
+
+
+def test_a_correction_that_moves_the_stations_redraws_the_path(tab, run):
+    feed(tab, run)
+    tab.canvas.auto_fit = False
+    stations = [m for _, m, _ in run if isinstance(m, pb.MapStations)][-1]
+    before, path = pixels(tab), tab.model.path()
+    moved = pb.MapStations()
+    moved.CopyFrom(stations)
+    moved.revision = stations.revision + 1
+    for s in moved.stations:
+        s.pose.x_m += 0.15 * s.id
+        s.pose.y_m -= 0.05 * s.id
+    tab.show_stations(moved)
+    assert tab.model.path() != path
+    assert tab.model.path()[3] == pytest.approx((path[3][0] + 0.6, path[3][1] - 0.2), abs=1e-5)
+    assert np.abs(pixels(tab).astype(int) - before.astype(int)).sum() > 0
+    tab.show_stations(stations)                       # the older snapshot arriving late changes nothing
+    assert tab.model.path()[3][0] == pytest.approx(path[3][0] + 0.6, abs=1e-5)
+
+
+def test_tiles_out_of_order_and_an_old_revision_do_not_undo_the_newer(tab):
+    a, b = noise(1), noise(2)
+    tab.show_tiles(tile_msg(1, 0, [(0, 0, noise(0)), (1, 0, noise(0))], full=True))
+    tab.show_tiles(tile_msg(3, 2, [(0, 0, b)]))                  # revision 3 first
+    tab.show_tiles(tile_msg(2, 1, [(0, 0, a), (1, 0, a)]))       # then 2: its tile (0, 0) is old, (1, 0) is new
+    assert np.array_equal(tab.model.tiles[("occupancy", 0, 0)][1], b)
+    assert np.array_equal(tab.model.tiles[("occupancy", 1, 0)][1], a)
+    # and the picture has the newer tile: compare the atlas to what the model paints for it
+    want = tab.model.tile_rgba(0, 0, tab.canvas.layers)
+    atlas = tab.canvas.atlas
+    got = atlas.image.copy((0 - atlas.tx0) * 64, (atlas.ty1 - 0) * 64, 64, 64)
+    got = np.frombuffer(got.constBits().asstring(got.sizeInBytes()), dtype=np.uint8).reshape(64, 64, 4)
+    assert np.array_equal(got, want)
+
+
+def test_only_a_changed_tile_is_painted_again_and_a_pose_paints_none(tab, run):
+    tiles = [m for _, m, _ in run if isinstance(m, pb.MapTiles)]
+    full = next(m for m in tiles if m.full)
+    tab.show_tiles(full)
+    painted = tab.canvas.atlas.painted
+    assert painted >= 4
+    for _, msg, _ in [m for m in run if isinstance(m[1], pb.PoseEstimate)][:60]:
+        tab.show_pose(msg)
+    assert tab.canvas.atlas.painted == painted
+    tab.show_tiles(tile_msg(full.revision + 1, full.revision, [(0, 0, noise(7))]))
+    assert tab.canvas.atlas.painted == painted + 1
+    tab.show_tiles(tile_msg(full.revision + 1, full.revision, [(0, 0, noise(7))]))      # the same again
+    assert tab.canvas.atlas.painted == painted + 1
+
+
+def test_the_atlas_grows_when_the_map_does(tab):
+    tab.show_tiles(tile_msg(1, 0, [(0, 0, noise(1))], full=True))
+    first = (tab.canvas.atlas.cols, tab.canvas.atlas.rows)
+    tab.show_tiles(tile_msg(2, 1, [(-4, 3, noise(2))]))
+    assert tab.canvas.atlas.cols > first[0] and tab.canvas.atlas.rows > first[1]
+    assert np.array_equal(tab.model.tiles[("occupancy", 0, 0)][1], noise(1))
+    assert tab.model.tile_rgba(-4, 3, tab.canvas.layers) is not None
+
+
+def test_layer_toggles_change_the_picture(tab, run):
+    feed(tab, run)
+    base = pixels(tab)
+    tab.layer_boxes["surface_gain"].setChecked(True)
+    gain = pixels(tab)
+    assert np.abs(gain.astype(int) - base.astype(int)).sum() > 0
+    tab.layer_boxes["seen"].setChecked(True)
+    assert np.abs(pixels(tab).astype(int) - gain.astype(int)).sum() > 0
+    tab.layer_boxes["surface_gain"].setChecked(False)
+    tab.layer_boxes["seen"].setChecked(False)
+    assert np.array_equal(pixels(tab), base)
+    tab.layer_boxes["occupancy"].setChecked(False)
+    assert tab.canvas.layers == frozenset({"stuck"})
+
+
+def test_a_click_on_an_object_shows_label_confidence_and_keyframe(tab, run):
+    feed(tab, run)
+    crate = next(o for o in tab.model.objects.values() if o.label == "crate")
+    tab.canvas.click_at(tab.canvas.to_screen(crate.x_m, crate.y_m))
+    text = tab.selected_text.text()
+    assert "crate" in text and "93%" in text and f"keyframe {crate.keyframe_ids[0]}" in text
+    assert tab.canvas.selected == crate.id
+    tab.canvas.click_at(QPointF(3, 3))                  # on nothing
+    assert tab.canvas.selected == 0 and "click an object" in tab.selected_text.text()
+
+
+def test_pan_zoom_and_follow(qtbot, tab, run):
+    feed(tab, run)
+    c = tab.canvas
+    s0, c0 = c.scale, c.centre
+    mid = QPointF(c.width() / 2, c.height() / 2)
+    at = c.to_map(mid)
+    c.zoom_at(2.0, mid)
+    assert c.scale == pytest.approx(2 * s0) and c.to_map(mid) == pytest.approx(at)
+    tab.follow_box.setChecked(True)
+    assert c.follow and not c.auto_fit
+    tab.show_pose(pb.PoseEstimate(map_id=MAP_ID, map_pose=pb.Pose2D(x_m=2.2, y_m=1.1)))
+    assert c.centre == pytest.approx((2.2, 1.1))
+    end = mid.toPoint() + QPoint(40, 0)
+    qtbot.mousePress(c, Qt.MouseButton.LeftButton, pos=mid.toPoint())
+    qtbot.mouseMove(c, end)
+    qtbot.mouseRelease(c, Qt.MouseButton.LeftButton, pos=end)
+    assert not c.follow and not tab.follow_box.isChecked()          # dragging the view lets go of the robot
+    assert c.centre[0] < 2.2
+    tab.fit_button.click()
+    assert c.auto_fit and c.scale == pytest.approx(s0, rel=0.3)
+
+
+# -- the header -------------------------------------------------------------------------------------------
+def test_the_header_shows_the_pose_state_and_its_flags(tab):
+    def pose(flags, st):
+        return pb.PoseEstimate(map_id="m", state=st, flags=flags, map_pose=pb.Pose2D(x_m=1.0, y_m=-2.0, yaw_rad=1.5708),
+                               sources=["wheels", "camera"])
+    tab.show_pose(pose([], pb.POSE_TRACKING))
+    assert tab.state_pill.text() == "TRACKING"
+    assert all(not p.styleSheet().count("background:#") or "transparent" in p.styleSheet()
+               for p in tab.flag_pills.values())
+    assert "x +1.00 m" in tab.pose_text.text() and "y -2.00 m" in tab.pose_text.text() \
+           and "heading +90 deg" in tab.pose_text.text()
+    assert "wheels+camera" in tab.info_text.text()
+    tab.show_pose(pose(["STUCK", "SLIP", "VISION_LOST"], pb.POSE_STUCK))
+    assert tab.state_pill.text() == "STUCK"
+    lit = {f for f, p in tab.flag_pills.items() if "transparent" not in p.styleSheet()}
+    assert lit == {"STUCK", "SLIP", "VISION_LOST"}
+    tab.show_pose(pose(["LOST"], pb.POSE_LOST))
+    assert tab.state_pill.text() == "LOST"
+    assert {f for f, p in tab.flag_pills.items() if "transparent" not in p.styleSheet()} == {"LOST"}
+
+
+def test_a_pose_that_stops_arriving_is_marked_stale(qtbot):
+    now = [100.0]
+    t = MapTab(description(), clock=lambda: now[0])
+    qtbot.addWidget(t)
+    t.show_pose(pb.PoseEstimate(map_id="m", state=pb.POSE_TRACKING, flags=["SLIP"]))
+    t.tick()
+    assert t.state_pill.text() == "TRACKING"
+    now[0] += 5
+    t.tick()
+    assert t.state_pill.text() == "STALE"
+    assert all("transparent" in p.styleSheet() for p in t.flag_pills.values())
+
+
+def test_a_gap_asks_for_the_whole_map_once_in_a_while(qtbot):
+    now = [100.0]
+    t = MapTab(description(), clock=lambda: now[0])
+    qtbot.addWidget(t)
+    asked = []
+    t.full_requested.connect(lambda: asked.append(now[0]))
+    t.show_tiles(tile_msg(5, 4, [(0, 0, noise(1))]))
+    t.show_tiles(tile_msg(9, 8, [(0, 0, noise(2))]))
+    assert asked == [100.0]
+    now[0] += 11
+    t.show_tiles(tile_msg(12, 11, [(0, 0, noise(3))]))
+    assert asked == [100.0, 111.0]
+    t.show_tiles(tile_msg(20, 0, [(0, 0, noise(4))], full=True))
+    assert not t.model.needs_full
+
+
+def test_the_lab_pose_draws_once_related_to_the_map(tab, run):
+    feed(tab, run)
+    tab.set_simulated(True)
+    tab.show_lab_pose(pb.LabPose(x_m=5.0, y_m=5.0, yaw_deg=10.0))
+    assert "twin" in tab.lab_text.text() and "not on the map" in tab.lab_text.text()
+    assert tab.align_button.isEnabled() and tab.model.lab_in_map() is None
+    before = pixels(tab)
+    tab.align_button.click()
+    assert tab.model.lab_in_map() is not None and "not on the map" not in tab.lab_text.text()
+    assert np.abs(pixels(tab).astype(int) - before.astype(int)).sum() > 0
+
+
+def test_a_new_map_clears_the_picture(tab, run):
+    feed(tab, run)
+    tab.show_pose(pb.PoseEstimate(map_id="another", map_pose=pb.Pose2D()))
+    assert not tab.model.tiles and tab.canvas.atlas.image is None and not tab.model.stations
+
+
+@pytest.mark.parametrize("size", [(1180, 640), (2400, 1250)])
+def test_it_paints_at_the_smallest_and_the_largest_size(qtbot, run, size):
+    t = MapTab(description(range_on="pan", pan_zero_deg=0))
+    qtbot.addWidget(t)
+    t.resize(*size)
+    t.show()
+    feed(t, run)
+    t.show_state(state(20, 120))
+    t.show_lab_pose(pb.LabPose(x_m=1, y_m=1))
+    t.align_button.click()
+    px = pixels(t)
+    assert px.shape[1] > 400 and (np.abs(px.astype(int) - px[2, -3].astype(int)).sum(axis=2) > 40).mean() > 0.05
+    # the header's text and the side panel are not cut off
+    for label in (t.pose_text, t.info_text):
+        assert label.fontMetrics().horizontalAdvance(label.text()) <= label.width()
+    assert t.canvas.width() >= 360 and t.canvas.height() >= 300
+
+
+# -- in the window ----------------------------------------------------------------------------------------
+@pytest.fixture
+def wire(monkeypatch):
+    w = Wire(monkeypatch).start()
+    yield w
+    w.close()
+
+
+@pytest.fixture
+def console(qtbot, wire, tmp_path, monkeypatch):
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
+    win = ConsoleWindow(wire.description, wire.bus(), label="test console", pad_backend=FakePadBackend(),
+                        settings=Settings("rover", tmp_path / "cfg"), usb_scanner=UsbScanner(enabled=False))
+    win.show()
+    qtbot.waitUntil(lambda: win._state is not None, timeout=8000)
+    yield win
+    win.shutdown()
+    win.deleteLater()
+
+
+def test_the_tab_appears_when_the_robot_publishes_a_pose_or_a_map(qtbot, wire, console):
+    assert console.tabs.indexOf(console.map_tab) < 0
+    rid = wire.description.id
+    msgs = FakeSlam(robot=rid).messages(8.0, T0)
+    first_pose = next(m for _, m, _ in msgs if isinstance(m, pb.PoseEstimate))
+    wire.adapter_bus.publish(busmod.pose_key(rid), first_pose)
+    qtbot.waitUntil(lambda: console.tabs.indexOf(console.map_tab) == 1, timeout=5000)
+    assert console.tabs.tabText(1) == "Map"
+    for key, msg, _ in msgs:
+        if not isinstance(msg, pb.PoseEstimate):
+            msg.header.Clear()
+            wire.adapter_bus.publish(key, msg)
+    qtbot.waitUntil(lambda: console.map_tab.model.revision > 0 and bool(console.map_tab.model.stations), timeout=5000)
+    assert console.map_tab.model.map_id == MAP_ID
+
+
+def test_a_robot_that_publishes_only_a_map_gets_the_tab_too(qtbot, wire, console):
+    rid = wire.description.id
+    tiles = next(m for _, m, _ in FakeSlam(robot=rid).messages(8.0, T0) if isinstance(m, pb.MapTiles))
+    tiles.header.Clear()
+    wire.adapter_bus.publish(busmod.map_tiles_key(rid), tiles)
+    qtbot.waitUntil(lambda: console.tabs.indexOf(console.map_tab) >= 0, timeout=5000)
+
+
+def test_the_lab_pose_and_the_state_reach_the_tab(qtbot, wire, console):
+    rid = wire.description.id
+    wire.adapter_bus.publish(busmod.lab_pose_key(rid), pb.LabPose(robot_id=rid, x_m=1.5, y_m=2.5, yaw_deg=30.0))
+    qtbot.waitUntil(lambda: console.map_tab.model.lab is not None, timeout=5000)
+    assert console.map_tab.model.lab.x_m == 1.5
+    assert console.map_tab._state is not None               # the adapter's State, for the sonar cone
+
+
+def test_a_gap_fetches_the_whole_map_from_the_robot(qtbot, wire, console):
+    rid = wire.description.id
+    fake = FakeSlam(robot=rid)
+    msgs = fake.messages(12.0, T0)
+    full = [m for _, m, _ in msgs if isinstance(m, pb.MapTiles) and m.full]
+    assert full
+    last_full = pb.MapTiles()
+    last_full.CopyFrom(full[-1])
+    last_full.revision = full[-1].revision + 5                         # the robot is at revision +5 by now
+    wire.adapter_bus.serve(busmod.map_tiles_key(rid), lambda req: [last_full], pb.MapRequest)
+    time.sleep(1.0)                                                    # the queryable reaches the console's session
+    delta = pb.MapTiles()
+    delta.CopyFrom(last_full)
+    delta.full, delta.base_revision, delta.revision = False, last_full.revision - 1, last_full.revision
+    del delta.tiles[1:]
+    delta.header.Clear()
+    wire.adapter_bus.publish(busmod.map_tiles_key(rid), delta)         # the console missed revisions: it asks
+    qtbot.waitUntil(lambda: not console.map_tab.model.needs_full and bool(console.map_tab.model.tiles), timeout=8000)
+    assert len(console.map_tab.model.tile_keys()) >= 3 and console.map_tab.model.revision == last_full.revision
+
+
+def test_the_tab_does_not_raise_the_windows_minimum_size(qtbot, console):
+    """The window is never smaller than its biggest tab needs (`_fit_minimum`); the Map tab fits where the others do."""
+    before = console.minimumSize()
+    console.show_map_tab(True)
+    qtbot.wait(100)
+    console.tabs.setCurrentWidget(console.map_tab)
+    qtbot.wait(100)
+    assert console.minimumSize() == before, (before, console.minimumSize(), console.map_tab.minimumSizeHint())

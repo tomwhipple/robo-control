@@ -1,6 +1,6 @@
 """The console against the fake adapter, on a private namespace and loopback endpoint (no robot repo needed).
 
-    python -m robo.testing.fake_session [--demo-agent] [--no-cameras] [-- <console arguments>]
+    python -m robo.testing.fake_session [--demo-agent] [--no-cameras] [--slam] [-- <console arguments>]
 """
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--demo-agent", action="store_true", help="an agent drives the rover until you take control")
     ap.add_argument("--no-cameras", action="store_true")
+    ap.add_argument("--slam", action="store_true", help="the robot also publishes a fake pose and map (robo/testing/slam_fake.py)")
+    ap.add_argument("--slam-speed", type=float, default=2.0, help="how much faster than real time the fake room is driven")
     ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION))
     ap.add_argument("--console-module", default="robo.console", help="the module run as the console process")
     args = ap.parse_args(argv)
@@ -55,6 +57,17 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     if args.demo_agent:
         from robo.testing.demo_agent import DemoAgent
         agent = DemoAgent(bus, adapter.d).start()
+    if args.slam:
+        import threading
+        import time
+
+        from robo.testing.slam_fake import FakeSlam
+
+        def publish_slam() -> None:
+            time.sleep(4.0)                       # the console's first full map must find it listening
+            FakeSlam(robot=adapter.robot_id).publish_live(bus, 40.0, args.slam_speed)
+
+        threading.Thread(target=publish_slam, name="fake-slam", daemon=True).start()
     try:
         code = subprocess.call([sys.executable, "-m", args.console_module, "--robot", adapter.robot_id,
                                 "--description", args.description, *console_args], env=child_env, cwd=ROOT)
