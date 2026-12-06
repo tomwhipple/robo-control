@@ -116,7 +116,13 @@ rules in `robo/controller.py`; neither is reimplemented elsewhere.
 
 ## Gates
 
-`make prepush` first checks the common rules above (`common-rules`) and builds what the gates read (`generated`, the rover's `make robo-control`), then runs `host`, `pytest`, `robots-test`, `wander-test` and `playback-test` at the same time, each with its own log in `build/prepush-logs/<stamp>-<pid>/` (`PREPUSH_SERIAL=1`: one at a time). `make test` is `host` and `pytest`. The Python suites run in `PYTEST_WORKERS` pytest-xdist workers (default 8, a capped count; 0 = one process); a test takes its ports from `robo.testing.wire.free_port` and its files from `tmp_path`, starts a process with `robo.testing.procs` (in a group of its own, which `procs.stop` kills whole, on failure too), and a module that cannot share a process is listed in `XDIST_GROUPS` in `tests/conftest.py`. A run fails if a process it started is still alive at its end (`robo.testing.leakcheck`). The robot repos' checkouts are shared by every checkout of this repo (the main one and each worktree), but what a robot repo builds against this checkout (the rover's `roverd`) goes into this checkout's `build/robots/<id>` ([docs/interfaces.md](docs/interfaces.md) §3), so gates in two worktrees run their rover steps at the same time. Within one checkout, each step that builds that directory or runs from it holds its lock (`robo/robot_lock.py`): a build waits for the steps running from it, and a wait says so in the step's log (`robot-lock: ... waits for`).
+`make prepush` first checks the common rules above (`common-rules`) and builds what the gates read (`generated`, the rover's `make robo-control`), then runs `host`, `pytest`, `wander-test` and `playback-test` at the same time, each with its own log in `build/prepush-logs/<stamp>-<pid>/` (`PREPUSH_SERIAL=1`: one at a time). `make test` is `host` and `pytest`. The Python suites run in `PYTEST_WORKERS` pytest-xdist workers (default 8, a capped count; 0 = one process); a test takes its ports from `robo.testing.wire.free_port` and its files from `tmp_path`, starts a process with `robo.testing.procs` (in a group of its own, which `procs.stop` kills whole, on failure too), and a module that cannot share a process is listed in `XDIST_GROUPS` in `tests/conftest.py`. A run fails if a process it started is still alive at its end (`robo.testing.leakcheck`). The robot repos' checkouts are shared by every checkout of this repo (the main one and each worktree), but what a robot repo builds against this checkout (the rover's `roverd`) goes into this checkout's `build/robots/<id>` ([docs/interfaces.md](docs/interfaces.md) §3), so gates in two worktrees run their rover steps at the same time. Within one checkout, each step that builds that directory or runs from it holds its lock (`robo/robot_lock.py`): a build waits for the steps running from it, and a wait says so in the step's log (`robot-lock: ... waits for`).
+
+A robot repo's own tests are that repo's gate, not this one's: `make robots-test` runs them on demand, and
+no failure there blocks a change here (nor does this repo's gate run in a robot repo's). `wander-test` and
+`playback-test` stay: they test this repo's code, with the rover's twin as a fixture. A test of
+platform-specific code (Linux-only, macOS-only) runs on its platform only and elsewhere skips with a
+reason.
 
 The pre-push hook (`make hooks` turns it on) runs `make prepush`. On the lab server it runs it only
 through the sandbox wrapper `ROBO_GATE` names, by default `~/code/claude-runs/bin/robo-gate` (a private
@@ -128,7 +134,7 @@ Run the gate by hand there the same way (`robo-gate -C <worktree>`), not as a pl
 | `make common-rules` | the common rules at the top of this file are the ones all three robot repos share (`tools/check_common_rules.sh`) |
 | `make pytest` | Python tests: bus, controller, console and agent-interface rules on the wire ([docs/agent.md](docs/agent.md)), logger, crash reporting |
 | `make host` | the C++ control lease, under ASan/UBSan |
-| `make robots-test` | each robot repo's own tests (firmware logic, adapter, twin) |
+| `make robots-test` | each robot repo's own tests (firmware logic, adapter, twin); not in `make prepush` |
 | `make launch-test` | the simulated stack starts, a test controller drives the twin, everything exits cleanly |
 | `make wander-test` | the wander behaviour drives the rover's simulated stack from three start poses without touching what its sensor can see ([docs/autonomy.md](docs/autonomy.md)); `make pytest` leaves these slow tests out |
 | `make playback-test` | a session driven in the rover's simulated stack and recorded is replayed into a fresh twin and reproduces the path ([docs/playback.md](docs/playback.md)); `make pytest` leaves it out |

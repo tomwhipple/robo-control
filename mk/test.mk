@@ -1,4 +1,4 @@
-##@ Tests: prepush runs host, pytest, robots-test, wander-test and playback-test side by side; each runs alone
+##@ Tests: prepush runs host, pytest, wander-test and playback-test side by side; each runs alone
 .PHONY: test pytest host console-test robots-test launch-test wander-test playback-test prepush rover-built common-rules hooks
 
 # pytest-xdist workers: a capped count, never `-n auto`. PYTEST_WORKERS=0 runs one process.
@@ -40,7 +40,7 @@ host: core ## core/'s C++ tests, under ASan/UBSan
 console-test: proto ## the controller, console and crash-reporting tests
 	$(call run_pytest,QT_QPA_PLATFORM=offscreen,tests/test_controller.py tests/test_console*.py tests/test_crash.py)
 
-robots-test: proto ## each robot repo's own tests (the rover's make test)
+robots-test: proto ## each robot repo's own tests (the rover's make test); not a gate here: a robot's tests are its repo's gate
 	$(ROVER_LOCK) $(MAKE) -C $(ROVER_DIR) test ROBO_CONTROL_DIR=$(CURDIR) ROBO_CONTROL_BUILD=$(ROVER_BUILD) PY=$(PY)
 
 launch-test: proto ## the simulated stack starts and can be driven
@@ -60,8 +60,8 @@ playback-test: proto ## a driven session replayed into a fresh rover twin reprod
 rover-built: generated
 	$(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checkout $(CURDIR) --label $@ --build
 
-prepush: ## every gate before main moves: common-rules, generated and the rover's build first, then host, pytest, robots-test, wander-test and playback-test at the same time (PREPUSH_SERIAL=1: one at a time)
-	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "common-rules generated rover-built" host pytest robots-test wander-test playback-test
+prepush: ## every gate before main moves: common-rules, generated and the rover's build first, then host, pytest, wander-test and playback-test at the same time (PREPUSH_SERIAL=1: one at a time)
+	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "common-rules generated rover-built" host pytest wander-test playback-test
 
 common-rules: ## AGENTS.md's common rules are the ones all three robot repos share (tools/check_common_rules.sh)
 	@sh tools/check_common_rules.sh
