@@ -14,10 +14,11 @@ import time
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF, QTransform
-from PyQt6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QCheckBox, QDoubleSpinBox, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+                             QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
+from robo import mapcontrol
 from robo.console import theme
 from robo.console.mapmodel import DEFAULT_LAYERS, FLAG_ORDER, LAYER_LABELS, LAYERS, MapModel, TileKey
 from robo.console.widgets import Pill
@@ -420,6 +421,7 @@ class MapTab(QWidget):
     what a click selected)."""
     first_data = pyqtSignal()           # the robot published a pose or a map: the window shows the tab
     full_requested = pyqtSignal()       # the tiles show a gap: ask the robot for the whole map
+    command_requested = pyqtSignal(object)   # a MapCommand for the robot's mapper (the window sends it on the bus)
 
     def __init__(self, description: RobotDescription, parent: QWidget | None = None,
                  clock=time.monotonic) -> None:
@@ -427,6 +429,10 @@ class MapTab(QWidget):
         self.d = description
         self.model = MapModel()
         self.clock = clock
+        self.control = mapcontrol.MapControl(self.command_requested.emit, clock=clock)
+        # What the window tells the tab about the robot, for which buttons can work: online, ControlState, whether
+        # this console holds control (set_control_context).
+        self._ctx: tuple[bool, pb.ControlState | None, bool] = (False, None, False)
         self._pose_rx: float | None = None
         self._state: pb.State | None = None
         self._announced = False
@@ -467,6 +473,69 @@ class MapTab(QWidget):
         body.addWidget(self.canvas, 1)
         side = QVBoxLayout()
         side.setSpacing(6)
+
+        mapper = QGroupBox("Mapper")
+        ml = QVBoxLayout(mapper)
+        ml.setSpacing(4)
+        buttons = QHBoxLayout()
+        self.explore_button = QPushButton("Explore")
+        self.explore_button.clicked.connect(self._explore)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.clicked.connect(self._stop_exploring)
+        buttons.addWidget(self.explore_button)
+        buttons.addWidget(self.stop_button)
+        self.mapper_status = QLabel("mapper: not heard from")
+        self.mapper_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.mapper_status.setStyleSheet(f"color:{theme.MUTED};")
+        buttons.addSpacing(6)
+        buttons.addWidget(self.mapper_status, 1)
+        ml.addLayout(buttons)
+        limits = QHBoxLayout()
+        limits.setSpacing(4)
+        self.time_limit = QDoubleSpinBox()
+        self.time_limit.setRange(0, mapcontrol.MAX_TIME_LIMIT_S)
+        self.time_limit.setDecimals(0)
+        self.time_limit.setSingleStep(30)
+        self.time_limit.setSpecialValueText("default")
+        self.time_limit.setSuffix(" s")
+        self.speed_cap = QDoubleSpinBox()
+        self.speed_cap.setRange(0, mapcontrol.MAX_SPEED_MPS)
+        self.speed_cap.setDecimals(2)
+        self.speed_cap.setSingleStep(0.01)
+        self.speed_cap.setSpecialValueText("default")
+        self.speed_cap.setSuffix(" m/s")
+        self.box_edit = QLineEdit()
+        self.box_edit.setPlaceholderText("x0 y0 x1 y1, m (default area)")
+        self.box_edit.setToolTip("Limit the exploring to a box in the map's frame: x0 y0 x1 y1 in metres, "
+                                 "the origin where the map began (x ahead, y left). Empty: the robot's own area.")
+        for text, w in (("time", self.time_limit), ("speed", self.speed_cap)):
+            limits.addWidget(QLabel(text))
+            limits.addWidget(w)
+        limits.addWidget(self.box_edit, 1)
+        self.map_name = QLineEdit()
+        self.map_name.setPlaceholderText("map name")
+        self.map_name.setMaxLength(mapcontrol.NAME_MAX)
+        self.save_button = QPushButton("Save")
+        self.save_button.clicked.connect(self._save)
+        self.new_map_button = QPushButton("New map")
+        self.new_map_button.clicked.connect(self._new_map_clicked)
+        self.map_name.setMinimumWidth(110)
+        limits.addSpacing(8)
+        limits.addWidget(self.map_name)
+        limits.addWidget(self.save_button)
+        limits.addWidget(self.new_map_button)
+        ml.addLayout(limits)
+        self.mapper_note = QLabel("")
+        self.mapper_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.mapper_note.setStyleSheet(f"color:{theme.MUTED};")
+        buttons.addWidget(self.mapper_note, 1)
+        for w in (self.time_limit, self.speed_cap, self.box_edit, self.map_name):
+            w.setFocusPolicy(Qt.FocusPolicy.ClickFocus)       # keys drive the robot unless a field was clicked
+        self.box_edit.textChanged.connect(lambda _t: self._refresh_mapper())
+        self.map_name.textChanged.connect(lambda _t: self._refresh_mapper())
+        self.time_limit.valueChanged.connect(lambda _v: self._refresh_mapper())
+        self.speed_cap.valueChanged.connect(lambda _v: self._refresh_mapper())
+        root.addWidget(mapper)
 
         view = QGroupBox("View")
         vl = QHBoxLayout(view)
@@ -520,6 +589,7 @@ class MapTab(QWidget):
         side.setContentsMargins(0, 0, 0, 0)
         body.addWidget(sidew)
         root.addLayout(body, 1)
+        self._refresh_mapper()
 
     # -- messages ---------------------------------------------------------------------------------------
     def _available(self) -> None:
@@ -600,9 +670,78 @@ class MapTab(QWidget):
     def set_simulated(self, simulated: bool) -> None:
         self.canvas.simulated = simulated
 
+    # -- the mapper: explore, stop, new map, save (docs/interfaces.md section 10) ----------------------------
+    def show_status(self, msg: pb.MapStatus) -> None:
+        """The robot's mapper says what it is doing; its answer to a command is in it too."""
+        self.control.apply_status(msg)
+        self._refresh_mapper()
+        self._available()
+
+    def set_control_context(self, online: bool, control: pb.ControlState | None, holds_control: bool) -> None:
+        """Whether the robot is online, its ControlState and whether this console holds control: the window says it
+        about ten times a second. What can be done depends on them."""
+        ctx = (online, control, holds_control)
+        if ctx != self._ctx:
+            self._ctx = ctx
+            self._refresh_mapper()
+
+    def _limits(self) -> tuple[pb.ExploreLimits, str]:
+        """The limits the fields say, and what is wrong with them ('' when nothing)."""
+        lim = pb.ExploreLimits(time_limit_s=self.time_limit.value(), speed_cap_mps=self.speed_cap.value())
+        text = self.box_edit.text().replace(",", " ").split()
+        if text:
+            try:
+                x0, y0, x1, y1 = (float(t) for t in text)
+            except ValueError:
+                return lim, "the area is four numbers: x0 y0 x1 y1"
+            lim.has_box = True
+            lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m = x0, y0, x1, y1
+        return lim, mapcontrol.limits_problem(lim)
+
+    def _refresh_mapper(self) -> None:
+        online, control, holds = self._ctx
+        limits, problem = self._limits()
+        can = self.control.availability(online=online, control=control, holds_control=holds,
+                                        name=self.map_name.text(), limits=limits)
+        if problem and can.explore.ok:
+            can = mapcontrol.Availability(mapcontrol.Can(False, problem), can.stop, can.new_map, can.save)
+        for button, c in ((self.explore_button, can.explore), (self.stop_button, can.stop),
+                          (self.new_map_button, can.new_map), (self.save_button, can.save)):
+            button.setEnabled(c.ok and not self.control.pending)
+            button.setToolTip(c.why if c.ok or not c.why else f"Not now: {c.why}")
+        self.mapper_status.setText(self.control.status_line())
+        reply = self.control.last_reply
+        quiet = reply is None or (reply[0] and self.control.last_reply_kind in (
+            pb.MAP_COMMAND_EXPLORE, pb.MAP_COMMAND_STOP_EXPLORING))          # the status line says what a start or stop did
+        self.mapper_note.setText("" if quiet or reply is None else (reply[1] if reply[0] else f"refused: {reply[1]}"))
+        self.mapper_note.setStyleSheet(f"color:{theme.MUTED if reply is None or reply[0] else theme.WARN};")
+        s = self.control.status
+        if s is not None and s.map_name and not self.map_name.hasFocus() and not self.map_name.text():
+            self.map_name.setPlaceholderText(f"saved as {s.map_name}")
+
+    def _explore(self) -> None:
+        limits, problem = self._limits()
+        if not problem:
+            self.control.explore(limits)
+            self._refresh_mapper()
+
+    def _stop_exploring(self) -> None:
+        self.control.stop_exploring()
+        self._refresh_mapper()
+
+    def _save(self) -> None:
+        if not mapcontrol.name_problem(self.map_name.text()):
+            self.control.save_map(self.map_name.text())
+            self._refresh_mapper()
+
+    def _new_map_clicked(self) -> None:
+        self.control.new_map()
+        self._refresh_mapper()
+
     def tick(self) -> None:
         """Called by the window a few times a second: marks a pose that stopped arriving."""
         self._header()
+        self._refresh_mapper()
 
     # -- the view ---------------------------------------------------------------------------------------
     def _update_cone(self) -> bool:

@@ -78,6 +78,15 @@ nothing to the robot.
   cameras from `Info.cameras` (MJPEG), one large and one inset, stacked or single, with frame age and the
   range overlaid. Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
   one bar per actuator.
+- **Map, the Mapper strip** (docs/interfaces.md §10). Above the picture: *Explore* and *Stop* (the robot's mapper
+  explores the room by itself and ends the run the orderly way; the red STOP is still the emergency stop), the
+  status line (state, activity, frontiers left, time of the limit), the limits (time, speed, an optional box
+  `x0 y0 x1 y1` in map metres), a name with *Save*, and *New map*. A button works only when it can, and its tooltip
+  says why not: the robot online and its mapper heard from within 6 s; *Explore* needs control free (the explorer is
+  an agent and never takes control from a holder, so this console must release first, and a latched stop must be
+  cleared); *Stop* only while exploring; *New map* not while exploring; *Save* needs a name. A command waits for
+  the robot's answer (the refusal and its reason show beside the status). The ordinary Stop and Take control end a
+  run with no help from the tab. Marking cells off limits is not here.
 - **Map.** Shown, after Current state, once the robot publishes a pose or a map (docs/interfaces.md §9; no robot
   is named in it): the occupancy grid drawn from the tiles as they arrive (pan by dragging, zoom with the wheel,
   *Follow robot*, *Fit map*), the robot with its heading, its position uncertainty (2 sigma, from the covariance) and

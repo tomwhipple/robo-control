@@ -180,6 +180,8 @@ class ConsoleWindow(QMainWindow):
         self.bridge.map_objects.connect(self.map_tab.show_objects)
         self.bridge.lab_pose.connect(self.map_tab.show_lab_pose)
         self.map_tab.full_requested.connect(self.bridge.fetch_map)
+        self.bridge.map_status.connect(self.map_tab.show_status)
+        self.map_tab.command_requested.connect(self.bridge.send_map_command)
 
         app = QApplication.instance()
         app.installEventFilter(self)
@@ -524,6 +526,10 @@ class ConsoleWindow(QMainWindow):
         cs = c.control_state
         cs_age = c.control_age_s(now)
         holding = c.holds_control
+        # The Map tab's mapper buttons: exploring is done by the robot as an agent, which takes control only when it
+        # is free, so they depend on the robot being there and on who holds control.
+        known = cs is not None and cs_age is not None and cs_age <= CONTROL_STALE_S
+        self.map_tab.set_control_context(fresh, cs if known else None, holding)
         if cs is None or cs_age is None or cs_age > CONTROL_STALE_S:
             self.bar.set_control("Unknown", "no control state from the robot", theme.MUTED, False)
         elif not cs.holder_id:

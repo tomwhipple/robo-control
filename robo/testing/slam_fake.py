@@ -56,9 +56,10 @@ class _Leg:
 class FakeSlam:
     """The fake robot's world. `messages()` runs it for `seconds` and returns what it published."""
 
-    def __init__(self, robot: str = "rover", tile_cells: int = slam.TILE_CELLS) -> None:
+    def __init__(self, robot: str = "rover", tile_cells: int = slam.TILE_CELLS, map_id: str = MAP_ID) -> None:
         assert tile_cells == slam.TILE_CELLS
         self.robot = robot
+        self.map_id = map_id
         xs = (np.arange(_N) + _ORIGIN_CELL + 0.5) * slam.CELL_M
         self.gx, self.gy = np.meshgrid(xs, xs)       # cell centres, [row = y, col = x]
         truth = (self.gx < ROOM[0] + 0.05) | (self.gx > ROOM[2] - 0.05) | (self.gy < ROOM[1] + 0.05) | \
@@ -164,7 +165,7 @@ class FakeSlam:
             flags = ["SLIP"] if slipping else []
             cov = [0.0004, 0, 0, 0, 0.0004, 0, 0, 0, 0.002]
             put(robo_bus.pose_key(rid), pb.PoseEstimate(
-                map_id=MAP_ID, map_revision=self.revision, stamp_ns=t_ns - 5_000_000, stamp_clock=pb.TIME_BASE_UTC,
+                map_id=self.map_id, map_revision=self.revision, stamp_ns=t_ns - 5_000_000, stamp_clock=pb.TIME_BASE_UTC,
                 map_pose=pb.Pose2D(x_m=x, y_m=y, yaw_rad=yaw),
                 odom_pose=pb.Pose2D(x_m=x + odom_drift, y_m=y - odom_drift, yaw_rad=yaw), covariance=cov,
                 forward_mps=speed, turn_radps=0.0, surface_gains={"gain_left": 0.42, "gain_right": 0.40,
@@ -185,16 +186,16 @@ class FakeSlam:
                     self.revision += 1
                     if send_full:
                         next_full = t + full_period_s
-                    for m in slam.tile_messages(MAP_ID, self.revision, base, tiles, self.specs.values(),
+                    for m in slam.tile_messages(self.map_id, self.revision, base, tiles, self.specs.values(),
                                                 full=send_full, stamp_ns=t_ns):
                         put(robo_bus.map_tiles_key(rid), m, t_ns)
             if t >= next_snap or (self._snapshot_dirty):
                 next_snap = t + snapshot_period_s
                 self._snapshot_dirty = False
-                for m in slam.station_messages(MAP_ID, self.revision, self.stations, self.edges):
+                for m in slam.station_messages(self.map_id, self.revision, self.stations, self.edges):
                     put(robo_bus.map_stations_key(rid), m, t_ns)
                 self._label(t_ns)
-                for m in slam.object_messages(MAP_ID, self.revision, self.objects, labeller="fake-labeller"):
+                for m in slam.object_messages(self.map_id, self.revision, self.objects, labeller="fake-labeller"):
                     put(robo_bus.map_objects_key(rid), m, t_ns + 2_000_000)
         out.sort(key=lambda e: e[2])
         return out
@@ -216,7 +217,7 @@ class FakeSlam:
                                              relative=pb.Pose2D()))
         for j, pan in enumerate((-0.5, 0.5)):
             kid = 2 * sid - 2 + j + 1
-            kf = pb.Keyframe(map_id=MAP_ID, id=kid, station_id=sid,
+            kf = pb.Keyframe(map_id=self.map_id, id=kid, station_id=sid,
                              pose=pb.Pose2D(x_m=at[0], y_m=at[1], yaw_rad=yaw), pan_rad=pan,
                              capture_ns=t_ns - 20_000_000, capture_clock=pb.TIME_BASE_UTC, camera=CAMERA,
                              image_url=f"http://{self.robot}.local:8081/keyframes/{kid}.jpg",
@@ -247,3 +248,316 @@ class FakeSlam:
                 time.sleep(delay)
             msg.header.Clear()
             bus.publish(key, msg)
+
+
+# -- the mapper's service: explore, stop, new map, save (docs/interfaces.md §10) -----------------------------------------
+DEFAULT_LIMITS = dict(time_limit_s=600.0, speed_cap_mps=0.15)
+DEFAULT_BOX = (-3.0, -3.0, 3.0, 3.0)
+TAKE_WAIT_S = 3.0
+FINISH_S = 0.6                                       # zero, HOME, RELEASE
+
+
+class FakeMapper:
+    """A fake robot's mapper as the robot answers the console (rover-bot's roverslam does the same on the rover).
+
+    It publishes the room's pose and map like `FakeSlam`, but the robot only moves while a run is on: idle, the pose
+    stays at the start and the map is empty; exploring, the room is driven round as `FakeSlam` drives it, the map
+    grows, and the status says what is going on (state, activity, frontiers left, time, the limits). The commands:
+
+    * explore: refused when someone holds control, a Stop is latched, `pose_lost` or `map_unverified` is set (tests set
+      them), or it already explores; otherwise it asks for control as an agent (a `Controller`), drives while it holds
+      it, and ends at once, without resuming, when a person takes control or stops the robot.
+    * stop exploring: zero, HOME, RELEASE, then ENDED (stopped by request).
+    * new map: a new map id, the room unknown again, the pose back at the start.
+    * save: the map is kept under the name; `saved_revision` rises.
+
+    `speed` runs the room's clock faster than real time. One thread does everything but the bus callbacks, which only
+    queue commands."""
+
+    TICK_S = 0.05
+    T0_NS = 10_000_000_000       # the script's first moment (stamps inside it look back a few ms: they stay positive)
+
+    def __init__(self, bus: robo_bus.Bus, description: Any, *, speed: float = 1.0, pose_lost: bool = False,
+                 map_unverified: bool = False, has_map_store: bool = True) -> None:
+        import queue
+        import threading
+
+        from robo.controller import Controller
+
+        self.bus = bus
+        self.d = description
+        self.robot = description.id
+        self.speed = speed
+        self.pose_lost = pose_lost
+        self.map_unverified = map_unverified
+        self.has_map_store = has_map_store
+        self.controller = Controller(bus, description, role=pb.ROLE_AGENT, label="explorer",
+                                     controller_id="fake-mapper-explore")
+        self.commands: "queue.Queue[pb.MapCommand]" = queue.Queue()
+        self.seen_ids: set[int] = set()
+        self.status_log: list[pb.MapStatus] = []
+        self._threading = threading
+        self._stop_evt = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="fake-mapper", daemon=True)
+        self._maps = 1
+        self._reset_world(MAP_ID)
+        self.state = pb.EXPLORE_IDLE
+        self.activity = pb.ACTIVITY_NONE
+        self.end = pb.END_NONE
+        self.end_text = ""
+        self.refusal = pb.REFUSAL_NONE
+        self.limits = pb.ExploreLimits(has_box=True, box_min_x_m=DEFAULT_BOX[0], box_min_y_m=DEFAULT_BOX[1],
+                                       box_max_x_m=DEFAULT_BOX[2], box_max_y_m=DEFAULT_BOX[3], **DEFAULT_LIMITS)
+        self.reply = (0, pb.MAP_COMMAND_UNSPECIFIED, False, pb.REFUSAL_NONE, "")
+        self.map_name = ""
+        self.saved_revision = 0
+        self.vt = 0.0                      # the room's clock: runs only while a run is on
+        self.run_t0 = 0.0
+        self.explore_s = 0.0
+        self.phase = ""                    # "", "taking", "driving", "finishing"
+        self._phase_t0 = 0.0
+        self._finish_reason: tuple[int, str] | None = None
+        self._last_status_key: tuple | None = None
+        self._last_status_t = 0.0
+        self._next_pose_t = 0.0
+        self.published_pose = 0
+        bus.subscribe(robo_bus.map_command_key(self.robot), self._on_command, pb.MapCommand)
+
+    # -- the world -----------------------------------------------------------------------------------
+    def _reset_world(self, map_id: str) -> None:
+        self.slam = FakeSlam(robot=self.robot, map_id=map_id)
+        self.map_id = map_id
+        self.legs = FakeSlam(robot=self.robot).route()
+        self.script = self.slam.messages(self.legs[-1].t1 + 2.0, self.T0_NS)   # (key, message, t_ns) from T0_NS
+        self.script_i = 0
+        self.vt = 0.0
+        self._start_pose = next(m for k, m, _ in self.script if isinstance(m, pb.PoseEstimate))
+        self._last_pose = self._start_pose
+
+    @property
+    def route_end_s(self) -> float:
+        return self.legs[-1].t1
+
+    # -- lifecycle -----------------------------------------------------------------------------------
+    def start(self) -> "FakeMapper":
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._stop_evt.set()
+        self._thread.join(2)
+        if self.controller.holds_control:
+            self.controller.shutdown("fake mapper closed")
+
+    def _on_command(self, _key: str, msg: pb.MapCommand) -> None:
+        self.commands.put(msg)
+
+    # -- the loop ------------------------------------------------------------------------------------
+    def _run(self) -> None:
+        last = time.monotonic()
+        while not self._stop_evt.wait(self.TICK_S):
+            now = time.monotonic()
+            dt, last = now - last, now
+            while not self.commands.empty():
+                self._handle(self.commands.get_nowait(), now)
+            self._step(now, dt)
+            self._publish_status(now)
+
+    # -- commands ------------------------------------------------------------------------------------
+    def _answer(self, cmd: pb.MapCommand, accepted: bool, refusal: int = pb.REFUSAL_NONE, text: str = "") -> None:
+        self.reply = (cmd.request_id, cmd.kind, accepted, refusal, text)
+
+    def _handle(self, cmd: pb.MapCommand, now: float) -> None:
+        if cmd.request_id in self.seen_ids:
+            return                                       # each request is acted on once
+        self.seen_ids.add(cmd.request_id)
+        from robo import mapcontrol
+        exploring = self.state == pb.EXPLORE_EXPLORING
+        if cmd.kind == pb.MAP_COMMAND_EXPLORE:
+            self._explore(cmd, now)
+        elif cmd.kind == pb.MAP_COMMAND_STOP_EXPLORING:
+            if not exploring:
+                self._answer(cmd, False, pb.REFUSAL_NONE, "not exploring")
+            else:
+                self._answer(cmd, True, text="stopping")
+                self._finish(pb.END_STOPPED_BY_REQUEST, "stopped by request", now)
+        elif cmd.kind == pb.MAP_COMMAND_NEW_MAP:
+            if exploring:
+                self._answer(cmd, False, pb.REFUSAL_BUSY, "stop exploring first")
+            else:
+                self._maps += 1
+                self._reset_world(f"room-{self._maps}")
+                self.map_name, self.saved_revision = "", 0
+                self._answer(cmd, True, text=f"new map {self.map_id}")
+        elif cmd.kind == pb.MAP_COMMAND_SAVE_MAP:
+            problem = mapcontrol.name_problem(cmd.name)
+            if not self.has_map_store:
+                self._answer(cmd, False, pb.REFUSAL_NO_MAP_STORE, "the robot keeps no saved maps")
+            elif problem:
+                self._answer(cmd, False, pb.REFUSAL_BAD_NAME, problem)
+            else:
+                self.map_name, self.saved_revision = cmd.name.strip(), self.saved_revision + 1
+                self._answer(cmd, True, text=f"saved {self.map_id} as {self.map_name!r}, revision {self.saved_revision}")
+        else:
+            self._answer(cmd, False, pb.REFUSAL_NOT_SUPPORTED, "unknown command")
+        self._publish_status(now, force=True)
+
+    def _explore(self, cmd: pb.MapCommand, now: float) -> None:
+        from robo import mapcontrol
+        cs = self.controller.control_state
+        if self.state == pb.EXPLORE_EXPLORING:
+            return self._answer(cmd, False, pb.REFUSAL_ALREADY_EXPLORING, "already exploring")
+        problem = mapcontrol.limits_problem(cmd.limits)
+        refusal, text = pb.REFUSAL_NONE, ""
+        if problem:
+            refusal, text = pb.REFUSAL_BAD_LIMITS, problem
+        elif cs is None:
+            refusal, text = pb.REFUSAL_ROBOT_UNFIT, "no control state from the robot"
+        elif cs.holder_id:
+            refusal, text = pb.REFUSAL_CONTROL_HELD, f"control is held by {cs.holder_label or cs.holder_id}"
+        elif cs.stopped:
+            refusal, text = pb.REFUSAL_STOP_LATCHED, "a Stop is latched"
+        elif self.pose_lost:
+            refusal, text = pb.REFUSAL_POSE_LOST, "the pose is lost"
+        elif self.map_unverified:
+            refusal, text = pb.REFUSAL_MAP_UNVERIFIED, "the map was continued without a check of where the robot is"
+        if refusal:
+            self._answer(cmd, False, refusal, text)
+            self.state, self.activity, self.end, self.end_text = pb.EXPLORE_ENDED, pb.ACTIVITY_NONE, pb.END_REFUSED, text
+            self.refusal = refusal
+            return
+        lim = pb.ExploreLimits(has_box=True, box_min_x_m=DEFAULT_BOX[0], box_min_y_m=DEFAULT_BOX[1],
+                               box_max_x_m=DEFAULT_BOX[2], box_max_y_m=DEFAULT_BOX[3], **DEFAULT_LIMITS)
+        if cmd.limits.has_box:
+            lim.box_min_x_m, lim.box_min_y_m = cmd.limits.box_min_x_m, cmd.limits.box_min_y_m
+            lim.box_max_x_m, lim.box_max_y_m = cmd.limits.box_max_x_m, cmd.limits.box_max_y_m
+        if cmd.limits.time_limit_s:
+            lim.time_limit_s = cmd.limits.time_limit_s
+        if cmd.limits.speed_cap_mps:
+            lim.speed_cap_mps = min(cmd.limits.speed_cap_mps, DEFAULT_LIMITS["speed_cap_mps"])
+        self.limits = lim
+        self.state, self.activity, self.end, self.end_text, self.refusal = (
+            pb.EXPLORE_EXPLORING, pb.ACTIVITY_STARTING, pb.END_NONE, "", pb.REFUSAL_NONE)
+        self.phase, self._phase_t0, self.run_t0, self.explore_s = "taking", now, now, 0.0
+        self.controller.take()
+        self._answer(cmd, True, text="exploring")
+
+    # -- the run -------------------------------------------------------------------------------------
+    def _finish(self, end: int, text: str, now: float, *, orderly: bool = True) -> None:
+        """Ends the run: orderly = zero, HOME, RELEASE first (we still hold control); else at once (it is not ours)."""
+        if not orderly:
+            self.controller.release(notify=False)
+            self.state, self.activity, self.end, self.end_text, self.phase = (
+                pb.EXPLORE_ENDED, pb.ACTIVITY_NONE, end, text, "")
+            return
+        self.phase, self._phase_t0, self._finish_reason = "finishing", now, (end, text)
+        self.activity = pb.ACTIVITY_FINISHING
+        self.controller.set_motion("linear", 0.0)
+        self.controller.set_motion("angular", 0.0)
+
+    def _step(self, now: float, dt: float) -> None:
+        c = self.controller
+        if self.state == pb.EXPLORE_EXPLORING:
+            self.explore_s = (now - self.run_t0) * self.speed
+            cs = c.control_state
+            if self.phase == "taking":
+                if c.holds_control:
+                    self.phase, self._phase_t0, self.activity = "driving", now, pb.ACTIVITY_PLANNING
+                elif cs is not None and cs.holder_id and cs.holder_id != c.id:
+                    return self._person(f"control is held by {cs.holder_label or cs.holder_id}", now, taking=True)
+                elif now - self._phase_t0 > TAKE_WAIT_S:
+                    self.state, self.activity, self.end, self.refusal = (
+                        pb.EXPLORE_ENDED, pb.ACTIVITY_NONE, pb.END_REFUSED, pb.REFUSAL_CONTROL_NOT_GRANTED)
+                    self.end_text = "control was not granted within the time allowed"
+                    c.release(notify=False)
+                    return
+            elif self.phase == "driving":
+                # Control is lost to a person (a TAKE), or a Stop is latched: it ends at once and never resumes.
+                if cs is not None and (cs.holder_id != c.id or cs.stopped) or not c.holds_control:
+                    who = cs.holder_label or cs.holder_id if cs is not None and cs.holder_id else "a Stop"
+                    return self._person(f"control lost: {who}" if cs is not None and cs.holder_id else "a Stop was latched",
+                                        now)
+                self.vt += dt * self.speed
+                if self.explore_s >= self.limits.time_limit_s:
+                    return self._finish(pb.END_TIME_LIMIT, "time limit", now)
+                if self.vt >= self.route_end_s:
+                    return self._finish(pb.END_DONE, "explored: no frontier left", now)
+                self._drive(now)
+            elif self.phase == "finishing":
+                if now - self._phase_t0 >= FINISH_S / max(self.speed, 1.0):
+                    c.home()
+                    c.release()
+                    end, text = self._finish_reason or (pb.END_OTHER, "")
+                    self.state, self.activity, self.end, self.end_text, self.phase = (
+                        pb.EXPLORE_ENDED, pb.ACTIVITY_NONE, end, text, "")
+                else:
+                    c.tick(now)
+                return
+        self._publish_world(now)
+
+    def _person(self, text: str, now: float, taking: bool = False) -> None:
+        self._finish(pb.END_STOPPED_BY_PERSON, text, now, orderly=False)
+
+    def _drive(self, now: float) -> None:
+        c = self.controller
+        _, _, _, speed, stopped = self.slam.pose_at(self.vt, self.legs)
+        self.activity = pb.ACTIVITY_SWEEPING if stopped else pb.ACTIVITY_DRIVING
+        cap = self.limits.speed_cap_mps
+        c.set_motion("linear", 0.0 if stopped else min(0.55, cap * 3.0))
+        c.set_motion("angular", 0.0)
+        c.set_motion_engaged(True)
+        if not c.armed:
+            c.set_motion_engaged(False)
+        c.tick(now)
+
+    def _frontiers(self) -> tuple[bool, int]:
+        """(known, left): one frontier for each stop of the room's route not yet reached; known after the first plan."""
+        stops = sum(1 for leg in self.legs if self.vt >= leg.t1)
+        if self.state == pb.EXPLORE_IDLE or (self.state == pb.EXPLORE_ENDED and self.end == pb.END_REFUSED):
+            return False, 0
+        if self.end == pb.END_DONE:
+            return True, 0
+        return self.vt > 0.5, max(0, len(self.legs) - stops)
+
+    # -- what goes on the bus -----------------------------------------------------------------------
+    def _publish_world(self, now: float) -> None:
+        """The pose at 15 Hz (at the start while idle, along the route while exploring) and each map message when the
+        room's clock has reached it."""
+        if self.state != pb.EXPLORE_EXPLORING:             # not driving: the robot stays where it is
+            if now >= self._next_pose_t:
+                self._next_pose_t = now + 1 / slam.POSE_HZ
+                msg = pb.PoseEstimate()
+                msg.CopyFrom(self._last_pose)
+                msg.header.Clear()
+                msg.forward_mps = 0.0
+                self.bus.publish(robo_bus.pose_key(self.robot), msg)
+                self.published_pose += 1
+            return
+        while self.script_i < len(self.script) and (self.script[self.script_i][2] - self.T0_NS) / 1e9 <= self.vt:
+            key, msg, _ = self.script[self.script_i]
+            self.script_i += 1
+            out = type(msg)()
+            out.CopyFrom(msg)
+            out.header.Clear()
+            self.bus.publish(key, out)
+            if isinstance(msg, pb.PoseEstimate):
+                self._last_pose = msg
+                self.published_pose += 1
+
+    def _publish_status(self, now: float, force: bool = False) -> None:
+        known, left = self._frontiers()
+        st = pb.MapStatus(
+            map_id=self.map_id, map_name=self.map_name, saved_revision=self.saved_revision,
+            explore_state=self.state, activity=self.activity, end_reason=self.end, end_text=self.end_text,
+            refusal=self.refusal, frontiers_known=known, frontiers_left=left, explore_time_s=self.explore_s,
+            path_m=round(self.vt * SPEED_MPS * 0.5, 2) if self.state != pb.EXPLORE_IDLE else 0.0, limits=self.limits,
+            reply_to=self.reply[0], reply_kind=self.reply[1], reply_accepted=self.reply[2],
+            reply_refusal=self.reply[3], reply_text=self.reply[4])
+        key = (st.map_id, st.map_name, st.saved_revision, st.explore_state, st.activity, st.end_reason, st.end_text,
+               st.frontiers_left, st.reply_to)
+        period = 1.0 if self.state == pb.EXPLORE_EXPLORING else 2.0
+        if not force and key == self._last_status_key and now - self._last_status_t < period:
+            return
+        self._last_status_key, self._last_status_t = key, now
+        self.status_log.append(st)
+        self.bus.publish(robo_bus.map_status_key(self.robot), st)

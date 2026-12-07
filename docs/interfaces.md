@@ -26,6 +26,8 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/stations` | `MapStations` | the same | on change and every 30 s; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/keyframe` | `Keyframe` | the same | one per keyframe, a few a minute; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/objects` | `MapObjects` | the labeller (lab server) | on change and every 30 s; reliable, dropped on congestion (§9) |
+| `<ns>/robot/<id>/map/command` | `MapCommand` | the console (or any controller of the map) | on demand, reliable, never dropped (§10) |
+| `<ns>/robot/<id>/map/status` | `MapStatus` | the robot's mapper | on change, 1 Hz while exploring, every 2 s otherwise; reliable, dropped on congestion (§10) |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 | `<ns>/lab/simulators` | `LabSimulators` | the lab simulator service | every 1 s and on each change; reliable (§7) |
@@ -576,3 +578,53 @@ Together the rover's steady load is a few KB/s, far below its Wi-Fi; a full map 
 the occupancy grid (a textured quad per revision, the `stuck` cells red), the estimated path, the stations and their
 edges, the objects with label and confidence; and plots the estimate and its state. A recording whose first tiles
 are deltas draws nothing until a full map arrives.
+
+## 10. Driving a robot's mapper: explore, new map, save
+
+What lets the console start and stop a robot's exploring and manage its map: `MapCommand` and `MapStatus`
+(`schemas/robo_v1.proto`, after `MapObjects`; additive, nothing above them changed). Not specific to the rover (its
+side is rover-bot `docs/slam.md`). Keys: `bus.map_command_key`, `bus.map_status_key` (C++: `TOPIC_MAP_COMMAND`,
+`TOPIC_MAP_STATUS`). Neither is activity for the recorder. `robo/mapcontrol.py` holds the console's side without Qt
+(`MapControl`: the commands, the newest status, which button can work and why not, the words) and
+`robo/testing/slam_fake.py` `FakeMapper` is a fake robot that answers them.
+
+**`MapCommand`** (`robot/<id>/map/command`, a publication, reliable, never dropped): `kind` is one of
+`MAP_COMMAND_EXPLORE` (start exploring within `limits`), `MAP_COMMAND_STOP_EXPLORING`, `MAP_COMMAND_NEW_MAP`,
+`MAP_COMMAND_SAVE_MAP` (`name`, 1 to 64 characters, no control characters). `request_id` is the sender's own and rises
+(the console starts from the time in ms); the robot acts on each id once, so a command sent twice does one thing.
+`requester` is for the log. `ExploreLimits`: `has_box` with `box_min_x_m`, `box_min_y_m`, `box_max_x_m`,
+`box_max_y_m` (the area, in the map frame of §9: nothing outside it is driven; at least 0.5 m on a side), `time_limit_s`
+(0 = the robot's default, at most 3600), `speed_cap_mps` (0 = default, else 0.03 to 0.5; the robot's cruise speed is at
+most this and never above its own default). `robo.mapcontrol.limits_problem` and `name_problem` are the rules; a robot
+applies the same and answers `REFUSAL_BAD_LIMITS` or `REFUSAL_BAD_NAME` otherwise.
+
+**`MapStatus`** (`robot/<id>/map/status`): on every change, once a second while a run is on, and every 2 s otherwise,
+so a console that has heard nothing for 6 s (`mapcontrol.STATUS_STALE_S`) knows the robot has no mapper (or it is
+down). It carries the answer to the newest command (`reply_to` = its `request_id`, `reply_kind`, `reply_accepted`,
+`reply_refusal`, `reply_text`), so a console learns what became of its request without a query.
+`explore_state`: `EXPLORE_IDLE` (nothing asked yet), `EXPLORE_EXPLORING`, `EXPLORE_ENDED` (`end_reason` says why;
+a new run may be asked for in this state). `activity`: `STARTING` (waiting for the robot to be fit, asking for
+control), `PLANNING`, `TURNING`, `DRIVING` (to a frontier), `SWEEPING` (head), `BACKING_OFF`, `FINISHING` (zero, HOME,
+RELEASE), `NONE`. `end_reason`: `DONE` (nothing reachable left to see), `STOPPED_BY_REQUEST`, `STOPPED_BY_PERSON`
+(a person took control, a Stop was latched, control went to anyone else), `BLOCKED`, `POSE_LOST`, `TIME_LIMIT`,
+`DISTANCE_LIMIT`, `REFUSED` (with `refusal`), `ROBOT_UNFIT`, `SHUTDOWN`, `OTHER`; `end_text` is the same in words.
+Also `frontiers_known`/`frontiers_left`, `explore_time_s`, `path_m`, `limits` (the values in force, defaults filled
+in), `map_id`, `map_name` and `saved_revision` (what the last save did). `MapRefusal`: `CONTROL_HELD`,
+`STOP_LATCHED`, `POSE_LOST`, `MAP_UNVERIFIED`, `ROBOT_UNFIT`, `ALREADY_EXPLORING`, `BAD_LIMITS`, `BAD_NAME`,
+`NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`.
+
+**How exploring meets the control rules (§2).** The robot's mapper explores as an agent, through the same rules as any
+controller. A start is refused, with the reason in the reply and in the status (`END_REFUSED`), when someone holds
+control (`CONTROL_HELD`: an explorer never takes control from a holder, a person included), a Stop is latched, the
+pose is LOST, the map was continued without a check of where the robot is (`MAP_UNVERIFIED`), the robot is not fit,
+or a run is on. Otherwise it sends `ACTION_TAKE` once and drives while it holds control. A person's `ACTION_TAKE`
+(a human takes from an agent), a `Stop` from anyone, or control going elsewhere ends the run at once (no more
+`Intent`, no release: the control is not its own) and it does not resume by itself. `MAP_COMMAND_STOP_EXPLORING` ends
+it the orderly way: zero, HOME, RELEASE. So a console that holds control cannot start a run (it must release first),
+and the console's ordinary Stop and Take control end one without any `MapCommand`.
+
+**New map and save.** `MAP_COMMAND_SAVE_MAP` keeps the map as it is now (a saved revision) and names it;
+`MAP_COMMAND_NEW_MAP` keeps this map and begins another where the robot is, so the pose frame jumps and `map_id`
+changes (§9). New map is refused while a run is on (`BUSY`); save is not. What a robot does to carry them out is its
+own: the rover's roverslam saves, and for a new map restarts its mapper (rover-bot `docs/slam.md`); the status and the
+`map_id` of §9 are what a console sees.

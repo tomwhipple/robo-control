@@ -17,6 +17,16 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	  $(PY) -m robo.testing.fake_session --slam --slam-speed 2 -- --tab map --size $$size \
 	    --screenshot $(CONSOLE_SHOTS)/map-$$size.png --screenshot-after 24 --exit-after 25 || exit 1; \
 	done
+	for size in 1220x760 2560x1440; do \
+	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	  $(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 -- --tab map --size $$size \
+	    --fill map_tab.map_name=kitchen:3 --press map_tab.explore_button:5 \
+	    --screenshot $(CONSOLE_SHOTS)/mapper-exploring-$$size.png --screenshot-after 13 --exit-after 14 || exit 1; \
+	done
+	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	$(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 -- --tab map --size 1220x760 \
+	  --fill map_tab.map_name=kitchen:3 --press map_tab.explore_button:5 --press map_tab.save_button:21 \
+	  --screenshot $(CONSOLE_SHOTS)/mapper-done-1220x760.png --screenshot-after 23 --exit-after 24 || exit 1
 	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
 	$(PY) -m robo.testing.fake_session --slam-recording robo/testing/data/rover_tour_b_map.bin --slam-speed 2 -- --tab map --size 1220x760 \
 	  --screenshot $(CONSOLE_SHOTS)/map-recorded-1220x760.png --screenshot-after 27 --exit-after 28 || exit 1

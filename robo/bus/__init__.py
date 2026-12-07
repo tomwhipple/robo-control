@@ -32,12 +32,14 @@ MESSAGE_TYPES: dict[str, type] = {
     "map/stations": pb.MapStations,
     "map/keyframe": pb.Keyframe,
     "map/objects": pb.MapObjects,
+    "map/command": pb.MapCommand,
+    "map/status": pb.MapStatus,
 }
 # Published best effort (a lost message is replaced by the next) and dropped on congestion.
 BEST_EFFORT = {"state", "cmd/intent", "pose"}
 # Reliable, but dropped rather than blocking the publisher when the link is congested: a robot's map messages
 # must never stall its control loop. Each repairs itself (a revision gap, a periodic full message, a query).
-DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects"}
+DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects", "map/status"}
 
 
 def namespace() -> str:
@@ -91,6 +93,16 @@ def map_keyframe_key(robot_id: str) -> str:
 def map_objects_key(robot_id: str) -> str:
     """`<ns>/robot/<id>/map/objects`: `MapObjects`, the labelled objects."""
     return robot_key(robot_id, "map/objects")
+
+
+def map_command_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/command`: `MapCommand`, from a console to the robot's mapper (docs/interfaces.md §10)."""
+    return robot_key(robot_id, "map/command")
+
+
+def map_status_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/status`: `MapStatus`, what the robot's mapper is doing."""
+    return robot_key(robot_id, "map/status")
 
 
 def lab_pose_key(robot_id: str) -> str:
