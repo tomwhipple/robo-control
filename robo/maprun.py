@@ -1,0 +1,329 @@
+"""A robot's mapper from the command line: what the console's Map tab does, without a window (docs/console.md).
+
+    python -m robo.maprun [--robot rover] [--connect HOST] explore [--box X0 Y0 X1 Y1] [--time-limit S]
+                          [--speed MPS] [--wait]
+    python -m robo.maprun stop | new-map | save NAME | status
+
+The commands are `robo.mapcontrol.MapControl`'s: this file only puts them on a bus, follows `MapStatus` and says what it
+sees. `explore --wait` prints one line for each change of state (state, activity, pose, path so far, stations, how it
+ended, a refusal's words) until the run ends. Ctrl-C or SIGTERM while it waits sends Stop first and waits for the robot to
+say the run is over, so the robot is never left exploring because this tool died.
+
+Exit status: 0 done (a run that ended by finishing, a stop, or a limit it was given; a command the robot accepted);
+1 the run ended some other way (blocked, pose lost, a person took over, ...); 2 the robot refused; 3 the mapper is
+not heard from, or fell silent during the run (a Stop is sent anyway); 4 interrupted and the robot did not confirm the
+stop; 64 the arguments are not usable; 130 (Ctrl-C) or 143 (SIGTERM) interrupted and the robot confirmed the stop.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import math
+import queue
+import signal
+import socket
+import sys
+import threading
+import time
+from typing import Callable, TextIO
+
+import robo_v1_pb2 as pb
+from robo import bus as robo_bus
+from robo import mapcontrol
+from robo.endpoints import robot_endpoint
+
+OK, ENDED_BADLY, REFUSED, LOST, STOP_UNCONFIRMED, USAGE = 0, 1, 2, 3, 4, 64
+NORMAL_ENDS = {pb.END_DONE, pb.END_STOPPED_BY_REQUEST, pb.END_TIME_LIMIT, pb.END_DISTANCE_LIMIT}
+HEAR_S = 8.0               # how long to wait to hear from the mapper at all
+ANSWER_S = 8.0             # how long to wait for the answer to a command
+STOP_CONFIRM_S = 30.0      # how long after an interrupt to wait for the robot to say the run is over
+STOP_RESEND_S = 3.0        # a Stop that has no answer is sent again this often
+START_WAIT_S = 15.0        # an accepted start that never shows EXPLORING: how long until the status is believed
+
+
+class Interrupted(Exception):
+    pass
+
+
+class MapRun:
+    """One tool run against one robot's mapper. `emit(line)` is where the lines go; `interrupt` is set by a signal and
+    `signals` then holds which one."""
+
+    def __init__(self, bus: robo_bus.Bus, robot: str, emit: Callable[[str], None], interrupt: threading.Event,
+                 *, requester: str, signals: list[int] | None = None, silent_s: float = mapcontrol.STATUS_STALE_S,
+                 hear_s: float = HEAR_S, answer_s: float = ANSWER_S, stop_confirm_s: float = STOP_CONFIRM_S,
+                 stop_resend_s: float = STOP_RESEND_S, start_wait_s: float = START_WAIT_S) -> None:
+        self.bus, self.robot, self.emit, self.interrupt = bus, robot, emit, interrupt
+        self.signals = signals if signals is not None else []
+        self.silent_s, self.hear_s, self.answer_s = silent_s, hear_s, answer_s
+        self.stop_confirm_s, self.stop_resend_s, self.start_wait_s = stop_confirm_s, stop_resend_s, start_wait_s
+        self.control = mapcontrol.MapControl(lambda c: bus.publish(robo_bus.map_command_key(robot), c), requester=requester)
+        self.pose: pb.PoseEstimate | None = None
+        self.stations = 0
+        self._parts: dict[tuple[str, int], dict[int, int]] = {}
+        self._inbox: "queue.Queue[tuple[str, object]]" = queue.Queue()
+        self._last_rx = time.monotonic()
+        self._t0 = time.monotonic()
+        self._stopping = False
+        bus.subscribe(robo_bus.map_status_key(robot), lambda _k, m: self._inbox.put(("status", m)), pb.MapStatus)
+        bus.subscribe(robo_bus.pose_key(robot), lambda _k, m: self._inbox.put(("pose", m)), pb.PoseEstimate)
+        bus.subscribe(robo_bus.map_stations_key(robot), lambda _k, m: self._inbox.put(("stations", m)), pb.MapStations)
+
+    @property
+    def signum(self) -> int:
+        return self.signals[0] if self.signals else int(signal.SIGINT)
+
+    # -- listening -----------------------------------------------------------------------------------
+    def _pump(self, timeout: float = 0.1) -> bool:
+        """Takes in one message (waiting up to `timeout`); raises Interrupted unless a stop is already under way."""
+        if self.interrupt.is_set() and not self._stopping:
+            raise Interrupted()
+        try:
+            kind, msg = self._inbox.get(timeout=timeout)
+        except queue.Empty:
+            return False
+        if kind == "status":
+            self.control.apply_status(msg)            # type: ignore[arg-type]
+            self._last_rx = time.monotonic()
+        elif kind == "pose":
+            self.pose = msg                           # type: ignore[assignment]
+        else:
+            self._stations(msg)                       # type: ignore[arg-type]
+        return True
+
+    def _stations(self, msg: pb.MapStations) -> None:
+        """The station count: a snapshot may come in parts, each part counted once."""
+        parts = self._parts.setdefault((msg.map_id, msg.revision), {})
+        parts[msg.part] = len(msg.stations)
+        if len(self._parts) > 4:
+            self._parts.pop(next(iter(self._parts)))
+        self.stations = sum(parts.values())
+
+    def _until(self, pred: Callable[[], bool], timeout: float) -> bool:
+        end = time.monotonic() + timeout
+        while not pred():
+            if time.monotonic() >= end:
+                return False
+            self._pump()
+        return True
+
+    def hear(self) -> bool:
+        return self._until(lambda: self.control.status is not None, self.hear_s)
+
+    def silent(self) -> bool:
+        return time.monotonic() - self._last_rx > self.silent_s
+
+    # -- words ---------------------------------------------------------------------------------------
+    def line(self) -> str:
+        s = self.control.status
+        if s is None:
+            return "mapper: not heard from"
+        head = mapcontrol.STATE_TEXT.get(s.explore_state, "?")
+        if s.explore_state == pb.EXPLORE_EXPLORING and mapcontrol.ACTIVITY_TEXT.get(s.activity):
+            head += ", " + mapcontrol.ACTIVITY_TEXT[s.activity]
+        bits = [head]
+        if self.pose is not None:
+            p = self.pose.map_pose
+            bits.append(f"pose x {p.x_m:.2f} y {p.y_m:.2f} yaw {math.degrees(p.yaw_rad):.0f} deg")
+        bits.append(f"path {s.path_m:.2f} m")
+        bits.append(f"stations {self.stations}")
+        if s.frontiers_known:
+            bits.append(f"frontiers {s.frontiers_left}")
+        if s.explore_state == pb.EXPLORE_ENDED:
+            why = mapcontrol.END_TEXT.get(s.end_reason, "ended") or "ended"
+            if s.end_reason == pb.END_REFUSED and s.refusal:
+                why += ": " + mapcontrol.REFUSAL_TEXT.get(s.refusal, "")
+            if s.end_text and s.end_text not in why:
+                why += f" ({s.end_text})"
+            bits.append("END: " + why)
+        if s.explore_state != pb.EXPLORE_IDLE:
+            bits.append(f"{s.explore_time_s:.0f} s")
+        return " | ".join(bits)
+
+    def say(self, text: str) -> None:
+        self.emit(f"[{time.monotonic() - self._t0:6.1f} s] {text}")
+
+    # -- commands ------------------------------------------------------------------------------------
+    def ask(self, make: Callable[[], pb.MapCommand]) -> tuple[bool, str] | None:
+        """Sends a command and waits for its answer: (accepted, words), or None when none came."""
+        cmd = make()
+        got = self._until(lambda: cmd.request_id not in self.control.sent, self.answer_s)
+        return self.control.last_reply if got else None
+
+    def _no_answer(self) -> int:
+        self.say(f"no answer from the robot's mapper within {self.answer_s:g} s")
+        return LOST
+
+    def status(self) -> int:
+        self.say(self.line())
+        return OK
+
+    def plain(self, make: Callable[[], pb.MapCommand]) -> int:
+        """New map, save: one command, its answer, an exit status."""
+        reply = self.ask(make)
+        if reply is None:
+            return self._no_answer()
+        self.say(("done: " if reply[0] else "refused: ") + reply[1])
+        return OK if reply[0] else REFUSED
+
+    def stop(self) -> int:
+        reply = self.ask(self.control.stop_exploring)
+        if reply is None:
+            return self._no_answer()
+        if not reply[0]:
+            self.say("nothing to stop: " + reply[1])
+            return OK
+        self.say("stopping: " + reply[1])
+        if not self._until(lambda: not self.control.exploring, self.stop_confirm_s):
+            self.say("the run did not end")
+            return STOP_UNCONFIRMED
+        self.say(self.line())
+        return OK
+
+    def explore(self, limits: pb.ExploreLimits, wait: bool) -> int:
+        reply = self.ask(lambda: self.control.explore(limits))
+        if reply is None:
+            return self._no_answer()
+        if not reply[0]:
+            self.say("refused: " + reply[1])
+            return REFUSED
+        self.say("accepted: " + reply[1])
+        return self.follow() if wait else OK
+
+    def follow(self) -> int:
+        """Prints a line for each change until the run ends. A status that still says ENDED from before the start is not
+        believed until the run has been seen exploring (or START_WAIT_S has passed)."""
+        began = time.monotonic()
+        seen_exploring = False
+        last: tuple | None = None
+        while True:
+            self._pump()
+            s = self.control.status
+            if s is not None:
+                believed = seen_exploring = seen_exploring or s.explore_state == pb.EXPLORE_EXPLORING
+                believed = believed or time.monotonic() - began > self.start_wait_s
+                key = (s.explore_state, s.activity, s.end_reason, s.refusal, s.end_text, self.stations)
+                if believed and key != last:
+                    last = key
+                    self.say(self.line())
+                if believed and s.explore_state == pb.EXPLORE_ENDED:
+                    if s.end_reason == pb.END_REFUSED:
+                        return REFUSED
+                    return OK if s.end_reason in NORMAL_ENDS else ENDED_BADLY
+            if self.silent():
+                self.say(f"LOST: nothing from the robot's mapper for {self.silent_s:g} s; sending Stop")
+                self.control.stop_exploring()
+                return LOST
+
+    def stop_after_interrupt(self) -> int:
+        """The tool was told to end: Stop, and wait for the robot to say the run is over."""
+        self._stopping = True
+        self.say(f"{signal.Signals(self.signum).name}: sending Stop and waiting for the robot to confirm")
+        sent_at = float("-inf")
+        ids: list[int] = []
+        end = time.monotonic() + self.stop_confirm_s
+        while time.monotonic() < end:
+            if time.monotonic() - sent_at >= self.stop_resend_s:
+                ids.append(self.control.stop_exploring().request_id)
+                sent_at = time.monotonic()
+            self._pump()
+            answered = any(i not in self.control.sent for i in ids)
+            if answered and self.control.status is not None and not self.control.exploring:
+                self.say("stopped: " + self.line())
+                return 128 + self.signum
+        self.say(f"the robot did not confirm the stop within {self.stop_confirm_s:g} s: it may still be exploring")
+        return STOP_UNCONFIRMED
+
+
+def _limits(args: argparse.Namespace) -> pb.ExploreLimits:
+    lim = pb.ExploreLimits(time_limit_s=args.time_limit or 0.0, speed_cap_mps=args.speed or 0.0)
+    if args.box:
+        lim.has_box = True
+        lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m = args.box
+    return lim
+
+
+def _parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="python -m robo.maprun", description=__doc__.split("\n\n")[0].strip(),
+                                 epilog="exit status: 0 ok, 1 the run ended badly, 2 refused, 3 robot not heard or lost, "
+                                        "4 the stop was not confirmed, 64 usage, 130/143 interrupted and stopped")
+    ap.add_argument("--robot", default="rover", help="the robot's id on the bus (default rover)")
+    ap.add_argument("--connect", metavar="HOST", help="the robot's host or endpoint (rover.local, 192.168.2.40:7447, "
+                    "tcp/host:port), where multicast does not reach; default: ROBO_ZENOH_CONNECT, else scouting")
+    ap.add_argument("--hear-s", type=float, default=HEAR_S, help="seconds to wait to hear from the mapper (default %(default)s)")
+    ap.add_argument("--silent-s", type=float, default=mapcontrol.STATUS_STALE_S,
+                    help="a run whose mapper says nothing for this long is lost (default %(default)s)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    ex = sub.add_parser("explore", help="start exploring")
+    ex.add_argument("--box", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"),
+                    help="the area, in the map frame, metres (at least 0.5 on a side); default the robot's own")
+    ex.add_argument("--time-limit", type=float, metavar="S", help="seconds, at most 3600 (default the robot's)")
+    ex.add_argument("--speed", type=float, metavar="MPS", help="speed cap, 0.03 to 0.5 m/s (default the robot's)")
+    ex.add_argument("--wait", action="store_true", help="follow the run to its end; Ctrl-C or SIGTERM stops it first")
+    sub.add_parser("stop", help="end the run: zero, home, release")
+    sub.add_parser("new-map", help="keep this map and begin another here")
+    sv = sub.add_parser("save", help="keep the map as it is, under a name")
+    sv.add_argument("name")
+    sub.add_parser("status", help="print the mapper's state once")
+    return ap
+
+
+def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
+    args = _parser().parse_args(argv)
+    out = out or sys.stdout
+
+    def emit(line: str) -> None:
+        print(line, file=out, flush=True)
+
+    limits = pb.ExploreLimits()
+    if args.cmd == "explore":
+        limits = _limits(args)
+        if mapcontrol.limits_problem(limits):
+            print(f"maprun: {mapcontrol.limits_problem(limits)}", file=sys.stderr)
+            return USAGE
+    elif args.cmd == "save" and mapcontrol.name_problem(args.name):
+        print(f"maprun: {mapcontrol.name_problem(args.name)}", file=sys.stderr)
+        return USAGE
+    connect = None
+    if args.connect:
+        try:
+            connect = [robot_endpoint(args.connect) or args.connect]
+        except ValueError as err:
+            print(f"maprun: --connect: {err}", file=sys.stderr)
+            return USAGE
+
+    interrupt = threading.Event()
+    signals: list[int] = []
+
+    def on_signal(signum: int, _frame) -> None:
+        signals.append(signum)
+        interrupt.set()
+
+    old = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
+    bus = robo_bus.Bus(connect=connect) if connect else robo_bus.Bus()
+    try:
+        run = MapRun(bus, args.robot, emit, interrupt, requester=f"{getpass.getuser()}@{socket.gethostname()} maprun",
+                     signals=signals, silent_s=args.silent_s, hear_s=args.hear_s)
+        try:
+            if not run.hear():
+                emit(f"no mapper heard from on robot {args.robot} (namespace {robo_bus.namespace()}) within {args.hear_s:g} s")
+                return LOST
+            if args.cmd == "status":
+                return run.status()
+            if args.cmd == "explore":
+                return run.explore(limits, args.wait)
+            if args.cmd == "stop":
+                return run.stop()
+            if args.cmd == "new-map":
+                return run.plain(run.control.new_map)
+            return run.plain(lambda: run.control.save_map(args.name))
+        except Interrupted:
+            return run.stop_after_interrupt()
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+        bus.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

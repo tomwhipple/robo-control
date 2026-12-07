@@ -1,0 +1,183 @@
+"""The headless map-run tool (robo/maprun.py) against the fake robot's mapper (robo/testing/slam_fake.py FakeMapper):
+a run to its end, a refusal, SIGTERM in the middle of a run, a robot that goes silent. Each runs the tool as a process,
+which also proves that it ends by itself (a hang fails `proc.wait`, there is no `timeout` round it)."""
+from __future__ import annotations
+
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+import robo_v1_pb2 as pb
+from robo.controller import Controller
+from robo.testing.slam_fake import FakeMapper
+from robo.testing.wire import Wire
+
+pytestmark = pytest.mark.timeout(90)
+
+
+@pytest.fixture
+def wire(monkeypatch):
+    w = Wire(monkeypatch).start()
+    yield w
+    w.close()
+
+
+@pytest.fixture
+def mapper(wire):
+    m = FakeMapper(wire.bus(), wire.description, speed=6.0).start()
+    yield m
+    m.close()
+
+
+class Tool:
+    """`python -m robo.maprun ...` on the test's bus; its output lines are collected as they come."""
+
+    def __init__(self, wire: Wire, *args: str) -> None:
+        env = dict(os.environ, **wire.env())
+        self.proc = subprocess.Popen([sys.executable, "-m", "robo.maprun", "--robot", wire.description.id, *args],
+                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.lines: "queue.Queue[str]" = queue.Queue()
+        self.seen: list[str] = []
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in self.proc.stdout:                       # type: ignore[union-attr]
+            self.lines.put(line.rstrip("\n"))
+        self.lines.put("")
+
+    def wait_line(self, text: str, timeout: float = 30.0) -> str:
+        end = time.monotonic() + timeout
+        for line in self.seen:
+            if text in line:
+                return line
+        while time.monotonic() < end:
+            try:
+                line = self.lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            self.seen.append(line)
+            if text in line:
+                return line
+        raise AssertionError(f"no line with {text!r} in {self.seen}")
+
+    def finish(self, timeout: float = 30.0) -> tuple[int, str]:
+        try:
+            code = self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            raise AssertionError(f"the tool did not end by itself; output {self.seen}")
+        time.sleep(0.2)
+        while not self.lines.empty():
+            self.seen.append(self.lines.get_nowait())
+        return code, "\n".join(self.seen)
+
+
+def wait(pred, timeout: float = 15.0, what: str = "") -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timed out: {what}")
+
+
+def test_explore_wait_follows_the_run_to_its_end_and_exits_0(wire, mapper):
+    tool = Tool(wire, "explore", "--wait", "--time-limit", "300", "--speed", "0.1")
+    code, out = tool.finish(60)
+    assert code == 0, out
+    assert "accepted" in out and "exploring, starting" in out and "driving to a frontier" in out
+    assert "END: done: nothing left to see" in out
+    assert "stations " in out and "pose x " in out and "path " in out
+    changes = [ln for ln in out.splitlines() if "exploring" in ln]
+    assert len(changes) == len(set(ln.split("] ", 1)[1] for ln in changes))        # one line for a change, none repeated
+    assert mapper.state == pb.EXPLORE_ENDED and mapper.end == pb.END_DONE
+
+
+def test_a_limit_the_run_was_given_is_a_normal_end(wire, mapper):
+    code, out = Tool(wire, "explore", "--wait", "--time-limit", "2").finish(60)
+    assert code == 0 and "END: time limit" in out, out
+
+
+def test_a_refusal_is_printed_and_exits_2(wire, mapper):
+    person = Controller(wire.bus(), wire.description, role=pb.ROLE_HUMAN, label="person")
+    person.take()
+    wait(lambda: person.holds_control, what="the person holds control")
+    code, out = Tool(wire, "explore", "--wait").finish()
+    assert code == 2 and "refused" in out and "person" in out, out
+    assert person.holds_control                                                    # nobody was disturbed
+    person.shutdown("test over")
+
+
+def test_a_refusal_after_the_answer_is_still_a_refusal(wire, mapper):
+    mapper.pose_lost = True
+    code, out = Tool(wire, "explore").finish()
+    assert code == 2 and "the pose is lost" in out, out
+
+
+def test_unusable_limits_are_refused_before_anything_is_sent(wire, mapper):
+    code, out = Tool(wire, "explore", "--box", "0", "0", "0.1", "0.1").finish()
+    assert code == 64 and "box" in out
+    assert mapper.status_log == [] or all(s.reply_to == 0 for s in mapper.status_log)
+
+
+def test_sigterm_in_the_middle_of_a_run_sends_stop_and_waits_for_the_robot(wire, mapper):
+    mapper.speed = 1.0
+    tool = Tool(wire, "explore", "--wait")
+    tool.wait_line("driving to a frontier")
+    wait(lambda: mapper.controller.holds_control, what="the explorer holds control")
+    tool.proc.send_signal(signal.SIGTERM)
+    code, out = tool.finish()
+    assert code == 143, out
+    assert "SIGTERM: sending Stop" in out and "stopped:" in out
+    assert mapper.state == pb.EXPLORE_ENDED and mapper.end == pb.END_STOPPED_BY_REQUEST   # the robot ended it, orderly
+    assert not mapper.controller.holds_control
+
+
+def test_ctrl_c_does_the_same(wire, mapper):
+    mapper.speed = 1.0
+    tool = Tool(wire, "explore", "--wait")
+    tool.wait_line("driving to a frontier")
+    tool.proc.send_signal(signal.SIGINT)
+    code, out = tool.finish()
+    assert code == 130 and mapper.end == pb.END_STOPPED_BY_REQUEST, out
+
+
+def test_a_robot_that_goes_silent_is_lost(wire, mapper):
+    mapper.speed = 1.0
+    tool = Tool(wire, "--silent-s", "1.5", "explore", "--wait")
+    tool.wait_line("driving to a frontier")
+    mapper.close()                                                                  # the mapper is gone: no more statuses
+    code, out = tool.finish()
+    assert code == 3 and "LOST" in out, out
+
+
+def test_stop_status_save_and_new_map(wire, mapper):
+    code, out = Tool(wire, "status").finish()
+    assert code == 0 and "idle" in out
+    code, out = Tool(wire, "stop").finish()
+    assert code == 0 and "nothing to stop" in out
+    code, out = Tool(wire, "save", "front room").finish()
+    assert code == 0 and "front room" in out and mapper.map_name == "front room"
+    code, out = Tool(wire, "save", "   ").finish()
+    assert code == 64
+    first = mapper.map_id
+    code, out = Tool(wire, "new-map").finish()
+    assert code == 0 and mapper.map_id != first
+    tool = Tool(wire, "explore", "--time-limit", "300")                             # without --wait: accepted, then it ends
+    assert tool.finish()[0] == 0
+    wait(lambda: mapper.state == pb.EXPLORE_EXPLORING, what="exploring")
+    code, out = Tool(wire, "new-map").finish()
+    assert code == 2 and "stop exploring first" in out
+    code, out = Tool(wire, "stop").finish(60)
+    assert code == 0 and mapper.end == pb.END_STOPPED_BY_REQUEST, out
+
+
+def test_no_mapper_is_exit_3(wire):
+    code, out = Tool(wire, "--hear-s", "1.5", "status").finish()
+    assert code == 3 and "no mapper heard" in out
