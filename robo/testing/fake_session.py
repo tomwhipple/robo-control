@@ -31,6 +31,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     ap.add_argument("--no-cameras", action="store_true")
     ap.add_argument("--slam", action="store_true", help="the robot also publishes a fake pose and map (robo/testing/slam_fake.py)")
     ap.add_argument("--slam-speed", type=float, default=2.0, help="how much faster than real time the fake room is driven")
+    ap.add_argument("--slam-recording", metavar="FILE", help="instead of the fake room, play the pose and map a real roverslam published "
+                    "(robo/testing/recorded_map.py; the speed is --slam-speed)")
     ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION))
     ap.add_argument("--console-module", default="robo.console", help="the module run as the console process")
     args = ap.parse_args(argv)
@@ -57,15 +59,19 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     if args.demo_agent:
         from robo.testing.demo_agent import DemoAgent
         agent = DemoAgent(bus, adapter.d).start()
-    if args.slam:
+    if args.slam or args.slam_recording:
         import threading
         import time
 
+        from robo.testing import recorded_map
         from robo.testing.slam_fake import FakeSlam
 
         def publish_slam() -> None:
             time.sleep(4.0)                       # the console's first full map must find it listening
-            FakeSlam(robot=adapter.robot_id).publish_live(bus, 40.0, args.slam_speed)
+            if args.slam_recording:
+                recorded_map.publish_live(bus, adapter.robot_id, args.slam_recording, args.slam_speed)
+            else:
+                FakeSlam(robot=adapter.robot_id).publish_live(bus, 40.0, args.slam_speed)
 
         threading.Thread(target=publish_slam, name="fake-slam", daemon=True).start()
     try:

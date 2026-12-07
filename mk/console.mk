@@ -17,6 +17,9 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	  $(PY) -m robo.testing.fake_session --slam --slam-speed 2 -- --tab map --size $$size \
 	    --screenshot $(CONSOLE_SHOTS)/map-$$size.png --screenshot-after 24 --exit-after 25 || exit 1; \
 	done
+	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	$(PY) -m robo.testing.fake_session --slam-recording robo/testing/data/rover_tour_b_map.bin --slam-speed 2 -- --tab map --size 1220x760 \
+	  --screenshot $(CONSOLE_SHOTS)/map-recorded-1220x760.png --screenshot-after 27 --exit-after 28 || exit 1
 
 tick-probe: proto ## measure the console's 20 Hz tick with its window active, in the background, minimised and hidden (ARGS="--phases ...")
 	$(PY) -m robo.testing.tick_probe $(ARGS)
