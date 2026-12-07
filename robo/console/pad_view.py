@@ -158,6 +158,14 @@ class PadView(QWidget):
 
     def paintEvent(self, _ev) -> None:
         p = QPainter(self)
+        if not p.isActive():       # no backing store (a window being closed or destroyed): nothing to draw on
+            return
+        try:
+            self._draw(p)
+        finally:
+            p.end()                # never leave the painter to Python's garbage collector, mid-teardown
+
+    def _draw(self, p: QPainter) -> None:
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         s = min(self.width() / W, self.height() / H)
         p.translate((self.width() - W * s) / 2, (self.height() - H * s) / 2)

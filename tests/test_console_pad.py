@@ -141,6 +141,12 @@ def test_pad_view_paints_in_every_look(qtbot, layout, labels):
     assert not img.isNull()
 
 
+def test_a_paint_with_nothing_to_paint_on_draws_nothing(qtbot):
+    v = PadView()
+    qtbot.addWidget(v)
+    v.paintEvent(None)         # called by hand, outside a paint: the painter never becomes active (#103)
+
+
 def test_pressed_button_is_drawn_where_its_position_is_in_both_layouts(qtbot):
     for layout in LAYOUTS:
         v = PadView(layout, "xbox")
@@ -166,6 +172,8 @@ def test_pressed_button_is_drawn_where_its_position_is_in_both_layouts(qtbot):
                 px, py = int(ox + c.x() * k), int(oy + c.y() * k)
                 assert img.pixel(px, py) == before.pixel(px, py), (layout, name, o)
     xbox, sym = PadView("xbox"), PadView("symmetric")
+    qtbot.addWidget(xbox)               # owned by the test run, not left to Python's collector
+    qtbot.addWidget(sym)
     assert xbox.button_rects()["a"] != sym.button_rects()["a"]          # same SDL name, different place
     assert GEOMETRY["xbox"]["leftstick"][1] < GEOMETRY["xbox"]["dpad"][1]   # left stick above the d-pad
     sym_g = GEOMETRY["symmetric"]

@@ -44,6 +44,7 @@ def console(qtbot, wire, tmp_path, monkeypatch):
     qtbot.waitUntil(lambda: win.controller.control_state is not None and win._state is not None, timeout=8000)
     yield win
     win.shutdown()
+    win.close()                # hidden before it is deleted: no paint of its pad view meets the teardown
     win.deleteLater()
 
 
@@ -310,6 +311,7 @@ def test_old_settings_with_a_dead_man_key_still_drive_without_a_button(qtbot, wi
         assert "deadman" not in win.settings.get("mapping")
     finally:
         win.shutdown()
+        win.close()
         win.deleteLater()
 
 
