@@ -99,7 +99,9 @@ class MapControl:
         self._clock = clock
         self.status: pb.MapStatus | None = None
         self._rx: float | None = None
-        self._next_id = int(time.time()) * 1000      # rising across console runs, so a restart never repeats an id
+        # Rising across runs, so a restart never repeats an id (the time in microseconds: a command-line tool started
+        # twice in one second must not send the same id, which the robot would take for a repeat and ignore).
+        self._next_id = time.time_ns() // 1000
         self.sent: dict[int, pb.MapCommand] = {}
         self._sent_t: dict[int, float] = {}
         self.last_reply_kind = pb.MAP_COMMAND_UNSPECIFIED

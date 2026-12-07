@@ -591,7 +591,7 @@ side is rover-bot `docs/slam.md`). Keys: `bus.map_command_key`, `bus.map_status_
 **`MapCommand`** (`robot/<id>/map/command`, a publication, reliable, never dropped): `kind` is one of
 `MAP_COMMAND_EXPLORE` (start exploring within `limits`), `MAP_COMMAND_STOP_EXPLORING`, `MAP_COMMAND_NEW_MAP`,
 `MAP_COMMAND_SAVE_MAP` (`name`, 1 to 64 characters, no control characters). `request_id` is the sender's own and rises
-(the console starts from the time in ms); the robot acts on each id once, so a command sent twice does one thing.
+(a sender starts from the time in microseconds, so two senders started within a second do not repeat an id); the robot acts on each id once, so a command sent twice does one thing.
 `requester` is for the log. `ExploreLimits`: `has_box` with `box_min_x_m`, `box_min_y_m`, `box_max_x_m`,
 `box_max_y_m` (the area, in the map frame of §9: nothing outside it is driven; at least 0.5 m on a side), `time_limit_s`
 (0 = the robot's default, at most 3600), `speed_cap_mps` (0 = default, else 0.03 to 0.5; the robot's cruise speed is at

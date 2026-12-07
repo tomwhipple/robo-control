@@ -87,6 +87,17 @@ nothing to the robot.
   cleared); *Stop* only while exploring; *New map* not while exploring; *Save* needs a name. A command waits for
   the robot's answer (the refusal and its reason show beside the status). The ordinary Stop and Take control end a
   run with no help from the tab. Marking cells off limits is not here.
+  **The same without a window:** `make map-run CMD="explore --wait --time-limit 300" HOST=rover.local` (or
+  `python -m robo.maprun --connect rover.local explore --wait`) sends the same `MapCommand`s through the same
+  `MapControl` (`robo/maprun.py`; `CMD` is `explore [--box X0 Y0 X1 Y1] [--time-limit S] [--speed MPS] [--wait]`,
+  `stop`, `new-map`, `save NAME` or `status`). With `--wait` it follows `MapStatus` and prints one line for each
+  change (state and activity, the pose, the path so far, the stations, how the run ended, a refusal's words) until
+  the run ends. Exit status: 0 for a run that finished, was stopped or reached a limit it was given; 1 for any other
+  end (blocked, pose lost, a person took over); 2 when the robot refused; 3 when the mapper is not heard from or goes
+  silent for 6 s (a Stop is sent anyway); 4 when it was interrupted and the robot did not confirm the stop; 130 and
+  143 when Ctrl-C or SIGTERM stopped it and the robot confirmed. An interrupt sends Stop first and waits (up to 30 s)
+  for the robot to say the run is over, so the tool never leaves the rover exploring. It ends by itself; it needs no
+  `timeout` round it. A run driven this way is the run the Map tab starts: the robot's own service records it.
 - **Map.** Shown, after Current state, once the robot publishes a pose or a map (docs/interfaces.md §9; no robot
   is named in it): the occupancy grid drawn from the tiles as they arrive (pan by dragging, zoom with the wheel,
   *Follow robot*, *Fit map*), the robot with its heading, its position uncertainty (2 sigma, from the covariance) and
