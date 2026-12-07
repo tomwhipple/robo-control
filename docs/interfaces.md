@@ -549,7 +549,8 @@ too big for one message is sent in `parts`, as above (`SnapshotAssembler`).
 **`Keyframe`** (`robot/<id>/map/keyframe`): a keyframe exists, once: `id`, `station_id`, `pose` (the robot when it was
 taken, before later corrections), `pan_rad`, `capture_ns` (the exposure start; `capture_clock`), the `CameraModel`
 (intrinsics, distortion and the mount: forward offset, height, pitch, which with the pose and pan turn a pixel into a
-bearing and a floor point) and `image_url`, the JPEG on HTTP. Images do not travel on the bus. A keyframe lost to
+bearing and a floor point) and `image_url`, the JPEG on HTTP. Images do not travel on the bus. What the labeller
+needs of each field is in [labeller.md](labeller.md#what-the-labeller-needs-from-a-keyframe-message). A keyframe lost to
 congestion is not resent; the station that took it lists its ids, so a consumer can tell.
 
 **Delivery, sizes and rates.** Nothing here may block a robot's publisher, and the Wi-Fi to the rover is the narrowest
