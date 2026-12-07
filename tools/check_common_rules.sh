@@ -10,7 +10,7 @@
 # make the same two changes in the other two repos. `make common-rules` runs it; `make prepush` too.
 # POSIX sh and no GNU-only options: it runs on macOS as well.
 set -u
-COMMON_SHA256=70d3b3a9ed96c5a7f15e41161dff7d81dbd3f4bb5d852a6ab6a0a4e2fbbb22fa
+COMMON_SHA256=1453601d68c10f1021549391396ecdd8d0653639eace91f16b93accf0f4c0c4a
 
 cd "$(dirname "$0")/.."
 [ $# -gt 0 ] || set -- AGENTS.md

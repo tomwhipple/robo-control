@@ -67,6 +67,11 @@ it, under this repo's hardware rules; scheduled and unattended runs never touch 
 needs the robot is the owner's next step. Tests and simulations never reach a real robot or the lab's
 bus: they use a bus namespace and ports of their own.
 
+**Wiring.** Every circuit board can be unplugged and replaced: a wire reaches a board through a connector
+(a header for a crimped housing, a screw terminal, a binding post, a spade tab), never soldered to it.
+Choose parts big enough to assemble by hand. Boards already built may keep their soldered leads until
+they are replaced (biped-robot#385).
+
 **Documents and data.** Design documents describe the current design only: no "was X, now Y"; history
 is in git, and dated records go where this repo keeps them. Recorded data (sessions, video, crash
 records) is never committed, except a small example a document needs. A local tool gets a native
