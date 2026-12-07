@@ -27,7 +27,7 @@ def test_every_placeholder_is_filled(tmp_path):
     units = rendered(tmp_path)
     assert set(units) == {"robo-cam-relay.service", "robo-bench-video@.service", "robo-logger@.service",
                           "robo-labsim@.service", "robo-lab-tags@.service", "robo-sessions@.service",
-                          "robo-robot-video@.service"}
+                          "robo-robot-video@.service", "robo-labeller@.service"}
     for text in units.values():
         assert "@MAIN@" not in text and "@BIPED@" not in text and "@PY@" not in text
         assert "[Install]" in text and "WantedBy=default.target" in text and "Restart=always" in text
@@ -104,10 +104,25 @@ def test_the_session_service_unit(tmp_path):
     assert env_files[-1] == "EnvironmentFile=-%h/.config/robo-control/sessions-%i.env"
 
 
+def test_the_labeller_unit(tmp_path):
+    unit = rendered(tmp_path)["robo-labeller@.service"]
+    argv = exec_start(unit)
+    assert argv == ["/srv/robo-control/.venv/bin/python", "-m", "robo.labeller"], "the defaults: mira's Ollama, qwen3.5:ctx96k"
+    from robo.labeller import __main__ as labeller_main
+    args = labeller_main.parser().parse_args(argv[3:])
+    assert args.model == "qwen3.5:ctx96k" and args.host == "http://127.0.0.1:11434" and not args.robot
+    assert "Environment=ROBO_NS=%i" in unit and "Environment=ROBO_ZENOH_LISTEN=tcp/[::]:7451" in unit
+    assert "PYTHONPATH=/srv/robo-control:/srv/robo-control/build/gen/py" in unit
+    assert "cloud" not in "".join(ln for ln in unit.splitlines() if ln.startswith(("Environment", "ExecStart")))
+    env_files = [ln for ln in unit.splitlines() if ln.startswith("EnvironmentFile=")]
+    assert env_files[-1] == "EnvironmentFile=-%h/.config/robo-control/labeller-%i.env"
+    assert "Nice=5" in unit and "MemoryMax=" in unit and "KillSignal=SIGTERM" in unit
+
+
 def test_namespaced_units_are_enabled_per_namespace():
     names = [lab.instance(t, "robo") for t in lab.templates()]
     assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-lab-tags@robo.service",
-                             "robo-labsim@robo.service",
+                             "robo-labeller@robo.service", "robo-labsim@robo.service",
                              "robo-logger@robo.service", "robo-robot-video@robo.service", "robo-sessions@robo.service"]
 
 
@@ -120,7 +135,8 @@ def test_systemd_accepts_the_units(tmp_path):
     (tmp_path / "robo-lab-tags@robo.service").write_text(units["robo-lab-tags@.service"])
     (tmp_path / "robo-sessions@robo.service").write_text(units["robo-sessions@.service"])
     (tmp_path / "robo-robot-video@robo.service").write_text(units["robo-robot-video@.service"])
-    out = subprocess.run(["systemd-analyze", "verify", "--man=no", "robo-cam-relay.service",
+    (tmp_path / "robo-labeller@robo.service").write_text(units["robo-labeller@.service"])
+    out = subprocess.run(["systemd-analyze", "verify", "--man=no", "robo-cam-relay.service", "robo-labeller@robo.service",
                           "robo-bench-video@robo.service", "robo-logger@robo.service", "robo-labsim@robo.service",
                           "robo-lab-tags@robo.service", "robo-sessions@robo.service", "robo-robot-video@robo.service"],
                          cwd=tmp_path,

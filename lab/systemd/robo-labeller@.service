@@ -1,0 +1,40 @@
+# The labeller: follows <ns>/robot/*/map/keyframe (instance = the bus namespace, robo-labeller@robo for the lab bus),
+# asks the lab server's own Ollama (qwen3.5:ctx96k) what each keyframe shows, places the objects on the map and
+# publishes <ns>/robot/<id>/map/objects. Publishes nothing else but a session note when the model fails and when it
+# answers again; never a command. Installed by `make lab-services` (tools/lab_services.py), which fills in the
+# paths; docs/labeller.md.
+[Unit]
+Description=robo-control: labeller, names what the rover's keyframes show (namespace %i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@MAIN@
+Environment=ROBO_NS=%i
+Environment=PYTHONPATH=@MAIN@:@MAIN@/build/gen/py
+Environment=PYTHONUNBUFFERED=1
+# protoc (for `make proto` after a pull changed the schema) is in ~/.local/bin on the lab server.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# A fixed port, so a console that multicast does not reach can connect to tcp/<lab server>:7451 for the objects.
+Environment=ROBO_ZENOH_LISTEN=tcp/[::]:7451
+# The model and its endpoint: OLLAMA_HOST (default http://127.0.0.1:11434), ROBO_LABELLER_MODEL (default
+# qwen3.5:ctx96k), ROBO_LABELLER_NUM_CTX (default 8192, which answers the benchmark's frames as the baked 98304 does and holds
+# 6.7 GB of the GPU instead of 8.5 GB). Bus settings (ROBO_ZENOH_*) shared by the lab
+# units, then this instance's own (another namespace needs another port).
+EnvironmentFile=-%h/.config/robo-control/lab.env
+EnvironmentFile=-%h/.config/robo-control/labeller-%i.env
+ExecStartPre=/usr/bin/make -C @MAIN@ --no-print-directory proto
+ExecStart=@PY@ -m robo.labeller
+# A failing model is reported in its status and retried with backoff inside the service; a restart is for a crash.
+Restart=always
+RestartSec=5
+# SIGTERM unloads the model from the GPU (keep_alive 0) and stops.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+# The GPU is shared with other work; the labeller's own share of the CPU is small.
+Nice=5
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target

@@ -13,6 +13,7 @@ worktree.*
 | `robo-labsim@robo.service` | simulated robots started on request, for consoles on other machines | [below](#simulator-service) |
 | `robo-sessions@robo.service` | serves `~/lab-sessions/robo` to consoles on other machines, read-only, over the bus | [below](#session-service) |
 | `robo-lab-tags@robo.service` | each robot's pose relative to the lab's reference tags, from the bench cameras, on `robo/lab/pose/<robot>` while the logger records | [lab-tags.md](lab-tags.md) |
+| `robo-labeller@robo.service` | names what a robot's keyframes show with the lab server's own Ollama (`qwen3.5:ctx96k`) and publishes the objects on `robo/robot/<id>/map/objects`; listens on 7451 | [labeller.md](labeller.md) |
 
 **Install, or reinstall after a change to the code or the units**, as `claw` on the lab server:
 
