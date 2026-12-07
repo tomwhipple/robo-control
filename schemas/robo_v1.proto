@@ -561,3 +561,115 @@ message MapObjects {
   uint32 parts = 7;
   TimeBase stamp_clock = 8;       // the clock of first_seen_ns and last_seen_ns
 }
+
+// ---- Driving a robot's mapper from the console (docs/interfaces.md section 10; design: rover-bot docs/slam.md) ----
+// Not specific to one robot: a robot whose mapper can explore by itself, start a new map and save the map it is
+// building answers these on its own keys. Additive: nothing above this line changed. A command is a publication,
+// and its answer is the next MapStatus (reply_to), not a reply to a query.
+
+enum MapCommandKind {
+  MAP_COMMAND_UNSPECIFIED = 0;
+  MAP_COMMAND_EXPLORE = 1;          // start exploring, within `limits`
+  MAP_COMMAND_STOP_EXPLORING = 2;   // end the run the orderly way: zero, HOME, RELEASE
+  MAP_COMMAND_NEW_MAP = 3;          // keep this map and begin another, where the robot is now
+  MAP_COMMAND_SAVE_MAP = 4;         // keep the map as it is now, under `name`
+}
+
+// What bounds an exploring run. In a command a field at 0 (has_box false) means "the robot's own default"; in a
+// MapStatus every field is the value in force, never 0 for the time and the speed.
+message ExploreLimits {
+  bool has_box = 1;               // false: the robot's default area
+  float box_min_x_m = 2;          // the area, in the map frame (docs/interfaces.md section 9): nothing outside is driven
+  float box_min_y_m = 3;
+  float box_max_x_m = 4;
+  float box_max_y_m = 5;
+  float time_limit_s = 6;         // the run ends after this long
+  float speed_cap_mps = 7;        // the cruise speed is at most this (the robot may be slower, never faster)
+}
+
+// robot/<id>/map/command: from the console (or any controller of the map) to the robot's mapper. Reliable, not
+// dropped; the robot acts on each `request_id` once.
+message MapCommand {
+  Header header = 1;
+  string requester = 2;           // who asks, for the log: "<user>@<host> console"
+  uint64 request_id = 3;          // the sender's own, rising; the robot says in MapStatus.reply_to what became of it
+  MapCommandKind kind = 4;
+  ExploreLimits limits = 5;       // MAP_COMMAND_EXPLORE only
+  string name = 6;                // MAP_COMMAND_SAVE_MAP only: what the map is called (1 to 64 characters)
+}
+
+enum ExploreState {
+  EXPLORE_STATE_UNSPECIFIED = 0;
+  EXPLORE_IDLE = 1;               // nothing has been asked since the mapper started
+  EXPLORE_EXPLORING = 2;          // a run is on (it may still be asking for control: ACTIVITY_STARTING)
+  EXPLORE_ENDED = 3;              // the last run is over: `end_reason` says why. A new run may be asked for.
+}
+
+enum ExploreActivity {
+  ACTIVITY_UNSPECIFIED = 0;
+  ACTIVITY_NONE = 1;              // no run
+  ACTIVITY_STARTING = 2;          // waiting for the robot to be fit, asking for control
+  ACTIVITY_PLANNING = 3;          // choosing the next frontier
+  ACTIVITY_TURNING = 4;           // turning on the spot
+  ACTIVITY_DRIVING = 5;           // driving to a frontier
+  ACTIVITY_SWEEPING = 6;          // stopped, sweeping the head to look
+  ACTIVITY_BACKING_OFF = 7;       // backing away from something
+  ACTIVITY_FINISHING = 8;         // ending: zero, HOME, RELEASE
+}
+
+enum ExploreEnd {
+  END_UNSPECIFIED = 0;
+  END_NONE = 1;                   // no run has ended (state IDLE or EXPLORING)
+  END_DONE = 2;                   // nothing reachable is left to see
+  END_STOPPED_BY_REQUEST = 3;     // MAP_COMMAND_STOP_EXPLORING
+  END_STOPPED_BY_PERSON = 4;      // a person took control, or a Stop was latched, or control went to someone else
+  END_BLOCKED = 5;                // stuck too often, or no leg could be driven
+  END_POSE_LOST = 6;              // the robot no longer knew where it was (or had no pose)
+  END_TIME_LIMIT = 7;
+  END_DISTANCE_LIMIT = 8;         // the run's path limit (a robot's own default)
+  END_REFUSED = 9;                // the run did not begin: `refusal` says why
+  END_ROBOT_UNFIT = 10;           // the robot stopped being fit to drive (no link, low pack, no State)
+  END_SHUTDOWN = 11;              // the mapper is shutting down
+  END_OTHER = 12;                 // `end_text` says
+}
+
+enum MapRefusal {
+  REFUSAL_NONE = 0;
+  REFUSAL_CONTROL_HELD = 1;       // a person (or another controller) holds control: an explorer never takes it
+  REFUSAL_STOP_LATCHED = 2;       // a Stop is latched: a person clears it by taking control
+  REFUSAL_POSE_LOST = 3;          // the pose is LOST
+  REFUSAL_MAP_UNVERIFIED = 4;     // the map was continued without a check that the robot is where it was left
+  REFUSAL_ROBOT_UNFIT = 5;        // no link, low pack, no State or no pose
+  REFUSAL_ALREADY_EXPLORING = 6;
+  REFUSAL_BAD_LIMITS = 7;         // the limits are not usable: `reply_text` says which
+  REFUSAL_BAD_NAME = 8;
+  REFUSAL_NO_MAP_STORE = 9;       // the robot keeps no saved maps (no maps directory)
+  REFUSAL_NOT_SUPPORTED = 10;
+  REFUSAL_BUSY = 11;              // a map command is still being carried out
+  REFUSAL_CONTROL_NOT_GRANTED = 12;  // the robot did not grant control within the time allowed
+}
+
+// robot/<id>/map/status: what the robot's mapper is doing. On every change, at 1 Hz while a run is on, and every
+// 2 s otherwise (so a console knows the mapper is there). Reliable, dropped on congestion; each message stands alone.
+message MapStatus {
+  Header header = 1;
+  string map_id = 2;                  // the map being built (as PoseEstimate.map_id)
+  string map_name = 3;                // what a SAVE_MAP called it; empty until then
+  uint64 saved_revision = 4;          // the newest saved revision of it (0: not saved yet)
+  ExploreState explore_state = 5;
+  ExploreActivity activity = 6;
+  ExploreEnd end_reason = 7;          // why the last run ended (END_NONE while EXPLORING or IDLE)
+  string end_text = 8;                // the same in words, as the explorer put it
+  MapRefusal refusal = 9;             // with END_REFUSED
+  bool frontiers_known = 10;          // false before the first plan of a run
+  uint32 frontiers_left = 11;         // places at the edge of the known floor not yet looked at
+  float explore_time_s = 12;          // how long the run has gone on (a finished run: how long it did)
+  float path_m = 13;                  // how far it has driven
+  ExploreLimits limits = 14;          // the limits in force (of the run on, or the last one; the defaults when none)
+  // The newest command the mapper has dealt with, so a console learns what became of its request.
+  uint64 reply_to = 15;               // MapCommand.request_id; 0 = none yet
+  MapCommandKind reply_kind = 16;
+  bool reply_accepted = 17;
+  MapRefusal reply_refusal = 18;
+  string reply_text = 19;             // in words
+}

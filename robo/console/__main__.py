@@ -48,6 +48,30 @@ def _timers(widget, args, close) -> None:
             print(f"screenshot: {out}", flush=True)
 
         QTimer.singleShot(int(args.screenshot_after * 1000), grab)
+    for spec in args.press or []:        # "map_tab.explore_button:8": click that button of the window after 8 s
+        path, _, after = spec.rpartition(":")
+
+        def press(path: str = path) -> None:
+            target = widget
+            for name in path.split("."):
+                target = getattr(target, name)
+            if target.isEnabled():
+                target.click()
+            else:
+                print(f"press: {path} is disabled: {target.toolTip()}", flush=True)
+
+        QTimer.singleShot(int(float(after) * 1000), press)
+    for spec in args.fill or []:         # "map_tab.map_name=kitchen:6": put the text in that field after 6 s
+        left, _, after = spec.rpartition(":")
+        path, _, text = left.partition("=")
+
+        def fill(path: str = path, text: str = text) -> None:
+            target = widget
+            for name in path.split("."):
+                target = getattr(target, name)
+            target.setText(text)
+
+        QTimer.singleShot(int(float(after) * 1000), fill)
     if args.exit_after is not None:
         QTimer.singleShot(int(args.exit_after * 1000), close)
 
@@ -79,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--screenshot", default=None, help="grab the window to this PNG")
     ap.add_argument("--screenshot-after", type=float, default=3.0)
     ap.add_argument("--exit-after", type=float, default=None, help="close the window after this many seconds")
+    ap.add_argument("--press", action="append", metavar="WIDGET:S", help="screenshots and demos: click this widget "
+                    "(an attribute path of the window, e.g. map_tab.explore_button) after S seconds")
+    ap.add_argument("--fill", action="append", metavar="WIDGET=TEXT:S", help="screenshots and demos: put TEXT in this "
+                    "field (e.g. map_tab.map_name=kitchen) after S seconds")
     ap.add_argument("--tab", choices=sorted(TABS), default="state")
     ap.add_argument("--size", default="1440x900")
     ap.add_argument("--new-connection", action="store_true", help="open the New Connection dialog at start")

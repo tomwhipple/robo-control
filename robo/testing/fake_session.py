@@ -33,6 +33,9 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     ap.add_argument("--slam-speed", type=float, default=2.0, help="how much faster than real time the fake room is driven")
     ap.add_argument("--slam-recording", metavar="FILE", help="instead of the fake room, play the pose and map a real roverslam published "
                     "(robo/testing/recorded_map.py; the speed is --slam-speed)")
+    ap.add_argument("--mapper", action="store_true", help="the robot has a mapper that answers the Map tab's Explore, Stop, "
+                    "New map and Save (robo/testing/slam_fake.py FakeMapper): idle until asked, then it drives the room")
+    ap.add_argument("--mapper-speed", type=float, default=3.0, help="how much faster than real time the mapper's room is driven")
     ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION))
     ap.add_argument("--console-module", default="robo.console", help="the module run as the console process")
     args = ap.parse_args(argv)
@@ -74,6 +77,10 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
                 FakeSlam(robot=adapter.robot_id).publish_live(bus, 40.0, args.slam_speed)
 
         threading.Thread(target=publish_slam, name="fake-slam", daemon=True).start()
+    mapper = None
+    if args.mapper:
+        from robo.testing.slam_fake import FakeMapper
+        mapper = FakeMapper(bus, adapter.d, speed=args.mapper_speed).start()
     try:
         code = subprocess.call([sys.executable, "-m", args.console_module, "--robot", adapter.robot_id,
                                 "--description", args.description, *console_args], env=child_env, cwd=ROOT)
@@ -84,6 +91,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
             inspect(adapter)
         if agent:
             agent.close()
+        if mapper:
+            mapper.close()
         adapter.close()
         for s in sources:
             s.close()

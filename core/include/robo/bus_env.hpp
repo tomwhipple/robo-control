@@ -49,7 +49,7 @@ inline bool best_effort(const std::string& topic) {
 // dropped on congestion; each repairs itself, docs/interfaces.md section 9). Everything else is reliable/BLOCK.
 inline bool drop_on_congestion(const std::string& topic) {
     return best_effort(topic) || topic == "map/tiles" || topic == "map/stations" ||
-           topic == "map/keyframe" || topic == "map/objects";
+           topic == "map/keyframe" || topic == "map/objects" || topic == "map/status";
 }
 
 // Topics of a robot's own pose and map (docs/interfaces.md section 9); a key is robot_key(id, topic).
@@ -58,6 +58,10 @@ inline constexpr const char* TOPIC_MAP_TILES = "map/tiles";
 inline constexpr const char* TOPIC_MAP_STATIONS = "map/stations";
 inline constexpr const char* TOPIC_MAP_KEYFRAME = "map/keyframe";
 inline constexpr const char* TOPIC_MAP_OBJECTS = "map/objects";
+// The robot's mapper, driven from the console (docs/interfaces.md section 10): commands in (reliable, never dropped),
+// the status out (reliable, dropped on congestion).
+inline constexpr const char* TOPIC_MAP_COMMAND = "map/command";
+inline constexpr const char* TOPIC_MAP_STATUS = "map/status";
 
 // True only when this host's clock is known to be synchronised. Linux: the kernel's NTP flag, which
 // chrony and systemd-timesyncd both keep (adjtimex with no modes only reads it; cheap enough to call per

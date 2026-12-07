@@ -12,6 +12,8 @@ ROBOT_TOPICS = ("state", "info", "event", "control/state", "control/request", "c
 # A robot's own pose and map (docs/interfaces.md section 9); the Map tab shows once any of them arrives.
 MAP_TOPICS = ("pose", "map/tiles", "map/stations", "map/keyframe", "map/objects")
 FETCH_TIMEOUT_S = 4.0
+# What the robot's mapper says about itself (docs/interfaces.md section 10); a robot without one never publishes it.
+MAP_STATUS_TOPIC = "map/status"
 SESSION_TOPICS = ("state", "note")
 
 
@@ -29,6 +31,7 @@ class BusBridge(QObject):
     map_stations = pyqtSignal(object)
     map_keyframe = pyqtSignal(object)
     map_objects = pyqtSignal(object)
+    map_status = pyqtSignal(object)
     lab_pose = pyqtSignal(object)
 
     def __init__(self, bus: busmod.Bus, robot_id: str, parent: QObject | None = None) -> None:
@@ -45,7 +48,14 @@ class BusBridge(QObject):
         for topic, sig in zip(MAP_TOPICS, (self.pose, self.map_tiles, self.map_stations, self.map_keyframe,
                                            self.map_objects)):
             bus.subscribe(busmod.robot_key(robot_id, topic), self._forward(sig))
+        bus.subscribe(busmod.map_status_key(robot_id), self._forward(self.map_status))
         bus.subscribe(busmod.lab_pose_key(robot_id), self._forward(self.lab_pose))
+
+    def send_map_command(self, cmd: pb.MapCommand) -> None:
+        """A command to the robot's mapper (explore, stop exploring, new map, save). Publishing is quick and the
+        robot's answer is the next MapStatus, so it is made on the caller's thread."""
+        if not self._closed:
+            self._bus.publish(busmod.map_command_key(self._robot_id), cmd)
 
     def _forward(self, signal):
         def cb(_key: str, msg: object) -> None:
