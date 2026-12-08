@@ -171,8 +171,10 @@ def test_taking_control_ends_it_and_a_console_that_holds_control_cannot_start(qt
     win.take_control()
     qtbot.waitUntil(lambda: t.control.status.explore_state == pb.EXPLORE_ENDED, timeout=5000)
     assert t.control.status.end_reason == pb.END_STOPPED_BY_PERSON
-    qtbot.waitUntil(lambda: not t.explore_button.isEnabled(), timeout=3000)       # this console holds control now
-    assert "release it first" in t.explore_button.toolTip()
+    # This console holds control now. The button is already disabled while the explorer still holds it, so
+    # wait for the tooltip that says this console's grant arrived, not just for the button.
+    qtbot.waitUntil(lambda: not t.explore_button.isEnabled() and "release it first" in t.explore_button.toolTip(),
+                    timeout=3000)
     win.release_control()
     qtbot.waitUntil(lambda: t.explore_button.isEnabled(), timeout=5000)
     assert t.control.status.explore_state == pb.EXPLORE_ENDED                     # it did not resume by itself
