@@ -113,7 +113,10 @@ def test_take_arm_walk_stop_and_home_through_bipedd(stack):
         wait_until(lambda: c.holds_control, 5, "control")
         ticker = Ticker(c)
         try:
-            time.sleep(0.3)                     # the first Intent only records arm 0
+            # No `arm` until bipedd's first State after the grant; then the first `arm` (0) is only recorded.
+            wait_until(lambda: c.arm_status().setpoint == 0.0, 5, "the arm setpoint from a State after the grant")
+            wait_until(lambda: c.can_arm, 5, "bipedd recording this hold's first arm (State.last_intent_seq)")
+            time.sleep(0.3)
             assert codes("ARMED", "BENCHED") == [], "a take armed or benched the robot"
             assert c.set_arm(True)
             wait_until(lambda: ARMED_FLAG in c.state.flags, 5, "ARMED in State.flags")
@@ -137,6 +140,7 @@ def test_take_arm_walk_stop_and_home_through_bipedd(stack):
             # Take again (clears the stop), then HOME: a servo reset, HOMED within the adapter's timeout.
             c.take()
             wait_until(lambda: c.holds_control and not c.stopped, 5, "control again")
+            wait_until(lambda: c.arm_status().setpoint == 0.0, 5, "the arm setpoint after the second grant")
             wait_until(lambda: c.state.mode == "BENCH", 10, f"BENCH after the stop (State is {c.state.mode})")
             assert c.home_timeout_s() > 3.0, "the biped's adapter says its own HOME timeout"
             time.sleep(1.5)     # bipedd denies a Home while a stop burst (1 s after the last Stop) goes out

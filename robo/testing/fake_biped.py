@@ -65,6 +65,7 @@ class FakeBiped(FakeAdapter):
         self.pack_v = 11.4
         self._phase = 0.0
         self._home_done_at: float | None = None
+        self.state_paused = False            # a test holds the State back (the robot unheard)
 
     # -- test helpers ------------------------------------------------------------------------------
     def bench_self(self, verdict: str = "DISARMED_FALL", reason: str = "torso past 45 deg") -> None:
@@ -175,7 +176,7 @@ class FakeBiped(FakeAdapter):
         self._last_intent_seq = msg.header.seq
         with self._lock:
             self.relayed.append(Relayed(time.monotonic(), msg.controller_id, msg.header.seq, dict(values)))
-        if ARM_CHANNEL in values:
+        if ARM_CHANNEL in msg.channels:       # absent: nothing recorded, no edge (bipedd's armEdge)
             a = values[ARM_CHANNEL] >= 0.5
             if self._arm_record is not None and a != self._arm_record:
                 self._set_L(a, "the holder's edge")
@@ -214,7 +215,25 @@ class FakeBiped(FakeAdapter):
         return stand + {"hip_pitch": -0.35 * s, "knee": -0.3 * max(0.0, s), "ankle": 0.2 * s,
                         "shoulder": 0.25 * s, "hip_roll": 0.05 * s}.get(joint, 0.0)
 
+    def adopt_armed(self) -> None:
+        """A restarted bipedd: no holder, no arm record, and the robot adopted as armed from its beacon."""
+        def adopt() -> None:
+            self._free()
+            self._arm_record = None
+            self.L, self.L_rose, self.robot_run = True, time.monotonic(), True
+            self._publish_control()
+        self._inbox.put(("_call", adopt))
+
+    def raise_level_unseen(self) -> None:
+        """L goes to 1 with no edge from the holder and its arm record unchanged: what the lease makes
+        impossible (a test of what the controller does if it happens anyway)."""
+        def up() -> None:
+            self.L, self.L_rose, self.robot_run = True, time.monotonic(), True
+        self._inbox.put(("_call", up))
+
     def _publish_state(self) -> None:
+        if self.state_paused:
+            return
         flags = []
         if self.link_mode == "BENCH":
             flags += ["CAL_OK", self.verdict]
