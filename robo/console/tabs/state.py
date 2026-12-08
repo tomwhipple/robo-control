@@ -92,6 +92,10 @@ class StateTab(QWidget):
         self.act_rows = {a.name: i for i, a in enumerate(description.actuators)}
         self.actuators = _table(["Actuator", "Commanded", "Applied", "Measured", "Unit"], len(description.actuators),
                                [a.name for a in description.actuators])
+        if self.measured_only:
+            for col in (1, 2):        # Commanded, Applied: nothing to show
+                self.actuators.setMinimumWidth(self.actuators.minimumWidth() - self.actuators.columnWidth(col))
+                self.actuators.setColumnHidden(col, True)
         for a, i in self.act_rows.items():
             _set(self.actuators, i, 0, a)
             _set(self.actuators, i, 4, self.d.actuator(a).unit or "")

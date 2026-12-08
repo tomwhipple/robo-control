@@ -83,9 +83,14 @@ BIPED = dict(mode="STAND", holder=("console tw@Toms-MacBook-Pro-26", "human · s
              pad=("Xbox One Wireless Controller", "bound · dead-man RB"), rec="idle — not recording")
 
 
+FALLEN = dict(BIPED, mode="BENCH", flags=["CAL_OK", "DISARMED_FALL", "PWR_LITE", "BATT_WARN", "SERVO_ERR"],
+              rec="NO LOGGER")
+
+
+@pytest.mark.parametrize("content", [BIPED, FALLEN], ids=["armed", "fallen"])
 @pytest.mark.parametrize("width", [ConsoleWindow.MIN_WIDTH - WINDOW_MARGINS, 1440 - WINDOW_MARGINS, 1900])
-def test_the_arm_control_has_its_own_place_and_nothing_overlaps(qtbot, width):
-    bar = make_bar(qtbot, width, BIPED, arm=True)
+def test_the_arm_control_has_its_own_place_and_nothing_overlaps(qtbot, width, content):
+    bar = make_bar(qtbot, width, content, arm=True)
     assert overlaps(bar) == []
     for w in (bar.stop, bar.home, bar.arm, bar.arm_state):
         assert whole(bar, w), f"{w.text()!r} is cut off"

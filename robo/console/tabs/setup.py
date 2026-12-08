@@ -36,7 +36,7 @@ def keys_for(roles: ChannelRoles, has_arm: bool = False) -> list[tuple[str, str]
             if roles.aim == "pan":
                 out.append((k, what))
             elif roles.aim:
-                out.append((k, f"{roles.aim} up / down, 1/36 of its range a press"))
+                out.append((k, f"{roles.aim} up / down"))      # 1/36 of its range a press (console.md)
             continue
         out.append((k, what))
         if k == "D / →" and roles.strafe:
@@ -275,8 +275,17 @@ class SetupTab(QWidget):
         sp.addWidget(self.speed, 1)
         sp.addWidget(self.speed_label)
         form.addRow("Max speed", sp)
-        form.addRow("", _caption("Max speed scales the motion channels for the pad and the keys "
-                                 "(Shift with a key gives full speed). The sticks drive directly; letting go stops."))
+        scaled = [f"{c.name} {c.key_fraction:.0%}" for c in controller.description.motion_channels
+                  if c.key_fraction < 1.0]
+        if scaled:
+            # The description limits what a key asks for (key_scale, docs/interfaces.md §3).
+            speed_text = ("Max speed scales the motion channels for the pad and the keys. A key asks for at most "
+                          f"its share of the range ({', '.join(scaled)}); Shift gives all of that share. "
+                          "The sticks drive directly; letting go stops.")
+        else:
+            speed_text = ("Max speed scales the motion channels for the pad and the keys "
+                          "(Shift with a key gives full speed). The sticks drive directly; letting go stops.")
+        form.addRow("", _caption(speed_text))
         reset = QPushButton("Restore defaults")
         reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         reset.clicked.connect(self._defaults)
@@ -399,7 +408,7 @@ class SetupTab(QWidget):
             self.max_speed_changed.emit(v / 100)
 
     def _defaults(self) -> None:
-        d = PadMapping()
+        d = PadMapping.defaults(self.roles.vertical_aim)
         for f in d.__dataclass_fields__:
             setattr(self.mapping, f, getattr(d, f))
         self._load(self.mapping, 0.6)

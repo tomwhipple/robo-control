@@ -194,7 +194,7 @@ class BipedSchematic(QWidget):
         for a in mid:
             self._gauge(p, QRectF(r.left() + col_w / 2 + 8, y, col_w, row_h), a)
             y += row_h
-        for group, caption in (("arm", "ARMS"), ("leg", "LEGS")):
+        for group, caption in (("arm", "ARM"), ("leg", "LEG")):
             if not g.get(("R", group)) and not g.get(("L", group)):
                 continue
             p.setFont(_font(10, True))
@@ -237,7 +237,7 @@ class BipedSchematic(QWidget):
         text = "—"
         if a is not None:
             v = a.measured if a.has_measured else a.applied
-            near = min(v - lo, hi - v) < 0.05 * span
+            near = min(v - lo, hi - v) < 0.02 * span     # at a stop (the knee's 5 degrees from straight is not)
             colour = theme.BAD if fault else theme.WARN if near else theme.APPLIED
             base = x_of(0.0 if lo <= 0.0 <= hi else lo)
             p.setPen(Qt.PenStyle.NoPen)

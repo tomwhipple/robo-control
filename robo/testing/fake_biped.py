@@ -187,7 +187,7 @@ class FakeBiped(FakeAdapter):
     # -- the fake robot ----------------------------------------------------------------------------
     def _firmware_step(self, now: float, dt: float) -> None:
         if self.L and not self.robot_run and self.L_rose is not None and now - self.L_rose > SELF_BENCH_S:
-            self._set_L(False, f"the robot benched itself: {self.verdict}: {self.reason}")
+            self._set_L(False, f"the robot is BENCH with ARM held: {self.verdict}: {self.reason}")
         if self.robot_run and self.L:
             fresh = now - self._last_motion_t < STAND_AFTER_S
             mode = "LIVE" if (fresh and self._motion_on) else "STAND"
@@ -203,11 +203,16 @@ class FakeBiped(FakeAdapter):
         return self.link_mode
 
     def _joint(self, name: str) -> float:
-        if self.link_mode != "LIVE":
+        """Benched: the servos' zeros. Armed: a standing pose, knees bent; walking: a gait on top."""
+        if self.link_mode == "BENCH":
             return 0.0
+        joint = name[2:] if name[1] == "_" else name
+        stand = {"hip_pitch": -0.25, "knee": -0.5, "ankle": 0.25}.get(joint, 0.0)
+        if self.link_mode != "LIVE":
+            return stand
         s = math.sin(self._phase + (math.pi if name.startswith("L_") else 0.0))
-        return {"hip_pitch": -0.35 * s - 0.2, "knee": -0.5 - 0.3 * max(0.0, s), "ankle": 0.2 * s,
-                "shoulder": 0.25 * s, "hip_roll": 0.05 * s}.get(name[2:] if name[1] == "_" else name, 0.0)
+        return stand + {"hip_pitch": -0.35 * s, "knee": -0.3 * max(0.0, s), "ankle": 0.2 * s,
+                        "shoulder": 0.25 * s, "hip_roll": 0.05 * s}.get(joint, 0.0)
 
     def _publish_state(self) -> None:
         flags = []
