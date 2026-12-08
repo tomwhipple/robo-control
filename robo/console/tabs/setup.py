@@ -23,7 +23,7 @@ from robo.controller import Controller, role_name
 
 KEYS = [("W / ↑", "forward"), ("S / ↓", "back"), ("A / ←", "turn left"), ("D / →", "turn right"),
         ("Shift", "full speed while held"), ("Q / E", "pan left / right, 5° a press"),
-        ("Space / Esc", "STOP (Esc also while typing)"), ("T", "take control"), ("R", "release control"),
+        ("Space / Esc", "STOP"), ("T", "take control"), ("R", "release control"),
         ("H", "HOME (needs control)"),
         ("⌘N" if sys.platform == "darwin" else "Ctrl+N", "New Connection…")]
 
@@ -42,7 +42,7 @@ def keys_for(roles: ChannelRoles, has_arm: bool = False) -> list[tuple[str, str]
         if k == "D / →" and roles.strafe:
             out.append(("Z / C", "sideways left / right"))
     if has_arm:
-        out.append(("—", "ARM / DISARM: the safety bar's button only, never a key"))
+        out.append(("no key", "ARM / DISARM (button)"))     # the safety bar's button only, never a key
     return out
 
 
@@ -321,7 +321,7 @@ class SetupTab(QWidget):
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         kl.addWidget(table, 1)
         self.keys_caption = _caption("Motion keys drive only while held and while this window is active. Typing "
-                                     "in a text field never drives the robot.")
+                                     "in a text field never drives the robot; Esc stops it even then.")
         kl.addWidget(self.keys_caption)
         kl.addStretch(0)
 

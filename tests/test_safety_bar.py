@@ -101,6 +101,68 @@ def test_the_arm_control_has_its_own_place_and_nothing_overlaps(qtbot, width, co
     assert bar.arm.mapTo(bar, QPoint(0, 0)).x() + bar.arm.width() < bar.home.mapTo(bar, QPoint(0, 0)).x()
 
 
+def cell_rects(bar: SafetyBar) -> list[tuple[str, QRect]]:
+    from robo.console.widgets import Cell
+    return [(c._caption.fullText(), QRect(c.mapTo(bar, QPoint(0, 0)), c.size()))
+            for c in bar.cells.findChildren(Cell) if c.isVisible()]
+
+
+@pytest.mark.parametrize("width", ["minimum", 1440 - WINDOW_MARGINS])
+def test_three_flags_give_way_to_the_other_cells(qtbot, width):
+    """The fallen biped's three flags at 1440 and at the minimum window (which, for a bar with ARM, is
+    `needed_width`): the Flags cell gives way (worst first, the rest in a "+n" pill, every one in the
+    tooltip); no cell overlaps another, Recording keeps its minimum, and nothing is cut at the strip's edge."""
+    if width == "minimum":
+        probe = make_bar(qtbot, 1900, FALLEN, arm=True)
+        width = max(ConsoleWindow.MIN_WIDTH - WINDOW_MARGINS, probe.needed_width())
+        assert width <= 1300 - WINDOW_MARGINS, "the ARM control costs the window little"
+    bar = make_bar(qtbot, width, FALLEN, arm=True)
+    assert overlaps(bar) == []
+    rects = cell_rects(bar)
+    assert len(rects) == 8
+    for i, (a, ra) in enumerate(rects):
+        for b, rb in rects[i + 1:]:
+            assert not ra.intersects(rb), f"{a} over {b}"
+        assert ra.right() < bar.strip.mapTo(bar, QPoint(0, 0)).x() + bar.strip.width(), f"{a} is cut off"
+    rec_cell = dict(rects)["RECORDING"]
+    rec = QRect(bar.rec.mapTo(bar, QPoint(0, 0)), bar.rec.size())
+    assert rec_cell.contains(rec) and whole(bar, bar.rec) and bar.rec.text() == "NO LOGGER"
+    assert bar.rec.width() >= bar.rec.minimumSizeHint().width()
+    pills = bar.flag_pills
+    assert pills.flags == ["DISARMED_FALL", "SERVO_ERR", "BATT_WARN"], "faults first, then limits"
+    shown_flags = pills.shown()
+    assert shown_flags == pills.flags[:len(shown_flags)]
+    if len(shown_flags) < 3:
+        assert pills.more.isVisible() and pills.more.text() == f"+{3 - len(shown_flags)}"
+        colour = theme.flag_colour(pills.flags[len(shown_flags)])
+        assert f"color:{colour}" in pills.more.styleSheet(), "the count is in its worst flag's colour"
+        assert all(f in pills.more.toolTip() for f in pills.flags[len(shown_flags):])
+        assert whole(bar, pills.more)
+    else:
+        assert not pills.more.isVisible()
+    assert bar.flags_cell.toolTip() == "DISARMED_FALL\nSERVO_ERR\nBATT_WARN"
+    for p in [p for p in pills.pills if p.isVisible()] + [pills.more]:
+        if p.isVisible():
+            assert QRect(p.mapTo(bar, QPoint(0, 0)), p.size()).intersected(dict(rects)["FLAGS"]) == \
+                QRect(p.mapTo(bar, QPoint(0, 0)), p.size()), f"{p.text()} spills out of the Flags cell"
+    caps = [w for w in bar.findChildren(ElidedLabel) if w.objectName() == "caption"]
+    assert [w.text() for w in caps if w.text().endswith("…")] == [], "a caption is cut"
+    if width >= 1440 - WINDOW_MARGINS:
+        assert [w.fullText() for w in caps if w.text() != w.fullText()] == [], "a caption is shortened"
+        assert pills.shown(), "at 1440 the worst flag is shown"
+
+
+def test_the_rovers_minimum_is_unchanged(qtbot):
+    for content in (TYPICAL, CROWDED):
+        assert make_bar(qtbot, 1900, content).needed_width() <= ConsoleWindow.MIN_WIDTH - WINDOW_MARGINS
+
+
+def test_with_room_every_flag_is_shown(qtbot):
+    bar = make_bar(qtbot, 2600, FALLEN, arm=True)
+    assert bar.flag_pills.shown() == ["DISARMED_FALL", "SERVO_ERR", "BATT_WARN"]
+    assert not bar.flag_pills.more.isVisible()
+
+
 def test_the_biped_flags_shown_are_the_ones_that_matter(qtbot):
     bar = make_bar(qtbot, 1900, BIPED, arm=True)
     pills = {p.text(): p for p in bar.cells.findChildren(Pill) if p.isVisible() and p is not bar.rec}

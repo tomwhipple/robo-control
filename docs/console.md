@@ -42,8 +42,8 @@ Always visible above the tabs:
 | Control | who holds control (**You**, another console or an agent, or Free), role and since when; TAKE CONTROL / RELEASE |
 | Link | time since the last State: green < 250 ms, amber < 1 s, red beyond |
 | Pack | pack voltage and a bar from the description's `min_v` to `max_v`; red below `min_v` |
-| Flags | active `State.flags` as pills: red for a fault or a refusal (`LOW_PACK`, `ESTOP`, `SERVO_ERR`, `NO_BOARD`, `NO_CAL`, `BATT_SAFE`, `DISARMED_FALL`, `DISARMED_FLAIL`, `RAIL_DOWN`, a failed home's verdict, `REFUSED_*`), amber for a limit acting or a passing state (`SLOWED`, the firmware capping forward speed by range; `BATT_WARN`, `BATT_LANDING`, `STOPPED`, `HOMING`, `HOME_PENDING`), the rest grey. Not shown: what another item already says (`MOVING`, `ARMED`) and the biped's routine ones (`RUN`, `CAL_OK`, `ACCEPTED`, `PWR_LITE`, `PWR_SERVO_EN`, `PWR_RAIL_VALID`) |
-| Game controller | the pad bound to this window and *driving* while a stick is out of its deadzone, else *idle*; **UNPLUGGED** if it went away |
+| Flags | active `State.flags` as pills: red for a fault or a refusal (`LOW_PACK`, `ESTOP`, `SERVO_ERR`, `NO_BOARD`, `NO_CAL`, `BATT_SAFE`, `DISARMED_FALL`, `DISARMED_FLAIL`, `RAIL_DOWN`, a failed home's verdict, `REFUSED_*`), amber for a limit acting or a passing state (`SLOWED`, the firmware capping forward speed by range; `BATT_WARN`, `BATT_LANDING`, `STOPPED`, `HOMING`, `HOME_PENDING`), the rest grey. Not shown: what another item already says (`MOVING`, `ARMED`) and the biped's routine ones (`RUN`, `CAL_OK`, `ACCEPTED`, `PWR_LITE`, `PWR_SERVO_EN`, `PWR_RAIL_VALID`). Worst first; when they do not all fit, a "+n" pill counts the rest (below) |
+| Gamepad | the game controller bound to this window and *driving* while a stick is out of its deadzone, else *idle*; **UNPLUGGED** if it went away |
 | Recording | **REC**, *idle — not recording*, or **NO LOGGER** after 3 s without a `SessionState` (nothing is blocked) |
 | ARM / DISARM | only for a robot with an `arm` channel (the biped; [interfaces.md](interfaces.md) §3), amber, left of HOME and apart from the other items. Above the button, the robot's own word: **ARMED** (green, `ARMED` in `State.flags`), **ARMING…** (asked, not yet confirmed), **BENCHED**, or **NO DATA**; the button says ARM while the robot is not armed and DISARM while it is. ARM sets the `arm` channel to 1 (the robot stands, then walks on the motion inputs), DISARM to 0 (it benches). Enabled only while this window holds control and no stop is latched, and after a take only once the robot's first State since the grant has come and its adapter has recorded the arm value that State set (until then the console sends no arm value at all; the tooltip says it is waiting); its tooltip says why not, the robot's mode and the last bench reason. Should the robot ever show ARMED for 2 s while this window's last word to its adapter was 0, DISARM sends STOP. This button is the only way to arm: no key and no pad button does, and an agent never does. When the robot benches itself (a fall, a refused arm, arm silence), a dismissable amber strip says so with the reason (`BENCHED` / `BENCH_REASON`); ARM again re-arms, as a fresh 0→1 edge |
 | HOME | sends `Home` ([interfaces.md](interfaces.md) §2): motion stops and every position channel returns to its home value (the rover: wheels stopped, pan at 0, straight ahead; the biped: a servo reset, benched, `crouch` 1, `arm` 0, which takes up to 20 s). Teal, smaller than STOP and to its left. Enabled only while this window holds control and no stop is latched; its tooltip says why when it is not. The biped's adapter refuses a Home in the second after a STOP (`HOME_DENIED`, in Events) |
@@ -294,12 +294,16 @@ Space and Esc, and the safety bar's TAKE CONTROL / RELEASE and HOME still work. 
 motion stays zero until the sticks are neutral and the motion keys released once. The
 safety bar's game-controller cell reads *testing — not driving*.
 
-The safety bar never draws one control over another. Its cells sit in a strip beside HOME and STOP: in a
-narrow window descriptive text is shortened with an ellipsis (the whole of it in the tooltip) while the
-pills that carry a state keep their width, and if the cells still do not fit, the strip is cut off at
-its right edge and HOME and STOP keep their place. The window cannot be made smaller than its tabs need (at least 1220 × 760 px; the Setup tab asks for
-the most), so no tab's controls are squeezed over each other. Within that, the bar's usual content shows
-without anything cut off. In a short window the Setup tab's key table scrolls, and its ROBOT CONNECTION
+The safety bar never draws one control over another. Its cells sit in a strip beside ARM, HOME and STOP:
+in a narrow window descriptive text is shortened with an ellipsis (the whole of it in the tooltip) while
+the pills that carry a state keep their width. Room to spare goes first to the Flags cell (until every
+flag shows), then to the holder's name, then to the pad's name and the recording's. When it is short,
+the Flags cell gives way first: it shows as many flags as fit, worst first, and a "+n" pill, in the
+colour of the worst flag it stands for, for the rest (every flag is in the cell's tooltip and on the
+Current state tab); the Gamepad caption becomes PAD only below that. The window cannot be made smaller
+than its tabs need, nor than the bar's cells at their smallest beside its buttons (at least 1220 × 760 px;
+a robot with ARM needs a little more width; the Setup tab asks for the most height), so no tab's controls
+are squeezed over each other and no cell is cut off. In a short window the Setup tab's key table scrolls, and its ROBOT CONNECTION
 box keeps the height its lines need.
 
 ### Keyboard

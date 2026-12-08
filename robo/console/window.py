@@ -345,7 +345,11 @@ class ConsoleWindow(QMainWindow):
         """Never smaller than its widest and tallest tab needs: an explicit minimum below that lets the
         window be squeezed until a tab's controls are drawn over each other."""
         need = self.minimumSizeHint()
-        size = QSize(max(self.MIN_WIDTH, need.width()), max(self.MIN_HEIGHT, need.height()))
+        # The safety bar's cells at their smallest, whole (its flags already given way to a "+n"): a robot
+        # with an ARM control needs a little more than MIN_WIDTH for them.
+        m = self.centralWidget().layout().contentsMargins()
+        bar = self.bar.needed_width() + m.left() + m.right()
+        size = QSize(max(self.MIN_WIDTH, need.width(), bar), max(self.MIN_HEIGHT, need.height()))
         if size != self.minimumSize():     # only on a change: setMinimumSize can itself post a layout request
             self.setMinimumSize(size)
 
