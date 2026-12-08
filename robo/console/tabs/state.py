@@ -12,6 +12,7 @@ from robo.controller import RobotDescription
 
 DASH = "—"
 _WIDEST = ("no reading", "-0000.00", DASH)
+ROWS_SHOWN = 7
 
 
 def _table(headers: list[str], rows: int, names: list[str] = ()) -> QTableWidget:
@@ -46,7 +47,11 @@ def _table(headers: list[str], rows: int, names: list[str] = ()) -> QTableWidget
             item.setTextAlignment((Qt.AlignmentFlag.AlignLeft if c == 0 else Qt.AlignmentFlag.AlignRight)
                                   | Qt.AlignmentFlag.AlignVCenter)
             t.setItem(r, c, item)
-    t.setFixedHeight(30 + 26 * rows + 4)
+    # A long table (the biped's 17 joints) shows ROWS_SHOWN rows and scrolls, so the schematic keeps its room.
+    if rows > ROWS_SHOWN:
+        t.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        t.setMinimumWidth(t.minimumWidth() + t.verticalScrollBar().sizeHint().width())
+    t.setFixedHeight(30 + 26 * min(rows, ROWS_SHOWN) + 4)
     return t
 
 
@@ -77,6 +82,9 @@ class StateTab(QWidget):
         ll.setContentsMargins(0, 0, 0, 0)
         ll.setSpacing(10)
         self.schematic = schematic.create(description)
+        # A schematic may say its robot reports joint positions only, `active` false being a fault
+        # (the biped's): the table then leaves commanded and applied as dashes and marks faults red.
+        self.measured_only = bool(getattr(self.schematic, "measured_only", False))
         ll.addWidget(self.schematic, 1)
 
         tables = QHBoxLayout()
@@ -136,6 +144,13 @@ class StateTab(QWidget):
                 continue
             unit = self.d.actuator(a.name).unit
             _set(self.actuators, i, 0, a.name, theme.TEXT if a.active else theme.MUTED)
+            if self.measured_only:
+                # The adapter reports positions only (bipedd: the link carries no joint commands); there
+                # an inactive joint is a faulted one.
+                _set(self.actuators, i, 0, a.name, theme.TEXT if a.active else theme.BAD)
+                _set(self.actuators, i, 3, _fmt(a.measured, unit) if a.has_measured else DASH,
+                     theme.TEXT if a.active else theme.BAD)
+                continue
             _set(self.actuators, i, 1, _fmt(a.commanded, unit), theme.COMMANDED)
             _set(self.actuators, i, 2, _fmt(a.applied, unit), theme.APPLIED if a.active else theme.TEXT)
             _set(self.actuators, i, 3, _fmt(a.measured, unit) if a.has_measured else DASH)

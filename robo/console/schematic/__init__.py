@@ -23,6 +23,6 @@ def register(kind: str) -> Callable[[type], type]:
 
 
 def create(description: RobotDescription, parent: QWidget | None = None) -> QWidget:
-    from robo.console.schematic import diff_drive, generic  # noqa: F401  (registers the built-in kinds)
+    from robo.console.schematic import biped, diff_drive, generic  # noqa: F401  (registers the built-in kinds)
     cls = _REGISTRY.get(description.kind, generic.GenericSchematic)
     return cls(description, parent)

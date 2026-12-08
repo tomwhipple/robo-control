@@ -36,7 +36,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     ap.add_argument("--mapper", action="store_true", help="the robot has a mapper that answers the Map tab's Explore, Stop, "
                     "New map and Save (robo/testing/slam_fake.py FakeMapper): idle until asked, then it drives the room")
     ap.add_argument("--mapper-speed", type=float, default=3.0, help="how much faster than real time the mapper's room is driven")
-    ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION))
+    ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION),
+                    help="the robot description (robo/testing/fake_biped.json: the biped, against robo.testing.fake_biped)")
     ap.add_argument("--console-module", default="robo.console", help="the module run as the console process")
     args = ap.parse_args(argv)
 
@@ -50,7 +51,13 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     child_env.pop("ROBO_ZENOH_LISTEN")
     child_env["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(ROOT / "build" / "gen" / "py")])
 
-    adapter = FakeAdapter(args.description, bus, world=World())
+    from robo.controller import RobotDescription
+    if RobotDescription.load(args.description).kind == "biped":
+        from robo.testing.fake_biped import FakeBiped     # bipedd's stand-in: no cameras, no demo agent
+        adapter = FakeBiped(args.description, bus)
+        args.no_cameras, args.demo_agent = True, False
+    else:
+        adapter = FakeAdapter(args.description, bus, world=World())
     sources = []
     if not args.no_cameras:
         from robo.testing.mjpeg_source import MjpegSource
