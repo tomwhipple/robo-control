@@ -204,9 +204,16 @@ interface (whose own rules on top of them are in [agent.md](agent.md)):
   the motion input must be neutral once before motion resumes.
 - Arming, on a robot with an `arm` channel (§3): its setpoint is set only by `Controller.set_arm()`, for
   a human holding control with no stop latched: the console's ARM / DISARM button. No input role, no
-  `set_position` and no agent reaches it. At a take it starts from the robot's own word (1 if
-  `State.flags` has `ARMED`, else 0), so the first `Intent`, which the adapter only records, agrees with
-  the robot. A stop (sent, or seen latched) and a HOME set it to 0. When `ARMED` leaves `State.flags`
+  `set_position` and no agent reaches it. From a take until a `State` is received after the grant (and
+  again at every grant), the setpoint is unknown: `Intent`s carry no `arm` at all (the adapter records
+  nothing for an absent channel) and ARM / DISARM wait. That first `State` sets it from the robot's own
+  word (1 if `State.flags` has `ARMED`, else 0), so the value the adapter records agrees with what the
+  adapter itself just said; a `State` from before the grant is never used. ARM / DISARM then wait once
+  more, until a `State`'s `last_intent_seq` is one of this hold's `Intent`s carrying `arm` (the adapter has
+  relayed, so recorded, it). A stop (sent, or seen latched) and a HOME set it to 0, or leave it unknown.
+  It never follows the robot up: the adapter's arm record and its lease are forgotten together (an
+  adapter that restarts has no holder, so the controller's hold is lost and a take starts again). If the
+  robot shows `ARMED` for 2 s against a setpoint of 0 anyway, DISARM sends `Stop`, which benches it. When `ARMED` leaves `State.flags`
   while it is 1 (the robot benched itself: a refusal, a fall, arm silence), or an ARM is not confirmed by
   `ARMED` within 2 s, it follows to 0, so the next ARM is a fresh 0→1 edge; the latest `BENCH_REASON`
   or `BENCHED` event says why.
@@ -280,7 +287,9 @@ Channel conventions the console and controllers key on (by name, never by `kind`
 - **`arm`**, a position-like channel 0..1: the robot is armed while its holder holds it at 1 and walks
   or moves only then; the adapter acts on its edges (0→1 arms, 1→0 benches) and reports `ARMED` in
   `State.flags` while armed. Only a person arms: the console gives it a button of its own and no key, stick
-  or agent sets it (§2, controller rules; [agent.md](agent.md)). `home` has it at 0.
+  or agent sets it (§2, controller rules; [agent.md](agent.md)). `home` has it at 0. After a take a
+  controller sends no `arm` until a `State` received after the grant says what the robot is, and then
+  sends that, so the value the adapter records is always the robot's own.
 - **Input roles**: forward is `linear` or `vx`, turn `angular` or `wz` (+ = left), sideways `vy`
   (+ = left), and the aim (Q / E, the pad's aim buttons) `pan`, else `crouch`. A description without
   these names drives its first motion channels forward and turn, and its first position channel but

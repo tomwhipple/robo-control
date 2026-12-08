@@ -54,6 +54,7 @@ def mine(wire, win):
 def take(qtbot, win):
     win.take_control()
     qtbot.waitUntil(lambda: win.controller.holds_control, timeout=3000)
+    qtbot.waitUntil(lambda: not win.controller.arm_status().waiting, timeout=3000)
     qtbot.wait(120)
 
 
@@ -96,6 +97,22 @@ def test_arm_button_needs_control_and_shows_the_robots_word(qtbot, wire, console
     qtbot.waitUntil(lambda: not wire.adapter.L, timeout=2000)
     qtbot.waitUntil(lambda: bar.arm_state.text() == "BENCHED" and bar.arm.text() == "ARM", timeout=2000)
     assert [e.code for e in wire.adapter.events if e.code in ("ARMED", "BENCHED")] == ["ARMED", "BENCHED"]
+
+
+def test_arm_waits_for_a_state_after_the_take(qtbot, wire, console):
+    wire.adapter.state_paused = True
+    qtbot.wait(150)
+    console.take_control()
+    qtbot.waitUntil(lambda: console.controller.holds_control, timeout=3000)
+    qtbot.waitUntil(lambda: "Waiting for the robot's State" in console.bar.arm.toolTip(), timeout=2000)
+    assert not console.bar.arm.isEnabled()
+    qtbot.mouseClick(console.bar.arm, Qt.MouseButton.LeftButton)
+    qtbot.wait(200)
+    assert mine(wire, console) and all("arm" not in m.channels for m in mine(wire, console))
+    wire.adapter.state_paused = False
+    qtbot.waitUntil(console.bar.arm.isEnabled, timeout=2000)
+    qtbot.waitUntil(lambda: any(m.channels.get("arm") == 0.0 for m in mine(wire, console)), timeout=2000)
+    assert not wire.adapter.L
 
 
 def test_no_key_and_no_pad_control_moves_arm(qtbot, wire, console):

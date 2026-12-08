@@ -38,8 +38,11 @@ def connected(wire, role=pb.ROLE_HUMAN, label="test") -> Controller:
 
 
 def take(c: Controller) -> None:
+    """Take control, then tick until the adapter has recorded this hold's first `arm` (set by the first
+    State after the grant)."""
     c.take()
     assert wait(lambda: c.holds_control), "control not granted"
+    assert tick_until(c, lambda: not c.arm_status().waiting), "the first arm was not recorded"
 
 
 def mine(wire, c):
@@ -96,6 +99,100 @@ def test_the_description_names_the_arm_channel_and_no_input_role_is_it():
     assert [d.channel(n).key_fraction for n in ("vx", "vy", "wz")] == [0.6, 0.8, 0.5]
 
 
+def test_no_arm_goes_out_until_a_state_after_the_grant(wire):
+    """The robot is armed by a person, who lets go. Its States (ARMED) reach this controller before its
+    take; then the robot benches itself while no State is heard. The take's Intents carry no `arm` at all
+    until the first State after the grant, which says BENCHED: the first `arm` sent is 0, as the robot."""
+    armed_by(wire, connected(wire, label="person")).release()
+    assert wait(lambda: wire.adapter.holder_id == "")
+    c = connected(wire)
+    assert wait(lambda: c.state is not None and "ARMED" in c.state.flags), "an ARMED State before the take"
+    wire.adapter.state_paused = True
+    time.sleep(0.15)                       # States already on their way arrive
+    wire.adapter.bench_self("DISARMED_FALL", "torso past 45 deg")
+    assert wait(lambda: not wire.adapter.L, 4), "the adapter benched it"
+    c.take()
+    assert wait(lambda: c.holds_control)
+    assert c.arm_status().waiting and c.arm_status().setpoint is None and not c.can_arm
+    assert c.set_arm(True) is False and c.set_arm(False) is False
+    ticks(c, 0.4)
+    sent = mine(wire, c)
+    assert sent and all("arm" not in m.channels for m in sent), "an arm value before a State after the grant"
+    assert c.home() and "arm" not in c.tick().channels, "HOME leaves an unknown arm unknown"
+    wire.adapter.state_paused = False
+    assert tick_until(c, lambda: not c.arm_status().waiting), "the first arm sent was not recorded"
+    first = next(m for m in mine(wire, c) if "arm" in m.channels)
+    assert first.channels["arm"] == 0.0, "the State before the grant (ARMED) was used"
+    assert c.can_arm
+
+
+def test_an_armed_robot_is_taken_at_1_and_disarm_is_an_edge(wire):
+    armed_by(wire, connected(wire, label="person")).release()
+    assert wait(lambda: wire.adapter.holder_id == "")
+    c = connected(wire)
+    take(c)
+    ticks(c, 0.3)
+    first = next(m for m in mine(wire, c) if "arm" in m.channels)
+    assert first.channels["arm"] == 1.0
+    assert codes(wire, "ARMED", "BENCHED") == ["ARMED"], "the take armed or benched"
+    assert c.set_arm(False)
+    assert tick_until(c, lambda: not wire.adapter.L), "DISARM is a 1 -> 0 edge"
+    assert codes(wire, "ARMED", "BENCHED") == ["ARMED", "BENCHED"]
+
+
+def test_a_lost_and_regained_lease_waits_for_a_state_again(wire):
+    c = connected(wire)
+    take(c)
+    ticks(c, 0.2)
+    other = connected(wire, label="other")
+    take(other)
+    assert wait(lambda: not c.holds_control)
+    wire.adapter.state_paused = True
+    time.sleep(0.15)
+    other.release()
+    assert wait(lambda: wire.adapter.holder_id == "")
+    c.take()
+    assert wait(lambda: c.holds_control)
+    n = len(mine(wire, c))
+    ticks(c, 0.3)
+    assert all("arm" not in m.channels for m in mine(wire, c)[n:])
+    wire.adapter.state_paused = False
+    assert tick_until(c, lambda: c.arm_status().setpoint == 0.0)
+
+
+def test_an_adapter_restart_loses_the_hold_and_the_retake_starts_from_the_robot(wire):
+    """A restarted adapter has no holder and adopts a running robot as armed: this controller's hold is
+    gone (it sends nothing), and taking control again starts from the first State after the grant: 1."""
+    c = connected(wire)
+    take(c)
+    ticks(c, 0.2)
+    assert c.arm_status().setpoint == 0.0
+    wire.adapter.adopt_armed()
+    assert wait(lambda: not c.holds_control), "the restarted adapter's ControlState has no holder"
+    assert c.tick() is None
+    take(c)
+    assert c.arm_status().setpoint == 1.0
+    assert c.set_arm(False)
+    assert tick_until(c, lambda: not wire.adapter.L), "DISARM benches it"
+
+
+def test_armed_against_a_record_of_0_disarm_still_benches(wire):
+    """What the lease rules out, made to happen: the robot armed while this controller's record is 0.
+    The setpoint does not follow it up (that could re-arm a robot just benched); after ARM_CONFIRM_S
+    the controller says it is out of step, and DISARM sends STOP."""
+    c = connected(wire)
+    take(c)
+    ticks(c, 0.2)
+    wire.adapter.raise_level_unseen()
+    assert tick_until(c, lambda: c.arm_status().robot_armed)
+    assert not c.arm_status().out_of_step
+    assert tick_until(c, lambda: c.arm_status().out_of_step, ARM_CONFIRM_S + 2)
+    assert all(m.channels.get("arm", 0.0) == 0.0 for m in mine(wire, c)), "it never sent 1"
+    assert c.set_arm(False)
+    assert wait(lambda: [s for s in wire.adapter.messages("cmd/stop") if s.sender_id == c.id])
+    assert wait(lambda: not wire.adapter.L), "the STOP benched it"
+
+
 def test_the_first_intent_after_a_take_carries_the_robots_own_arm_state(wire):
     c = connected(wire)
     take(c)
@@ -108,7 +205,7 @@ def test_the_first_intent_after_a_take_carries_the_robots_own_arm_state(wire):
     assert wait(lambda: wire.adapter.holder_id == "")
     assert wire.adapter.L, "release keeps the arm level (the firmware's watchdog stands the robot)"
     n_benched = len(codes(wire, "BENCHED"))
-    take(c)
+    take(c)          # waits for the first State after the grant
     assert c.arm_status().robot_armed
     assert c.tick().channels["arm"] == 1.0, "the robot is armed: the take starts from 1, not an edge"
     ticks(c, 0.4)

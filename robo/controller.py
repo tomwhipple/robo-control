@@ -172,6 +172,8 @@ class ArmStatus:
     reason_code: str           # the latest BENCH_REASON or BENCHED event
     reason: str
     self_benched: bool         # the robot benched itself (or did not arm) while this controller asked for 1
+    waiting: bool = False      # holding control, this hold's first `arm` not yet recorded by the adapter
+    out_of_step: bool = False  # ARMED for ARM_CONFIRM_S while the setpoint is 0: DISARM sends STOP
 
 
 def home_timeout_s(info: pb.Info | None) -> float:
@@ -193,10 +195,13 @@ class Controller:
     move the robot until it has been let go once.
 
     A robot with an `arm` channel (ARM_CHANNEL) is armed only through `set_arm`, by a human controller
-    holding control with no stop latched. Its setpoint starts from the robot's own word (State.flags
-    ARMED) at every take, so the first Intent, which the adapter only records, agrees with the robot; it
-    falls to 0 when a stop latches, at HOME, and whenever the robot benches itself while it was 1, so
-    the next ARM is a fresh 0->1 edge.
+    holding control with no stop latched. From every take until a State has been received after the
+    grant, the setpoint is unknown (None): Intents carry no `arm` (the adapter records nothing for an
+    absent channel) and `can_arm` is False. That first State sets it from the robot's own word (State.flags
+    ARMED), so the value the adapter records at the take always agrees with what the adapter itself just
+    said; ARM / DISARM wait until a State's `last_intent_seq` shows the adapter relayed (so recorded) one of
+    the Intents carrying it. It falls to 0 when a stop latches, at HOME, and whenever the robot benches itself while it was 1,
+    so the next ARM is a fresh 0->1 edge.
     """
 
     def __init__(
@@ -243,6 +248,10 @@ class Controller:
         self._arm_asked: float | None = None       # when ARM asked for 1 and ARMED has not been seen since
         self._arm_reason = ("", "")                # (code, text) of the latest BENCH_REASON / BENCHED
         self._self_benched = False
+        self._arm_wait_state = False               # a take: the setpoint waits for a State after the grant
+        self._arm_seq: tuple[int, int] | None = None   # (first, last) seq of this hold's Intents carrying arm
+        self._arm_recorded = False                 # a State says the adapter relayed one of them
+        self._arm_mismatch_since: float | None = None   # ARMED while the setpoint is 0 and nothing asked
         self._listeners: list[Callable[[str, Any], None]] = []
         if subscribe:
             topics = ["control/state", "state", "info"]
@@ -274,10 +283,15 @@ class Controller:
                 holder = self._holds()
                 if holder and not self._was_holder:
                     self._armed = False
-                    self._arm_from_robot()
+                    self._arm_unknown()         # granted (again): wait for a State after the grant
                 self._was_holder = holder
             elif topic == "state":
                 self._state, self._state_rx = msg, now
+                if self._arm_wait_state and self._holds():
+                    self._arm_from_robot()      # the first State since the grant
+                elif self._arm_seq is not None and not self._arm_recorded:
+                    first, last = self._arm_seq
+                    self._arm_recorded = first <= msg.last_intent_seq <= last
                 self._arm_follow(now)
             elif topic == "info":
                 self._info, self._info_rx = msg, now
@@ -291,21 +305,41 @@ class Controller:
             self._positions[ARM_CHANNEL] = value
         self._arm_asked = None
 
-    def _arm_from_robot(self) -> None:
-        """At a granted take: the setpoint is what the robot says it is, so the first Intent (which the
-        adapter only records) agrees with it."""
+    def _arm_unknown(self) -> None:
+        """At a take and at every grant: the adapter forgets the holder's arm record, and a State from
+        before the grant may be out of date, so the setpoint is unknown until a State arrives after it."""
         if self._arm_ch is None:
             return
+        self._positions[ARM_CHANNEL] = None
+        self._arm_wait_state = True
+        self._arm_asked = None
+        self._arm_mismatch_since = None
+        self._arm_seq = None
+        self._arm_recorded = False
+
+    def _arm_from_robot(self) -> None:
+        """The first State after the grant: the setpoint is what the robot says it is, so the first `arm`
+        sent (which the adapter only records) agrees with what the adapter itself just said."""
         armed = bool(self._state is not None and ARMED_FLAG in self._state.flags)
         self._positions[ARM_CHANNEL] = 1.0 if armed else 0.0
         self._arm_flag = armed
         self._arm_asked = None
+        self._arm_wait_state = False
 
     def _arm_follow(self, now: float) -> None:
         """The setpoint follows the robot down: when ARMED goes away while it is 1 (a refusal, a fall, a
         stop, HOME), or ARMED never came within ARM_CONFIRM_S of an ARM, it becomes 0, so the next ARM is
-        a fresh 0->1 edge."""
-        if self._arm_ch is None:
+        a fresh 0->1 edge.
+
+        It never follows the robot up. ARMED while the setpoint is 0 and nothing was asked cannot last
+        while this controller holds control: the adapter's arm record and its lease live in the same
+        process and are forgotten together. An adapter that restarts (and adopts a running robot as
+        armed) has no holder, so this controller's hold is lost, it sends nothing, and a take starts
+        again from the first State after the new grant. A State already on its way when DISARM went out
+        can show ARMED for a moment, so following up would re-arm a robot just benched. If it lasts
+        longer than ARM_CONFIRM_S anyway, the robot is armed against a record of 0 that DISARM cannot
+        move (0 -> 0 is no edge): `out_of_step`, and DISARM then sends STOP, which benches it."""
+        if self._arm_ch is None or self._positions.get(ARM_CHANNEL) is None:
             return
         armed = bool(self._state is not None and ARMED_FLAG in self._state.flags)
         if armed:
@@ -316,7 +350,16 @@ class Controller:
                 self._positions[ARM_CHANNEL] = 0.0
                 self._arm_asked = None
                 self._self_benched = True
+        if armed and self._positions.get(ARM_CHANNEL) == 0.0:
+            if self._arm_mismatch_since is None:
+                self._arm_mismatch_since = now
+        else:
+            self._arm_mismatch_since = None
         self._arm_flag = armed
+
+    def _out_of_step(self, now: float) -> bool:
+        since = self._arm_mismatch_since
+        return since is not None and now - since > ARM_CONFIRM_S
 
     @property
     def has_arm(self) -> bool:
@@ -324,22 +367,34 @@ class Controller:
 
     @property
     def can_arm(self) -> bool:
-        """ARM / DISARM: a human holding control with no stop latched, on a robot with an `arm` channel."""
+        """ARM / DISARM: a human holding control with no stop latched, on a robot with an `arm` channel,
+        once the adapter has recorded this hold's first `arm`: a State since the grant set the setpoint,
+        and a later State's `last_intent_seq` is one of this hold's Intents carrying it. Changing the
+        setpoint before that could make the value the adapter records disagree with the robot (DISARM
+        recorded as 0 against an armed robot: no edge, ever)."""
         with self._lock:
             return (self._arm_ch is not None and self.role == pb.ROLE_HUMAN and self._holds()
-                    and not self.stopped)
+                    and not self.stopped and self._positions.get(ARM_CHANNEL) is not None
+                    and self._arm_recorded)
 
     def set_arm(self, on: bool) -> bool:
         """ARM (1) or DISARM (0): the arm setpoint the next Intents carry. False, and nothing changes,
-        unless `can_arm`. Arming a robot is a person's deliberate act: no other input reaches `arm`."""
+        unless `can_arm`. Arming a robot is a person's deliberate act: no other input reaches `arm`.
+        DISARM while `out_of_step` (_arm_follow) sends STOP instead, the one way left to bench it."""
         with self._lock:
             if not self.can_arm:
                 return False
-            self._positions[ARM_CHANNEL] = 1.0 if on else 0.0
-            self._arm_asked = self._clock() if on and not self._arm_flag else None
-            if on:
-                self._self_benched = False
-            return True
+            if not on and self._out_of_step(self._clock()):
+                stop = True
+            else:
+                stop = False
+                self._positions[ARM_CHANNEL] = 1.0 if on else 0.0
+                self._arm_asked = self._clock() if on and not self._arm_flag else None
+                if on:
+                    self._self_benched = False
+        if stop:
+            self.stop("DISARM: the robot is armed but its adapter's arm record is 0", wait=False)
+        return True
 
     def arm_status(self) -> ArmStatus | None:
         if self._arm_ch is None:
@@ -350,7 +405,9 @@ class Controller:
             return ArmStatus(robot_armed=None if st is None else ARMED_FLAG in st.flags,
                              mode=st.mode if st is not None else "", setpoint=sp,
                              pending=self._arm_asked is not None, reason_code=self._arm_reason[0],
-                             reason=self._arm_reason[1], self_benched=self._self_benched)
+                             reason=self._arm_reason[1], self_benched=self._self_benched,
+                             waiting=self._holds() and not self._arm_recorded,
+                             out_of_step=self._out_of_step(self._clock()))
 
     def clear_self_benched(self) -> None:
         self._self_benched = False
@@ -493,8 +550,8 @@ class Controller:
             self._want = True
             self._armed = False
             # The adapter forgets the holder's arm record at every granted take (a re-take to clear a
-            # stop too): start again from the robot's word.
-            self._arm_from_robot()
+            # stop too): start again from the robot's word, in the first State after the grant.
+            self._arm_unknown()
         self._request(pb.ControlRequest.ACTION_TAKE)
 
     def release(self, notify: bool = True) -> None:
@@ -543,6 +600,8 @@ class Controller:
             for k in self._motion:
                 self._motion[k] = 0.0
             for c in self.description.position_channels:
+                if c.name == ARM_CHANNEL and self._positions.get(c.name) is None:
+                    continue                # still waiting for the first State after the grant
                 self._positions[c.name] = self.description.home.get(c.name, c.default)
             self._arm_asked = None          # HOME benches and never arms: `arm` is at its home, 0
         self.bus.publish(self._keys["cmd/home"], pb.Home(controller_id=self.id))
@@ -569,7 +628,13 @@ class Controller:
             for name, value in self._positions.items():
                 if value is not None:
                     msg.channels[name] = value
-        self.bus.publish(self._keys["cmd/intent"], msg)
+        self.bus.publish(self._keys["cmd/intent"], msg)     # stamps msg.header.seq
+        if ARM_CHANNEL in msg.channels and self._arm_ch is not None:
+            with self._lock:
+                if self._arm_seq is None:
+                    self._arm_seq = (msg.header.seq, msg.header.seq)
+                else:
+                    self._arm_seq = (self._arm_seq[0], msg.header.seq)
         self.last_intent = msg
         self.intents_sent += 1
         return msg

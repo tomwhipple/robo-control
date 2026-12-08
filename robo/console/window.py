@@ -629,6 +629,12 @@ class ConsoleWindow(QMainWindow):
             tip = "Take control to arm or disarm the robot"
         elif cs is not None and cs.stopped:
             tip = "A stop is latched (it benched the robot): take control again to clear it, then ARM"
+        elif arm.waiting:
+            tip = ("Waiting for the robot's State since taking control: until it comes, this window sends "
+                   "no arm value and ARM / DISARM wait")
+        elif arm.out_of_step and not arm_next:
+            tip = ("The robot is armed, but not by this window's last word to its adapter: DISARM sends STOP, "
+                   "which benches it")
         elif arm_next:
             tip = ("Arm the robot: it stands, then walks on the motion inputs. Only this button arms; "
                    "no key or pad button does")

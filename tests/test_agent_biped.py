@@ -64,7 +64,10 @@ def armed_by_a_person(wire) -> Controller:
     assert wait(lambda: c.control_state is not None and c.state is not None, 5)
     c.take()
     assert wait(lambda: c.holds_control)
-    c.tick()
+    end = time.monotonic() + 3
+    while time.monotonic() < end and not c.can_arm:
+        c.tick()
+        time.sleep(0.05)
     assert c.set_arm(True)
     end = time.monotonic() + 3
     while time.monotonic() < end and not (wire.adapter.L and c.arm_status().robot_armed):
@@ -101,8 +104,10 @@ def test_the_agent_walks_an_armed_biped_on_its_channels_capped_and_never_touches
     assert moving and all(m.channels["vx"] == pytest.approx(0.35) and m.channels["vy"] == pytest.approx(-0.1)
                           and m.channels["wz"] == pytest.approx(0.6) and m.channels["crouch"] == pytest.approx(0.8)
                           for m in moving)
-    # The take started from the robot (armed): every Intent carries arm 1, so the adapter saw no edge.
-    assert all(m.channels["arm"] == 1.0 for m in sent)
+    # The take started from the robot (armed): no `arm` until a State after the grant, then 1, so the
+    # adapter saw no edge.
+    assert any("arm" in m.channels for m in sent)
+    assert all(m.channels.get("arm", 1.0) == 1.0 for m in sent)
     assert [e.code for e in wire.adapter.events if e.code in ("ARMED", "BENCHED")] == ["ARMED"]
     assert sent[-1].channels["vx"] == 0 and wait(lambda: wire.adapter.holder_id == "")
 
