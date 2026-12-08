@@ -20,6 +20,18 @@ from robo import bus as busmod
 INTENT_HZ = 20
 STOP_REPEATS = 3
 STOP_INTERVAL_S = 0.05
+# The adapter's HOME_TIMEOUT when its Info does not say (`home_timeout_ms` in Info.limits): the rover's.
+HOME_TIMEOUT_S = 3.0
+
+# Arming (docs/interfaces.md §3): a robot that must be armed before it moves has a position channel of
+# this name, 0 or 1. Its adapter acts on the holder's edges and shows the robot's arm level as the flag
+# ARMED in State.flags. It is set only by `Controller.set_arm`, never by a generic position input.
+ARM_CHANNEL = "arm"
+ARMED_FLAG = "ARMED"
+# An ARM the robot has not answered with ARMED within this is taken as refused: the setpoint drops back
+# to 0, so the next ARM is a fresh 0->1 edge.
+ARM_CONFIRM_S = 2.0
+ARM_REASON_EVENTS = ("BENCH_REASON", "BENCHED")
 
 ROLE_NAMES = {pb.ROLE_HUMAN: "human", pb.ROLE_AGENT: "agent", pb.ROLE_UNSPECIFIED: "unknown"}
 
@@ -37,9 +49,20 @@ class Channel:
     hold: bool = False
     label: str = ""
     unit: str = ""
+    # The most of this channel's range a held key asks for (Shift: full keyboard speed), 0..1; the
+    # console's max-speed scale applies below it. 1.0: the whole range (the rover).
+    key_scale: float = 1.0
 
     def clamp(self, value: float) -> float:
         return min(self.max, max(self.min, float(value)))
+
+    @property
+    def key_fraction(self) -> float:
+        try:
+            k = float(self.key_scale)
+        except (TypeError, ValueError):
+            return 1.0
+        return min(1.0, max(0.0, k))
 
 
 @dataclass(frozen=True)
@@ -127,9 +150,38 @@ class RobotDescription:
     def position_channels(self) -> list[Channel]:
         return [c for c in self.channels if c.hold]
 
+    @property
+    def arm_channel(self) -> Channel | None:
+        """The `arm` position channel of a robot that must be armed before it moves, else None."""
+        c = self.channel(ARM_CHANNEL)
+        return c if c is not None and c.hold else None
+
 
 def new_controller_id(role: int) -> str:
     return f"{role_name(role)}-{uuid.uuid4().hex[:12]}"
+
+
+@dataclass(frozen=True)
+class ArmStatus:
+    """What a console shows of arming: the robot's word, not the setpoint."""
+
+    robot_armed: bool | None   # ARMED in the latest State.flags; None: no State yet
+    mode: str                  # the latest State.mode ("" before one)
+    setpoint: float | None     # what this controller's Intents carry on `arm` (None: nothing yet)
+    pending: bool              # ARM asked, ARMED not seen yet
+    reason_code: str           # the latest BENCH_REASON or BENCHED event
+    reason: str
+    self_benched: bool         # the robot benched itself (or did not arm) while this controller asked for 1
+
+
+def home_timeout_s(info: pb.Info | None) -> float:
+    """How long the adapter gives a Home before it says HOME_TIMEOUT: Info.limits `home_timeout_ms`
+    when it says (the biped's 20 s servo reset), else HOME_TIMEOUT_S (the rover's 3 s)."""
+    try:
+        ms = float(info.limits["home_timeout_ms"]) if info is not None else 0.0
+    except (KeyError, ValueError):
+        ms = 0.0
+    return ms / 1000.0 if ms > 0 else HOME_TIMEOUT_S
 
 
 class Controller:
@@ -139,6 +191,12 @@ class Controller:
     deflected) AND has been seen neutral since control
     was taken, a stop was latched or HOME ran, so a key or stick still deflected at that moment does not
     move the robot until it has been let go once.
+
+    A robot with an `arm` channel (ARM_CHANNEL) is armed only through `set_arm`, by a human controller
+    holding control with no stop latched. Its setpoint starts from the robot's own word (State.flags
+    ARMED) at every take, so the first Intent, which the adapter only records, agrees with the robot; it
+    falls to 0 when a stop latches, at HOME, and whenever the robot benches itself while it was 1, so
+    the next ARM is a fresh 0->1 edge.
     """
 
     def __init__(
@@ -180,9 +238,18 @@ class Controller:
         self.intents_sent = 0
         self.stops_sent = 0
         self.homes_sent = 0
+        self._arm_ch = description.arm_channel
+        self._arm_flag = False                     # ARMED in the latest State
+        self._arm_asked: float | None = None       # when ARM asked for 1 and ARMED has not been seen since
+        self._arm_reason = ("", "")                # (code, text) of the latest BENCH_REASON / BENCHED
+        self._self_benched = False
         self._listeners: list[Callable[[str, Any], None]] = []
         if subscribe:
-            for topic in ("control/state", "state", "info"):
+            topics = ["control/state", "state", "info"]
+            if self._arm_ch is not None:
+                self._keys["event"] = busmod.robot_key(self.robot_id, "event")
+                topics.append("event")
+            for topic in topics:
                 bus.subscribe(self._keys[topic], self._on_message)
 
     # -- bus input ---------------------------------------------------------------------------------
@@ -202,15 +269,95 @@ class Controller:
             if topic == "control/state":
                 if msg.stopped and not (self._control and self._control.stopped):
                     self._armed = False
+                    self._arm_set(0.0)          # a stop benches the robot
                 self._control, self._control_rx = msg, now
                 holder = self._holds()
                 if holder and not self._was_holder:
                     self._armed = False
+                    self._arm_from_robot()
                 self._was_holder = holder
             elif topic == "state":
                 self._state, self._state_rx = msg, now
+                self._arm_follow(now)
             elif topic == "info":
                 self._info, self._info_rx = msg, now
+            elif topic == "event":
+                if msg.code in ARM_REASON_EVENTS:
+                    self._arm_reason = (msg.code, msg.text)
+
+    # -- arming ------------------------------------------------------------------------------------
+    def _arm_set(self, value: float) -> None:
+        if self._arm_ch is not None and self._positions.get(ARM_CHANNEL) is not None:
+            self._positions[ARM_CHANNEL] = value
+        self._arm_asked = None
+
+    def _arm_from_robot(self) -> None:
+        """At a granted take: the setpoint is what the robot says it is, so the first Intent (which the
+        adapter only records) agrees with it."""
+        if self._arm_ch is None:
+            return
+        armed = bool(self._state is not None and ARMED_FLAG in self._state.flags)
+        self._positions[ARM_CHANNEL] = 1.0 if armed else 0.0
+        self._arm_flag = armed
+        self._arm_asked = None
+
+    def _arm_follow(self, now: float) -> None:
+        """The setpoint follows the robot down: when ARMED goes away while it is 1 (a refusal, a fall, a
+        stop, HOME), or ARMED never came within ARM_CONFIRM_S of an ARM, it becomes 0, so the next ARM is
+        a fresh 0->1 edge."""
+        if self._arm_ch is None:
+            return
+        armed = bool(self._state is not None and ARMED_FLAG in self._state.flags)
+        if armed:
+            self._arm_asked = None
+        elif self._positions.get(ARM_CHANNEL) == 1.0:
+            asked = self._arm_asked
+            if self._arm_flag or asked is None or now - asked > ARM_CONFIRM_S:
+                self._positions[ARM_CHANNEL] = 0.0
+                self._arm_asked = None
+                self._self_benched = True
+        self._arm_flag = armed
+
+    @property
+    def has_arm(self) -> bool:
+        return self._arm_ch is not None
+
+    @property
+    def can_arm(self) -> bool:
+        """ARM / DISARM: a human holding control with no stop latched, on a robot with an `arm` channel."""
+        with self._lock:
+            return (self._arm_ch is not None and self.role == pb.ROLE_HUMAN and self._holds()
+                    and not self.stopped)
+
+    def set_arm(self, on: bool) -> bool:
+        """ARM (1) or DISARM (0): the arm setpoint the next Intents carry. False, and nothing changes,
+        unless `can_arm`. Arming a robot is a person's deliberate act: no other input reaches `arm`."""
+        with self._lock:
+            if not self.can_arm:
+                return False
+            self._positions[ARM_CHANNEL] = 1.0 if on else 0.0
+            self._arm_asked = self._clock() if on and not self._arm_flag else None
+            if on:
+                self._self_benched = False
+            return True
+
+    def arm_status(self) -> ArmStatus | None:
+        if self._arm_ch is None:
+            return None
+        with self._lock:
+            st = self._state
+            sp = self._positions.get(ARM_CHANNEL)
+            return ArmStatus(robot_armed=None if st is None else ARMED_FLAG in st.flags,
+                             mode=st.mode if st is not None else "", setpoint=sp,
+                             pending=self._arm_asked is not None, reason_code=self._arm_reason[0],
+                             reason=self._arm_reason[1], self_benched=self._self_benched)
+
+    def clear_self_benched(self) -> None:
+        self._self_benched = False
+
+    def home_timeout_s(self) -> float:
+        """How long the robot's adapter gives a Home (its Info says; else the rover's 3 s)."""
+        return home_timeout_s(self._info)
 
     # -- what the bus says -------------------------------------------------------------------------
     def _holds(self) -> bool:
@@ -301,6 +448,8 @@ class Controller:
         ch = self.description.channel(channel)
         if ch is None or not ch.hold:
             raise KeyError(f"{channel!r} is not a position channel of {self.robot_id}")
+        if ch.name == ARM_CHANNEL:
+            raise KeyError(f"{channel!r} is set only by ARM / DISARM (Controller.set_arm)")
         with self._lock:
             if self._inhibited:
                 return
@@ -343,6 +492,9 @@ class Controller:
         with self._lock:
             self._want = True
             self._armed = False
+            # The adapter forgets the holder's arm record at every granted take (a re-take to clear a
+            # stop too): start again from the robot's word.
+            self._arm_from_robot()
         self._request(pb.ControlRequest.ACTION_TAKE)
 
     def release(self, notify: bool = True) -> None:
@@ -364,6 +516,7 @@ class Controller:
         """Publish Stop now and twice more 50 ms apart; with wait=False the repeats run on a thread."""
         with self._lock:
             self._armed = False
+            self._arm_set(0.0)              # a stop benches the robot
         self._publish_stop(reason)
 
         def repeats() -> None:
@@ -391,6 +544,7 @@ class Controller:
                 self._motion[k] = 0.0
             for c in self.description.position_channels:
                 self._positions[c.name] = self.description.home.get(c.name, c.default)
+            self._arm_asked = None          # HOME benches and never arms: `arm` is at its home, 0
         self.bus.publish(self._keys["cmd/home"], pb.Home(controller_id=self.id))
         self.homes_sent += 1
         return True
@@ -405,6 +559,7 @@ class Controller:
         with self._lock:
             if not self._holds():
                 return None
+            self._arm_follow(self._clock())
             if not self._engaged and not self._inhibited:
                 self._armed = True
             live = self._engaged and self._armed and not self.stopped and not self._inhibited
