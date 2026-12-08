@@ -43,7 +43,7 @@ PAN_LIMIT_DEG = 70.0     # inside the rover firmware's +-75 edges
 STALE_S = 0.5
 CONNECT_TIMEOUT_S = 6.0  # Info comes every 2 s
 TAKE_TIMEOUT_S = 3.0
-HOME_WAIT_S = 4.0
+HOME_MARGIN_S = 1.0      # past the adapter's own HOME timeout (Info.limits home_timeout_ms; the rover's 3 s)
 OK_MODES = frozenset({"IDLE", "MOVING"})
 
 EXIT_OK = 0
@@ -391,7 +391,8 @@ class Runner:
         if c.can_home:
             t_home = self.clock()
             c.home()
-            deadline = t_home + HOME_WAIT_S
+            # The adapter says HOMED or HOME_TIMEOUT itself, within its own timeout.
+            deadline = t_home + c.home_timeout_s() + HOME_MARGIN_S
             while self.clock() < deadline and c.holds_control:
                 codes = [e.code for e in self.events_since(t_home)]
                 if "HOMED" in codes:

@@ -41,7 +41,7 @@ Intent stream as heartbeat, the re-arm rule, HOME) are `robo/controller.py`'s.
 | Pre-emption and STOP end it for good | Each tick: a latched stop, or a holder other than itself, ends the run: motion zero, `RELEASE` if it still holds, exit code 3. It never sends another take. |
 | Robot unfit to drive | No `State` for 0.5 s, `NO_LINK`, `LOW_PACK`, the pack voltage below the description's `power.min_v`, or a mode other than IDLE and MOVING: motion zero and the behaviour paused (a WAIT note). A `SLOWED` flag is not unfit: the firmware is capping forward speed by range, and when to stop is the behaviour's own rule. When it recovers the behaviour starts over with a scan. After `--wait-limit` s (default 5) unfit, the run ends (code 4). |
 | Caps | Linear clamped to `--speed` (default 0.35), angular to `--turn-max` (default 0.55), neither ever above 0.6. The pan is clamped to its range (below). |
-| End | After `--for` s, or on SIGINT/SIGTERM: motion zero, HOME (waits up to 4 s for HOMED), RELEASE, exit 0. |
+| End | After `--for` s, or on SIGINT/SIGTERM: motion zero, HOME (waits for the adapter's HOMED or HOME_TIMEOUT, up to its HOME timeout plus 1 s: Info.limits `home_timeout_ms`, else 3 s), RELEASE, exit 0. |
 | Crash | An unhandled exception: Stop, then RELEASE (the controller rule), and a crash record (`robo/crash.py`). |
 | Narration | Every change of the behaviour's status is a `session/note` (author `wander`) and a line on stdout; a state's status does not change while it lasts, so there is no 20 Hz chatter. `--summary` writes the counts as JSON, `--trace` every tick as JSON lines. |
 

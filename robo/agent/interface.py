@@ -31,12 +31,16 @@ from typing import Any, Callable
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo.agent.mcp import Call, Result, Tool, ToolError, image, text
-from robo.controller import INTENT_HZ, Controller, RobotDescription, role_name
+from robo.console.inputs import ChannelRoles      # Qt-free: which channel turns
+from robo.controller import ARM_CHANNEL, ARMED_FLAG, INTENT_HZ, Controller, RobotDescription, role_name
 
 HARD_MAX = 0.6            # no option raises a motion command above this (as robo.autonomy.runner)
 MAX_DRIVE_S = 10.0        # the longest one drive call may run
 STALE_S = 0.5             # State older than this: the drive ends
 OK_MODES = frozenset({"IDLE", "MOVING"})
+# A robot with an `arm` channel (docs/interfaces.md §3): armed and standing or walking. Not RELAX: the
+# robot has gone limp, and a command would put its torque back on with nobody having looked.
+ARMED_OK_MODES = frozenset({"LIVE", "STAND"})
 INFO_STALE_S = 6.0        # a robot is listed until this long after its last Info (Info every 2 s)
 DISCOVER_S = 2.5          # after connecting, wait this long for Info before saying no robot is there
 CONTROL_WAIT_S = 1.2      # ControlState comes every 500 ms
@@ -373,11 +377,21 @@ class AgentInterface:
                  "10 cm), so keep drives short and read the range between them. The rover's simulated twin covers "
                  "about 0.05 m/s at linear 0.3, 0.1 at 0.4, 0.15 at 0.5, and turns about 20 deg/s at angular 0.3, "
                  "65 at 0.5, 90 at 0.6 (starting up included; the real rover differs): check progress with "
-                 "read_state and camera frames between short drives.",
+                 "read_state and camera frames between short drives. "
+                 "Any robot: `channels` names its intent channels (the description's, which list_robots' kind "
+                 "and read_state show), each in its own unit: a motion channel is capped at "
+                 f"{self.speed_cap:g} of its range ({self.turn_cap:g} for the turn channel), a position channel "
+                 "is clamped to its range. The biped: `vx` forward m/s (+ forward), `vy` sideways m/s (+ = left), "
+                 "`wz` turn rad/s (+ = left), `crouch` stance height (1 = standing). The biped walks only "
+                 "while a person has armed it in a console: a benched robot is refused, and the `arm` channel "
+                 "is never this tool's (arming a walking robot is a person's deliberate act).",
                  {"type": "object", "properties": {
                      "robot": robot,
                      "linear": {"type": "number", "minimum": -1, "maximum": 1, "description": "forward speed, -1..1"},
                      "angular": {"type": "number", "minimum": -1, "maximum": 1, "description": "turn rate, + = left"},
+                     "channels": {"type": "object", "additionalProperties": {"type": "number"},
+                                  "description": "intent channel -> value, in the channel's unit (e.g. the "
+                                                 "biped's {\"vx\": 0.2, \"wz\": 0.3}); never `arm`"},
                      "seconds": {"type": "number", "minimum": 0.05, "maximum": self.max_drive_s,
                                  "description": f"how long to drive, at most {self.max_drive_s:g} s"},
                      "pan": {"type": "number", "description": "camera pan setpoint in degrees (optional)"}},
@@ -501,6 +515,15 @@ class AgentInterface:
             return "the adapter has no link to the firmware (NO_LINK)"
         if st.mode == "LOW_PACK" or "LOW_PACK" in st.flags:
             return f"the pack is low ({st.pack_v:.2f} V)"
+        if c.has_arm:
+            # A robot that arms (the biped): this agent drives it only while a person has armed it.
+            if ARMED_FLAG not in st.flags or st.mode == "BENCH":
+                return (f"it is not armed ({st.mode or 'no mode'}). Arming is a person's deliberate act, with the "
+                        "console's ARM button; this agent never arms a robot")
+            if st.mode not in ARMED_OK_MODES:
+                return (f"it is {st.mode}: this agent drives an armed robot only while it is "
+                        f"{' or '.join(sorted(ARMED_OK_MODES))}; a person brings it back")
+            return ""
         if st.mode not in OK_MODES:
             return f"unexpected mode {st.mode or '(none)'}"
         return ""
@@ -517,30 +540,58 @@ class AgentInterface:
         why = self._why_not_drivable(link, info)
         if why:
             return self._refuse(link, why, args)
-        lin_req, ang_req = float(args.get("linear", 0.0)), float(args.get("angular", 0.0))
-        lin = max(-self.speed_cap, min(self.speed_cap, lin_req))
-        ang = max(-self.turn_cap, min(self.turn_cap, ang_req))
+        try:
+            motion, holds, notes = self._drive_command(c.description, args)
+        except ToolError as e:
+            return self._refuse(link, str(e), args)
         seconds = min(float(args["seconds"]), self.max_drive_s)
-        pan = args.get("pan")
-        notes = []
-        if (lin, ang) != (lin_req, ang_req):
-            notes.append(f"capped to linear {lin:g}, angular {ang:g}")
-        if pan is not None:
-            ch = c.description.channel("pan")
-            if ch is None or not ch.hold:
-                return self._refuse(link, f"{link.robot_id} has no pan channel", args)
-            if ch.clamp(pan) != pan:
-                notes.append(f"pan clamped to {ch.clamp(pan):g}")
-            pan = ch.clamp(pan)
         if not link.drive_lock.acquire(blocking=False):
             return self._refuse(link, f"a drive of {link.robot_id} is already running", args)
         try:
-            return self._drive(link, args, lin, ang, seconds, pan, notes, call)
+            return self._drive(link, args, motion, holds, seconds, notes, call)
         finally:
             link.drive_lock.release()
 
-    def _drive(self, link: Link, args: dict[str, Any], lin: float, ang: float, seconds: float, pan: float | None,
-               notes: list[str], call: Call) -> Result:
+    def _drive_command(self, d: RobotDescription, args: dict[str, Any]) -> tuple[dict[str, float], dict[str, float],
+                                                                                 list[str]]:
+        """The drive's motion values and hold setpoints from `linear`/`angular`/`pan` and `channels`, by the
+        description: a motion channel capped at speed_cap (turn_cap for the turn channel) of its range, a
+        hold channel clamped to its range. The `arm` channel is refused: arming is a person's act."""
+        asked: dict[str, float] = {}
+        for name in ("linear", "angular", "pan"):
+            if args.get(name) is not None:
+                asked[name] = float(args[name])
+        for name, v in (args.get("channels") or {}).items():
+            asked[name] = float(v)
+        if ARM_CHANNEL in asked:
+            raise ToolError(f"the `{ARM_CHANNEL}` channel is not an agent's: arming a robot is a person's deliberate "
+                            "act, with the console's ARM button; this agent drives an armed robot only")
+        turn = ChannelRoles.of(d).turn
+        motion = {ch.name: 0.0 for ch in d.motion_channels}
+        holds: dict[str, float] = {}
+        notes: list[str] = []
+        for name, v in asked.items():
+            ch = d.channel(name)
+            if ch is None:
+                if v == 0.0 and name in ("linear", "angular"):
+                    continue
+                names = ", ".join(c.name for c in d.channels if c.name != ARM_CHANNEL)
+                raise ToolError(f"{d.id} has no `{name}` channel; its channels are {names}")
+            if ch.hold:
+                if ch.clamp(v) != v:
+                    notes.append(f"{name} clamped to {ch.clamp(v):g}")
+                holds[name] = ch.clamp(v)
+                continue
+            cap = self.turn_cap if name == turn else self.speed_cap
+            lo, hi = ch.min * cap, ch.max * cap
+            got = max(lo, min(hi, v))
+            if got != v:
+                notes.append(f"{name} capped to {got:g} ({cap:g} of its range)")
+            motion[name] = got
+        return motion, holds, notes
+
+    def _drive(self, link: Link, args: dict[str, Any], motion: dict[str, float], holds: dict[str, float],
+               seconds: float, notes: list[str], call: Call) -> Result:
         c = link.controller
         deadline = self.clock() + CONTROL_WAIT_S
         while c.control_state is None and self.clock() < deadline:
@@ -576,12 +627,13 @@ class AgentInterface:
             return self._refuse(link, f"a STOP from {foreign[-1].sender_id} arrived while taking control; "
                                       "it is latched again and control released", args)
 
-        desc = f"linear {lin:g}, angular {ang:g}" + (f", pan {pan:g}" if pan is not None else "") + f" for {seconds:g} s"
+        shown = {k: v for k, v in motion.items() if v or k in ("linear", "angular")}
+        desc = ", ".join(f"{k} {v:g}" for k, v in [*shown.items(), *holds.items()]) + f" for {seconds:g} s"
         self.note(f"drive {link.robot_id}: {desc}")
         t0 = self.clock()
-        if pan is not None:
-            c.set_position("pan", pan)
-        outcome, why = self._drive_loop(link, lin, ang, t0, t0 + seconds, call)
+        for name, v in holds.items():
+            c.set_position(name, v)
+        outcome, why = self._drive_loop(link, motion, t0, t0 + seconds, call)
         ran = self.clock() - t0
         # Motion zero, then give control up (unless it is already gone).
         for ch in c.description.motion_channels:
@@ -609,11 +661,14 @@ class AgentInterface:
             lines.append("Do not drive again unless asked: a person or another controller intervened.")
         self.note(f"drive {link.robot_id} -> {head}: {why}; {ran:.2f} s")
         return self._result(lines, {"robot": link.robot_id, "outcome": outcome, "reason": why, "ran_s": round(ran, 3),
-                                    "command": {"linear": lin, "angular": ang, "pan": pan, "seconds": seconds},
+                                    "command": {"linear": motion.get("linear", 0.0), "angular": motion.get("angular", 0.0),
+                                                "pan": holds.get("pan"), "channels": {**motion, **holds},
+                                                "seconds": seconds},
                                     "state": {k: v for k, v in st.items() if k != "text"}, "events": events},
                             error=outcome in ("stopped", "preempted", "lost", "unfit", "cancelled", "closing"))
 
-    def _drive_loop(self, link: Link, lin: float, ang: float, t0: float, t_end: float, call: Call) -> tuple[str, str]:
+    def _drive_loop(self, link: Link, motion: dict[str, float], t0: float, t_end: float,
+                    call: Call) -> tuple[str, str]:
         c = link.controller
         period = 1.0 / INTENT_HZ
         next_tick = self.clock()
@@ -643,10 +698,10 @@ class AgentInterface:
             if self.clock() >= t_end:
                 return "done", "the time is up"
             for ch in c.description.motion_channels:
-                c.set_motion(ch.name, {"linear": lin, "angular": ang}.get(ch.name, 0.0))
+                c.set_motion(ch.name, motion.get(ch.name, 0.0))
             # The re-arm rule (robo/controller.py): after a take motion stays zero until the input has been
             # neutral once; a disarmed tick is that neutral input.
-            c.set_motion_engaged(bool(lin or ang) and c.armed)
+            c.set_motion_engaged(any(motion.values()) and c.armed)
             c.tick()
             next_tick += period
             delay = next_tick - self.clock()
