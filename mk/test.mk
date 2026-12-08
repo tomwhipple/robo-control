@@ -1,5 +1,5 @@
 ##@ Tests: prepush runs host, pytest, wander-test and playback-test side by side; each runs alone
-.PHONY: test pytest host console-test robots-test launch-test wander-test playback-test prepush rover-built common-rules hooks
+.PHONY: test pytest host console-test robots-test launch-test wander-test playback-test prepush rover-built biped-built common-rules hooks
 
 # pytest-xdist workers: a capped count, never `-n auto`. PYTEST_WORKERS=0 runs one process.
 # --dist loadgroup keeps each @pytest.mark.xdist_group on one worker. A venv without
@@ -29,6 +29,19 @@ ROVER_DIR ?= $(shell $(PY) -c "from robo import launch; print(launch.robot_repo(
 ROVER_BUILD = $(CURDIR)/build/robots/rover
 ROVER_LOCK = $(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checkout $(CURDIR) --label $@ $(if $(ROBO_ROVER_BUILT),,--build) --
 
+# The biped (robots.json; ROBO_ROBOT_PATH_BIPED=<checkout> names another): what its `make robo-control`
+# builds against this checkout (bipedd) goes into BIPED_BUILD, under its lock, as the rover's does. A biped
+# checkout without robo/robot.json is not a robot checkout yet: its steps say so and skip, and the tests
+# that start its stack (tests/test_launch_biped.py) skip with the same reason.
+# `python -m robo.robots ID` prints `<present 0|1> <repo> <test target>` (the description's test_target).
+BIPED_INFO := $(shell $(PY) -m robo.robots biped 2>/dev/null)
+BIPED_DIR = $(word 2,$(BIPED_INFO))
+BIPED_TEST = $(word 3,$(BIPED_INFO))
+BIPED_BUILD = $(CURDIR)/build/robots/biped
+BIPED_LOCK = $(PY) -m robo.robot_lock --repo $(BIPED_DIR) --robot biped --checkout $(CURDIR) --label $@ --build --
+BIPED_SKIP = echo "SKIP: $@, the biped: $(if $(BIPED_DIR),$(BIPED_DIR) has no robo/robot.json,robots.json names no biped) (ROBO_ROBOT_PATH_BIPED=<checkout> names one that has)"
+ROVER_TEST = $(or $(word 3,$(shell $(PY) -m robo.robots rover 2>/dev/null)),test)
+
 test: host pytest ## every test in this repo: host, then pytest (the robots' own tests: robots-test)
 
 # PYTEST_ARGS: what pytest runs instead of all of tests/ (`PYTEST_ARGS="tests/test_controller.py -k arm"`).
@@ -43,8 +56,12 @@ host: core ## core/'s C++ tests, under ASan/UBSan
 console-test: proto ## the controller, console and crash-reporting tests
 	$(call run_pytest,QT_QPA_PLATFORM=offscreen,tests/test_controller.py tests/test_console*.py tests/test_crash.py)
 
-robots-test: proto ## each robot repo's own tests (the rover's make test); not a gate here: a robot's tests are its repo's gate
-	$(ROVER_LOCK) $(MAKE) -C $(ROVER_DIR) test ROBO_CONTROL_DIR=$(CURDIR) ROBO_CONTROL_BUILD=$(ROVER_BUILD) PY=$(PY)
+robots-test: proto ## each robot repo's tests against this checkout, the target its description names (test_target; the rover: make test, the biped: make bipedd-test); not a gate here: a robot's tests are its repo's gate
+	$(ROVER_LOCK) $(MAKE) -C $(ROVER_DIR) $(ROVER_TEST) ROBO_CONTROL_DIR=$(CURDIR) ROBO_CONTROL_BUILD=$(ROVER_BUILD) PY=$(PY)
+	@if [ "$(word 1,$(BIPED_INFO))" != 1 ]; then $(BIPED_SKIP); else \
+	  echo "$(MAKE) -C $(BIPED_DIR) $(BIPED_TEST)"; \
+	  $(BIPED_LOCK) $(MAKE) -C $(BIPED_DIR) $(BIPED_TEST) ROBO_CONTROL_DIR=$(CURDIR) ROBO_CONTROL_BUILD=$(BIPED_BUILD) \
+	    PY=$(PY) ROBO_PY=$(PY); fi
 
 launch-test: proto ## the simulated stack starts and can be driven
 	$(call run_pytest,$(ROVER_LOCK),tests/test_launch.py)
@@ -63,8 +80,16 @@ playback-test: proto ## a driven session replayed into a fresh rover twin reprod
 rover-built: generated
 	$(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checkout $(CURDIR) --label $@ --build
 
-prepush: ## every gate before main moves: common-rules, generated and the rover's build first, then host, pytest, wander-test and playback-test at the same time (PREPUSH_SERIAL=1: one at a time)
-	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "common-rules generated rover-built" host pytest wander-test playback-test
+# The biped's side (bipedd into BIPED_BUILD), before the gates, so tests/test_launch_biped.py finds it
+# built (it builds it again, quickly, under the same lock). A failed build does not stop the gate here:
+# the biped's launch tests then skip, saying the build failed; its own repo's gate is where bipedd is held.
+biped-built: generated ## the biped's `make robo-control` into build/robots/biped (SKIP with the reason when the biped checkout has no description)
+	@if [ "$(word 1,$(BIPED_INFO))" != 1 ]; then $(BIPED_SKIP); \
+	elif ! $(PY) -m robo.robot_lock --repo $(BIPED_DIR) --robot biped --checkout $(CURDIR) --label $@ --build; then \
+	  echo "SKIP: $@: the biped's make robo-control failed in $(BIPED_DIR) (above); the biped's launch tests skip"; fi
+
+prepush: ## every gate before main moves: common-rules, generated and the robots' builds first, then host, pytest, wander-test and playback-test at the same time (PREPUSH_SERIAL=1: one at a time)
+	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "common-rules generated rover-built biped-built" host pytest wander-test playback-test
 
 common-rules: ## AGENTS.md's common rules are the ones all three robot repos share (tools/check_common_rules.sh)
 	@sh tools/check_common_rules.sh

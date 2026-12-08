@@ -223,9 +223,15 @@ class PadMapping:
     pan_rate: float = 90.0          # deg/s (channel units/s) while a pan button is held
 
     @classmethod
-    def from_dict(cls, d: dict) -> "PadMapping":
+    def defaults(cls, vertical_aim: bool = False) -> "PadMapping":
+        """The default mapping. vertical_aim: the aim channel moves up and down (the biped's crouch), so
+        its buttons are d-pad up (+) and down (-), not left and right (the rover's pan)."""
+        return cls(pan_left="dpup", pan_right="dpdown") if vertical_aim else cls()
+
+    @classmethod
+    def from_dict(cls, d: dict, vertical_aim: bool = False) -> "PadMapping":
         names = cls.__dataclass_fields__.keys()
-        return cls(**{k: v for k, v in d.items() if k in names})
+        return cls(**{**asdict(cls.defaults(vertical_aim)), **{k: v for k, v in d.items() if k in names}})
 
     def to_dict(self) -> dict:
         return asdict(self)

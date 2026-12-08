@@ -107,6 +107,6 @@ def test_the_state_table_shows_measured_angles_and_faults(qtbot, d):
     tab.show_state(state(d, faults=("L_knee",), joints={"R_knee": -1.25}))
     row = tab.act_rows["R_knee"]
     assert tab.actuators.item(row, 3).text() == "-1.25"
-    assert tab.actuators.item(row, 1).text() == "—" and tab.actuators.item(row, 2).text() == "—"
+    assert tab.actuators.isColumnHidden(1) and tab.actuators.isColumnHidden(2), "no commanded or applied angle"
     from robo.console import theme
     assert tab.actuators.item(tab.act_rows["L_knee"], 0).foreground().color() == theme.qc(theme.BAD)

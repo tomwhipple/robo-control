@@ -46,6 +46,11 @@ class ChannelRoles:
         sign = -1.0 if aim == "pan" and d.geometry.get("pan_positive", "left") == "right" else 1.0
         return cls(forward, turn, aim, sign, strafe)
 
+    @property
+    def vertical_aim(self) -> bool:
+        """The aim moves up and down (crouch), not left and right (pan): its pad buttons are d-pad up/down."""
+        return self.aim is not None and self.aim != "pan"
+
 
 class KeyboardState:
     MOTION = ("forward", "back", "left", "right", "strafe_left", "strafe_right")

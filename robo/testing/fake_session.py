@@ -38,6 +38,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     ap.add_argument("--mapper-speed", type=float, default=3.0, help="how much faster than real time the mapper's room is driven")
     ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION),
                     help="the robot description (robo/testing/fake_biped.json: the biped, against robo.testing.fake_biped)")
+    ap.add_argument("--biped-fall", type=float, metavar="S", help="the biped only: S seconds in, it tips over, "
+                    "faults its left elbow, warns of its battery and benches itself (DISARMED_FALL)")
     ap.add_argument("--console-module", default="robo.console", help="the module run as the console process")
     args = ap.parse_args(argv)
 
@@ -56,6 +58,17 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
         from robo.testing.fake_biped import FakeBiped     # bipedd's stand-in: no cameras, no demo agent
         adapter = FakeBiped(args.description, bus)
         args.no_cameras, args.demo_agent = True, False
+        if args.biped_fall is not None:
+            def fall(after: float = args.biped_fall) -> None:
+                import time
+                time.sleep(after)
+                adapter.tilt(0.72, -0.25)
+                adapter.faults.add("L_elbow")
+                adapter.batt_level = 1
+                adapter.bench_self("DISARMED_FALL", "torso past 45 deg")
+
+            import threading
+            threading.Thread(target=fall, name="fake-fall", daemon=True).start()
     else:
         adapter = FakeAdapter(args.description, bus, world=World())
     sources = []

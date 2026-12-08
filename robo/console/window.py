@@ -20,7 +20,7 @@ from robo import bus as busmod
 from robo.console import cameras, theme
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
-from robo.console.inputs import InputMixer, KeyboardState
+from robo.console.inputs import ChannelRoles, InputMixer, KeyboardState
 from robo.console.new_connection import FAILED, OPEN, NewConnectionDialog, Opening
 from robo.console.pad_binding import PadBinding
 from robo.console.safety_bar import SafetyBar
@@ -78,7 +78,8 @@ class ConsoleWindow(QMainWindow):
         self.bus = bus
         self.settings = settings or Settings(description.id)
         self.controller = controller or Controller(bus, description, role=pb.ROLE_HUMAN, label=label)
-        self.mapping = PadMapping.from_dict(self.settings.get("mapping", {}))
+        self.mapping = PadMapping.from_dict(self.settings.get("mapping", {}),
+                                            vertical_aim=ChannelRoles.of(description).vertical_aim)
         self.mixer = InputMixer(self.controller, float(self.settings.get("max_speed", 0.6)))
         self.motion_keys = {**MOTION_KEYS, **(STRAFE_KEYS if self.mixer.roles.strafe else {})}
         self.keyboard = KeyboardState()
@@ -637,7 +638,8 @@ class ConsoleWindow(QMainWindow):
         tip = "\n".join(t for t in (tip, mode, f"Last bench reason: {reason}" if reason else "") if t)
         self.bar.set_arm(c.can_arm, arm_next, state, colour, filled, tip)
         if arm.self_benched and robot is not True:
-            self.bench_notice.show_text("The robot benched itself" + (f" — {reason}" if reason else "")
+            # The event's text says why (bipedd's BENCHED: "the robot is BENCH with ARM held: VERDICT: reason").
+            self.bench_notice.show_text("The robot benched itself" + (f" — {arm.reason}" if arm.reason else "")
                                         + ". ARM again to re-arm.")
         else:
             self.bench_notice.hide()

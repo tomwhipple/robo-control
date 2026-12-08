@@ -158,9 +158,10 @@ def test_pad_sticks_drive_vx_vy_wz_and_the_aim_buttons_crouch(qtbot, wire, conso
     assert (m.channels["vx"], m.channels["vy"], m.channels["wz"]) == pytest.approx((0.6 * 0.7, 0.6 * 0.25, -0.6))
     for axis in ("lefty", "leftx", "rightx"):
         pad.move(axis, 0.0)
-    pad.press("dpright")               # crouch down
+    assert (console.mapping.pan_left, console.mapping.pan_right) == ("dpup", "dpdown"), "crouch is up / down"
+    pad.press("dpdown")                # crouch down
     qtbot.waitUntil(lambda: mine(wire, console)[-1].channels.get("crouch", 1.0) < 0.9, timeout=3000)
-    pad.release("dpright")
+    pad.release("dpdown")
     assert all(m.channels["arm"] == 0.0 for m in mine(wire, console))
 
 
@@ -234,6 +235,7 @@ def test_the_rovers_keys_are_unchanged(qtbot, monkeypatch, tmp_path):
         keys = dict(win.setup_tab.keys)
         assert "Z / C" not in keys and keys["Q / E"] == "pan left / right, 5° a press"
         assert "strafe" not in win.setup_tab.combos
+        assert (win.mapping.pan_left, win.mapping.pan_right) == ("dpleft", "dpright")
         win.take_control()
         qtbot.waitUntil(lambda: win.controller.holds_control, timeout=3000)
         qtbot.keyPress(win, K.Key_Z)
