@@ -38,8 +38,11 @@ def free_port() -> int:
 class Wire:
     """Construct with pytest's monkeypatch; every Bus made after start() connects to the adapter."""
 
-    def __init__(self, monkeypatch, description: str | Path = DEFAULT_DESCRIPTION, **adapter_kw) -> None:
+    def __init__(self, monkeypatch, description: str | Path = DEFAULT_DESCRIPTION, *,
+                 adapter_cls: type[FakeAdapter] = FakeAdapter, **adapter_kw) -> None:
+        """adapter_cls: the fake adapter to run (robo.testing.fake_biped.FakeBiped for the biped)."""
         self.mp = monkeypatch
+        self.adapter_cls = adapter_cls
         self.port = free_port()
         self.ns = f"t_{uuid.uuid4().hex[:10]}"
         self.endpoint = f"tcp/127.0.0.1:{self.port}"
@@ -66,7 +69,7 @@ class Wire:
                 self.endpoint = f"tcp/127.0.0.1:{self.port}"
         mp.setenv("ROBO_ZENOH_LISTEN", "tcp/127.0.0.1:0")
         mp.setenv("ROBO_ZENOH_CONNECT", self.endpoint)
-        self.adapter = FakeAdapter(self.description, self.adapter_bus, **self._adapter_kw).start()
+        self.adapter = self.adapter_cls(self.description, self.adapter_bus, **self._adapter_kw).start()
         return self
 
     def another_adapter(self, **adapter_kw) -> tuple[FakeAdapter, str]:
@@ -81,7 +84,7 @@ class Wire:
                 if attempt == 4:
                     raise
         self.buses.append(b)
-        adapter = FakeAdapter(self.description, b, **adapter_kw).start()
+        adapter = self.adapter_cls(self.description, b, **adapter_kw).start()
         self.extra.append(adapter)
         return adapter, endpoint
 

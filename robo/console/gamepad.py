@@ -211,7 +211,9 @@ class PadMapping:
     linear_invert: bool = True      # stick up reads negative; up = forward
     angular: str = "rightx"
     angular_invert: bool = True     # stick right reads positive; left = positive turn
-    single_stick: bool = False      # linear/angular on the left stick
+    single_stick: bool = False      # linear/angular on the left stick (and no sideways)
+    strafe: str = "leftx"           # sideways, on a robot that has it (`vy`)
+    strafe_invert: bool = True      # stick right reads positive; left = positive sideways
     pan_left: str = "dpleft"
     pan_right: str = "dpright"
     stop: str = "b"
@@ -234,7 +236,8 @@ class PadCommand:
     engaged: bool = False   # a motion axis is outside the deadzone: the sprung stick is the hold-to-drive
     forward: float = 0.0    # -1..1 before the speed scale
     turn: float = 0.0
-    pan_rate: float = 0.0   # channel units per second, + = towards the channel's max
+    strafe: float = 0.0     # -1..1, + = left; read only for a robot with a sideways channel
+    pan_rate: float = 0.0   # degrees per second of a 180-degree pan, + = towards the channel's max
     stop: bool = False      # rising edge
     take: bool = False      # rising edge
     home: bool = False      # rising edge
@@ -251,8 +254,9 @@ def _dz(v: float, deadzone: float) -> float:
 class PadReader:
     """Turns snapshots into commands, with edge detection for STOP, TAKE and HOME."""
 
-    def __init__(self, mapping: PadMapping) -> None:
+    def __init__(self, mapping: PadMapping, strafe: bool = False) -> None:
         self.mapping = mapping
+        self.strafe = strafe        # the robot has a sideways channel: read the sideways axis
         self._prev: dict[str, bool] = {}
 
     def reset(self) -> None:
@@ -271,13 +275,17 @@ class PadReader:
             home=home_now and not self._prev.get("home", False),
         )
         self._prev = {"stop": stop_now, "take": take_now, "home": home_now}
+        strafe = 0.0
         if m.single_stick:
             fwd, turn = -a.get("lefty", 0.0), -a.get("leftx", 0.0)
         else:
             fwd = a.get(m.linear, 0.0) * (-1 if m.linear_invert else 1)
             turn = a.get(m.angular, 0.0) * (-1 if m.angular_invert else 1)
+            if self.strafe and m.strafe not in (m.linear, m.angular):
+                strafe = a.get(m.strafe, 0.0) * (-1 if m.strafe_invert else 1)
         # Pan comes from the two pan buttons only: a stick that rests off centre must not aim the robot.
         cmd.pan_rate = (b.get(m.pan_left, False) - b.get(m.pan_right, False)) * m.pan_rate
         cmd.forward, cmd.turn = _dz(fwd, m.deadzone), _dz(turn, m.deadzone)
-        cmd.engaged = cmd.forward != 0.0 or cmd.turn != 0.0
+        cmd.strafe = _dz(strafe, m.deadzone)
+        cmd.engaged = cmd.forward != 0.0 or cmd.turn != 0.0 or cmd.strafe != 0.0
         return cmd

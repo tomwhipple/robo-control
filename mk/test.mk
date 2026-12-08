@@ -31,8 +31,11 @@ ROVER_LOCK = $(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checko
 
 test: host pytest ## every test in this repo: host, then pytest (the robots' own tests: robots-test)
 
-pytest: proto ## the Python tests (tests/) but the slow wander_sim ones: bus, controller and console rules on the wire, logger, crash reporting, launch; PYTEST_WORKERS=<n> sets the xdist workers (default 8, 0 = one process)
-	$(call run_pytest,$(ROVER_LOCK),-m 'not wander_sim and not playback_sim' tests)
+# PYTEST_ARGS: what pytest runs instead of all of tests/ (`PYTEST_ARGS="tests/test_controller.py -k arm"`).
+PYTEST_ARGS ?= tests
+
+pytest: proto ## the Python tests (tests/) but the slow wander_sim ones: bus, controller and console rules on the wire, logger, crash reporting, launch; PYTEST_WORKERS=<n> sets the xdist workers (default 8, 0 = one process); PYTEST_ARGS="<files> -k <expr>" a subset
+	$(call run_pytest,$(ROVER_LOCK),-m 'not wander_sim and not playback_sim' $(PYTEST_ARGS))
 
 host: core ## core/'s C++ tests, under ASan/UBSan
 	ctest --test-dir $(CORE_BUILD) --output-on-failure

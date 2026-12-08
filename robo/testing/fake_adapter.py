@@ -229,7 +229,9 @@ class FakeAdapter:
                 item = self._inbox.get(timeout=timeout)
             except queue.Empty:
                 item = None
-            if item is not None:
+            if item is not None and item[0] == "_call":
+                item[1]()               # a test's change to the fake robot, run on this thread
+            elif item is not None:
                 topic, msg = item
                 with self._lock:
                     self.received.append(Received(time.monotonic(), topic, msg))
