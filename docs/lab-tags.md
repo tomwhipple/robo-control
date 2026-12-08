@@ -122,8 +122,10 @@ video I/O stays off OpenCV's FFmpeg below. The image work (`robo.lab.vision`, `c
 the first interpreter that has `cv2.aruco`: `ROBO_VISION_PYTHON` if set, else robo-control's own Python, else the
 biped repo's venv (`../robot/.venv`). The bus side talks to it over a pipe (frames in, JSON out). Review
 conditions: video I/O never goes through OpenCV's bundled FFmpeg (`vision_env()` sets
-`OPENCV_VIDEOIO_PRIORITY_FFMPEG=0`), and a process that has imported `cv2` starts no child processes without a
-cleaned `LD_LIBRARY_PATH` (opencv-python#1268). The tests that need OpenCV are skipped where it is missing.
+`OPENCV_VIDEOIO_PRIORITY_FFMPEG=0`). The older rule that a process which has imported `cv2` must clean
+`LD_LIBRARY_PATH` before starting child processes (#42, opencv-python#1268) no longer applies: 5.1.0.95 fixed that
+bug, and both venvs on the lab server (robo-control's and the biped's) run it since 2026-12-08. The tests that need
+OpenCV are skipped where it is missing.
 
 ## Checks
 
