@@ -2,12 +2,121 @@
 that is armed), HOME, STOP."""
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                              QWidget)
 
 from robo.console import theme
 from robo.console.widgets import Cell, ElidedLabel, LevelBar, Pill, set_css
+
+_SEVERITY = {theme.BAD: 0, theme.WARN: 1}
+
+
+def flags_by_severity(flags: list[str]) -> list[str]:
+    """The flags the bar shows, worst first (faults, then limits, then the rest), each group in order."""
+    shown = [f for f in flags if theme.flag_colour(f) is not None]
+    return sorted(shown, key=lambda f: _SEVERITY.get(theme.flag_colour(f), 2))
+
+
+class FlagPills(QWidget):
+    """The Flags cell's pills, worst first, as many as fit; the rest counted in a "+n" pill, with every
+    flag in the tooltip. It asks for no more than its first pill and the count, so of the bar's cells it
+    is the one that gives way; with room it grows to show them all (never wider than that)."""
+
+    GAP = 4
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.none = QLabel("none", self)
+        self.none.setStyleSheet(f"color:{theme.MUTED}; font-size:13px;")
+        self.more = Pill("+0", theme.DIM, self)
+        self.more.hide()
+        self._measure = Pill("+0", theme.DIM, self)
+        self._measure.hide()
+        self.pills: list[Pill] = []
+        self.flags: list[str] = []
+
+    def set_flags(self, flags: list[str]) -> None:
+        for p in self.pills:
+            p.hide()
+            p.deleteLater()
+        self.flags = list(flags)
+        self.pills = [Pill(f, theme.flag_colour(f) or theme.DIM, self) for f in self.flags]
+        self.setToolTip("\n".join(self.flags))
+        self.setMaximumWidth(max(self.minimumSizeHint().width(), self.full_width()))
+        self.updateGeometry()
+        self._place()
+
+    def _more_width(self, n: int) -> int:
+        """The width of a "+n" pill, measured on a hidden one (the shown one keeps its text)."""
+        self._measure.set(f"+{n}", theme.DIM, filled=False)
+        return self._measure.sizeHint().width()
+
+    def full_width(self) -> int:
+        if not self.pills:
+            return self.none.sizeHint().width()
+        return sum(p.sizeHint().width() for p in self.pills) + self.GAP * (len(self.pills) - 1)
+
+    def _height(self) -> int:
+        return max([self.none.sizeHint().height(), self.more.sizeHint().height()]
+                   + [p.sizeHint().height() for p in self.pills])
+
+    def minimumSizeHint(self) -> QSize:
+        if not self.pills:
+            return QSize(self.none.sizeHint().width(), self._height())
+        if len(self.pills) == 1:
+            return QSize(self.pills[0].sizeHint().width(), self._height())
+        return QSize(self._more_width(len(self.pills)), self._height())   # at the least, "+n" for them all
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSizeHint()
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        self._place()
+
+    def shown(self) -> list[str]:
+        return [f for f, p in zip(self.flags, self.pills) if not p.isHidden()]
+
+    def _place(self) -> None:
+        h = self.height()
+        self.none.setVisible(not self.pills)
+        if not self.pills:
+            self.more.hide()
+            sz = self.none.sizeHint()
+            self.none.setGeometry(0, (h - sz.height()) // 2, sz.width(), sz.height())
+            return
+        n = len(self.pills)
+        k = n
+        if self.full_width() > self.width():
+            k = 0
+            for i in range(n - 1, 0, -1):
+                need = (sum(p.sizeHint().width() for p in self.pills[:i]) + self.GAP * i
+                        + self._more_width(n - i))
+                if need <= self.width():
+                    k = i
+                    break
+        x = 0
+        for i, p in enumerate(self.pills):
+            if i < k:
+                sz = p.sizeHint()
+                p.setGeometry(x, (h - sz.height()) // 2, sz.width(), sz.height())
+                p.show()
+                x += sz.width() + self.GAP
+            else:
+                p.hide()
+        if k < n:
+            # In the colour of the worst flag it stands for (the list is worst first): a fault never hides.
+            self.more.set(f"+{n - k}", theme.flag_colour(self.flags[k]) or theme.DIM, filled=False)
+            sz = self.more.sizeHint()
+            self.more.setGeometry(x, (h - sz.height()) // 2, sz.width(), sz.height())
+            self.more.setToolTip("Not shown here: " + ", ".join(self.flags[k:])
+                                 + "\n(every flag: the Flags cell's tooltip, and the Current state tab)")
+            self.more.show()
+            self.more.raise_()
+        else:
+            self.more.hide()
 
 
 def _value_label(size: int = 15, bold: bool = True, elide: bool = False) -> QLabel:
@@ -84,8 +193,9 @@ class SafetyBar(QFrame):
         lay.addWidget(state)
 
         # Text that says who and what gives way first in a narrow window (shortened with an ellipsis,
-        # the whole of it in the tooltip); pills and buttons keep their full width.
-        control = Cell("Control", floor=200)
+        # the whole of it in the tooltip); pills and buttons keep their full width. The holder's name and
+        # the pad's name `yield`: they grow to their whole text only from room the Flags cell leaves.
+        control = Cell("Control", floor=200, yields=True)
         ccol = QVBoxLayout()
         ccol.setSpacing(2)
         self.holder = _value_label(15, elide=True)
@@ -100,7 +210,7 @@ class SafetyBar(QFrame):
         self.take.setMinimumWidth(130)
         self.take.clicked.connect(self._take_or_release)
         control.body.addWidget(self.take)
-        lay.addWidget(control)
+        lay.addWidget(control, 3)
 
         link = Cell("Link")
         self.link = _value_label(15)
@@ -118,15 +228,17 @@ class SafetyBar(QFrame):
         pack.body.addLayout(pcol)
         lay.addWidget(pack)
 
-        flags = Cell("Flags", floor=108)
-        self.flags_row = QHBoxLayout()
-        self.flags_row.setSpacing(4)
-        flags.body.addLayout(self.flags_row)
+        # The flags give way first: the cell asks for one pill and a "+n" count, and takes whatever room
+        # the others leave, up to all its pills (stretch, capped by its maximum width).
+        flags = Cell("Flags", floor=64)
+        self.flag_pills = FlagPills()
+        flags.body.addWidget(self.flag_pills, 1)
         self._flags: tuple[str, ...] | None = None
         self.flags_cell = flags
-        lay.addWidget(flags)
+        lay.addWidget(flags, 100)       # spare room goes here first (up to its maximum), then the stretch
 
-        pad = Cell("Game controller")
+        # Never "GAME…": the short word when even the caption does not fit.
+        pad = Cell("Gamepad", short="Pad", yields=True)
         pcol2 = QVBoxLayout()
         pcol2.setSpacing(2)
         self.pad = _value_label(13, elide=True)
@@ -135,14 +247,16 @@ class SafetyBar(QFrame):
         pcol2.addWidget(self.pad)
         pcol2.addWidget(self.pad_sub)
         pad.body.addLayout(pcol2)
-        lay.addWidget(pad)
+        lay.addWidget(pad, 1)
+        self.pad_cell = pad
 
-        rec = Cell("Recording")
+        rec = Cell("Recording", yields=True)     # its pill never below its 9-character minimum
         self.rec = Pill("NO LOGGER", theme.WARN, elide_to=9)
         rec.body.addWidget(self.rec)
-        lay.addWidget(rec)
+        lay.addWidget(rec, 1)
+        # Room to spare goes by stretch, each cell up to its natural width: the flags first (100), then the
+        # holder's name (3), then the pad's and the recording's (1); what is left over stays at the right.
 
-        lay.addStretch(1)
         lay = outer
         # ARM / DISARM, for a robot with an `arm` channel: apart from the cells, like HOME and STOP, so it
         # is never cut off. The pill above it is the robot's own word (State.flags ARMED), not the setpoint.
@@ -182,6 +296,46 @@ class SafetyBar(QFrame):
         lay.addWidget(self.stop)
         self._holding = False
         self._fit_strip()
+        self.cells.installEventFilter(self)
+
+    def _beside_strip(self) -> int:
+        """What the bar takes beside the strip: ARM, HOME, STOP and the margins, all at their size hint
+        (the strip takes the give)."""
+        return self.layout().sizeHint().width() - self.strip.sizeHint().width()
+
+    def _cells_least(self) -> int:
+        """The cells at their smallest, the pad's caption at its short word."""
+        pad = self.pad_cell
+        short = pad.minimumSizeHint().width()
+        return self.cells.minimumSizeHint().width() - max(pad.minimumWidth(), short) + short
+
+    def needed_width(self) -> int:
+        """The width at which every cell is whole at its smallest beside ARM, HOME and STOP: the window
+        never goes below it (its text shortened, its flags down to a "+n", nothing cut off)."""
+        return self._beside_strip() + self._cells_least()
+
+    def _fit_pad_caption(self) -> None:
+        """The pad's whole caption ("GAMEPAD") is held open whenever the cells have room for it at
+        their smallest; only below that does it become its short word ("PAD"). Then the flags take the
+        room that is left, before the pad's and the holder's names."""
+        pad = self.pad_cell
+        short = pad.minimumSizeHint().width()
+        whole = pad.caption_width()
+        room = self.width() - self._beside_strip()
+        want = whole if room >= self._cells_least() - short + whole else 0
+        if pad.minimumWidth() != want:
+            pad.setMinimumWidth(want)
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        self._fit_pad_caption()
+
+    def eventFilter(self, obj, ev) -> bool:
+        # The cells' sizes settle after the bar's own resize (fonts and styles applied when shown, text
+        # set): fit the pad's caption again whenever they ask for a new layout.
+        if obj is self.cells and ev.type() == QEvent.Type.LayoutRequest:
+            self._fit_pad_caption()
+        return False
 
     def _fit_strip(self) -> None:
         self.strip.setFixedHeight(self.cells.sizeHint().height())
@@ -200,6 +354,7 @@ class SafetyBar(QFrame):
         else:
             self.mode.set(mode, theme.MODE_COLOURS.get(mode, theme.INFO))
             self.mode.setToolTip(theme.MODE_TEXT.get(mode, ""))
+        self._fit_pad_caption()
 
     def set_arm(self, enabled: bool, arm_next: bool, state: str, colour: str, filled: bool, tooltip: str) -> None:
         """The robot's arm state (`state`, in `colour`), and the button: ARM when `arm_next`, else DISARM."""
@@ -258,23 +413,20 @@ class SafetyBar(QFrame):
         self.pack_bar.setToolTip(f"{lo:.1f} V … {hi:.1f} V" + (f", nominal {nominal:.1f} V" if nominal else ""))
 
     def set_flags(self, flags: list[str]) -> None:
-        # MOVING is the state badge's job, ARMED the arm control's; this cell is for limits and faults.
-        flags = [f for f in flags if theme.flag_colour(f) is not None]
+        # MOVING is the state badge's job, ARMED the arm control's; this cell is for limits and faults,
+        # worst first. SLOWED is a limit acting (the firmware caps forward speed by range), not a fault: amber.
+        flags = flags_by_severity(flags)
         key = tuple(flags)
         if key == self._flags:
             return
         self._flags = key
-        while self.flags_row.count():
-            w = self.flags_row.takeAt(0).widget()
-            if w:
-                w.deleteLater()
-        if not flags:
-            none = QLabel("none")
-            none.setStyleSheet(f"color:{theme.MUTED}; font-size:13px;")
-            self.flags_row.addWidget(none)
-        for f in flags:
-            # SLOWED is a limit acting (the firmware caps forward speed by range), not a fault: amber.
-            self.flags_row.addWidget(Pill(f, theme.flag_colour(f) or theme.DIM))
+        self.flag_pills.set_flags(flags)
+        m = self.flags_cell.layout().contentsMargins()
+        self.flags_cell.setMaximumWidth(max(self.flags_cell.minimumSizeHint().width(),
+                                            self.flags_cell.sizeHint().width(),
+                                            self.flag_pills.full_width() + m.left() + m.right()))
+        self.flags_cell.setToolTip("\n".join(flags))
+        self._fit_pad_caption()
 
     def set_pad(self, text: str, sub: str, colour: str) -> None:
         self.pad.setText(text)

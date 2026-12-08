@@ -20,9 +20,11 @@ class ElidedLabel(QLabel):
     then carries the whole text as its tooltip. It asks for the full width and gives way down to
     `min_chars` characters, so a row of them shares out a narrow window instead of overlapping."""
 
-    def __init__(self, text: str = "", parent: QWidget | None = None, min_chars: int = 6) -> None:
+    def __init__(self, text: str = "", parent: QWidget | None = None, min_chars: int = 6, short: str = "") -> None:
         super().__init__(parent)
-        self._full, self._min_chars, self._tip = "", min_chars, ""
+        # `short`: a whole word to show instead of an ellipsis when the text does not fit (a caption's
+        # short form); it is then also the least the label asks for.
+        self._full, self._min_chars, self._tip, self._short = "", min_chars, "", short
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self.setText(text)
 
@@ -40,6 +42,8 @@ class ElidedLabel(QLabel):
 
     def _fit(self) -> None:
         shown = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideRight, max(self.width(), 1))
+        if shown != self._full and self._short:
+            shown = self._short
         super().setText(shown)
         super().setToolTip(self._full if shown != self._full else self._tip)
 
@@ -59,6 +63,8 @@ class ElidedLabel(QLabel):
 
     def minimumSizeHint(self) -> QSize:
         fm = self.fontMetrics()
+        if self._short:
+            return QSize(fm.horizontalAdvance(self._short) + 2, fm.height())
         return QSize(min(self.sizeHint().width(), fm.horizontalAdvance("x" * self._min_chars)), fm.height())
 
 
@@ -139,15 +145,20 @@ class Pill(QLabel):
 class Cell(QFrame):
     """A captioned block of the safety bar."""
 
-    def __init__(self, caption: str, parent: QWidget | None = None, first: bool = False, floor: int = 0) -> None:
+    def __init__(self, caption: str, parent: QWidget | None = None, first: bool = False, floor: int = 0,
+                 short: str = "", yields: bool = False) -> None:
         super().__init__(parent)
         self._floor = floor      # at least this wide, so the cell does not jump about as its text changes
+        # A cell whose text is only descriptive (who holds control, the pad's name) `yields`: it asks for
+        # no more than its whole caption, and grows towards its natural width (never past it) only from
+        # the room its row has spare (give it a stretch), after the cells that carry a state.
+        self._yields = yields
         if not first:
             self.setObjectName("cell")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 4, 10, 4)
         outer.setSpacing(4)
-        cap = ElidedLabel(caption.upper(), min_chars=4)
+        cap = ElidedLabel(caption.upper(), min_chars=4, short=short.upper())
         self._caption = cap
         cap.setObjectName("caption")
         outer.addWidget(cap)
@@ -158,13 +169,32 @@ class Cell(QFrame):
         outer.addStretch(1)
 
     # A floor, unlike setMinimumWidth, cannot undercut what the contents need.
-    def sizeHint(self) -> QSize:
+    def natural_size(self) -> QSize:
         hint = super().sizeHint()
         # The layout's own hint stops at what a short pill in the body can fill, and the caption, which
         # may shorten, does not hold it open: with room, the cell asks for its whole caption.
         m = self.layout().contentsMargins()
         caption = self._caption.sizeHint().width() + m.left() + m.right()
         return QSize(max(hint.width(), self._floor, caption), hint.height())
+
+    def caption_width(self) -> int:
+        """The cell's width with its whole caption."""
+        m = self.layout().contentsMargins()
+        return self._caption.sizeHint().width() + m.left() + m.right()
+
+    def sizeHint(self) -> QSize:
+        natural = self.natural_size()
+        if not self._yields:
+            return natural
+        return QSize(max(self.minimumSizeHint().width(), self.caption_width()), natural.height())
+
+    def event(self, ev) -> bool:
+        handled = super().event(ev)
+        if self._yields and ev.type() in (QEvent.Type.LayoutRequest, QEvent.Type.Polish):
+            cap = max(self.natural_size().width(), self.minimumSizeHint().width())
+            if self.maximumWidth() != cap:
+                self.setMaximumWidth(cap)
+        return handled
 
     def minimumSizeHint(self) -> QSize:
         hint = super().minimumSizeHint()

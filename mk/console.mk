@@ -40,10 +40,14 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-biped ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
 	$(PY) -m robo.testing.fake_session --description robo/testing/fake_biped.json -- --tab setup \
 	  --screenshot $(CONSOLE_SHOTS)/biped-setup.png --screenshot-after 4 --exit-after 5 || exit 1
-	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-biped ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
-	$(PY) -m robo.testing.fake_session --description robo/testing/fake_biped.json --biped-fall 5 -- --tab state \
-	  --press bar.take:2 --press bar.arm:3 \
-	  --screenshot $(CONSOLE_SHOTS)/biped-fallen.png --screenshot-after 8 --exit-after 9 || exit 1
+	# The fall at the default size and at the smallest (1220 asks for the window's minimum, which a robot
+	# with ARM raises a little): the safety bar at its most crowded.
+	for size in 1220x760 1440x900; do \
+	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-biped ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	  $(PY) -m robo.testing.fake_session --description robo/testing/fake_biped.json --biped-fall 5 -- --tab state \
+	    --size $$size --press bar.take:2 --press bar.arm:3 \
+	    --screenshot $(CONSOLE_SHOTS)/biped-fallen-$$size.png --screenshot-after 8 --exit-after 9 || exit 1; \
+	done
 
 tick-probe: proto ## measure the console's 20 Hz tick with its window active, in the background, minimised and hidden (ARGS="--phases ...")
 	$(PY) -m robo.testing.tick_probe $(ARGS)

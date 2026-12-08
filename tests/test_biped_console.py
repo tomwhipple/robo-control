@@ -99,6 +99,22 @@ def test_arm_button_needs_control_and_shows_the_robots_word(qtbot, wire, console
     assert [e.code for e in wire.adapter.events if e.code in ("ARMED", "BENCHED")] == ["ARMED", "BENCHED"]
 
 
+def test_at_its_minimum_width_the_bar_shows_every_cell_whole(qtbot, wire, console):
+    """The window never goes below what the bar needs with ARM beside HOME and STOP (its flags down to a
+    "+n"): at that width every cell is whole, none over another."""
+    assert console.minimumWidth() >= console.bar.needed_width() + 20
+    console.bar.set_flags(["DISARMED_FALL", "SERVO_ERR", "BATT_WARN"])
+    console.resize(console.minimumWidth(), console.minimumHeight())
+    qtbot.wait(150)
+    bar = console.bar
+    edge = bar.strip.mapTo(bar, bar.strip.rect().topRight()).x()
+    from robo.console.widgets import Cell
+    cells = [c for c in bar.cells.findChildren(Cell) if c.isVisible()]
+    rects = [c.geometry() for c in cells]
+    assert all(not a.intersects(b) for i, a in enumerate(rects) for b in rects[i + 1:])
+    assert all(c.mapTo(bar, c.rect().topRight()).x() <= edge for c in cells), "a cell is cut off"
+
+
 def test_arm_waits_for_a_state_after_the_take(qtbot, wire, console):
     wire.adapter.state_paused = True
     qtbot.wait(150)
@@ -241,6 +257,18 @@ def test_the_setup_tab_lists_sideways_and_crouch_and_no_arming_key(qtbot, consol
     assert keys["Q / E"].startswith("crouch up / down")
     assert any("ARM / DISARM" in what for what in keys.values())
     assert "strafe" in console.setup_tab.combos
+
+
+def test_every_key_tables_action_is_whole_at_the_minimum_window(qtbot, console):
+    console.resize(console.minimumWidth(), console.minimumHeight())
+    console.tabs.setCurrentWidget(console.setup_tab)
+    qtbot.wait(150)
+    table = console.setup_tab.keys_table
+    room = table.columnWidth(1) - 8          # the cell's padding
+    fm = table.fontMetrics()
+    long = [table.item(r, 1).text() for r in range(table.rowCount())
+            if fm.horizontalAdvance(table.item(r, 1).text()) > room]
+    assert long == [], f"cut off in a {room} px column"
 
 
 def test_the_rovers_keys_are_unchanged(qtbot, monkeypatch, tmp_path):
