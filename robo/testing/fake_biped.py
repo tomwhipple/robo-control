@@ -1,4 +1,4 @@
-"""A test double of the biped's adapter, `bipedd`, on the bus (docs/interfaces.md §6; the biped repo's
+"""A test double of the biped's adapter, `bipedd`, on the bus (docs/interfaces.md §5a; the biped repo's
 pi/bipedd/README.md is the real contract), for wire tests and manual console runs without the biped repo.
 
 It keeps the adapter-side control rules of the rover's fake (robo/testing/fake_adapter.py: the lease, the
