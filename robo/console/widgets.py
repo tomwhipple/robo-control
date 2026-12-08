@@ -99,6 +99,8 @@ class Pill(QLabel):
 
     def setToolTip(self, tip: str) -> None:
         self._tip = tip
+        if not self._elide_to:
+            super().setToolTip(tip)
         self._fit()
 
     def _chrome(self) -> int:

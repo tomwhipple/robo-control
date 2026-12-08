@@ -19,15 +19,18 @@ CROWDED = dict(mode="LOW_PACK", holder=("console tw@Toms-MacBook-Pro-26", "human
                pad=("Xbox One Wireless Controller", "bound · dead-man RB"), rec="Recording 20261129-194733Z-rover")
 
 
-def make_bar(qtbot, width: int, content: dict) -> SafetyBar:
+def make_bar(qtbot, width: int, content: dict, arm: bool = False) -> SafetyBar:
+    """arm: the biped's bar, with its ARM control (armed, so the button says DISARM, the wider word)."""
     host = QWidget()
     qtbot.addWidget(host)
     lay = QHBoxLayout(host)
     lay.setContentsMargins(0, 0, 0, 0)
-    bar = SafetyBar("Rover", "rover", "diff_drive")
+    bar = SafetyBar(*(("Biped", "biped", "biped") if arm else ("Rover", "rover", "diff_drive")), arm=arm)
     lay.addWidget(bar)
     bar.host = host      # the test owns the window through the bar it gets back
     bar.set_simulated(True)      # the SIM pill, the widest the robot cell gets
+    if arm:
+        bar.set_arm(True, False, "ARMED", theme.OK, True, "Disarm")
     bar.set_mode(content["mode"])
     bar.set_home(False, "", True)
     bar.set_control(*content["holder"], theme.MUTED, False)
@@ -73,6 +76,50 @@ def test_nothing_is_drawn_over_anything_else(qtbot, width, content):
     for w, _ in shown(bar):
         if isinstance(w, QPushButton) or (isinstance(w, Pill) and whole(bar, w)):
             assert w.width() >= w.minimumSizeHint().width(), f"{w.text()!r} is squeezed"
+
+
+BIPED = dict(mode="STAND", holder=("console tw@Toms-MacBook-Pro-26", "human · since 12:41:07"),
+             flags=["RUN", "PWR_LITE", "PWR_SERVO_EN", "ARMED", "BATT_WARN", "SERVO_ERR"],
+             pad=("Xbox One Wireless Controller", "bound · dead-man RB"), rec="idle — not recording")
+
+
+@pytest.mark.parametrize("width", [ConsoleWindow.MIN_WIDTH - WINDOW_MARGINS, 1440 - WINDOW_MARGINS, 1900])
+def test_the_arm_control_has_its_own_place_and_nothing_overlaps(qtbot, width):
+    bar = make_bar(qtbot, width, BIPED, arm=True)
+    assert overlaps(bar) == []
+    for w in (bar.stop, bar.home, bar.arm, bar.arm_state):
+        assert whole(bar, w), f"{w.text()!r} is cut off"
+    assert bar.arm.text() == "DISARM" and bar.arm_state.text() == "ARMED"
+    assert bar.arm.width() >= bar.arm.minimumSizeHint().width()
+    # ARM is outside the cells strip, apart from STOP and HOME, never inside a cell that can be squeezed.
+    assert not bar.cells.isAncestorOf(bar.arm)
+    assert bar.arm.mapTo(bar, QPoint(0, 0)).x() + bar.arm.width() < bar.home.mapTo(bar, QPoint(0, 0)).x()
+
+
+def test_the_biped_flags_shown_are_the_ones_that_matter(qtbot):
+    bar = make_bar(qtbot, 1900, BIPED, arm=True)
+    pills = {p.text(): p for p in bar.cells.findChildren(Pill) if p.isVisible() and p is not bar.rec}
+    assert "ARMED" not in pills and "RUN" not in pills and "PWR_LITE" not in pills, "shown elsewhere or routine"
+    assert f"background:{theme.WARN}" in pills["BATT_WARN"].styleSheet()
+    assert f"background:{theme.BAD}" in pills["SERVO_ERR"].styleSheet()
+
+
+@pytest.mark.parametrize("mode,colour", [("BENCH", None), ("LIVE", theme.OK), ("STAND", theme.INFO),
+                                         ("RELAX", theme.WARN), ("VLAND", theme.WARN), ("ESTOP", theme.BAD),
+                                         ("VSAFE", theme.BAD), ("FALLEN", theme.BAD), ("IDLE", None),
+                                         ("MOVING", None), ("LOW_PACK", None)])
+def test_every_mode_has_a_colour_and_words(qtbot, mode, colour):
+    assert mode in theme.MODE_COLOURS and theme.MODE_TEXT.get(mode)
+    if colour is not None:
+        assert theme.MODE_COLOURS[mode] == colour
+    bar = make_bar(qtbot, 1440 - WINDOW_MARGINS, dict(TYPICAL, mode=mode), arm=True)
+    assert bar.mode.text() == mode and bar.mode.toolTip() == theme.MODE_TEXT[mode]
+
+
+def test_the_rovers_bar_has_no_arm_control(qtbot):
+    bar = make_bar(qtbot, 1000, TYPICAL)
+    assert bar.arm is None and bar.arm_state is None
+    bar.set_arm(True, True, "ARMED", theme.OK, True, "")      # harmless on a robot without arming
 
 
 def test_slowed_is_a_limit_in_amber_not_a_fault_in_red(qtbot):

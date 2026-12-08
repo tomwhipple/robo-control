@@ -21,8 +21,52 @@ IDLE_FILL = "#4b5263"
 SIM = "#a78bfa"
 HOME = "#2dd4bf"        # the HOME command and the at-home indicator
 
+ARM = "#f59e0b"         # the ARM / DISARM control: making a robot live is not a STOP and not a HOME
+
+# State.mode: the rover's (roverd) and the biped's link states (bipedd). Green = driving, grey = at rest,
+# blue = armed and holding, amber = a limit or a wind-down, red = stopped hard, fallen, no link.
 MODE_COLOURS = {"IDLE": "#64748b", "MOVING": OK, "LOW_PACK": BAD, "NO_LINK": BAD,
-                "NO DATA": BAD}
+                "NO DATA": BAD,
+                "BENCH": "#64748b", "LIVE": OK, "STAND": INFO, "RELAX": WARN, "VLAND": WARN,
+                "ESTOP": BAD, "VSAFE": BAD, "FALLEN": BAD}
+# What each mode means, for the State pill's tooltip.
+MODE_TEXT = {
+    "IDLE": "stopped, ready to drive",
+    "MOVING": "driving",
+    "LOW_PACK": "the pack is below its minimum: nothing drives",
+    "NO_LINK": "the adapter hears nothing from the robot's control board",
+    "BENCH": "benched: not armed, the link commands nothing (ARM to walk)",
+    "LIVE": "armed and walking on the commands",
+    "STAND": "armed, standing: no command for 250 ms, or none yet since arming",
+    "RELAX": "armed, relaxing: no command for 5 s, the servos let go",
+    "ESTOP": "E-stopped: torque released (take control again, then ARM)",
+    "VLAND": "battery guard: landing, the robot is lowering itself",
+    "VSAFE": "battery guard: safe, the robot has stopped on a flat pack",
+    "FALLEN": "fallen: torque off, the run is over",
+}
+
+
+def flag_colour(flag: str) -> str | None:
+    """A State flag's pill colour, or None for a flag the bar does not show (what another cell already
+    says, or a state that is fine). Red: a fault or a refusal; amber: a limit acting; grey: the rest."""
+    if flag in HIDDEN_FLAGS:
+        return None
+    if flag in BAD_FLAGS or "FAULT" in flag or flag.startswith("REFUSED_"):
+        return BAD
+    if flag in WARN_FLAGS:
+        return WARN
+    return DIM
+
+
+# MOVING is the state badge's, ARMED the arm control's; RUN, CAL_OK, ACCEPTED and the power board's
+# normal bits (bipedd) say that all is well.
+HIDDEN_FLAGS = frozenset({"MOVING", "ARMED", "RUN", "CAL_OK", "ACCEPTED", "NONE", "PWR_LITE", "PWR_SERVO_EN",
+                          "PWR_RAIL_VALID"})
+BAD_FLAGS = frozenset({"LOW_PACK", "ESTOP", "PWR_ESTOP", "PWR_ESTOP_LATCHED", "SERVO_ERR", "NO_BOARD", "NO_CAL",
+                       "BATT_SAFE", "DISARMED_FALL", "DISARMED_FLAIL", "RAIL_DOWN", "HOME_NO_CAL",
+                       "HOME_LOW_BATT", "HOME_BUS_FAILED", "HOME_NOT_REACHED"})
+# SLOWED: the rover's firmware capping forward speed by range, a limit, not a fault.
+WARN_FLAGS = frozenset({"SLOWED", "BATT_WARN", "BATT_LANDING", "STOPPED", "HOMING", "HOME_PENDING"})
 
 
 def qc(hex_colour: str, alpha: int = 255) -> QColor:
@@ -56,6 +100,11 @@ QFrame#safetybar QPushButton#home {{ background: #16302d; border: 2px solid {HOM
 QFrame#safetybar QPushButton#home:hover {{ background: #1c3f3a; }}
 QFrame#safetybar QPushButton#home:pressed {{ background: #0f2421; }}
 QFrame#safetybar QPushButton#home:disabled {{ background: {PANEL_2}; border-color: {BORDER}; color: {DIM}; }}
+QFrame#safetybar QPushButton#arm {{ background: #33270b; border: 2px solid {ARM}; border-radius: 8px; color: {ARM};
+                   font-size: 15px; font-weight: 800; letter-spacing: 1px; padding: 4px 10px; }}
+QFrame#safetybar QPushButton#arm:hover {{ background: #45340f; }}
+QFrame#safetybar QPushButton#arm:pressed {{ background: #241b08; }}
+QFrame#safetybar QPushButton#arm:disabled {{ background: {PANEL_2}; border-color: {BORDER}; color: {DIM}; }}
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ background: {PANEL_2}; border: 1px solid {BORDER};
               border-radius: 5px; padding: 5px 8px; selection-background-color: {INFO}; }}
 QLineEdit:focus, QComboBox:focus {{ border-color: {INFO}; }}
