@@ -42,6 +42,8 @@ UI_REFRESH_MS = 100
 K = Qt.Key
 MOTION_KEYS = {K.Key_W: "forward", K.Key_Up: "forward", K.Key_S: "back", K.Key_Down: "back",
                K.Key_A: "left", K.Key_Left: "left", K.Key_D: "right", K.Key_Right: "right"}
+# Sideways, for a robot that has it (a `vy` channel): below A and D.
+STRAFE_KEYS = {K.Key_Z: "strafe_left", K.Key_C: "strafe_right"}
 TEXT_WIDGETS = (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)
 
 
@@ -78,10 +80,11 @@ class ConsoleWindow(QMainWindow):
         self.controller = controller or Controller(bus, description, role=pb.ROLE_HUMAN, label=label)
         self.mapping = PadMapping.from_dict(self.settings.get("mapping", {}))
         self.mixer = InputMixer(self.controller, float(self.settings.get("max_speed", 0.6)))
+        self.motion_keys = {**MOTION_KEYS, **(STRAFE_KEYS if self.mixer.roles.strafe else {})}
         self.keyboard = KeyboardState()
         self.binding = PadBinding(pad_backend if pad_backend is not None else open_backend(), self.settings,
                                   description.id)
-        self.pad_reader = PadReader(self.mapping)
+        self.pad_reader = PadReader(self.mapping, strafe=bool(self.mixer.roles.strafe))
         self.pad_snapshot = None
         self.pad_engaged = False
         self._pad_was_bound: str | None = None
@@ -115,16 +118,18 @@ class ConsoleWindow(QMainWindow):
         lay = QVBoxLayout(central)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
-        self.bar = SafetyBar(description.name, description.id, description.kind)
+        self.bar = SafetyBar(description.name, description.id, description.kind, arm=self.controller.has_arm)
         lay.addWidget(self.bar)
         self.stop_notice = Notice(theme.BAD, "TAKE CONTROL  (T)")
         self.preempt_notice = Notice(theme.WARN, "TAKE CONTROL  (T)")
+        self.bench_notice = Notice(theme.WARN, dismissable=True)    # the robot benched itself while armed
+        self.bench_notice.dismissed.connect(self.controller.clear_self_benched)
         self.pad_notice = Notice(theme.WARN, dismissable=True)
         self.crash_notice = Notice(theme.BAD, dismissable=True)
         self.open_notice = Notice(theme.INFO)          # a window being opened from a closed New Connection dialog
         self.open_failed_notice = Notice(theme.WARN, dismissable=True)
-        for n in (self.stop_notice, self.preempt_notice, self.pad_notice, self.crash_notice, self.open_notice,
-                  self.open_failed_notice):
+        for n in (self.stop_notice, self.preempt_notice, self.bench_notice, self.pad_notice, self.crash_notice,
+                  self.open_notice, self.open_failed_notice):
             lay.addWidget(n)
         self.stop_notice.action.connect(self.take_control)
         self.preempt_notice.action.connect(self.take_control)
@@ -161,6 +166,7 @@ class ConsoleWindow(QMainWindow):
 
         self.bar.stop_clicked.connect(lambda: self.stop("STOP button"))
         self.bar.home_clicked.connect(self.home)
+        self.bar.arm_clicked.connect(self.toggle_arm)
         self.bar.take_clicked.connect(self.take_control)
         self.bar.release_clicked.connect(self.release_control)
         self.crash_reported.connect(self._on_crash)
@@ -226,6 +232,13 @@ class ConsoleWindow(QMainWindow):
 
     def home(self) -> None:
         self.controller.home()
+
+    def toggle_arm(self) -> None:
+        """The ARM / DISARM button: ARM while the robot is not armed (nor asked to be), else DISARM."""
+        st = self.controller.arm_status()
+        if st is not None:
+            self.controller.set_arm(not (st.robot_armed or st.pending))
+            self.refresh()
 
     def release_control(self) -> None:
         self.controller.release()
@@ -404,8 +417,8 @@ class ConsoleWindow(QMainWindow):
                 self.stop("Esc key")
             return True
         if typing:
-            if not down and key in MOTION_KEYS:
-                self.keyboard.release(MOTION_KEYS[key])
+            if not down and key in self.motion_keys:
+                self.keyboard.release(self.motion_keys[key])
             return False
         if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier
                    | Qt.KeyboardModifier.AltModifier):
@@ -414,9 +427,9 @@ class ConsoleWindow(QMainWindow):
             if down and not ev.isAutoRepeat():
                 self.stop("Space key")
             return True
-        if key in MOTION_KEYS:
+        if key in self.motion_keys:
             if not ev.isAutoRepeat():
-                (self.keyboard.press if down else self.keyboard.release)(MOTION_KEYS[key])
+                (self.keyboard.press if down else self.keyboard.release)(self.motion_keys[key])
             return True
         if key in (K.Key_Q, K.Key_E):
             if down:
@@ -548,6 +561,7 @@ class ConsoleWindow(QMainWindow):
         else:
             why = "Take the robot to its home state (H): motion stops and positions return to home"
         self.bar.set_home(c.can_home, why, bool(st and fresh and st.at_home))
+        self._refresh_arm(fresh, holding, cs)
         if cs is not None and cs.stopped:
             self.stop_notice.show_text("STOPPED — take control to resume")
         else:
@@ -592,6 +606,41 @@ class ConsoleWindow(QMainWindow):
         self._refreshes += 1
         if self.tabs.currentWidget() is self.setup_tab and self._refreshes % 5 == 0:
             self.setup_tab.refresh_pads()
+
+    def _refresh_arm(self, fresh: bool, holding: bool, cs: pb.ControlState | None) -> None:
+        """The ARM control shows the robot's word (State.flags ARMED, State.mode), never the setpoint."""
+        c = self.controller
+        arm = c.arm_status()
+        if arm is None:
+            return
+        robot = arm.robot_armed if fresh else None
+        if robot is None:
+            state, colour, filled = "NO DATA", theme.BAD, False
+        elif robot:
+            state, colour, filled = "ARMED", theme.OK, True
+        elif arm.pending:
+            state, colour, filled = "ARMING…", theme.WARN, False
+        else:
+            state, colour, filled = "BENCHED", theme.MUTED, False
+        arm_next = not (robot or arm.pending)
+        reason = f"{arm.reason_code}: {arm.reason}" if arm.reason_code else ""
+        if not holding:
+            tip = "Take control to arm or disarm the robot"
+        elif cs is not None and cs.stopped:
+            tip = "A stop is latched (it benched the robot): take control again to clear it, then ARM"
+        elif arm_next:
+            tip = ("Arm the robot: it stands, then walks on the motion inputs. Only this button arms; "
+                   "no key or pad button does")
+        else:
+            tip = "Disarm: the robot benches (its run ends; the link commands nothing)"
+        mode = f"State: {arm.mode}" if fresh and arm.mode else ""
+        tip = "\n".join(t for t in (tip, mode, f"Last bench reason: {reason}" if reason else "") if t)
+        self.bar.set_arm(c.can_arm, arm_next, state, colour, filled, tip)
+        if arm.self_benched and robot is not True:
+            self.bench_notice.show_text("The robot benched itself" + (f" — {reason}" if reason else "")
+                                        + ". ARM again to re-arm.")
+        else:
+            self.bench_notice.hide()
 
     # -- shutdown ----------------------------------------------------------------------------------
     def shutdown(self) -> None:

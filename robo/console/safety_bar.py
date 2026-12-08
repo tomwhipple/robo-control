@@ -1,4 +1,5 @@
-"""The always-visible bar: robot, state, control, link, pack, flags, game controller, recording, HOME, STOP."""
+"""The always-visible bar: robot, state, control, link, pack, flags, game controller, recording, ARM (a robot
+that is armed), HOME, STOP."""
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -20,8 +21,10 @@ class SafetyBar(QFrame):
     home_clicked = pyqtSignal()
     take_clicked = pyqtSignal()
     release_clicked = pyqtSignal()
+    arm_clicked = pyqtSignal()
 
-    def __init__(self, robot_name: str, robot_id: str, kind: str, parent: QWidget | None = None) -> None:
+    def __init__(self, robot_name: str, robot_id: str, kind: str, parent: QWidget | None = None, *,
+                 arm: bool = False) -> None:
         super().__init__(parent)
         self.setObjectName("safetybar")
         outer = QHBoxLayout(self)
@@ -141,6 +144,26 @@ class SafetyBar(QFrame):
 
         lay.addStretch(1)
         lay = outer
+        # ARM / DISARM, for a robot with an `arm` channel: apart from the cells, like HOME and STOP, so it
+        # is never cut off. The pill above it is the robot's own word (State.flags ARMED), not the setpoint.
+        self.arm: QPushButton | None = None
+        self.arm_state: Pill | None = None
+        if arm:
+            acol = QVBoxLayout()
+            acol.setSpacing(3)
+            acol.setContentsMargins(0, 0, 0, 0)
+            self.arm_state = Pill("NO DATA", theme.BAD, size=10, floor=86)
+            acol.addWidget(self.arm_state, 0, Qt.AlignmentFlag.AlignHCenter)
+            self.arm = QPushButton("ARM")
+            self.arm.setObjectName("arm")
+            self.arm.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.arm.setMinimumSize(96, 36)
+            self.arm.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            self.arm.clicked.connect(self.arm_clicked)
+            self.arm.setEnabled(False)
+            acol.addWidget(self.arm, 0, Qt.AlignmentFlag.AlignHCenter)
+            lay.addLayout(acol)
+            lay.addSpacing(12)
         self.home = QPushButton("HOME")
         self.home.setObjectName("home")
         self.home.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -173,8 +196,24 @@ class SafetyBar(QFrame):
     def set_mode(self, mode: str | None) -> None:
         if mode is None:
             self.mode.set("NO DATA", theme.BAD, filled=False)
+            self.mode.setToolTip("no State from the robot for a second")
         else:
             self.mode.set(mode, theme.MODE_COLOURS.get(mode, theme.INFO))
+            self.mode.setToolTip(theme.MODE_TEXT.get(mode, ""))
+
+    def set_arm(self, enabled: bool, arm_next: bool, state: str, colour: str, filled: bool, tooltip: str) -> None:
+        """The robot's arm state (`state`, in `colour`), and the button: ARM when `arm_next`, else DISARM."""
+        if self.arm is None or self.arm_state is None:
+            return
+        self.arm_state.set(state, colour, filled)
+        text = "ARM" if arm_next else "DISARM"
+        if self.arm.text() != text:
+            self.arm.setText(text)
+        if self.arm.isEnabled() != enabled:
+            self.arm.setEnabled(enabled)
+        if self.arm.toolTip() != tooltip:
+            self.arm.setToolTip(tooltip)
+            self.arm_state.setToolTip(tooltip)
 
     def set_control(self, text: str, sub: str, colour: str, holding: bool) -> None:
         self.holder.setText(text)
@@ -219,8 +258,8 @@ class SafetyBar(QFrame):
         self.pack_bar.setToolTip(f"{lo:.1f} V … {hi:.1f} V" + (f", nominal {nominal:.1f} V" if nominal else ""))
 
     def set_flags(self, flags: list[str]) -> None:
-        # MOVING is the state badge's job; this cell is for limits and faults.
-        flags = [f for f in flags if f != "MOVING"]
+        # MOVING is the state badge's job, ARMED the arm control's; this cell is for limits and faults.
+        flags = [f for f in flags if theme.flag_colour(f) is not None]
         key = tuple(flags)
         if key == self._flags:
             return
@@ -235,8 +274,7 @@ class SafetyBar(QFrame):
             self.flags_row.addWidget(none)
         for f in flags:
             # SLOWED is a limit acting (the firmware caps forward speed by range), not a fault: amber.
-            colour = theme.BAD if f in ("LOW_PACK",) or "FAULT" in f else theme.WARN if f == "SLOWED" else theme.DIM
-            self.flags_row.addWidget(Pill(f, colour))
+            self.flags_row.addWidget(Pill(f, theme.flag_colour(f) or theme.DIM))
 
     def set_pad(self, text: str, sub: str, colour: str) -> None:
         self.pad.setText(text)

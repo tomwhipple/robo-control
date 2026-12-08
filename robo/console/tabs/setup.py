@@ -14,6 +14,7 @@ from robo.console import theme
 from robo.console.connection import RobotConnectionBox
 from robo.console.gamepad import (AXES, BUTTONS, DEFAULT_LABELS, LABEL_SETS, PadMapping, axis_labels,
                                   button_labels)
+from robo.console.inputs import ChannelRoles
 from robo.console.pad_binding import PadBinding
 from robo.console.widgets import Notice
 from robo.console.pad_view import DEFAULT_LAYOUT, LAYOUTS, PadView
@@ -25,6 +26,24 @@ KEYS = [("W / ↑", "forward"), ("S / ↓", "back"), ("A / ←", "turn left"), (
         ("Space / Esc", "STOP (Esc also while typing)"), ("T", "take control"), ("R", "release control"),
         ("H", "HOME (needs control)"),
         ("⌘N" if sys.platform == "darwin" else "Ctrl+N", "New Connection…")]
+
+
+def keys_for(roles: ChannelRoles, has_arm: bool = False) -> list[tuple[str, str]]:
+    """The key table for a robot: sideways only where it has a sideways channel, Q / E for its aim."""
+    out = []
+    for k, what in KEYS:
+        if k == "Q / E":
+            if roles.aim == "pan":
+                out.append((k, what))
+            elif roles.aim:
+                out.append((k, f"{roles.aim} up / down, 1/36 of its range a press"))
+            continue
+        out.append((k, what))
+        if k == "D / →" and roles.strafe:
+            out.append(("Z / C", "sideways left / right"))
+    if has_arm:
+        out.append(("—", "ARM / DISARM: the safety bar's button only, never a key"))
+    return out
 
 
 ROW_H = 22     # a key-table row; compact so the KEYBOARD panel fits the console's minimum window
@@ -112,6 +131,8 @@ class SetupTab(QWidget):
                  usb_scanner: UsbScanner | None = None, config_base: Path | None = None) -> None:
         super().__init__(parent)
         self.binding, self.mapping, self.controller = binding, mapping, controller
+        self.roles = ChannelRoles.of(controller.description)
+        self.keys = keys_for(self.roles, controller.has_arm)
         self._pad_keys: list[str] = []
         self._loading = False
         self._labels = labels if labels in LABEL_SETS else DEFAULT_LABELS
@@ -218,8 +239,19 @@ class SetupTab(QWidget):
         self.ang_inv.toggled.connect(lambda v: self._set("angular_invert", v))
         ang.addWidget(self.ang_inv)
         form.addRow("Turn", ang)
-        form.addRow("Pan left", combo("pan_left", BUTTONS, bl_))
-        form.addRow("Pan right", combo("pan_right", BUTTONS, bl_))
+        self.strafe_inv: QCheckBox | None = None
+        if self.roles.strafe:
+            side = QHBoxLayout()
+            side.addWidget(combo("strafe", AXES, al_), 1)
+            self.strafe_inv = QCheckBox("invert")
+            self.strafe_inv.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.strafe_inv.toggled.connect(lambda v: self._set("strafe_invert", v))
+            side.addWidget(self.strafe_inv)
+            form.addRow("Sideways", side)
+        aim = "Pan" if self.roles.aim in ("pan", None) else self.roles.aim.capitalize()
+        ends = ("left", "right") if aim == "Pan" else ("up", "down")
+        form.addRow(f"{aim} {ends[0]}", combo("pan_left", BUTTONS, bl_))
+        form.addRow(f"{aim} {ends[1]}", combo("pan_right", BUTTONS, bl_))
         form.addRow("STOP", combo("stop", BUTTONS, bl_))
         form.addRow("Take control", combo("take", BUTTONS, bl_))
         form.addRow("Home", combo("home", BUTTONS, bl_))
@@ -256,7 +288,7 @@ class SetupTab(QWidget):
         right.setSpacing(8)
         kb = self.keys_panel = QGroupBox("KEYBOARD")
         kl = QVBoxLayout(kb)
-        table = self.keys_table = QTableWidget(len(KEYS), 2)
+        table = self.keys_table = QTableWidget(len(self.keys), 2)
         table.horizontalHeader().hide()
         table.verticalHeader().hide()
         table.setShowGrid(False)
@@ -266,7 +298,7 @@ class SetupTab(QWidget):
         table.verticalHeader().setDefaultSectionSize(ROW_H)
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setStretchLastSection(True)
-        for r, (k, what) in enumerate(KEYS):
+        for r, (k, what) in enumerate(self.keys):
             a = QTableWidgetItem(k)
             a.setFont(theme.mono_font(12))
             table.setItem(r, 0, a)
@@ -274,7 +306,7 @@ class SetupTab(QWidget):
         # As tall as its rows when there is room; in a short window it gives way and scrolls, so the
         # caption below it is never drawn over its last rows.
         table.setSizeAdjustPolicy(QAbstractItemView.SizeAdjustPolicy.AdjustToContents)
-        table.setMaximumHeight(ROW_H * len(KEYS) + 6)
+        table.setMaximumHeight(ROW_H * len(self.keys) + 6)
         table.setMinimumHeight(ROW_H * 3 + 6)
         table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -305,6 +337,8 @@ class SetupTab(QWidget):
         self.layout_combo.setCurrentIndex(1 if m.single_stick else 0)
         self.lin_inv.setChecked(m.linear_invert)
         self.ang_inv.setChecked(m.angular_invert)
+        if self.strafe_inv is not None:
+            self.strafe_inv.setChecked(m.strafe_invert)
         self.deadzone.setValue(round(m.deadzone * 100))
         self.speed.setValue(round(max_speed * 100))
         self._deadzone(self.deadzone.value())
@@ -323,10 +357,12 @@ class SetupTab(QWidget):
 
     def _sync_enabled(self) -> None:
         single = self.mapping.single_stick
-        for f in ("linear", "angular"):
-            self.combos[f].setEnabled(not single)
-        self.lin_inv.setEnabled(not single)
-        self.ang_inv.setEnabled(not single)
+        for f in ("linear", "angular", "strafe"):
+            if f in self.combos:
+                self.combos[f].setEnabled(not single)
+        for box in (self.lin_inv, self.ang_inv, self.strafe_inv):
+            if box is not None:
+                box.setEnabled(not single)
 
     def _highlight(self) -> None:
         m = self.mapping
@@ -334,7 +370,8 @@ class SetupTab(QWidget):
         v.highlight = {m.stop: theme.BAD, m.take: theme.INFO}
         v.role_names = {m.stop: "STOP", m.take: "take control"}
         v.highlight.update({m.pan_left: theme.COMMANDED, m.pan_right: theme.COMMANDED, m.home: theme.HOME})
-        v.role_names.update({m.pan_left: "pan", m.pan_right: "pan", m.home: "home"})
+        aim = self.roles.aim or "pan"
+        v.role_names.update({m.pan_left: aim, m.pan_right: aim, m.home: "home"})
         v.update()
 
     def _look(self) -> None:
