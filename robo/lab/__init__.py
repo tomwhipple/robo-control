@@ -37,8 +37,8 @@ def _has_cv2(python: str) -> bool:
 
 def vision_python() -> str | None:
     """An interpreter with OpenCV (cv2.aruco): `ROBO_VISION_PYTHON` if set; else this one if it has it; else the
-    biped repo's venv. robo-control's own venv has opencv-python-headless 5.0.0.93 since its dependency review
-    (~/code/claude-runs/reviews/robo-control-42-opencv.review.md on the lab server; docs/lab-tags.md)."""
+    biped repo's venv. robo-control's own venv has opencv-python-headless 5.1.0.95 since its dependency review
+    (~/code/claude-runs/reviews/robo-control-69-opencv51.review.md on the lab server; docs/lab-tags.md)."""
     env = os.environ.get("ROBO_VISION_PYTHON")
     if env:
         return env if _has_cv2(env) else None

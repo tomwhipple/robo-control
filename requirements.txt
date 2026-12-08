@@ -8,7 +8,7 @@ mcap-protobuf-support
 protobuf>=7.36.2,<7.37
 rerun-sdk
 numpy
-opencv-python-headless==5.0.0.93  # lab tags (#42); install from the reviewed hash-pinned file, see docs/lab-tags.md
+opencv-python-headless==5.1.0.95  # lab tags (#42, #69); install from the reviewed hash-pinned file, see docs/lab-tags.md
 pillow
 pytest==9.1.1    # pinned: pytest 9.2.0 silently breaks `--dist loadgroup`,
                  # pytest-dev/pytest-xdist #1386/#1407; unpin only once a

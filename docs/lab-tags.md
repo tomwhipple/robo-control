@@ -112,9 +112,12 @@ of the distance from tag 20. On the real 11-16 biped frames (1080p) the pipeline
 numbers: tags 11 and 12 together reproject at 7.7 px under the nominal torso mounts (rejected, as the biped's
 `calibrate.py` warns), tag 11 alone gives the same torso position in two frames of the same scene to 2 mm.
 
-**Where OpenCV comes from.** robo-control's venv has opencv-python-headless 5.0.0.93, added after a dependency
-review (2026-11-29, record on the lab server in `~/code/claude-runs/reviews/robo-control-42-opencv.review.md`; it
-also covers the biped venv's copy of the same wheel). Install only from that review's hash-pinned file. The image work (`robo.lab.vision`, `calibrate`,
+**Where OpenCV comes from.** robo-control's venv has opencv-python-headless 5.1.0.95, installed after a dependency
+review (2026-12-08, record on the lab server in `~/code/claude-runs/reviews/robo-control-69-opencv51.review.md`; it
+also covers the biped venv's copy of the same wheel and Tom's Mac, which needs macOS 15 or later). Install only from
+that review's hash-pinned file (`robo-control-69-opencv51.pins.txt`; on mira with `uv pip install --no-deps
+--require-hashes --only-binary :all: -r`). Its FFmpeg 9.0.2 has open CVEs fixed only in FFmpeg 9.1, which is why
+video I/O stays off OpenCV's FFmpeg below. The image work (`robo.lab.vision`, `calibrate`,
 `sheet`, `synth`) imports only the standard library, numpy, OpenCV and each other, and runs as a subprocess under
 the first interpreter that has `cv2.aruco`: `ROBO_VISION_PYTHON` if set, else robo-control's own Python, else the
 biped repo's venv (`../robot/.venv`). The bus side talks to it over a pipe (frames in, JSON out). Review
