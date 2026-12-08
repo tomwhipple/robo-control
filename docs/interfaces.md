@@ -175,7 +175,11 @@ by every adapter.
   (`HOME_DENIED`, with the reason) and nothing reaches the firmware. From the holder it counts as a
   heartbeat, like an `Intent`, whether accepted or denied. An accepted `Home` is an `Event` `HOME`;
   the adapter then reports `HOMED` once the robot is in its HOME state, or `HOME_TIMEOUT` if it is not
-  within `HOME_TIMEOUT_MS = 3000`. Until then it relays none of the holder's `Intent`s (they still
+  within its HOME timeout. The timeout is the adapter's, as getting there is the robot's: the rover's
+  `roverd` 3 s (a pan move), the biped's `bipedd` 20 s (a servo reset). An adapter whose timeout is not
+  3 s says it in `Info.limits` as `home_timeout_ms`; a controller waiting for a Home waits for the
+  adapter's `HOMED` or `HOME_TIMEOUT`, no longer than that timeout and a margin
+  (`Controller.home_timeout_s()`). Until then it relays none of the holder's `Intent`s (they still
   count as heartbeats), so a setpoint sent before the `Home` cannot fight it. `State.at_home` is true
   whenever the robot is in its HOME state, whether or not a `Home` took it there.
 - **Release.** `ACTION_RELEASE` from the holder frees control and sends the firmware's stop.
@@ -198,6 +202,14 @@ interface (whose own rules on top of them are in [agent.md](agent.md)):
   published). It publishes `Home`, sets every position channel's setpoint to its home value, so the
   next `Intent`s carry home rather than the old setpoint, and disarms motion as a take or a stop does:
   the motion input must be neutral once before motion resumes.
+- Arming, on a robot with an `arm` channel (§3): its setpoint is set only by `Controller.set_arm()`, for
+  a human holding control with no stop latched: the console's ARM / DISARM button. No input role, no
+  `set_position` and no agent reaches it. At a take it starts from the robot's own word (1 if
+  `State.flags` has `ARMED`, else 0), so the first `Intent`, which the adapter only records, agrees with
+  the robot. A stop (sent, or seen latched) and a HOME set it to 0. When `ARMED` leaves `State.flags`
+  while it is 1 (the robot benched itself: a refusal, a fall, arm silence), or an ARM is not confirmed by
+  `ARMED` within 2 s, it follows to 0, so the next ARM is a fresh 0→1 edge; the latest `BENCH_REASON`
+  or `BENCHED` event says why.
 
 Event codes (`Event.code`) from the adapter:
 
@@ -210,7 +222,7 @@ Event codes (`Event.code`) from the adapter:
 | `HOME` | info | a `Home` was accepted |
 | `HOME_DENIED` | warning | a `Home` was refused: not the holder, or a stop is latched |
 | `HOMED` | info | the robot reached its HOME state after a `Home` |
-| `HOME_TIMEOUT` | warning | it did not within 3 s |
+| `HOME_TIMEOUT` | warning | it did not within the adapter's HOME timeout (`home_timeout_ms`; 3 s when `Info.limits` does not say) |
 
 Robot-specific codes (firmware flags, link and serial events) are listed with each adapter.
 
@@ -226,8 +238,10 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
   `ROBO_CONTROL_BUILD`, so each checkout (the main one, each worktree) has its own, and two checkouts'
   gates build and run from the robot's repo at the same time. What it builds that does not depend on the
   checkout is shared by all of them, so a rebuild renames the new file into place.
-- `make test`: the robot's own tests that run off the robot (`make robots-test`), with the same two
-  variables, from the same build.
+- A make target with the robot's own tests that run off the robot against this checkout (`make
+  robots-test`), with the same two variables, from the same build: the description's `test_target`,
+  else `make test`. A repo whose `make test` is far more than its bus side names a narrower one: the
+  biped's is `bipedd-test` (and until its description says so, `robo/robots.py`'s `TEST_TARGETS` does).
 
 ```jsonc
 {
@@ -260,6 +274,22 @@ interpreter, `{run_dir}` a per-run scratch directory, and `{port:<name>}` a free
 
 Every robot has a HOME state ([requirements](../requirements.md), Safety and authority), so every
 description has `home`. A position-like channel missing from it homes to its `default`.
+
+Channel conventions the console and controllers key on (by name, never by `kind`):
+
+- **`arm`**, a position-like channel 0..1: the robot is armed while its holder holds it at 1 and walks
+  or moves only then; the adapter acts on its edges (0→1 arms, 1→0 benches) and reports `ARMED` in
+  `State.flags` while armed. Only a person arms: the console gives it a button of its own and no key, stick
+  or agent sets it (§2, controller rules; [agent.md](agent.md)). `home` has it at 0.
+- **Input roles**: forward is `linear` or `vx`, turn `angular` or `wz` (+ = left), sideways `vy`
+  (+ = left), and the aim (Q / E, the pad's aim buttons) `pan`, else `crouch`. A description without
+  these names drives its first motion channels forward and turn, and its first position channel but
+  `arm` as the aim.
+- **`key_scale`** (optional, on a motion channel, 0..1, default 1): the share of the channel's range a
+  key asks for with Shift; without Shift, that share times the console's max speed. The pad is
+  proportional and is not scaled by it. A walking robot whose range is its policy's whole command
+  envelope keeps a key well inside it.
+- **`test_target`** (optional): the robot repo's make target for `make robots-test` (above).
 
 ## 4. Rover firmware serial protocol (v2)
 
@@ -332,6 +362,43 @@ size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the
   carrying the home pan sends no `P`). `HOMED` follows on the first `T` line with both sides' applied
   PWM 0 and the pan at home; the `T` line reports where the pan is, so the pan has arrived (from an
   edge it takes about 1.2 s). `State.at_home` is that same test on the latest `T` line.
+
+## 5a. Biped adapter (`bipedd`)
+
+The biped's adapter is `bipedd`, C++, in the biped's repo (`pi/bipedd`), built against this checkout's
+`core/` and `schemas/` by its `make robo-control` and run on the biped's Pi (in simulation, beside its
+link twin `link/link_twin.py`). It is the only commander of the robot's control board, over the board's
+UDP link. Its contract, with the whole bus↔link mapping, every flag and event, its command line and its
+registration rule, is its README:
+[pi/bipedd/README.md](https://github.com/tomwhipple/biped-robot/blob/main/pi/bipedd/README.md). The
+bus-level facts a controller needs:
+
+- **Kind** `biped`. Intent channels: `vx` (m/s, + forward), `vy` (m/s, + left), `wz` (rad/s, + left),
+  the swing-foot extras `lift`, `foot_dx`, `foot_dz` (motion), `crouch` (position, stance height, 1 =
+  standing) and `arm` (position, 0..1). Their ranges are the deployed policy's command envelope;
+  `Info.limits` also gives its holes (`vx_fwd_min`, `vx_back_min`, `vy_abs_min`). `home` is `crouch` 1,
+  `arm` 0.
+- **Arming** is the `arm` channel (§3), acted on by its edges from the holder: the first relayed
+  `Intent` after a granted take only records it; after that 0→1 arms and 1→0 benches. A take, a
+  release, expiry and pre-emption never arm or bench by themselves: the robot keeps its state (released,
+  it stands, then relaxes, by the board's own watchdog). `ARMED` is in `State.flags` while it is armed.
+  The robot can bench itself (a refused arm, a fall, a flail, or 10 s armed with nothing heard or sent):
+  `bipedd` then drops its arm level and says `BENCHED` with the reason, so the next 0→1 is a fresh edge.
+- **Stop** is a hard stop: an E-stop burst to the board, the robot benched (torque off), latched until the
+  next take.
+- **Home** is a servo reset: the robot benches and drives its joints to their zeros. It never arms. It
+  takes up to 20 s (`home_timeout_ms` in `Info.limits`); `HOMED` or `HOME_TIMEOUT` follows. A Home
+  within about 1 s of a Stop is denied (`HOME_DENIED`, the stop burst is still going out).
+- **`State.mode`** is the link state: `BENCH` (not armed: the link commands nothing), `STAND` (armed, no
+  command for 250 ms, or none yet), `LIVE` (armed and walking on the commands), `RELAX` (armed, no
+  command for 5 s: torque off), `ESTOP`, `VLAND` (battery guard: lowering itself), `VSAFE` (battery
+  guard: stopped, latched), `FALLEN`; `NO_LINK` after 500 ms without a beacon.
+- **`State.actuators`**: the 17 joints of its description, `measured` only (rad); `active` false is a
+  servo fault on that joint. **`State.sensors`**: `up_x`, `up_y`, `up_z` (the torso's up vector), `vbat`,
+  `pack`, `rail`, `batt_level` (the battery guard, 0 ok … 3 safe), `loop_late_pct`.
+- **Events** beyond §2's: `ARMED`, `BENCHED`, `BENCH_REASON` (why the robot is benched, or refused an
+  arm), `LINK_STATE`, `NO_LINK` / `LINK_OK`, `BATT_WARN` / `BATT_LAND` / `BATT_SAFE`, `SERVO_ERR`,
+  `BOARD_RESTART`.
 
 ## 6. Cameras
 

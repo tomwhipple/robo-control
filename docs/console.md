@@ -38,14 +38,15 @@ Always visible above the tabs:
 | Item | Shows |
 |---|---|
 | Robot | name, id and kind; **SIM** when `Info.simulated` |
-| State | `State.mode` (green moving, grey idle, red low pack / no link); **NO DATA** after 1 s without a State; **AT HOME** below it while `State.at_home` |
+| State | `State.mode` (green moving, grey idle, red low pack / no link; the biped: grey `BENCH`, blue `STAND`, green `LIVE`, amber `RELAX` and `VLAND`, red `ESTOP`, `VSAFE` and `FALLEN`; the tooltip says what the mode means); **NO DATA** after 1 s without a State; **AT HOME** below it while `State.at_home` |
 | Control | who holds control (**You**, another console or an agent, or Free), role and since when; TAKE CONTROL / RELEASE |
 | Link | time since the last State: green < 250 ms, amber < 1 s, red beyond |
 | Pack | pack voltage and a bar from the description's `min_v` to `max_v`; red below `min_v` |
-| Flags | active `State.flags` as pills: `SLOWED` amber (the firmware capping forward speed by range), `LOW_PACK` red, the rest grey |
+| Flags | active `State.flags` as pills: red for a fault or a refusal (`LOW_PACK`, `ESTOP`, `SERVO_ERR`, `NO_BOARD`, `NO_CAL`, `BATT_SAFE`, `DISARMED_FALL`, `DISARMED_FLAIL`, `RAIL_DOWN`, a failed home's verdict, `REFUSED_*`), amber for a limit acting or a passing state (`SLOWED`, the firmware capping forward speed by range; `BATT_WARN`, `BATT_LANDING`, `STOPPED`, `HOMING`, `HOME_PENDING`), the rest grey. Not shown: what another item already says (`MOVING`, `ARMED`) and the biped's routine ones (`RUN`, `CAL_OK`, `ACCEPTED`, `PWR_LITE`, `PWR_SERVO_EN`, `PWR_RAIL_VALID`) |
 | Game controller | the pad bound to this window and *driving* while a stick is out of its deadzone, else *idle*; **UNPLUGGED** if it went away |
 | Recording | **REC**, *idle — not recording*, or **NO LOGGER** after 3 s without a `SessionState` (nothing is blocked) |
-| HOME | sends `Home` ([interfaces.md](interfaces.md) §2): motion stops and every position channel returns to its home value (the rover: wheels stopped, pan at 0, straight ahead). Teal, smaller than STOP and to its left. Enabled only while this window holds control and no stop is latched; its tooltip says why when it is not |
+| ARM / DISARM | only for a robot with an `arm` channel (the biped; [interfaces.md](interfaces.md) §3), amber, left of HOME and apart from the other items. Above the button, the robot's own word: **ARMED** (green, `ARMED` in `State.flags`), **ARMING…** (asked, not yet confirmed), **BENCHED**, or **NO DATA**; the button says ARM while the robot is not armed and DISARM while it is. ARM sets the `arm` channel to 1 (the robot stands, then walks on the motion inputs), DISARM to 0 (it benches). Enabled only while this window holds control and no stop is latched; its tooltip says why not, the robot's mode and the last bench reason. This button is the only way to arm: no key and no pad button does, and an agent never does. When the robot benches itself (a fall, a refused arm, arm silence), a dismissable amber strip says so with the reason (`BENCHED` / `BENCH_REASON`); ARM again re-arms, as a fresh 0→1 edge |
+| HOME | sends `Home` ([interfaces.md](interfaces.md) §2): motion stops and every position channel returns to its home value (the rover: wheels stopped, pan at 0, straight ahead; the biped: a servo reset, benched, `crouch` 1, `arm` 0, which takes up to 20 s). Teal, smaller than STOP and to its left. Enabled only while this window holds control and no stop is latched; its tooltip says why when it is not. The biped's adapter refuses a Home in the second after a STOP (`HOME_DENIED`, in Events) |
 | STOP | sends `Stop` (three times, 50 ms apart) whether or not this window holds control; the largest control, right-most |
 
 Strips below the bar: **STOPPED — take control to resume** while a stop is latched; a warning when another
@@ -77,7 +78,16 @@ nothing to the robot.
   took three periods). Right: the robot's
   cameras from `Info.cameras` (MJPEG), one large and one inset, stacked or single, with frame age and the
   range overlaid. Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
-  one bar per actuator.
+  one bar per actuator. **The biped** (`biped`): a front view (the robot's right on the left) of its joints
+  grouped as the body from the description's actuator names (the neck on top, then right and left arm,
+  right and left leg, hip to ankle), each a bar of its measured angle against its limits with the angle in
+  degrees, amber at a limit and red with FAULT when `State` says the joint is not active (a servo fault);
+  the attitude from `up_x/up_y/up_z` as a tilt dial (a ring every 15°, the 45° fall angle dashed red, the
+  dot green, amber past 20°, red past 45°); pack, servo rail and servo bus voltages against the
+  description's power range and the battery guard's level (OK, WARN, LANDING, SAFE); the faulted joints
+  named; the link state and ARMED / BENCHED at the top right. What the robot does not report is left out
+  (no attitude without `up_x/up_y/up_z`). Its actuator table shows the measured angle only (the link
+  carries no joint commands), and shows 7 rows at a time, scrolling.
 - **Map, the Mapper strip** (docs/interfaces.md §10). Above the picture: *Explore* and *Stop* (the robot's mapper
   explores the room by itself and ends the run the orderly way; the red STOP is still the emergency stop), the
   status line (state, activity, frontiers left, time of the limit), the limits (time, speed, an optional box
@@ -255,13 +265,25 @@ key is held (only while the window is active and not while typing in a text fiel
 its deadzone. The sticks drive directly; letting them go (inside the deadzone) zeroes motion on the next
 tick. After taking control, after a stop, after HOME and after leaving Setup, motion stays zero until the
 motion keys have been released and the sticks are back inside the deadzone once, so a stick still
-deflected at that moment cannot make the robot lurch. Pan is a
-setpoint and keeps its value between presses. It moves only while this console holds control, so taking
+deflected at that moment cannot make the robot lurch. The channels the keys and sticks drive come from
+the description ([interfaces.md](interfaces.md) §3): forward `linear` or `vx`, turn `angular` or `wz`,
+sideways `vy` where the robot has it, and the aim `pan`, else `crouch`; never `arm`. Pan (the biped's
+crouch) is a setpoint and keeps its value between presses. It moves only while this console holds control, so taking
 control never sends a pan angle built up beforehand. HOME (button, `H`, or the pad's Home button) sets
 every position setpoint to its home value, so the Intents after it carry the home pan, and disarms motion
 as a take or a stop does. HOME needs no other button held. The
-Events tab shows the adapter's `HOME` and `HOMED` (or `HOME_DENIED`, `HOME_TIMEOUT`). Closing the window,
+Events tab shows the adapter's `HOME` and `HOMED` (or `HOME_DENIED`, `HOME_TIMEOUT`, which each adapter
+sends after its own timeout: the rover 3 s, the biped 20 s). Closing the window,
 or an internal error, sends Stop and then releases control.
+
+**The biped.** Take control (it stays benched: a take never arms), press **ARM** in the safety bar and
+wait for **ARMED** (the robot stands, mode `STAND`), then walk with the motion keys or sticks (`LIVE`).
+Q / E (or d-pad up / down) lower and raise the stance (`crouch`, where its description gives it a range;
+the deployed policy pins it at standing). **DISARM** benches it; **STOP** benches it hard (torque off) and
+latches until control is taken again, after which it needs ARM again; HOME resets the servos (benched).
+Releasing control leaves it armed and standing; the robot's own watchdog relaxes it after 5 s. A key asks
+for the description's `key_scale` share of each channel (vx 60 %, vy 80 %, wz 50 % in the fixture)
+times max speed; Shift for the whole share.
 
 **While the Setup tab is showing, keyboard and pad input never reaches the robot.** The window sets an
 input inhibit on its `Controller` (`set_input_inhibited`, from the tab-changed signal): the Intent stream
@@ -286,8 +308,10 @@ box keeps the height its lines need.
 |---|---|
 | W / ↑, S / ↓ | forward, back (while held) |
 | A / ←, D / → | turn left, right (while held) |
-| Shift (held) | full speed instead of the max-speed scale |
-| Q / E | pan left / right, 5° a press |
+| Z / C | sideways left, right (while held; only a robot with `vy`, the biped) |
+| Shift (held) | full speed instead of the max-speed scale (the channel's `key_scale` share where the description gives one) |
+| Q / E | pan left / right, 5° a press (1/36 of its range); the biped: crouch up / down, 1/36 of its range a press |
+| — | no key arms or disarms: ARM / DISARM is the safety bar's button only (A is turn left here, and a bare letter is too easy to hit by mistake) |
 | Space | STOP (not while typing in a text field) |
 | Esc | STOP, always (in the New Connection dialog too, which it also closes) |
 | ⌘N (Ctrl+N) | New Connection… |
@@ -306,7 +330,10 @@ Nintendo pads; the pad keeps working when the window is not focused.
 |---|---|
 | left stick Y (up) | forward |
 | right stick X (left) | turn left |
+| left stick X (left) | sideways left (only a robot with `vy`, in two-stick driving) |
 | d-pad left / right | pan left / right |
+| d-pad up / down | crouch up / down (the biped, whose aim is `crouch`, instead of left / right) |
+| — | no button arms: ARM / DISARM is the safety bar's button only |
 | east face button (B Xbox, A Nintendo, ○ PlayStation) | STOP |
 | start / menu / + | take control |
 | north face button (Y Xbox, X Nintendo, △ PlayStation) | HOME |
@@ -329,8 +356,9 @@ pad must be switched to a mode it can read. Other platforms, or a failing `ioreg
 list is re-enumerated every 2 s as well as on hot-plug events, so a pad appears after a mode switch or
 replug without restarting the console.
 
-Single-stick driving puts forward and turn on the left stick. Pan is on the two pan buttons in either
-layout, never on a stick. Stick values
+Single-stick driving puts forward and turn on the left stick, and has no sideways. Pan (crouch) is on the
+two aim buttons in either layout, never on a stick; a held aim button moves it at half its range a second
+(the rover's pan 90°/s). Stick values
 pass a deadzone (default 0.12) and are scaled by max speed (default 60 %).
 
 ## The command tick's timing
@@ -359,7 +387,10 @@ both animations.
 with generated camera streams; `DEMO=1` adds an agent that drives until you take control. From any window,
 New Connection → **+ New simulator** starts the robot's simulated twin in a window of its own.
 `make console-shots` writes screenshots of the tabs to `build/console-shots/`, the Map tab (a fake pose and map
-from `robo/testing/slam_fake.py`, `fake_session --slam`) at the window's smallest and largest size.
+from `robo/testing/slam_fake.py`, `fake_session --slam`) at the window's smallest and largest size, and the
+biped against its fake adapter (`robo/testing/fake_biped.py`, `fake_session --description
+robo/testing/fake_biped.json`): armed at two sizes, its Setup tab, and fallen (`--biped-fall 5`: tipped
+over, a servo fault, a battery warning, benched by itself).
 
 Crash records go to `crashes/` in the checkout (`robo/crash.py`). A new fingerprint is filed as a GitHub
 issue with `gh`, but only for a crash in published code: a clean checkout of a commit that is on the

@@ -46,7 +46,9 @@ side and the bus on the other, and it is the only thing that does.
 - The adapter never originates motion. It relays each command it receives, one for one, and stops when
   they stop, so the firmware's own command timeout is what stops the robot.
 - The adapter holds the robot's control lease, so authority works with no console running.
-- Until the biped's Pi is fitted, its adapter runs on whichever machine runs the console.
+- The biped's adapter is `bipedd`, C++ on `core/` like `roverd`, in the biped's repo (`pi/bipedd`). It
+  runs on the biped's Pi and is the only commander of its control board; in simulation it runs beside
+  the link twin, on the machine that runs the stack.
 
 **Topics** (per robot, `robot/<id>/…`):
 
@@ -278,7 +280,9 @@ flight collector, and the rover's SSH CLI, each only after its replacement has b
 2. **Biped adapter.** Owns the link (UDP 4210/4211 now; the same framing over UART0 once on the Pi),
    ingests flight records (4220) in place of `flight_collector.py`, carries the Wi-Fi CLI as the `cli`
    topic, and maps `Home` to the link's existing HOME flag (the biped's home pose). It becomes the beacon's single recipient, which removes the reason for the three ad-hoc
-   relays. In Python, on `link/protocol.py`.
+   relays. It is `bipedd`, in C++ on this repo's `core/` and `schemas/` like `roverd`, speaking the link
+   with the firmware's own codec (`firmware/components/linkproto`), in the biped's repo (`pi/bipedd`),
+   run on the biped's Pi; arming is its held `arm` channel (docs/interfaces.md §5a).
 3. **The Pi (#87, #109).** It is to be connected soon. The adapter on the Pi over UART0, which the
    firmware already demuxes, answers #87's open Pi↔ESP32 link question without a new protocol, and the
    beacon's power block gives the Pi battery state (#109). Fitting the Pi is a prerequisite of the
