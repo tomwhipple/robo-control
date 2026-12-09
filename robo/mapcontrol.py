@@ -1,14 +1,15 @@
 """Driving a robot's mapper: the console's side of `MapCommand` and `MapStatus` (docs/interfaces.md §10).
 
 No Qt in here, so the Map tab, a test and a script share it. `MapControl` is the model: it builds the commands, keeps
-the newest status, and says which of the four things (explore, stop exploring, new map, save) can work now and, when
-one cannot, why. The words for the enums are here once.
+the newest status, and says which of the things (explore, stop exploring, new map, save, mark off limits, load) can
+work now and, when one cannot, why. The words for the enums are here once.
 """
 from __future__ import annotations
 
+import math
 import time
-from dataclasses import dataclass
-from typing import Callable
+from dataclasses import dataclass, field
+from typing import Callable, Sequence
 
 import robo_v1_pb2 as pb
 
@@ -19,6 +20,12 @@ MAX_TIME_LIMIT_S = 3600.0      # what a command may ask for (a robot may allow l
 MIN_SPEED_MPS = 0.03
 MAX_SPEED_MPS = 0.5
 MIN_BOX_SIDE_M = 0.5
+MAX_OFF_LIMITS = 64            # off-limits rectangles a robot keeps at most
+MIN_OFF_LIMITS_SIDE_M = 0.02   # an off-limits rectangle's shorter side is at least this
+MAX_OFF_LIMITS_COORD_M = 1000.0
+MAX_SAVED_MAPS = 16            # names in MapStatus.saved_maps at most
+
+Rect = tuple[float, float, float, float]       # x0, y0, x1, y1 in the map frame, metres, x0 <= x1 and y0 <= y1
 
 STATE_TEXT = {pb.EXPLORE_IDLE: "idle", pb.EXPLORE_EXPLORING: "exploring", pb.EXPLORE_ENDED: "ended",
               pb.EXPLORE_STATE_UNSPECIFIED: "unknown"}
@@ -38,7 +45,9 @@ REFUSAL_TEXT = {pb.REFUSAL_NONE: "", pb.REFUSAL_CONTROL_HELD: "someone holds con
                 pb.REFUSAL_ALREADY_EXPLORING: "already exploring", pb.REFUSAL_BAD_LIMITS: "the limits are not usable",
                 pb.REFUSAL_BAD_NAME: "the name is not usable", pb.REFUSAL_NO_MAP_STORE: "the robot keeps no saved maps",
                 pb.REFUSAL_NOT_SUPPORTED: "not supported", pb.REFUSAL_BUSY: "busy with another map command",
-                pb.REFUSAL_CONTROL_NOT_GRANTED: "control was not granted"}
+                pb.REFUSAL_CONTROL_NOT_GRANTED: "control was not granted",
+                pb.REFUSAL_BAD_OFF_LIMITS: "the off-limits rectangles are not usable",
+                pb.REFUSAL_NO_SUCH_MAP: "no saved map has that name"}
 
 
 def limits_problem(limits: pb.ExploreLimits) -> str:
@@ -66,6 +75,39 @@ def name_problem(name: str) -> str:
     return ""
 
 
+def off_limits_problem(rects: Sequence[Rect]) -> str:
+    """Why a list of off-limits rectangles cannot be sent, or "" (the rules the robot applies too: at most 64, finite,
+    within 1000 m of the origin, each side at least 0.02 m, min <= max)."""
+    if len(rects) > MAX_OFF_LIMITS:
+        return f"more than {MAX_OFF_LIMITS} rectangles"
+    for i, (x0, y0, x1, y1) in enumerate(rects, 1):
+        if not all(math.isfinite(v) and abs(v) <= MAX_OFF_LIMITS_COORD_M for v in (x0, y0, x1, y1)):
+            return f"rectangle {i}: a corner is not a number within {MAX_OFF_LIMITS_COORD_M:g} m"
+        if x1 - x0 < MIN_OFF_LIMITS_SIDE_M - 1e-9 or y1 - y0 < MIN_OFF_LIMITS_SIDE_M - 1e-9:
+            return f"rectangle {i}: a side is shorter than {MIN_OFF_LIMITS_SIDE_M:g} m"
+    return ""
+
+
+def snap_rect(xa: float, ya: float, xb: float, yb: float, cell_m: float) -> Rect:
+    """The rectangle with corners (xa, ya) and (xb, yb), in either order, grown outward to whole cells of the map
+    (so the cells a person drags over are all inside; at least one cell on a side)."""
+    x0, x1 = sorted((xa, xb))
+    y0, y1 = sorted((ya, yb))
+    c = cell_m if cell_m > 0 else 0.05
+    gx0, gy0 = math.floor(x0 / c + 1e-9), math.floor(y0 / c + 1e-9)
+    gx1, gy1 = max(math.ceil(x1 / c - 1e-9), gx0 + 1), max(math.ceil(y1 / c - 1e-9), gy0 + 1)
+    return (round(gx0 * c, 4), round(gy0 * c, 4), round(gx1 * c, 4), round(gy1 * c, 4))
+
+
+def rects_of(msgs: Sequence[pb.MapRect]) -> list[Rect]:
+    """MapRects as tuples, each value to 0.1 mm (what the robot keeps; the float32 of the wire is not exact)."""
+    return [(round(r.min_x_m, 4), round(r.min_y_m, 4), round(r.max_x_m, 4), round(r.max_y_m, 4)) for r in msgs]
+
+
+def describe_rect(r: Rect) -> str:
+    return f"x {r[0]:g}..{r[2]:g}, y {r[1]:g}..{r[3]:g} m"
+
+
 def describe_limits(limits: pb.ExploreLimits) -> str:
     box = (f"box x {limits.box_min_x_m:g}..{limits.box_max_x_m:g}, y {limits.box_min_y_m:g}..{limits.box_max_y_m:g} m"
            if limits.has_box else "default area")
@@ -85,6 +127,8 @@ class Availability:
     stop: Can
     new_map: Can
     save: Can
+    mark: Can = field(default_factory=lambda: Can(False))   # set the off-limits rectangles (mark, undo)
+    load: Can = field(default_factory=lambda: Can(False))   # go on with a saved map
 
 
 class MapControl:
@@ -165,6 +209,31 @@ class MapControl:
         self._publish(cmd)
         return cmd
 
+    def load_map(self, name: str) -> pb.MapCommand:
+        cmd = self._command(pb.MAP_COMMAND_LOAD_MAP)
+        cmd.name = name.strip()
+        self._publish(cmd)
+        return cmd
+
+    def set_off_limits(self, rects: Sequence[Rect]) -> pb.MapCommand:
+        """The whole list of rectangles the robot is to keep out of (an empty list: none)."""
+        cmd = self._command(pb.MAP_COMMAND_SET_OFF_LIMITS)
+        for x0, y0, x1, y1 in rects:
+            cmd.off_limits.add(min_x_m=x0, min_y_m=y0, max_x_m=x1, max_y_m=y1)
+        self._publish(cmd)
+        return cmd
+
+    def off_limits(self) -> list[Rect]:
+        """The rectangles the robot says it keeps out of now (none before its first status)."""
+        return rects_of(self.status.off_limits) if self.status is not None else []
+
+    def pending_off_limits(self) -> list[Rect] | None:
+        """The list of the newest off-limits command still waiting for its answer, None when there is none."""
+        now = self._clock()
+        waiting = [c for i, c in self.sent.items()
+                   if c.kind == pb.MAP_COMMAND_SET_OFF_LIMITS and now - self._sent_t.get(i, now) < ANSWER_WAIT_S]
+        return rects_of(max(waiting, key=lambda c: c.request_id).off_limits) if waiting else None
+
     # -- what can be done now -------------------------------------------------------------------------
     def availability(self, *, online: bool, control: pb.ControlState | None, holds_control: bool,
                      name: str = "", limits: pb.ExploreLimits | None = None) -> Availability:
@@ -173,10 +242,10 @@ class MapControl:
         must not hold it, and nobody else may. Stopping the run needs no control (the robot ends it and releases)."""
         if not online:
             gone = Can(False, "the robot is not online")
-            return Availability(gone, gone, gone, gone)
+            return Availability(gone, gone, gone, gone, gone, gone)
         if not self.present():
             gone = Can(False, "the robot's mapper has not been heard from")
-            return Availability(gone, gone, gone, gone)
+            return Availability(gone, gone, gone, gone, gone, gone)
         exploring = self.exploring
         if exploring:
             explore = Can(False, "already exploring")
@@ -201,7 +270,17 @@ class MapControl:
             save = Can(False, name_problem(name))
         else:
             save = Can(True, "keep the map as it is now under this name")
-        return Availability(explore, stop, new_map, save)
+        if exploring:
+            load = Can(False, "stop exploring first")
+        elif not name.strip():
+            load = Can(False, "name the saved map to go on with")
+        elif name_problem(name):
+            load = Can(False, name_problem(name))
+        else:
+            load = Can(True, "keep this map and go on with the saved map of this name (the robot must be where that "
+                             "map says it is: the pose is unverified until it is checked)")
+        mark = Can(True, "drag on the map to keep the robot out of a rectangle; Undo takes back the last change")
+        return Availability(explore, stop, new_map, save, mark, load)
 
     # -- words for the status line --------------------------------------------------------------------
     def status_line(self) -> str:

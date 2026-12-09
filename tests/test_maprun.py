@@ -178,6 +178,22 @@ def test_stop_status_save_and_new_map(wire, mapper):
     assert code == 0 and mapper.end == pb.END_STOPPED_BY_REQUEST, out
 
 
+def test_off_limits_and_load(wire, mapper):
+    code, out = Tool(wire, "off-limits", "1.0", "0.5", "0.5", "1.0", "-1", "-1", "-0.5", "-0.8").finish()
+    assert code == 0 and "2 off-limits rectangles" in out, out
+    assert mapper.off_limits == [(0.5, 0.5, 1.0, 1.0), (-1.0, -1.0, -0.5, -0.8)]       # corners put in order
+    code, out = Tool(wire, "off-limits", "0", "0", "0.01", "1").finish()
+    assert code == 64 and mapper.off_limits == [(0.5, 0.5, 1.0, 1.0), (-1.0, -1.0, -0.5, -0.8)]
+    assert Tool(wire, "off-limits", "1", "2", "3").finish()[0] == 64
+    assert Tool(wire, "save", "porch").finish()[0] == 0
+    code, out = Tool(wire, "off-limits").finish()
+    assert code == 0 and mapper.off_limits == []
+    code, out = Tool(wire, "load", "attic").finish()
+    assert code == 2 and "no saved map called 'attic'" in out
+    code, out = Tool(wire, "load", "porch").finish()
+    assert code == 0 and mapper.map_name == "porch" and len(mapper.off_limits) == 2, out
+
+
 def test_no_mapper_is_exit_3(wire):
     code, out = Tool(wire, "--hear-s", "1.5", "status").finish()
     assert code == 3 and "no mapper heard" in out

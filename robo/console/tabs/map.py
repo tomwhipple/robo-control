@@ -12,15 +12,15 @@ from __future__ import annotations
 import math
 import time
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF, QTransform
-from PyQt6.QtWidgets import (QCheckBox, QDoubleSpinBox, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                             QPushButton, QSizePolicy, QVBoxLayout, QWidget)
+from PyQt6.QtCore import QPointF, QRectF, QStringListModel, Qt, pyqtSignal
+from PyQt6.QtGui import QBrush, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF, QTransform
+from PyQt6.QtWidgets import (QCheckBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+                             QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
 from robo import mapcontrol
 from robo.console import theme
-from robo.console.mapmodel import DEFAULT_LAYERS, FLAG_ORDER, LAYER_LABELS, LAYERS, MapModel, TileKey
+from robo.console.mapmodel import DEFAULT_LAYERS, FLAG_ORDER, LAYER_LABELS, LAYERS, OFF_LIMITS_RGB, MapModel, TileKey
 from robo.console.widgets import Pill
 from robo.controller import RobotDescription
 
@@ -33,7 +33,10 @@ STATE_PILLS = {pb.POSE_TRACKING: ("TRACKING", theme.OK), pb.POSE_SLIPPING: ("SLI
 PATH_COLOUR = theme.INFO
 OBJECT_COLOUR = "#f59e0b"
 LAB_COLOUR = theme.HOME
+OFF_LIMITS_COLOUR = "#%02x%02x%02x" % OFF_LIMITS_RGB
 BAND_STEPS_M = (0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50)
+BOX_EDIT_MAX_W = 240        # pixels: the area field holds four numbers
+SIDE_W = 244                # the side panel, with room for its scroll bar
 
 
 class TileAtlas:
@@ -98,9 +101,11 @@ def nice_step(target_m: float) -> float:
 
 
 class MapCanvas(QWidget):
-    """The picture: grid, path, objects, the robot. Pan by dragging, zoom with the wheel, click an object."""
+    """The picture: grid, path, objects, the robot. Pan by dragging, zoom with the wheel, click an object. In marking
+    mode (`marking`) a drag draws a rectangle instead, grown to whole cells, and `rect_marked` gives it on release."""
     view_moved_by_user = pyqtSignal()
     object_clicked = pyqtSignal(int)          # a MapObject id, 0 for a click on nothing
+    rect_marked = pyqtSignal(object)          # (x0, y0, x1, y1) in the map frame: a rectangle dragged in marking mode
 
     def __init__(self, model: MapModel, body_radius_m: float, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -117,6 +122,11 @@ class MapCanvas(QWidget):
         self.simulated = False
         self._press: QPointF | None = None
         self._dragged = False
+        self.marking = False
+        self.off_limits: list[mapcontrol.Rect] = []          # what the robot keeps out of (its status)
+        self.off_limits_pending: list[mapcontrol.Rect] | None = None   # a list sent and not answered yet
+        self._mark_from: tuple[float, float] | None = None
+        self.mark_preview: mapcontrol.Rect | None = None
         self.setMinimumSize(360, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys keep driving the robot
@@ -167,12 +177,30 @@ class MapCanvas(QWidget):
             self._user_moved()
             self.zoom_at(1.0015 ** dy, ev.position())
 
+    def set_marking(self, on: bool) -> None:
+        self.marking = on
+        self._mark_from = self.mark_preview = None
+        self.setCursor(Qt.CursorShape.CrossCursor if on else Qt.CursorShape.ArrowCursor)
+        self.update()
+
     def mousePressEvent(self, ev) -> None:
         if ev.button() == Qt.MouseButton.LeftButton:
             self._press, self._dragged = ev.position(), False
+            if self.marking:
+                self._mark_from = self.to_map(ev.position())
+                self.mark_preview = None
+        elif ev.button() == Qt.MouseButton.RightButton and self._mark_from is not None:
+            self._mark_from = self.mark_preview = None            # a right click drops the rectangle being dragged
+            self._press = None
+            self.update()
 
     def mouseMoveEvent(self, ev) -> None:
         if self._press is None:
+            return
+        if self._mark_from is not None:
+            x, y = self.to_map(ev.position())
+            self.mark_preview = mapcontrol.snap_rect(*self._mark_from, x, y, self.model.cell_m)
+            self.update()
             return
         d = ev.position() - self._press
         if not self._dragged and math.hypot(d.x(), d.y()) < 4:
@@ -184,6 +212,16 @@ class MapCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton and self._mark_from is not None:
+            x, y = self.to_map(ev.position())
+            d = ev.position() - (self._press or ev.position())
+            rect = mapcontrol.snap_rect(*self._mark_from, x, y, self.model.cell_m)
+            self._mark_from = self.mark_preview = None
+            self._press = None
+            self.update()
+            if math.hypot(d.x(), d.y()) >= 4:                    # a click is not a rectangle
+                self.rect_marked.emit(rect)
+            return
         if ev.button() == Qt.MouseButton.LeftButton and self._press is not None and not self._dragged:
             self.click_at(ev.position())
         self._press = None
@@ -208,6 +246,7 @@ class MapCanvas(QWidget):
         p.fillRect(self.rect(), theme.qc("#0f1115"))
         self._grid(p)
         self._atlas(p)
+        self._off_limits(p)
         self._paths(p)
         self._objects(p)
         self._lab(p)
@@ -247,6 +286,29 @@ class MapCanvas(QWidget):
         p.setTransform(QTransform().translate(top_left.x(), top_left.y()).scale(k, k))
         p.drawImage(0, 0, img)
         p.restore()
+
+    def _rect_on_screen(self, r: mapcontrol.Rect) -> QRectF:
+        a, b = self.to_screen(r[0], r[3]), self.to_screen(r[2], r[1])
+        return QRectF(a, b)
+
+    def _off_limits(self, p: QPainter) -> None:
+        """The rectangles the robot keeps out of (solid, hatched), a list sent and not answered yet (dashed, in place of
+        the robot's), and the one being dragged."""
+        colour = theme.qc(OFF_LIMITS_COLOUR)
+        pending = self.off_limits_pending
+        shown = pending if pending is not None else self.off_limits
+        for r in shown:
+            q = self._rect_on_screen(r)
+            p.setPen(QPen(colour, 1.5, Qt.PenStyle.DashLine if pending is not None else Qt.PenStyle.SolidLine))
+            p.setBrush(theme.qc(OFF_LIMITS_COLOUR, 40))
+            p.drawRect(q)
+            p.setBrush(QBrush(theme.qc(OFF_LIMITS_COLOUR, 110), Qt.BrushStyle.BDiagPattern))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRect(q)
+        if self.mark_preview is not None:
+            p.setPen(QPen(theme.qc(theme.TEXT), 1.5, Qt.PenStyle.DashLine))
+            p.setBrush(theme.qc(OFF_LIMITS_COLOUR, 70))
+            p.drawRect(self._rect_on_screen(self.mark_preview))
 
     def _paths(self, p: QPainter) -> None:
         m = self.model
@@ -377,7 +439,7 @@ class MapCanvas(QWidget):
     def _legend(self, p: QPainter) -> None:
         rows = [(theme.OK, "robot"), (theme.WARN, "position, 2 sigma"), (theme.COMMANDED, "sonar cone"),
                 (PATH_COLOUR, "path through stations"), (OBJECT_COLOUR, "labelled object"),
-                (theme.BAD, "found by getting stuck")]
+                (theme.BAD, "found by getting stuck"), (OFF_LIMITS_COLOUR, "off limits")]
         f = p.font()
         f.setPixelSize(11)
         f.setBold(False)
@@ -508,21 +570,34 @@ class MapTab(QWidget):
         self.box_edit.setPlaceholderText("x0 y0 x1 y1, m (default area)")
         self.box_edit.setToolTip("Limit the exploring to a box in the map's frame: x0 y0 x1 y1 in metres, "
                                  "the origin where the map began (x ahead, y left). Empty: the robot's own area.")
+        # The area is four numbers: wide enough for them, never the whole strip (a 2560-pixel window put a field
+        # 1500 pixels wide here, with four numbers in its left end).
+        self.box_edit.setMinimumWidth(150)
+        self.box_edit.setMaximumWidth(BOX_EDIT_MAX_W)
         for text, w in (("time", self.time_limit), ("speed", self.speed_cap)):
             limits.addWidget(QLabel(text))
             limits.addWidget(w)
         limits.addWidget(self.box_edit, 1)
+        limits.addStretch(0)
         self.map_name = QLineEdit()
         self.map_name.setPlaceholderText("map name")
         self.map_name.setMaxLength(mapcontrol.NAME_MAX)
         self.save_button = QPushButton("Save")
         self.save_button.clicked.connect(self._save)
+        self.load_button = QPushButton("Load")
+        self.load_button.clicked.connect(self._load)
         self.new_map_button = QPushButton("New map")
         self.new_map_button.clicked.connect(self._new_map_clicked)
         self.map_name.setMinimumWidth(110)
+        self.map_name.setMaximumWidth(220)
+        self._saved_names = QStringListModel([])
+        completer = QCompleter(self._saved_names, self.map_name)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.map_name.setCompleter(completer)
         limits.addSpacing(8)
-        limits.addWidget(self.map_name)
+        limits.addWidget(self.map_name, 1)
         limits.addWidget(self.save_button)
+        limits.addWidget(self.load_button)
         limits.addWidget(self.new_map_button)
         ml.addLayout(limits)
         self.mapper_note = QLabel("")
@@ -548,15 +623,38 @@ class MapTab(QWidget):
         side.addWidget(view)
 
         layers = QGroupBox("Layers")
-        ll = QVBoxLayout(layers)
+        ll = QGridLayout(layers)
+        ll.setVerticalSpacing(2)
         self.layer_boxes: dict[str, QCheckBox] = {}
-        for name in LAYERS:
+        for i, name in enumerate(LAYERS):
             box = QCheckBox(LAYER_LABELS[name])
             box.setChecked(name in DEFAULT_LAYERS)
             box.toggled.connect(self._layers_changed)
             self.layer_boxes[name] = box
-            ll.addWidget(box)
+            ll.addWidget(box, i // 2, i % 2)
         side.addWidget(layers)
+
+        off = QGroupBox("Off limits")
+        ol = QVBoxLayout(off)
+        ol.setSpacing(4)
+        orow = QHBoxLayout()
+        self.mark_button = QPushButton("Mark")
+        self.mark_button.setCheckable(True)
+        self.mark_button.toggled.connect(self._marking)
+        self.undo_button = QPushButton("Undo")
+        self.undo_button.clicked.connect(self._undo_mark)
+        self.clear_marks_button = QPushButton("Clear")
+        self.clear_marks_button.clicked.connect(self._clear_marks)
+        for b in (self.mark_button, self.undo_button, self.clear_marks_button):
+            orow.addWidget(b)
+        ol.addLayout(orow)
+        self.off_limits_text = QLabel("none")
+        self.off_limits_text.setWordWrap(True)
+        self.off_limits_text.setStyleSheet(f"color:{theme.MUTED};")
+        ol.addWidget(self.off_limits_text)
+        side.addWidget(off)
+        self.canvas.rect_marked.connect(self._marked)
+        self._undo: list[list[mapcontrol.Rect]] = []     # the robot's list before each change this console made
 
         lab = QGroupBox("Lab pose")
         lb = QVBoxLayout(lab)
@@ -585,9 +683,17 @@ class MapTab(QWidget):
 
         sidew = QWidget()
         sidew.setLayout(side)
-        sidew.setFixedWidth(230)
         side.setContentsMargins(0, 0, 0, 0)
-        body.addWidget(sidew)
+        # The panel scrolls when the window is too short for all of it, so it never makes the window's minimum taller.
+        self.side_scroll = QScrollArea()
+        self.side_scroll.setWidgetResizable(True)
+        self.side_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.side_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.side_scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        self.side_scroll.setWidget(sidew)
+        self.side_scroll.setFixedWidth(SIDE_W)
+        body.addWidget(self.side_scroll)
         root.addLayout(body, 1)
         self._refresh_mapper()
 
@@ -704,15 +810,20 @@ class MapTab(QWidget):
         can = self.control.availability(online=online, control=control, holds_control=holds,
                                         name=self.map_name.text(), limits=limits)
         if problem and can.explore.ok:
-            can = mapcontrol.Availability(mapcontrol.Can(False, problem), can.stop, can.new_map, can.save)
+            can = mapcontrol.Availability(mapcontrol.Can(False, problem), can.stop, can.new_map, can.save, can.mark,
+                                          can.load)
         for button, c in ((self.explore_button, can.explore), (self.stop_button, can.stop),
-                          (self.new_map_button, can.new_map), (self.save_button, can.save)):
+                          (self.new_map_button, can.new_map), (self.save_button, can.save),
+                          (self.load_button, can.load)):
             button.setEnabled(c.ok and not self.control.pending)
             button.setToolTip(c.why if c.ok or not c.why else f"Not now: {c.why}")
+        self._refresh_off_limits(can.mark)
         self.mapper_status.setText(self.control.status_line())
         reply = self.control.last_reply
         quiet = reply is None or (reply[0] and self.control.last_reply_kind in (
-            pb.MAP_COMMAND_EXPLORE, pb.MAP_COMMAND_STOP_EXPLORING))          # the status line says what a start or stop did
+            pb.MAP_COMMAND_EXPLORE, pb.MAP_COMMAND_STOP_EXPLORING)) or \
+            self.control.last_reply_kind == pb.MAP_COMMAND_SET_OFF_LIMITS   # the status line says what a start or stop
+        # did, and the Off limits panel what became of a change to the rectangles
         self.mapper_note.setText("" if quiet or reply is None else (reply[1] if reply[0] else f"refused: {reply[1]}"))
         self.mapper_note.setStyleSheet(f"color:{theme.MUTED if reply is None or reply[0] else theme.WARN};")
         s = self.control.status
@@ -738,6 +849,89 @@ class MapTab(QWidget):
         self.control.new_map()
         self._refresh_mapper()
 
+    def _load(self) -> None:
+        if not mapcontrol.name_problem(self.map_name.text()):
+            self.control.load_map(self.map_name.text())
+            self._refresh_mapper()
+
+    # -- off limits: drag on the map to mark a rectangle, Undo, Clear (docs/interfaces.md section 10) ------------
+    def _off_limits_base(self) -> list[mapcontrol.Rect]:
+        """The list a change starts from: one sent and not answered yet, else the robot's."""
+        pending = self.control.pending_off_limits()
+        return list(pending) if pending is not None else self.control.off_limits()
+
+    def _send_off_limits(self, rects: list[mapcontrol.Rect], *, undoable: bool = True) -> bool:
+        if mapcontrol.off_limits_problem(rects):
+            return False
+        if undoable:
+            self._undo.append(self._off_limits_base())
+        self.control.set_off_limits(rects)
+        self._refresh_mapper()
+        return True
+
+    def _marking(self, on: bool) -> None:
+        self.canvas.set_marking(on)
+        self._refresh_mapper()
+
+    def _marked(self, rect: mapcontrol.Rect) -> None:
+        if not self.mark_button.isEnabled():
+            return
+        rects = self._off_limits_base() + [rect]
+        problem = mapcontrol.off_limits_problem(rects)
+        if problem:
+            self.off_limits_note = f"not sent: {problem}"
+            self._refresh_mapper()
+            return
+        self.off_limits_note = ""
+        self._send_off_limits(rects)
+
+    def _undo_mark(self) -> None:
+        if self._undo:
+            self._send_off_limits(self._undo.pop(), undoable=False)
+
+    def _clear_marks(self) -> None:
+        if self._off_limits_base():
+            self._send_off_limits([])
+
+    off_limits_note = ""
+
+    def _refresh_off_limits(self, can: mapcontrol.Can) -> None:
+        ok = can.ok
+        self.mark_button.setEnabled(ok)
+        self.mark_button.setToolTip(can.why if ok or not can.why else f"Not now: {can.why}")
+        if not ok and self.mark_button.isChecked():
+            self.mark_button.setChecked(False)
+        base = self._off_limits_base()
+        self.undo_button.setEnabled(ok and bool(self._undo))
+        self.undo_button.setToolTip("take back the last change this console made to the off-limits rectangles")
+        self.clear_marks_button.setEnabled(ok and bool(base))
+        self.clear_marks_button.setToolTip("keep the robot out of no rectangle (Undo brings them back)")
+        pending = self.control.pending_off_limits()
+        robot = self.control.off_limits()
+        if self.canvas.off_limits != robot or self.canvas.off_limits_pending != pending:
+            self.canvas.off_limits, self.canvas.off_limits_pending = robot, pending
+            self.canvas.update()
+        n = len(robot)
+        lines = [f"{n} rectangle{'' if n == 1 else 's'}" if n else "none"]
+        lines += [mapcontrol.describe_rect(r) for r in robot[-3:]]
+        if n > 3:
+            lines.insert(1, f"(the last 3 of {n})")
+        if pending is not None:
+            lines.append("sent, waiting for the robot")
+        reply = self.control.last_reply
+        if reply is not None and not reply[0] and self.control.last_reply_kind == pb.MAP_COMMAND_SET_OFF_LIMITS:
+            lines.append(f"refused: {reply[1]}")
+        elif self.off_limits_note:
+            lines.append(self.off_limits_note)
+        elif self.mark_button.isChecked():
+            lines.append("drag on the map; right-click drops a drag")
+        self.off_limits_text.setText("\n".join(lines))
+        s = self.control.status
+        names = list(s.saved_maps) if s is not None else []
+        if names != self._saved_names.stringList():
+            self._saved_names.setStringList(names)
+            self.map_name.setToolTip("saved maps: " + ", ".join(names) if names else "")
+
     def tick(self) -> None:
         """Called by the window a few times a second: marks a pose that stopped arriving."""
         self._header()
@@ -755,6 +949,7 @@ class MapTab(QWidget):
     def _new_map(self) -> None:
         """The robot is on another map: nothing drawn of the last one remains."""
         self.canvas.atlas.reset()
+        self._undo.clear()                      # the rectangles of the old map were in its frame
         self.canvas.selected = 0
         self.selected_text.setText("click an object")
         self.canvas.auto_fit = not self.canvas.follow

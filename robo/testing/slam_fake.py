@@ -269,7 +269,14 @@ class FakeMapper:
       it, and ends at once, without resuming, when a person takes control or stops the robot.
     * stop exploring: zero, HOME, RELEASE, then ENDED (stopped by request).
     * new map: a new map id, the room unknown again, the pose back at the start.
-    * save: the map is kept under the name; `saved_revision` rises.
+    * save: the map is kept under the name; `saved_revision` rises, and the name is listed in `saved_maps`.
+    * set off limits: the whole list of rectangles is replaced (all or nothing, by `mapcontrol.off_limits_problem`),
+      said in every status (`off_limits`) and drawn into the `off_limits` layer, which is published at once at the
+      newest revision of the map (a fake's shortcut: the rover makes it a revision of its own). The list belongs to the
+      map: a new map starts with none, a saved one keeps its own.
+    * load: refused while exploring, without a map store, or for a name never saved (`REFUSAL_NO_SUCH_MAP`);
+      otherwise the saved map's id and off-limits list come back, the room unknown again, and the map is unverified
+      (as on the rover, a continued map is not explored from until the robot's place on it has been checked).
 
     `speed` runs the room's clock faster than real time. One thread does everything but the bus callbacks, which only
     queue commands."""
@@ -311,6 +318,10 @@ class FakeMapper:
         self.reply = (0, pb.MAP_COMMAND_UNSPECIFIED, False, pb.REFUSAL_NONE, "")
         self.map_name = ""
         self.saved_revision = 0
+        self.off_limits: list[tuple[float, float, float, float]] = []
+        self.saved: dict[str, tuple[str, list[tuple[float, float, float, float]]]] = {}   # name: (map id, off limits)
+        self._off_tiles: set[tuple[int, int]] = set()     # tiles whose off_limits layer has been published non-empty
+        self.map_revision = 0                              # the newest MapTiles revision published
         self.vt = 0.0                      # the room's clock: runs only while a run is on
         self.run_t0 = 0.0
         self.explore_s = 0.0
@@ -327,6 +338,8 @@ class FakeMapper:
     def _reset_world(self, map_id: str) -> None:
         self.slam = FakeSlam(robot=self.robot, map_id=map_id)
         self.map_id = map_id
+        self.map_revision = 0
+        self._off_tiles = set()
         self.legs = FakeSlam(robot=self.robot).route()
         self.script = self.slam.messages(self.legs[-1].t1 + 2.0, self.T0_NS)   # (key, message, t_ns) from T0_NS
         self.script_i = 0
@@ -387,7 +400,7 @@ class FakeMapper:
             else:
                 self._maps += 1
                 self._reset_world(f"room-{self._maps}")
-                self.map_name, self.saved_revision = "", 0
+                self.map_name, self.saved_revision, self.off_limits = "", 0, []
                 self._answer(cmd, True, text=f"new map {self.map_id}")
         elif cmd.kind == pb.MAP_COMMAND_SAVE_MAP:
             problem = mapcontrol.name_problem(cmd.name)
@@ -397,7 +410,36 @@ class FakeMapper:
                 self._answer(cmd, False, pb.REFUSAL_BAD_NAME, problem)
             else:
                 self.map_name, self.saved_revision = cmd.name.strip(), self.saved_revision + 1
+                self.saved.pop(self.map_name, None)
+                self.saved[self.map_name] = (self.map_id, list(self.off_limits))
                 self._answer(cmd, True, text=f"saved {self.map_id} as {self.map_name!r}, revision {self.saved_revision}")
+        elif cmd.kind == pb.MAP_COMMAND_SET_OFF_LIMITS:
+            rects = mapcontrol.rects_of(cmd.off_limits)
+            problem = mapcontrol.off_limits_problem(rects)
+            if problem:
+                self._answer(cmd, False, pb.REFUSAL_BAD_OFF_LIMITS, problem)
+            else:
+                self.off_limits = [tuple(round(v, 4) for v in r) for r in rects]   # type: ignore[misc]
+                self._publish_off_limits()
+                n = len(self.off_limits)
+                self._answer(cmd, True, text=f"{n} off-limits rectangle{'' if n == 1 else 's'}" if n else "no off-limits rectangles")
+        elif cmd.kind == pb.MAP_COMMAND_LOAD_MAP:
+            name = cmd.name.strip()
+            problem = mapcontrol.name_problem(name)
+            if exploring:
+                self._answer(cmd, False, pb.REFUSAL_BUSY, "stop exploring first")
+            elif not self.has_map_store:
+                self._answer(cmd, False, pb.REFUSAL_NO_MAP_STORE, "the robot keeps no saved maps")
+            elif problem:
+                self._answer(cmd, False, pb.REFUSAL_BAD_NAME, problem)
+            elif name not in self.saved:
+                self._answer(cmd, False, pb.REFUSAL_NO_SUCH_MAP, f"no saved map called {name!r}")
+            else:
+                map_id, rects = self.saved[name]
+                self._reset_world(map_id)
+                self.map_name, self.off_limits, self.map_unverified = name, list(rects), True
+                self._publish_off_limits()
+                self._answer(cmd, True, text=f"going on with {name!r} ({map_id}): its place on the map is unverified")
         else:
             self._answer(cmd, False, pb.REFUSAL_NOT_SUPPORTED, "unknown command")
         self._publish_status(now, force=True)
@@ -540,9 +582,32 @@ class FakeMapper:
             out.CopyFrom(msg)
             out.header.Clear()
             self.bus.publish(key, out)
+            if isinstance(msg, pb.MapTiles):
+                self.map_revision = max(self.map_revision, msg.revision)
             if isinstance(msg, pb.PoseEstimate):
                 self._last_pose = msg
                 self.published_pose += 1
+
+    def _publish_off_limits(self) -> None:
+        """The off_limits layer's tiles that changed: those the rectangles cover, and those that held some before."""
+        spec = slam.layer_spec("off_limits")
+        n, c = slam.TILE_CELLS, slam.CELL_M
+        cells: dict[tuple[int, int], np.ndarray] = {}
+        for x0, y0, x1, y1 in self.off_limits:
+            cx0, cy0 = math.floor(x0 / c + 1e-9), math.floor(y0 / c + 1e-9)
+            cx1, cy1 = math.ceil(x1 / c - 1e-9), math.ceil(y1 / c - 1e-9)      # exclusive
+            for ty in range(math.floor(cy0 / n), math.floor((cy1 - 1) / n) + 1):
+                for tx in range(math.floor(cx0 / n), math.floor((cx1 - 1) / n) + 1):
+                    t = cells.setdefault((tx, ty), np.zeros((n, n), dtype=np.uint8))
+                    t[max(cy0 - ty * n, 0):min(cy1 - ty * n, n), max(cx0 - tx * n, 0):min(cx1 - tx * n, n)] = 1
+        for k in self._off_tiles - set(cells):
+            cells[k] = np.zeros((n, n), dtype=np.uint8)
+        self._off_tiles = {k for k, v in cells.items() if v.any()}
+        if not cells:
+            return
+        tiles = [(tx, ty, "off_limits", v) for (tx, ty), v in sorted(cells.items())]
+        for m in slam.tile_messages(self.map_id, self.map_revision, self.map_revision, tiles, [spec]):
+            self.bus.publish(robo_bus.map_tiles_key(self.robot), m)
 
     def _publish_status(self, now: float, force: bool = False) -> None:
         known, left = self._frontiers()
@@ -552,9 +617,11 @@ class FakeMapper:
             refusal=self.refusal, frontiers_known=known, frontiers_left=left, explore_time_s=self.explore_s,
             path_m=round(self.vt * SPEED_MPS * 0.5, 2) if self.state != pb.EXPLORE_IDLE else 0.0, limits=self.limits,
             reply_to=self.reply[0], reply_kind=self.reply[1], reply_accepted=self.reply[2],
-            reply_refusal=self.reply[3], reply_text=self.reply[4])
+            reply_refusal=self.reply[3], reply_text=self.reply[4],
+            off_limits=[pb.MapRect(min_x_m=a, min_y_m=b, max_x_m=c, max_y_m=d) for a, b, c, d in self.off_limits],
+            saved_maps=list(reversed(self.saved))[:16])
         key = (st.map_id, st.map_name, st.saved_revision, st.explore_state, st.activity, st.end_reason, st.end_text,
-               st.frontiers_left, st.reply_to)
+               st.frontiers_left, st.reply_to, tuple(self.off_limits), tuple(st.saved_maps))
         period = 1.0 if self.state == pb.EXPLORE_EXPLORING else 2.0
         if not force and key == self._last_status_key and now - self._last_status_t < period:
             return

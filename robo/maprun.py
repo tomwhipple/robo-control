@@ -2,7 +2,7 @@
 
     python -m robo.maprun [--robot rover] [--connect HOST] explore [--box X0 Y0 X1 Y1] [--time-limit S]
                           [--speed MPS] [--wait]
-    python -m robo.maprun stop | new-map | save NAME | status
+    python -m robo.maprun stop | new-map | save NAME | load NAME | off-limits [X0 Y0 X1 Y1 ...] | status
 
 The commands are `robo.mapcontrol.MapControl`'s: this file only puts them on a bus, follows `MapStatus` and says what it
 sees. `explore --wait` prints one line for each change of state (state, activity, pose, path so far, stations, how it
@@ -159,7 +159,7 @@ class MapRun:
         return OK
 
     def plain(self, make: Callable[[], pb.MapCommand]) -> int:
-        """New map, save: one command, its answer, an exit status."""
+        """New map, save, load, off limits: one command, its answer, an exit status."""
         reply = self.ask(make)
         if reply is None:
             return self._no_answer()
@@ -264,6 +264,11 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("new-map", help="keep this map and begin another here")
     sv = sub.add_parser("save", help="keep the map as it is, under a name")
     sv.add_argument("name")
+    ld = sub.add_parser("load", help="keep this map and go on with the saved map of this name (unverified until checked)")
+    ld.add_argument("name")
+    ol = sub.add_parser("off-limits", help="the rectangles the robot keeps out of, the whole list (none: clear it)")
+    ol.add_argument("coords", nargs="*", type=float, metavar="X0 Y0 X1 Y1",
+                    help="four numbers a rectangle, map frame, metres (corners in either order)")
     sub.add_parser("status", help="print the mapper's state once")
     return ap
 
@@ -281,9 +286,20 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
         if mapcontrol.limits_problem(limits):
             print(f"maprun: {mapcontrol.limits_problem(limits)}", file=sys.stderr)
             return USAGE
-    elif args.cmd == "save" and mapcontrol.name_problem(args.name):
+    elif args.cmd in ("save", "load") and mapcontrol.name_problem(args.name):
         print(f"maprun: {mapcontrol.name_problem(args.name)}", file=sys.stderr)
         return USAGE
+    rects: list[mapcontrol.Rect] = []
+    if args.cmd == "off-limits":
+        c = args.coords
+        if len(c) % 4:
+            print("maprun: off-limits takes four numbers a rectangle: X0 Y0 X1 Y1 ...", file=sys.stderr)
+            return USAGE
+        rects = [(min(c[i], c[i + 2]), min(c[i + 1], c[i + 3]), max(c[i], c[i + 2]), max(c[i + 1], c[i + 3]))
+                 for i in range(0, len(c), 4)]
+        if mapcontrol.off_limits_problem(rects):
+            print(f"maprun: {mapcontrol.off_limits_problem(rects)}", file=sys.stderr)
+            return USAGE
     connect = None
     if args.connect:
         try:
@@ -316,6 +332,10 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
                 return run.stop()
             if args.cmd == "new-map":
                 return run.plain(run.control.new_map)
+            if args.cmd == "load":
+                return run.plain(lambda: run.control.load_map(args.name))
+            if args.cmd == "off-limits":
+                return run.plain(lambda: run.control.set_off_limits(rects))
             return run.plain(lambda: run.control.save_map(args.name))
         except Interrupted:
             return run.stop_after_interrupt()

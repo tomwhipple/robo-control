@@ -32,6 +32,7 @@ def layer_spec(name: str) -> pb.LayerSpec:
         "surface_gain": dict(type=pb.CELL_UINT8, scale=0.01, unit="m/s/V"),
         "stuck": dict(type=pb.CELL_UINT8, scale=1.0, unit=""),
         "seen": dict(type=pb.CELL_UINT8, scale=1.0, unit="count"),
+        "off_limits": dict(type=pb.CELL_UINT8, scale=1.0, unit=""),
     }
     return pb.LayerSpec(name=name, **specs[name])
 
@@ -195,8 +196,15 @@ class MapMirror:
         if len(parts) < n:
             return False
         if msg.full:
-            self.tiles.clear()
-            self.specs.clear()
+            # A full map replaces the layers it names: all of them, or only some when the query asked for some
+            # (MapRequest.layers). The other layers' tiles stay, unless the map itself is another one.
+            named = {s.name for p in parts for s in p.layers}
+            if msg.map_id != self.map_id:
+                self.tiles.clear()
+                self.specs.clear()
+            else:
+                self.tiles = {k: v for k, v in self.tiles.items() if k[0] not in named}
+                self.specs = {n: s for n, s in self.specs.items() if n not in named}
         self.map_id, self.revision = msg.map_id, msg.revision
         self.cell_m, self.tile_cells = msg.cell_m or CELL_M, msg.tile_cells or TILE_CELLS
         for p in parts:

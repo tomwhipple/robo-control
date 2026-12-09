@@ -19,9 +19,11 @@ import numpy as np
 import robo_v1_pb2 as pb
 from robo import slam
 
-LAYERS = ("occupancy", "surface_gain", "stuck", "seen")
-LAYER_LABELS = {"occupancy": "occupancy", "surface_gain": "surface gain", "stuck": "stuck here", "seen": "seen how often"}
-DEFAULT_LAYERS = frozenset({"occupancy", "stuck"})
+LAYERS = ("occupancy", "surface_gain", "stuck", "seen", "off_limits")
+LAYER_LABELS = {"occupancy": "occupancy", "surface_gain": "surface gain", "stuck": "stuck here", "seen": "seen how often",
+                "off_limits": "off limits"}
+DEFAULT_LAYERS = frozenset({"occupancy", "stuck", "off_limits"})
+OFF_LIMITS_RGB = (217, 70, 239)    # the cells a person marked off limits (the rectangles are drawn in the same colour)
 FLAG_ORDER = ("LOST", "STUCK", "SLIP", "VISION_LOST")
 GAIN_RANGE = (0.0, 0.6)      # m/s per volt, the ends of the surface-gain colour ramp
 OCC_FULL = 3.0               # log-odds at which a cell is drawn as sure
@@ -68,6 +70,7 @@ def _wrap(a: float) -> float:
 class _FullInProgress:
     parts: set[int] = field(default_factory=set)
     keys: set[tuple[str, int, int]] = field(default_factory=set)
+    layers: set[str] = field(default_factory=set)      # the layers its parts name: those it replaces
 
 
 class MapModel:
@@ -128,6 +131,8 @@ class MapModel:
             self.needs_full = True       # a revision was missed (a later part of the same revision is not a gap)
         dirty: set[TileKey] = set()
         full = self._fulls.setdefault(rev, _FullInProgress()) if msg.full else None
+        if full is not None:
+            full.layers.update(s.name for s in msg.layers)
         for t in msg.tiles:
             spec = self.specs.get(t.layer)
             if spec is None or t.layer not in LAYERS:
@@ -163,8 +168,9 @@ class MapModel:
             self._extent.pop(key, None)
 
     def _finish_full(self, rev: int, full: _FullInProgress) -> set[TileKey]:
-        """A full map's last part arrived: tiles older than it that it does not carry are gone."""
-        gone = [k for k, (r, _) in self.tiles.items() if r < rev and k not in full.keys]
+        """A full map's last part arrived: tiles older than it that it does not carry are gone, in the layers it
+        names. A full answer to a query for some layers (MapRequest.layers) leaves the other layers' tiles as they were."""
+        gone = [k for k, (r, _) in self.tiles.items() if r < rev and k[0] in full.layers and k not in full.keys]
         dirty = set()
         for k in gone:
             del self.tiles[k]
@@ -387,6 +393,10 @@ class MapModel:
             any_layer = True
             s = phys("seen", seen)
             blend(s > 0, (251, 146, 60), np.clip(np.log1p(np.maximum(s, 0)) / math.log(256), 0, 1) * 0.65)
+        off = get("off_limits")
+        if off is not None:
+            any_layer = True
+            blend(off != self.specs["off_limits"].unknown_raw, OFF_LIMITS_RGB, 0.45)
         stuck = get("stuck")
         if stuck is not None:
             any_layer = True

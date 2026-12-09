@@ -106,6 +106,22 @@ def test_a_full_map_replaces_what_older_tiles_it_does_not_carry():
     assert set(m.tile_keys()) == {(0, 0)} and value(m, 0, 0) == 9
 
 
+def test_a_full_answer_for_some_layers_leaves_the_others_alone():
+    """A MapRequest may ask for some layers; its full answer replaces those layers and drops no other layer's tiles."""
+    m = MapModel()
+    occ = tiles_msg(1, 0, [(0, 0, 5), (1, 0, 5)], full=True)[0]
+    stuck = tiles_msg(1, 0, [(1, 0, 1)], full=True, layer="stuck")[0]
+    whole = pb.MapTiles()
+    whole.CopyFrom(occ)
+    whole.layers.extend(stuck.layers)
+    whole.tiles.extend(stuck.tiles)
+    m.apply_tiles(whole)
+    dirty = m.apply_tiles(tiles_msg(4, 0, [(0, 0, 9)], full=True)[0])     # the answer to a query for occupancy only
+    assert value(m, 0, 0) == 9 and value(m, 1, 0) is None                 # occupancy replaced, its tile (1, 0) gone
+    assert value(m, 1, 0, "stuck") == 1 and dirty == {(0, 0), (1, 0)}     # stuck kept as it was
+    assert not m.needs_full
+
+
 def test_a_full_map_in_parts_drops_nothing_until_every_part_is_in():
     m = MapModel()
     m.apply_tiles(tiles_msg(1, 0, [(0, 0, 5), (1, 0, 5), (2, 0, 5)], full=True)[0])
@@ -287,6 +303,21 @@ def test_a_tile_is_painted_with_its_rows_the_right_way_up_and_unknown_cells_clea
     assert img[0, 0, 3] == 0                                            # unknown: nothing
     assert img[53, 10, 3] == 255 and img[53, 10, :3].max() < 110        # free: dark
     assert _rgba(m, {"stuck"}) is None                                  # a layer that is off or absent
+
+
+def test_the_off_limits_layer_tints_its_cells_and_is_on_by_default():
+    from robo.console.mapmodel import DEFAULT_LAYERS, OFF_LIMITS_RGB
+    m = MapModel()
+    off = np.zeros((64, 64), dtype=np.uint8)
+    off[0:3, 0:4] = 1                                                     # the lowest rows: the image's bottom
+    m.apply_tiles(slam.tile_messages("m", 1, 0, [(0, 0, "off_limits", off)], [slam.layer_spec("off_limits")],
+                                     full=True)[0])
+    assert "off_limits" in DEFAULT_LAYERS
+    img = _rgba(m, {"off_limits"})
+    assert img[63, 0, 3] > 0 and img[60, 0, 3] == 0 and img[63, 4, 3] == 0
+    r, g, b = (int(v) for v in img[63, 0, :3])
+    assert r > g and b > g and (r, g, b) == tuple(int(v * 0.45) for v in OFF_LIMITS_RGB)
+    assert _rgba(m, {"occupancy"}) is None
 
 
 def test_the_stuck_layer_is_red_and_surface_gain_follows_its_scale():

@@ -9,6 +9,7 @@ import pytest
 
 import robo_v1_pb2 as pb
 from robo import bus, mapcontrol
+from robo.console.mapmodel import MapModel
 from robo.controller import Controller
 from robo.testing.slam_fake import FakeMapper
 from robo.testing.wire import Wire
@@ -66,7 +67,15 @@ def test_nothing_that_existed_changed():
     for enum in ("MapCommandKind", "ExploreState", "ExploreActivity", "ExploreEnd", "MapRefusal"):
         assert pb.DESCRIPTOR.enum_types_by_name[enum].values[0].number == 0
     numbers = [f.number for f in pb.MapStatus.DESCRIPTOR.fields]
-    assert numbers == sorted(numbers) == list(range(1, 20))
+    assert numbers == sorted(numbers) == list(range(1, 22))
+    # Off limits and loading (#98) only added: the earlier commands, refusals and fields are where they were.
+    assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 8))
+    kinds = pb.DESCRIPTOR.enum_types_by_name["MapCommandKind"].values_by_name
+    assert {k: kinds[k].number for k in ("MAP_COMMAND_SAVE_MAP", "MAP_COMMAND_SET_OFF_LIMITS", "MAP_COMMAND_LOAD_MAP")} == \
+        {"MAP_COMMAND_SAVE_MAP": 4, "MAP_COMMAND_SET_OFF_LIMITS": 5, "MAP_COMMAND_LOAD_MAP": 6}
+    refusals = pb.DESCRIPTOR.enum_types_by_name["MapRefusal"].values_by_name
+    assert (refusals["REFUSAL_CONTROL_NOT_GRANTED"].number, refusals["REFUSAL_BAD_OFF_LIMITS"].number,
+            refusals["REFUSAL_NO_SUCH_MAP"].number) == (12, 13, 14)
 
 
 # -- the console's model --------------------------------------------------------------------------------
@@ -165,6 +174,43 @@ def test_limits_and_names_are_checked_the_same_way_everywhere():
     assert mapcontrol.name_problem("living room") == "" and mapcontrol.name_problem("a\nb") and mapcontrol.name_problem("")
 
 
+def test_off_limits_rectangles_are_checked_and_snapped_to_whole_cells():
+    assert mapcontrol.off_limits_problem([]) == ""
+    assert mapcontrol.off_limits_problem([(0, 0, 0.02, 1)]) == ""                       # a side of exactly 0.02 m
+    assert "rectangle 2" in mapcontrol.off_limits_problem([(0, 0, 1, 1), (0, 0, 0.01, 1)])
+    assert mapcontrol.off_limits_problem([(0, 0, float("nan"), 1)])
+    assert mapcontrol.off_limits_problem([(0, 0, 2000, 1)])
+    assert "more than 64" in mapcontrol.off_limits_problem([(0, 0, 1, 1)] * 65)
+    # A drag from (0.52, 0.31) back to (0.11, -0.04) covers the cells it touches: grown out to 0.05 m cells.
+    assert mapcontrol.snap_rect(0.52, 0.31, 0.11, -0.04, 0.05) == (0.1, -0.05, 0.55, 0.35)
+    assert mapcontrol.snap_rect(0.1, 0.1, 0.1, 0.1, 0.05) == (0.1, 0.1, 0.15, 0.15)      # at least one cell
+    assert mapcontrol.snap_rect(-0.1, 0.2, 0.3, 0.4, 0.05) == (-0.1, 0.2, 0.3, 0.4)        # already on cell edges
+
+
+def test_mark_and_load_commands_and_when_they_work():
+    m, sent, clock = _model()
+    m.apply_status(_status())
+    can = m.availability(online=True, control=FREE, holds_control=False, name="")
+    assert can.mark.ok and not can.load.ok and "name" in can.load.why
+    assert m.availability(online=True, control=FREE, holds_control=False, name="hall").load.ok
+    cmd = m.set_off_limits([(0.0, 0.0, 0.5, 0.25), (1.0, 1.0, 2.0, 1.5)])
+    assert cmd.kind == pb.MAP_COMMAND_SET_OFF_LIMITS and sent[-1] is cmd
+    assert mapcontrol.rects_of(cmd.off_limits) == [(0.0, 0.0, 0.5, 0.25), (1.0, 1.0, 2.0, 1.5)]
+    assert m.pending_off_limits() == [(0.0, 0.0, 0.5, 0.25), (1.0, 1.0, 2.0, 1.5)] and m.off_limits() == []
+    m.apply_status(_status(reply_to=cmd.request_id, reply_accepted=True, off_limits=cmd.off_limits))
+    assert m.pending_off_limits() is None and m.off_limits() == [(0.0, 0.0, 0.5, 0.25), (1.0, 1.0, 2.0, 1.5)]
+    load = m.load_map(" hall ")
+    assert load.kind == pb.MAP_COMMAND_LOAD_MAP and load.name == "hall"
+    clock.t += mapcontrol.ANSWER_WAIT_S + 1
+    exploring = m.availability(online=True, control=FREE, holds_control=False, name="hall")
+    assert exploring.load.ok
+    m.apply_status(_status(state=pb.EXPLORE_EXPLORING))
+    exploring = m.availability(online=True, control=FREE, holds_control=False, name="hall")
+    assert not exploring.load.ok and "stop exploring" in exploring.load.why and exploring.mark.ok
+    gone = m.availability(online=False, control=FREE, holds_control=False, name="hall")
+    assert not gone.mark.ok and not gone.load.ok
+
+
 # -- the fake robot's mapper, on a bus ------------------------------------------------------------------
 @pytest.fixture
 def wire(monkeypatch):
@@ -211,7 +257,10 @@ class Console:
 def mapper(wire):
     c = Console(wire)
     m = FakeMapper(wire.bus(), wire.description, speed=6.0).start()
-    c.wait(lambda: c.control.present() and c.person.control_state is not None and bool(c.poses), what="the mapper is there")
+    # The mapper's own controller must have heard the robot's ControlState too, or a start is refused as unfit (a race
+    # under load: the person's controller hearing it says nothing about the mapper's).
+    c.wait(lambda: c.control.present() and c.person.control_state is not None and bool(c.poses)
+           and m.controller.control_state is not None, what="the mapper is there")
     yield c, m, wire
     m.close()
     c.person.shutdown("test over")
@@ -362,3 +411,46 @@ def test_status_is_heard_at_least_every_two_seconds_idle(mapper):
     n = len(c.statuses)
     time.sleep(2.6)
     assert len(c.statuses) > n
+
+
+def test_off_limits_are_set_whole_said_in_the_status_and_drawn_in_their_layer(mapper):
+    c, m, _ = mapper
+    ok = _answered(c, c.control.set_off_limits([(0.5, 0.5, 1.0, 0.75), (-0.2, -0.2, 0.0, 0.0)]))
+    assert ok.reply_accepted and ok.reply_kind == pb.MAP_COMMAND_SET_OFF_LIMITS
+    assert mapcontrol.rects_of(ok.off_limits) == [(0.5, 0.5, 1.0, 0.75), (-0.2, -0.2, 0.0, 0.0)]
+    c.wait(lambda: any(t.layer == "off_limits" for msg in c.tiles for t in msg.tiles), what="the off_limits layer")
+    model = MapModel()
+    for msg in list(c.tiles):
+        model.apply_tiles(msg)
+    layer = {(tx, ty): v for (name, tx, ty), (_, v) in model.tiles.items() if name == "off_limits"}
+    assert set(layer) == {(0, 0), (-1, -1)}                       # the cells of x 0.5..1, y 0.5..0.75 and round 0
+    assert int(layer[(0, 0)].sum()) == 10 * 5 and int(layer[(-1, -1)].sum()) == 4 * 4
+    assert layer[(0, 0)][10, 10] == 1 and layer[(0, 0)][15, 10] == 0     # row = y cell, column = x cell
+    assert not model.needs_full                                          # the layer did not break the revisions
+    bad = _answered(c, c.control.set_off_limits([(0.5, 0.5, 1.0, 0.75), (0, 0, 0.01, 1)]))
+    assert not bad.reply_accepted and bad.reply_refusal == pb.REFUSAL_BAD_OFF_LIMITS and "rectangle 2" in bad.reply_text
+    assert len(bad.off_limits) == 2                                      # all or nothing: the old list stands
+    n = len(c.tiles)
+    none = _answered(c, c.control.set_off_limits([]))
+    assert none.reply_accepted and list(none.off_limits) == []
+    c.wait(lambda: len(c.tiles) > n, what="the layer cleared")
+    for msg in list(c.tiles)[n:]:
+        model.apply_tiles(msg)
+    assert all(not v.any() for (name, *_), (_, v) in model.tiles.items() if name == "off_limits")
+
+
+def test_a_saved_map_can_be_loaded_by_name_with_its_off_limits(mapper):
+    c, m, _ = mapper
+    first = c.status.map_id
+    _answered(c, c.control.set_off_limits([(0.5, 0.5, 1.0, 1.0)]))
+    assert _answered(c, c.control.save_map("kitchen")).reply_accepted
+    new = _answered(c, c.control.new_map())
+    assert new.map_id != first and list(new.off_limits) == [] and list(new.saved_maps) == ["kitchen"]
+    missing = _answered(c, c.control.load_map("attic"))
+    assert not missing.reply_accepted and missing.reply_refusal == pb.REFUSAL_NO_SUCH_MAP and "attic" in missing.reply_text
+    loaded = _answered(c, c.control.load_map("kitchen"))
+    assert loaded.reply_accepted and loaded.map_id == first and loaded.map_name == "kitchen"
+    assert mapcontrol.rects_of(loaded.off_limits) == [(0.5, 0.5, 1.0, 1.0)]
+    c.control.explore()                                  # a continued map is unverified: the robot will not explore it
+    c.wait(lambda: c.status.explore_state == pb.EXPLORE_ENDED and c.status.refusal == pb.REFUSAL_MAP_UNVERIFIED,
+           what="refused as unverified")

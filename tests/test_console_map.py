@@ -170,7 +170,7 @@ def test_layer_toggles_change_the_picture(tab, run):
     tab.layer_boxes["seen"].setChecked(False)
     assert np.array_equal(pixels(tab), base)
     tab.layer_boxes["occupancy"].setChecked(False)
-    assert tab.canvas.layers == frozenset({"stuck"})
+    assert tab.canvas.layers == frozenset({"stuck", "off_limits"})
 
 
 def test_a_click_on_an_object_shows_label_confidence_and_keyframe(tab, run):

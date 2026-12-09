@@ -2,6 +2,7 @@
 
     python -m robo.console --robot rover --description PATH [--screenshot OUT.png --screenshot-after S]
                            [--exit-after S] [--tab state|map|history|events|setup] [--new-connection]
+                           [--press WIDGET:S] [--fill WIDGET=TEXT:S] [--tick WIDGET[=0]:S] [--mark 'X0 Y0 X1 Y1:S']
     python -m robo.console [--screenshot OUT.png --screenshot-after S] [--exit-after S]
 
 A window's bus session comes from its environment (ROBO_NS, ROBO_ZENOH_*), set by whoever started it: the
@@ -34,6 +35,15 @@ def _app(title: str):
     return app
 
 
+def resolve(root, path: str):
+    """The widget an attribute path names, from the window: `map_tab.explore_button`, and through a dict by its key,
+    `map_tab.layer_boxes.surface_gain` (a layer's box). KeyError or AttributeError says which part is not there."""
+    target = root
+    for name in path.split("."):
+        target = target[name] if isinstance(target, dict) else getattr(target, name)
+    return target
+
+
 def _timers(widget, args, close) -> None:
     from PyQt6.QtCore import QTimer
 
@@ -52,9 +62,7 @@ def _timers(widget, args, close) -> None:
         path, _, after = spec.rpartition(":")
 
         def press(path: str = path) -> None:
-            target = widget
-            for name in path.split("."):
-                target = getattr(target, name)
+            target = resolve(widget, path)
             if target.isEnabled():
                 target.click()
             else:
@@ -66,12 +74,28 @@ def _timers(widget, args, close) -> None:
         path, _, text = left.partition("=")
 
         def fill(path: str = path, text: str = text) -> None:
-            target = widget
-            for name in path.split("."):
-                target = getattr(target, name)
-            target.setText(text)
+            resolve(widget, path).setText(text)
 
         QTimer.singleShot(int(float(after) * 1000), fill)
+    for spec in args.mark or []:         # "0.9 -0.9 1.6 -0.3:6": as if that rectangle were dragged on the Map tab
+        left, _, after = spec.rpartition(":")
+
+        def mark(text: str = left) -> None:
+            from robo import mapcontrol
+            x0, y0, x1, y1 = (float(v) for v in text.replace(",", " ").split())
+            tab = widget.map_tab
+            tab.mark_button.setChecked(True)
+            tab.canvas.rect_marked.emit(mapcontrol.snap_rect(x0, y0, x1, y1, tab.model.cell_m))
+
+        QTimer.singleShot(int(float(after) * 1000), mark)
+    for spec in args.tick or []:         # "map_tab.layer_boxes.surface_gain:4": tick that box after 4 s (=0 unticks)
+        left, _, after = spec.rpartition(":")
+        path, _, value = left.partition("=")
+
+        def tick(path: str = path, on: bool = value != "0") -> None:
+            resolve(widget, path).setChecked(on)
+
+        QTimer.singleShot(int(float(after) * 1000), tick)
     if args.exit_after is not None:
         QTimer.singleShot(int(args.exit_after * 1000), close)
 
@@ -107,6 +131,10 @@ def main(argv: list[str] | None = None) -> int:
                     "(an attribute path of the window, e.g. map_tab.explore_button) after S seconds")
     ap.add_argument("--fill", action="append", metavar="WIDGET=TEXT:S", help="screenshots and demos: put TEXT in this "
                     "field (e.g. map_tab.map_name=kitchen) after S seconds")
+    ap.add_argument("--tick", action="append", metavar="WIDGET[=0]:S", help="screenshots and demos: tick this box "
+                    "(=0: untick it) after S seconds, e.g. map_tab.layer_boxes.surface_gain:4 (a dict by its key)")
+    ap.add_argument("--mark", action="append", metavar="'X0 Y0 X1 Y1:S'", help="screenshots and demos: after S seconds, "
+                    "mark that rectangle (map frame, metres) off limits in the Map tab, as a drag in marking mode does")
     ap.add_argument("--tab", choices=sorted(TABS), default="state")
     ap.add_argument("--size", default="1440x900")
     ap.add_argument("--new-connection", action="store_true", help="open the New Connection dialog at start")

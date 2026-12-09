@@ -142,6 +142,20 @@ def test_mirror_follows_deltas_and_asks_after_a_gap():
     assert mirror.apply(slam.tile_messages("other", 4, 0, t(1), spec, full=True)[0]) and mirror.map_id == "other"
 
 
+def test_mirror_keeps_the_layers_a_full_answer_does_not_name():
+    occ, stuck = slam.layer_spec("occupancy"), slam.layer_spec("stuck")
+    both = slam.tile_messages("m", 1, 0, [(0, 0, "occupancy", np.full((64, 64), 5, "i1")),
+                                           (0, 0, "stuck", np.full((64, 64), 1, "u1"))], [occ, stuck], full=True)[0]
+    only_occ = slam.tile_messages("m", 3, 0, [(1, 0, "occupancy", np.full((64, 64), 7, "i1"))], [occ], full=True)[0]
+    mirror = slam.MapMirror()
+    assert mirror.apply(both) and mirror.apply(only_occ) and mirror.revision == 3
+    assert mirror.layers() == ["occupancy", "stuck"]
+    assert mirror.array("stuck")[0][0, 0] == 1                         # not named by the answer: kept
+    assert mirror.array("occupancy")[1:] == (64, 0)                    # named: replaced, tile (0, 0) gone
+    other = slam.tile_messages("n", 1, 0, [(0, 0, "occupancy", np.full((64, 64), 2, "i1"))], [occ], full=True)[0]
+    assert mirror.apply(other) and mirror.layers() == ["occupancy"]   # another map keeps nothing of the old one
+
+
 def test_mirror_waits_for_every_part_of_a_revision():
     spec = [slam.layer_spec("occupancy")]
     msgs = slam.tile_messages("m", 2, 0, _noise_tiles(12), spec, full=True)

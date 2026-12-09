@@ -601,6 +601,7 @@ change**; a consumer ignores layers it does not know. The rover's:
 | `surface_gain` | uint8 | 0.01 | the forward gain (m/s per volt) seen on the cell; 0 = not known |
 | `stuck` | uint8 | 1 | 1 = an obstacle found by getting stuck (the sonar could not see it) |
 | `seen` | uint8 | 1 | how often the cell was in view, saturating at 255 |
+| `off_limits` | uint8 | 1 | 1 = a cell a person marked off limits (one an off-limits rectangle of §10 covers) |
 
 *Revisions.* The map has a `revision` that rises with every change. A message takes the map from `base_revision` to
 `revision`; a `full` one has `base_revision` 0 and every tile of every layer, and replaces whatever the consumer held.
@@ -611,7 +612,9 @@ recording that begins late settles within a minute with nobody asking. A revisio
 n. `MapMirror.apply` does exactly this and says when it needs a full map.
 
 *Query.* A Zenoh query on the same key with a `MapRequest` (`map_id` empty = the map the robot is on; `layers` to ask for
-some) is answered with the whole map as one or more `full` `MapTiles`, each within the size limit below (`Bus.serve`
+some) is answered with the whole map as one or more `full` `MapTiles`, each within the size limit below. A full message
+replaces the layers its `LayerSpec`s name: an answer for some layers names only those, and a consumer keeps the other
+layers' tiles as they were (`MapMirror`, the console's `MapModel`) (`Bus.serve`
 returns a list to send several; `Bus.request_all` collects them). The same query on `map/stations` and `map/objects` is
 answered with the snapshot in its parts.
 
@@ -666,7 +669,8 @@ side is rover-bot `docs/slam.md`). Keys: `bus.map_command_key`, `bus.map_status_
 
 **`MapCommand`** (`robot/<id>/map/command`, a publication, reliable, never dropped): `kind` is one of
 `MAP_COMMAND_EXPLORE` (start exploring within `limits`), `MAP_COMMAND_STOP_EXPLORING`, `MAP_COMMAND_NEW_MAP`,
-`MAP_COMMAND_SAVE_MAP` (`name`, 1 to 64 characters, no control characters). `request_id` is the sender's own and rises
+`MAP_COMMAND_SAVE_MAP` (`name`, 1 to 64 characters, no control characters), `MAP_COMMAND_SET_OFF_LIMITS` (`off_limits`,
+below) and `MAP_COMMAND_LOAD_MAP` (`name`, as for save). `request_id` is the sender's own and rises
 (a sender starts from the time in microseconds, so two senders started within a second do not repeat an id); the robot acts on each id once, so a command sent twice does one thing.
 `requester` is for the log. `ExploreLimits`: `has_box` with `box_min_x_m`, `box_min_y_m`, `box_max_x_m`,
 `box_max_y_m` (the area, in the map frame of §9: nothing outside it is driven; at least 0.5 m on a side), `time_limit_s`
@@ -687,7 +691,8 @@ RELEASE), `NONE`. `end_reason`: `DONE` (nothing reachable left to see), `STOPPED
 Also `frontiers_known`/`frontiers_left`, `explore_time_s`, `path_m`, `limits` (the values in force, defaults filled
 in), `map_id`, `map_name` and `saved_revision` (what the last save did). `MapRefusal`: `CONTROL_HELD`,
 `STOP_LATCHED`, `POSE_LOST`, `MAP_UNVERIFIED`, `ROBOT_UNFIT`, `ALREADY_EXPLORING`, `BAD_LIMITS`, `BAD_NAME`,
-`NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`.
+`NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`, `BAD_OFF_LIMITS`, `NO_SUCH_MAP`. A robot that does not
+know a command answers `NOT_SUPPORTED`. Also `off_limits` and `saved_maps` (below).
 
 **How exploring meets the control rules (§2).** The robot's mapper explores as an agent, through the same rules as any
 controller. A start is refused, with the reason in the reply and in the status (`END_REFUSED`), when someone holds
@@ -704,3 +709,19 @@ and the console's ordinary Stop and Take control end one without any `MapCommand
 changes (§9). New map is refused while a run is on (`BUSY`); save is not. What a robot does to carry them out is its
 own: the rover's roverslam saves, and for a new map restarts its mapper (rover-bot `docs/slam.md`); the status and the
 `map_id` of §9 are what a console sees.
+
+**Off limits.** `MAP_COMMAND_SET_OFF_LIMITS` carries the whole list of rectangles the robot is to keep out of (`MapRect`:
+`min_x_m`, `min_y_m`, `max_x_m`, `max_y_m` in the map frame of §9, sides along its axes), replacing the list it held; an
+empty list clears it. The robot takes the list whole or not at all: more than 64 rectangles, a coordinate that is not a
+number or is more than 1000 m out, or a side shorter than 0.02 m refuses it with `REFUSAL_BAD_OFF_LIMITS` and words
+that name the rectangle (`robo.mapcontrol.off_limits_problem` is the rule). Its planner keeps the body clear of every
+rectangle. `MapStatus.off_limits` is always the list in force, so a console draws what the robot holds, and the cells
+the rectangles cover are the map's `off_limits` layer (§9), saved with the map. The list belongs to the map: a saved
+map keeps its own. A console sends the whole list each time, so its undo is sending the list as it was; the Map tab
+grows a dragged rectangle out to whole cells (`mapcontrol.snap_rect`).
+
+**Loading a saved map.** `MAP_COMMAND_LOAD_MAP` names a saved map (`MapStatus.saved_maps`: the names a load can use,
+newest saved first, at most 16). The robot keeps the map it is on and goes on with the named one, as a map continued
+after a restart: its `map_id` and off-limits list come back and the pose is unverified (`REFUSAL_MAP_UNVERIFIED` for a
+start) until the robot's place on it has been checked. Refused while a run is on (`BUSY`), without a map store
+(`NO_MAP_STORE`), for a name that is not usable (`BAD_NAME`) or that no saved map has (`REFUSAL_NO_SUCH_MAP`).

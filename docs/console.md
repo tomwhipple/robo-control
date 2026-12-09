@@ -91,16 +91,25 @@ nothing to the robot.
 - **Map, the Mapper strip** (docs/interfaces.md §10). Above the picture: *Explore* and *Stop* (the robot's mapper
   explores the room by itself and ends the run the orderly way; the red STOP is still the emergency stop), the
   status line (state, activity, frontiers left, time of the limit), the limits (time, speed, an optional box
-  `x0 y0 x1 y1` in map metres), a name with *Save*, and *New map*. A button works only when it can, and its tooltip
+  `x0 y0 x1 y1` in map metres, a field the width of four numbers), a name with *Save* and *Load* (the field offers the
+  robot's saved maps, `MapStatus.saved_maps`), and *New map*. A button works only when it can, and its tooltip
   says why not: the robot online and its mapper heard from within 6 s; *Explore* needs control free (the explorer is
   an agent and never takes control from a holder, so this console must release first, and a latched stop must be
-  cleared); *Stop* only while exploring; *New map* not while exploring; *Save* needs a name. A command waits for
-  the robot's answer (the refusal and its reason show beside the status). The ordinary Stop and Take control end a
-  run with no help from the tab. Marking cells off limits is not here.
+  cleared); *Stop* only while exploring; *New map* and *Load* not while exploring; *Save* and *Load* need a name. A
+  command waits for the robot's answer (the refusal and its reason show beside the status). The ordinary Stop and
+  Take control end a run with no help from the tab. A loaded map is one the robot goes on with unverified: it will not
+  explore it until its place on it has been checked.
+  **Off limits** (side panel): *Mark* turns a drag on the map into a rectangle the robot keeps out of (grown out to
+  whole cells; a right click drops a drag; a click selects as before), *Undo* sends the list as it was before this
+  console's last change, *Clear* sends none (Undo brings them back). The tab sends the whole list each time
+  (`MAP_COMMAND_SET_OFF_LIMITS`) and draws what the robot says it holds (`MapStatus.off_limits`, hatched), a list
+  sent and not yet answered dashed in its place; a refusal says why under the buttons. The cells are also the map's
+  `off_limits` layer, a layer box like the others.
   **The same without a window:** `make map-run CMD="explore --wait --time-limit 300" HOST=rover.local` (or
   `python -m robo.maprun --connect rover.local explore --wait`) sends the same `MapCommand`s through the same
   `MapControl` (`robo/maprun.py`; `CMD` is `explore [--box X0 Y0 X1 Y1] [--time-limit S] [--speed MPS] [--wait]`,
-  `stop`, `new-map`, `save NAME` or `status`). With `--wait` it follows `MapStatus` and prints one line for each
+  `stop`, `new-map`, `save NAME`, `load NAME`, `off-limits [X0 Y0 X1 Y1 ...]` (the whole list; none clears it) or
+  `status`). With `--wait` it follows `MapStatus` and prints one line for each
   change (state and activity, the pose, the path so far, the stations, how the run ended, a refusal's words) until
   the run ends. Exit status: 0 for a run that finished, was stopped or reached a limit it was given; 1 for any other
   end (blocked, pose lost, a person took over); 2 when the robot refused; 3 when the mapper is not heard from or goes
@@ -114,13 +123,14 @@ nothing to the robot.
   the range sensor's cone at the head's pan (from the State and the description's geometry), the path through the
   stations (redrawn when a correction moves them, the places recognised again dashed), the labelled objects (a click
   shows label, confidence and the keyframes it was seen in), and switchable layers: surface gain, obstacles found
-  by getting stuck, how often a cell was seen. The pose's state and flags (`STUCK`, `SLIP`, `VISION_LOST`, `LOST`)
+  by getting stuck, how often a cell was seen, cells marked off limits. The pose's state and flags (`STUCK`, `SLIP`, `VISION_LOST`, `LOST`)
   are in the header. The lab cameras' pose of the robot (`LabPose`; in simulation the twin's true pose) is listed
   in the side panel; the lab frame and the map frame are not related on the bus, so *Draw on the map* takes the
   two poses as the same place now and draws it with that offset. A tile is used when its revision is not older
   than the one that last wrote it, so tiles in any order give the same map; a gap in the revisions asks the robot for
   the whole map. The grid is cached as one image of a pixel a cell and only changed tiles are painted again
-  (`robo/console/mapmodel.py` holds the state without Qt; `tabs/map.py` paints).
+  (`robo/console/mapmodel.py` holds the state without Qt; `tabs/map.py` paints). The side panel scrolls when the
+  window is too short for all of it.
 - **History.** The robot's recorded sessions, this machine's and the lab server's (below), and the Rerun viewer
   (`robo/console/tabs/history.py`): per robot its plots, state and messages, and the lab frame from above when
   the lab tag service saw it ([recording.md](recording.md#opening-a-session)).
@@ -391,7 +401,9 @@ both animations.
 with generated camera streams; `DEMO=1` adds an agent that drives until you take control. From any window,
 New Connection → **+ New simulator** starts the robot's simulated twin in a window of its own.
 `make console-shots` writes screenshots of the tabs to `build/console-shots/`, the Map tab (a fake pose and map
-from `robo/testing/slam_fake.py`, `fake_session --slam`) at the window's smallest and largest size, and the
+from `robo/testing/slam_fake.py`, `fake_session --slam`) at the window's smallest and largest size, its surface-gain
+layer alone (`--tick map_tab.layer_boxes.surface_gain:3`: the screenshot options `--press`, `--fill` and `--tick` reach a
+widget through a dict by its key), two off-limits rectangles marked while the fake mapper explores (`--mark`), and the
 biped against its fake adapter (`robo/testing/fake_biped.py`, `fake_session --description
 robo/testing/fake_biped.json`): armed at two sizes, its Setup tab, and fallen (`--biped-fall 5`: tipped
 over, a servo fault, a battery warning, benched by itself).

@@ -6,8 +6,11 @@ import os
 
 import pytest
 
+from PyQt6.QtCore import QPoint, Qt
+
 import robo_v1_pb2 as pb
 from robo import bus as busmod
+from robo import mapcontrol
 from robo.console.settings import Settings
 from robo.console.tabs.map import MapTab
 from robo.console.usb_scan import UsbScanner
@@ -107,6 +110,120 @@ def test_the_status_line_follows_the_run(tab):
     assert tab.stop_button.isEnabled() and not tab.explore_button.isEnabled() and not tab.new_map_button.isEnabled()
 
 
+def drag(qtbot, canvas, a, b) -> None:
+    """A left-button drag on the canvas from map point a to map point b."""
+    pa, pb_ = canvas.to_screen(*a).toPoint(), canvas.to_screen(*b).toPoint()
+    qtbot.mousePress(canvas, Qt.MouseButton.LeftButton, pos=pa)
+    mid = QPoint((pa.x() + pb_.x()) // 2, (pa.y() + pb_.y()) // 2)
+    qtbot.mouseMove(canvas, mid)
+    qtbot.mouseMove(canvas, pb_)
+    qtbot.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=pb_)
+
+
+def answer(tab, cmd: pb.MapCommand, accepted: bool = True, **kw) -> None:
+    """The robot's status that answers cmd; when accepted, the list it sent is the one in force."""
+    rects = list(cmd.off_limits) if accepted else list(tab.control.status.off_limits)
+    tab.show_status(idle(reply_to=cmd.request_id, reply_kind=cmd.kind, reply_accepted=accepted, off_limits=rects, **kw))
+
+
+def test_a_drag_in_marking_mode_marks_a_rectangle_and_undo_takes_it_back(qtbot, tab):
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(idle())
+    assert tab.mark_button.isEnabled() and not tab.undo_button.isEnabled() and not tab.clear_marks_button.isEnabled()
+    centre = tab.canvas.centre
+    drag(qtbot, tab.canvas, (0.12, 0.13), (0.61, -0.38))
+    assert not sent and tab.canvas.centre != centre                  # not marking: a drag pans
+    tab.mark_button.click()
+    assert tab.mark_button.isChecked() and tab.canvas.marking
+    centre = tab.canvas.centre
+    drag(qtbot, tab.canvas, (0.12, 0.13), (0.61, -0.38))
+    assert tab.canvas.centre == centre and len(sent) == 1           # marking: the drag is a rectangle, no pan
+    first = sent[-1]
+    assert first.kind == pb.MAP_COMMAND_SET_OFF_LIMITS
+    (r,) = mapcontrol.rects_of(first.off_limits)
+    assert r == (0.1, -0.4, 0.65, 0.15)                              # grown out to whole 0.05 m cells
+    assert tab.canvas.off_limits_pending == [r] and "waiting" in tab.off_limits_text.text()
+    answer(tab, first)
+    assert tab.canvas.off_limits == [r] and tab.canvas.off_limits_pending is None
+    assert tab.off_limits_text.text().startswith("1 rectangle") and tab.undo_button.isEnabled()
+    drag(qtbot, tab.canvas, (-0.5, -0.5), (-0.3, -0.2))
+    second = sent[-1]
+    assert len(mapcontrol.rects_of(second.off_limits)) == 2 and mapcontrol.rects_of(second.off_limits)[0] == r
+    answer(tab, second)
+    qtbot.mouseClick(tab.canvas, Qt.MouseButton.LeftButton, pos=tab.canvas.to_screen(1.0, 1.0).toPoint())
+    assert sent[-1] is second                                         # a click is not a rectangle
+    tab.undo_button.click()
+    assert mapcontrol.rects_of(sent[-1].off_limits) == [r]          # the list as it was before the last mark
+    answer(tab, sent[-1])
+    tab.clear_marks_button.click()
+    assert list(sent[-1].off_limits) == []
+    answer(tab, sent[-1])
+    assert tab.off_limits_text.text().startswith("none") and not tab.clear_marks_button.isEnabled()
+    tab.undo_button.click()                                           # Undo brings a cleared list back
+    assert mapcontrol.rects_of(sent[-1].off_limits) == [r]
+    answer(tab, sent[-1], accepted=False, reply_refusal=pb.REFUSAL_BUSY, reply_text="stop exploring first")
+    assert "refused: stop exploring first" in tab.off_limits_text.text() and tab.mapper_note.text() == ""
+    tab.set_control_context(False, FREE, False)
+    assert not tab.mark_button.isEnabled() and not tab.mark_button.isChecked() and not tab.canvas.marking
+
+
+def test_a_rectangle_the_robot_could_not_take_is_not_sent(qtbot, tab):
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(idle(off_limits=[pb.MapRect(min_x_m=0, min_y_m=0, max_x_m=0.05, max_y_m=0.05)] * 64))
+    tab.mark_button.click()
+    drag(qtbot, tab.canvas, (0.12, 0.13), (0.61, -0.38))
+    assert not sent and "more than 64" in tab.off_limits_text.text()
+
+
+def test_load_sends_the_name_and_the_field_offers_the_saved_maps(tab):
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(idle(saved_maps=["kitchen", "hall"]))
+    assert not tab.load_button.isEnabled() and "name" in tab.load_button.toolTip()
+    assert tab.map_name.completer().model().stringList() == ["kitchen", "hall"]
+    assert "kitchen, hall" in tab.map_name.toolTip()
+    tab.map_name.setText("kitchen")
+    tab.load_button.click()
+    assert sent[-1].kind == pb.MAP_COMMAND_LOAD_MAP and sent[-1].name == "kitchen"
+    tab.show_status(idle(reply_to=sent[-1].request_id, reply_kind=pb.MAP_COMMAND_LOAD_MAP, reply_accepted=False,
+                         reply_refusal=pb.REFUSAL_NO_SUCH_MAP, reply_text="no saved map called 'kitchen'"))
+    assert tab.mapper_note.text() == "refused: no saved map called 'kitchen'"
+    tab.show_status(pb.MapStatus(map_id="m", explore_state=pb.EXPLORE_EXPLORING))
+    assert not tab.load_button.isEnabled() and "stop exploring" in tab.load_button.toolTip()
+
+
+@pytest.mark.parametrize("width", [1180, 2560])
+def test_the_area_field_holds_four_numbers_and_no_more_at_any_width(qtbot, tab, width):
+    """At 2560 x 1440 the area field stretched across most of the strip; it stays the width of four numbers."""
+    from robo.console.tabs.map import BOX_EDIT_MAX_W
+    tab.resize(width, 1400)
+    qtbot.waitUntil(lambda: tab.width() == width)
+    tab.layout().activate()
+    assert 150 <= tab.box_edit.width() <= BOX_EDIT_MAX_W
+    assert tab.map_name.width() <= 220
+    assert tab.new_map_button.geometry().right() <= tab.width()
+
+
+def test_a_screenshot_can_tick_a_layer_box():
+    """The screenshot options reach a widget through a dict by its key (map_tab.layer_boxes.surface_gain)."""
+    from robo.console.__main__ import main, resolve
+
+    class Win:
+        class map_tab:
+            layer_boxes = {"surface_gain": "the box"}
+
+    assert resolve(Win, "map_tab.layer_boxes.surface_gain") == "the box"
+    with pytest.raises(KeyError):
+        resolve(Win, "map_tab.layer_boxes.nothing")
+    with pytest.raises(SystemExit):
+        main(["--help"])
+
+
 # -- in the window, against the fake robot's mapper ---------------------------------------------------------
 @pytest.fixture
 def wire(monkeypatch):
@@ -178,3 +295,16 @@ def test_taking_control_ends_it_and_a_console_that_holds_control_cannot_start(qt
     win.release_control()
     qtbot.waitUntil(lambda: t.explore_button.isEnabled(), timeout=5000)
     assert t.control.status.explore_state == pb.EXPLORE_ENDED                     # it did not resume by itself
+
+
+def test_marking_from_the_window_reaches_the_robot_and_its_layer_comes_back(qtbot, rig):
+    win, mapper = rig
+    t = win.map_tab
+    qtbot.waitUntil(lambda: t.mark_button.isEnabled(), timeout=5000)
+    t.mark_button.click()
+    drag(qtbot, t.canvas, (0.5, 0.5), (0.9, 0.7))
+    qtbot.waitUntil(lambda: len(t.canvas.off_limits) == 1, timeout=5000)
+    assert mapper.off_limits == t.canvas.off_limits
+    qtbot.waitUntil(lambda: any(k[0] == "off_limits" and v[1].any() for k, v in t.model.tiles.items()), timeout=5000)
+    t.undo_button.click()
+    qtbot.waitUntil(lambda: t.canvas.off_limits == [] and mapper.off_limits == [], timeout=5000)

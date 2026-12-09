@@ -30,6 +30,18 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
 	$(PY) -m robo.testing.fake_session --slam-recording robo/testing/data/rover_tour_b_map.bin --slam-speed 2 -- --tab map --size 1220x760 \
 	  --screenshot $(CONSOLE_SHOTS)/map-recorded-1220x760.png --screenshot-after 27 --exit-after 28 || exit 1
+	# The wheel-grip layer on its own (occupancy off), from the fake room (the recorded map has no such layer).
+	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	$(PY) -m robo.testing.fake_session --slam --slam-speed 2 -- --tab map --size 1220x760 \
+	  --tick map_tab.layer_boxes.surface_gain:3 --tick map_tab.layer_boxes.occupancy=0:3 \
+	  --screenshot $(CONSOLE_SHOTS)/map-surface-gain-1220x760.png --screenshot-after 24 --exit-after 25 || exit 1
+	# Off limits: two rectangles marked while the mapper explores (as two drags in marking mode), at both sizes.
+	for size in 1220x760 2560x1440; do \
+	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	  $(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 -- --tab map --size $$size \
+	    --press map_tab.explore_button:5 --mark '0.9 -0.95 1.6 -0.3:7' --mark '-0.9 1.2 -0.2 1.8:9' \
+	    --screenshot $(CONSOLE_SHOTS)/mapper-off-limits-$$size.png --screenshot-after 15 --exit-after 16 || exit 1; \
+	done
 	# The biped (robo/testing/fake_biped.py): taken and armed, at both sizes; then the setup tab; then a fall.
 	for size in 1220x760 1440x900; do \
 	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-biped ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
