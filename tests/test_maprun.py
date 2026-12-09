@@ -31,6 +31,10 @@ def wire(monkeypatch):
 @pytest.fixture
 def mapper(wire):
     m = FakeMapper(wire.bus(), wire.description, speed=6.0).start()
+    end = time.monotonic() + 15.0                # a command before the robot's ControlState reached it is refused
+    while m.controller.control_state is None and time.monotonic() < end:
+        time.sleep(0.05)
+    assert m.controller.control_state is not None, "the fake mapper heard no ControlState"
     yield m
     m.close()
 
