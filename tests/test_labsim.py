@@ -130,7 +130,9 @@ def test_start_list_stop(lab_factory):
     assert sim.id == "rover-sim1" and sim.state == "running" and sim.simulated and sim.requester == "pytest"
     assert sim.namespace == f"{lab.ns}_labsim1", "a namespace of its own, never the lab's"
     assert sim.endpoints and all(e.startswith("tcp/127.0.0.1:") for e in sim.endpoints)
-    listed = wait_until(lambda: lab.listed().get(sim.id), 1, "the simulator in the announcement")
+    # An announcement made while it was starting may arrive after the answer: wait for one that says running.
+    listed = wait_until(lambda: (s := lab.listed().get(sim.id)) is not None and s.state == pb.LAB_SIM_RUNNING and s, 3,
+                        "the simulator running in the announcement")
     assert listed.state == pb.LAB_SIM_RUNNING and listed.simulated and listed.namespace == sim.namespace
     assert len(procs_of(sim.namespace)) >= 2, "its stack runs (the launcher and the adapter)"
 
