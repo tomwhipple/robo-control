@@ -401,7 +401,8 @@ message PoseEstimate {
 // and a LayerSpec; nothing in the schema changes. Layers the rover publishes: "occupancy" (int8 log-odds of
 // occupied, scale 0.1: 0 = unknown, + occupied, - free), "surface_gain" (uint8, scale 0.01 of the forward gain
 // in m/s per volt, 0 = not known), "stuck" (uint8, 0 = none, 1 = an obstacle found by getting stuck) and
-// "seen" (uint8 count of how often a cell was in view, saturating at 255).
+// "seen" (uint8 count of how often a cell was in view, saturating at 255) and "off_limits" (uint8, 1 = a cell a
+// person marked off limits: one an off-limits rectangle of MapStatus covers, 0 = none).
 enum CellType {
   CELL_TYPE_UNSPECIFIED = 0;
   CELL_INT8 = 1;
@@ -573,6 +574,17 @@ enum MapCommandKind {
   MAP_COMMAND_STOP_EXPLORING = 2;   // end the run the orderly way: zero, HOME, RELEASE
   MAP_COMMAND_NEW_MAP = 3;          // keep this map and begin another, where the robot is now
   MAP_COMMAND_SAVE_MAP = 4;         // keep the map as it is now, under `name`
+  // Added for off-limits marking and loading (robo-control#98); nothing above changed.
+  MAP_COMMAND_SET_OFF_LIMITS = 5;   // the rectangles the robot keeps out of become `off_limits`: the whole list (empty: none)
+  MAP_COMMAND_LOAD_MAP = 6;         // keep this map and go on with the saved map called `name`
+}
+
+// A rectangle in the map frame with its sides along the frame's axes (docs/interfaces.md section 10); min <= max.
+message MapRect {
+  float min_x_m = 1;
+  float min_y_m = 2;
+  float max_x_m = 3;
+  float max_y_m = 4;
 }
 
 // What bounds an exploring run. In a command a field at 0 (has_box false) means "the robot's own default"; in a
@@ -595,7 +607,8 @@ message MapCommand {
   uint64 request_id = 3;          // the sender's own, rising; the robot says in MapStatus.reply_to what became of it
   MapCommandKind kind = 4;
   ExploreLimits limits = 5;       // MAP_COMMAND_EXPLORE only
-  string name = 6;                // MAP_COMMAND_SAVE_MAP only: what the map is called (1 to 64 characters)
+  string name = 6;                // MAP_COMMAND_SAVE_MAP and MAP_COMMAND_LOAD_MAP: what the map is called (1 to 64 characters)
+  repeated MapRect off_limits = 7;  // MAP_COMMAND_SET_OFF_LIMITS only: every rectangle to keep out of (at most 64)
 }
 
 enum ExploreState {
@@ -647,6 +660,8 @@ enum MapRefusal {
   REFUSAL_NOT_SUPPORTED = 10;
   REFUSAL_BUSY = 11;              // a map command is still being carried out
   REFUSAL_CONTROL_NOT_GRANTED = 12;  // the robot did not grant control within the time allowed
+  REFUSAL_BAD_OFF_LIMITS = 13;    // the off-limits rectangles are not usable: `reply_text` says which and why
+  REFUSAL_NO_SUCH_MAP = 14;       // no saved map has that name
 }
 
 // robot/<id>/map/status: what the robot's mapper is doing. On every change, at 1 Hz while a run is on, and every
@@ -672,4 +687,7 @@ message MapStatus {
   bool reply_accepted = 17;
   MapRefusal reply_refusal = 18;
   string reply_text = 19;             // in words
+  // Added for off-limits marking and loading (robo-control#98).
+  repeated MapRect off_limits = 20;   // the rectangles the robot keeps out of now, as the robot holds them (always all)
+  repeated string saved_maps = 21;    // names a MAP_COMMAND_LOAD_MAP can use, newest saved first (at most 16)
 }
