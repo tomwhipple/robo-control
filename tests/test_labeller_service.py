@@ -257,6 +257,8 @@ def test_a_failing_model_is_reported_and_retried_with_backoff_then_recovers():
         st = lab.status()
         assert st["counts"]["model_failures"] == 3 and st["state"] in ("idle", "working")
         assert len(stub.chats) == 4, "the same keyframe, asked again each time"
+        # The "working again" note follows the count (label() counts, then the retry loop notes the recovery).
+        wait_until(lambda: len(lab.bus.of("session/note")) >= 2, 5, "the recovery note")
         notes = [n.text for n in lab.bus.of("session/note")]
         assert len(notes) == 2 and "failing" in notes[0] and "again" in notes[1]
         assert all(n.author == "labeller" for n in lab.bus.of("session/note"))
