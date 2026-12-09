@@ -12,14 +12,15 @@ from __future__ import annotations
 import math
 import time
 
-from PyQt6.QtCore import QPointF, QRectF, QStringListModel, Qt, pyqtSignal
+from PyQt6.QtCore import QPointF, QRect, QRectF, QStringListModel, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF, QTransform
-from PyQt6.QtWidgets import (QCheckBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
                              QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
 from robo import mapcontrol
 from robo.console import theme
+from robo.console.camera import CameraView
 from robo.console.mapmodel import DEFAULT_LAYERS, FLAG_ORDER, LAYER_LABELS, LAYERS, OFF_LIMITS_RGB, MapModel, TileKey
 from robo.console.widgets import Pill
 from robo.controller import RobotDescription
@@ -37,6 +38,8 @@ OFF_LIMITS_COLOUR = "#%02x%02x%02x" % OFF_LIMITS_RGB
 BAND_STEPS_M = (0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50)
 BOX_EDIT_MAX_W = 240        # pixels: the area field holds four numbers
 SIDE_W = 244                # the side panel, with room for its scroll bar
+INSET_W, INSET_H = 0.32, 0.45   # the camera inset's largest share of the picture's width and height
+INSET_MIN_W, INSET_MARGIN = 160, 10
 
 
 class TileAtlas:
@@ -100,6 +103,47 @@ def nice_step(target_m: float) -> float:
     return BAND_STEPS_M[-1]
 
 
+class CameraInset(CameraView):
+    """A camera in the map's top-right corner. It shows another view's frames (`mirror`) and keeps the mouse: a drag
+    or a click on it never pans the map or selects what lies under it."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__("camera", parent)
+        self.compact = True
+        self.setMinimumSize(0, 0)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._aspect = 4 / 3
+
+    def _on_shown(self, img: QImage, cap: float) -> None:
+        aspect = img.width() / max(img.height(), 1)
+        if abs(aspect - self._aspect) > 0.01:
+            self._aspect = aspect
+            self.place()
+        super()._on_shown(img, cap)
+
+    def place(self) -> None:
+        """Size and place the inset for its parent's size and the camera's aspect ratio."""
+        pw, ph = self.parentWidget().width(), self.parentWidget().height()
+        w = max(INSET_MIN_W, int(pw * INSET_W))
+        h = int(w / self._aspect)
+        if h > ph * INSET_H:
+            h = int(ph * INSET_H)
+            w = int(h * self._aspect)
+        self.setGeometry(QRect(pw - w - INSET_MARGIN, INSET_MARGIN, w, h))
+
+    def mousePressEvent(self, ev) -> None:
+        ev.accept()
+
+    def mouseMoveEvent(self, ev) -> None:
+        ev.accept()
+
+    def mouseReleaseEvent(self, ev) -> None:
+        ev.accept()
+
+    def wheelEvent(self, ev) -> None:
+        ev.accept()
+
+
 class MapCanvas(QWidget):
     """The picture: grid, path, objects, the robot. Pan by dragging, zoom with the wheel, click an object. In marking
     mode (`marking`) a drag draws a rectangle instead, grown to whole cells, and `rect_marked` gives it on release."""
@@ -131,6 +175,8 @@ class MapCanvas(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys keep driving the robot
         self.setMouseTracking(False)
+        self.inset = CameraInset(self)
+        self.inset.hide()
 
     # -- the view ---------------------------------------------------------------------------------------
     def to_screen(self, x: float, y: float) -> QPointF:
@@ -168,6 +214,7 @@ class MapCanvas(QWidget):
 
     def resizeEvent(self, ev) -> None:
         super().resizeEvent(ev)
+        self.inset.place()
         if self.auto_fit and not self.follow:
             self.fit()
 
@@ -484,11 +531,15 @@ class MapTab(QWidget):
     first_data = pyqtSignal()           # the robot published a pose or a map: the window shows the tab
     full_requested = pyqtSignal()       # the tiles show a gap: ask the robot for the whole map
     command_requested = pyqtSignal(object)   # a MapCommand for the robot's mapper (the window sends it on the bus)
+    camera_inset_changed = pyqtSignal(object)   # {"shown": bool, "camera": name}: the window keeps it in the settings
 
     def __init__(self, description: RobotDescription, parent: QWidget | None = None,
-                 clock=time.monotonic) -> None:
+                 clock=time.monotonic, camera_inset: dict | None = None) -> None:
         super().__init__(parent)
         self.d = description
+        inset = camera_inset if isinstance(camera_inset, dict) else {}
+        self._inset_camera = str(inset.get("camera", ""))
+        self.cameras: dict[str, CameraView] = {}
         self.model = MapModel()
         self.clock = clock
         self.control = mapcontrol.MapControl(self.command_requested.emit, clock=clock)
@@ -613,13 +664,26 @@ class MapTab(QWidget):
         root.addWidget(mapper)
 
         view = QGroupBox("View")
-        vl = QHBoxLayout(view)
+        vv = QVBoxLayout(view)
+        vv.setSpacing(4)
+        vl = QHBoxLayout()
         self.follow_box = QCheckBox("Follow robot")
         self.follow_box.toggled.connect(self._set_follow)
         vl.addWidget(self.follow_box)
         self.fit_button = QPushButton("Fit map")
         self.fit_button.clicked.connect(self._fit)
         vl.addWidget(self.fit_button)
+        vv.addLayout(vl)
+        cl = QHBoxLayout()
+        self.camera_box = QCheckBox("Camera")
+        self.camera_box.setChecked(bool(inset.get("shown", False)))
+        self.camera_box.toggled.connect(self._inset_changed)
+        self.camera_combo = QComboBox()
+        self.camera_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.camera_combo.currentTextChanged.connect(self._inset_changed)
+        cl.addWidget(self.camera_box)
+        cl.addWidget(self.camera_combo, 1)
+        vv.addLayout(cl)
         side.addWidget(view)
 
         layers = QGroupBox("Layers")
@@ -696,6 +760,7 @@ class MapTab(QWidget):
         body.addWidget(self.side_scroll)
         root.addLayout(body, 1)
         self._refresh_mapper()
+        self.set_cameras({})
 
     # -- messages ---------------------------------------------------------------------------------------
     def _available(self) -> None:
@@ -775,6 +840,44 @@ class MapTab(QWidget):
 
     def set_simulated(self, simulated: bool) -> None:
         self.canvas.simulated = simulated
+
+    # -- the camera inset: one of the robot's cameras over the map's corner ------------------------------------
+    def set_cameras(self, views: dict[str, CameraView]) -> None:
+        """The robot's cameras, as the views that already read them: the inset shows one of these, so it opens no
+        stream of its own."""
+        names = sorted(views, key=lambda n: (n != "mast", n))
+        self.cameras = dict(views)
+        if names != [self.camera_combo.itemText(i) for i in range(self.camera_combo.count())]:
+            self.camera_combo.blockSignals(True)
+            self.camera_combo.clear()
+            self.camera_combo.addItems(names)
+            if self._inset_camera in names:
+                self.camera_combo.setCurrentText(self._inset_camera)
+            self.camera_combo.blockSignals(False)
+        has = bool(names)
+        self.camera_box.setEnabled(has)
+        self.camera_combo.setEnabled(has)
+        why = "" if has else "the robot announced no cameras"
+        self.camera_box.setToolTip(why or "show a camera in the map's corner")
+        self.camera_combo.setToolTip(why or "which camera the inset shows")
+        self._apply_inset()
+
+    def _inset_changed(self, *_args) -> None:
+        if self.camera_combo.currentText():
+            self._inset_camera = self.camera_combo.currentText()
+        self._apply_inset()
+        self.camera_inset_changed.emit({"shown": self.camera_box.isChecked(), "camera": self._inset_camera})
+
+    def _apply_inset(self) -> None:
+        inset = self.canvas.inset
+        source = self.cameras.get(self.camera_combo.currentText()) if self.camera_box.isChecked() else None
+        inset.mirror(source)
+        if source is None:
+            inset.hide()
+        else:
+            inset.place()
+            inset.show()
+            inset.raise_()
 
     # -- the mapper: explore, stop, new map, save (docs/interfaces.md section 10) ----------------------------
     def show_status(self, msg: pb.MapStatus) -> None:
@@ -933,9 +1036,14 @@ class MapTab(QWidget):
             self.map_name.setToolTip("saved maps: " + ", ".join(names) if names else "")
 
     def tick(self) -> None:
-        """Called by the window a few times a second: marks a pose that stopped arriving."""
+        """Called by the window a few times a second: marks a pose that stopped arriving, and repaints a stalled
+        camera inset so its frame age keeps counting (a live one repaints per frame)."""
         self._header()
         self._refresh_mapper()
+        inset = self.canvas.inset
+        age = inset.age_s()
+        if inset.isVisible() and (age is None or age > 0.2):
+            inset.update()
 
     # -- the view ---------------------------------------------------------------------------------------
     def _update_cone(self) -> bool:

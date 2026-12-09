@@ -142,8 +142,9 @@ class ConsoleWindow(QMainWindow):
         self.state_tab.perception.layout_changed.connect(lambda m: self.settings.set("camera_layout", m))
         self.tabs.addTab(self.state_tab, "Current state")
         # The Map tab joins the others once the robot publishes a pose or a map (and leaves with a new robot's window).
-        self.map_tab = MapTab(description)
+        self.map_tab = MapTab(description, camera_inset=self.settings.get("map_camera_inset"))
         self.map_tab.first_data.connect(lambda: self.show_map_tab(True))
+        self.map_tab.camera_inset_changed.connect(lambda v: self.settings.set("map_camera_inset", v))
         self.history_tab = self._history_tab()
         self.tabs.addTab(self.history_tab, "History")
         self.events_tab = EventsTab()
@@ -481,6 +482,8 @@ class ConsoleWindow(QMainWindow):
         self.bar.set_simulated(info.simulated)
         self.map_tab.set_simulated(info.simulated)
         self.state_tab.perception.set_cameras(dict(info.cameras))
+        pane = self.state_tab.perception
+        self.map_tab.set_cameras({n: v for n, v in pane.views.items() if n in pane.urls})
         self.state_tab.show_info(info)
 
     def _on_session(self, s: pb.SessionState) -> None:

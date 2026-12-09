@@ -42,6 +42,14 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	    --press map_tab.explore_button:5 --mark '0.9 -0.95 1.6 -0.3:7' --mark '-0.9 1.2 -0.2 1.8:9' \
 	    --screenshot $(CONSOLE_SHOTS)/mapper-off-limits-$$size.png --screenshot-after 15 --exit-after 16 || exit 1; \
 	done
+	# The camera inset over the map (the fake mast camera) while the mapper explores, at both sizes; a settings
+	# directory of its own, so the inset it turns on stays out of the other Map tab shots.
+	for size in 1220x760 2560x1440; do \
+	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-camera ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	  $(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 -- --tab map --size $$size \
+	    --press map_tab.explore_button:5 --tick map_tab.camera_box:3 \
+	    --screenshot $(CONSOLE_SHOTS)/map-camera-$$size.png --screenshot-after 13 --exit-after 14 || exit 1; \
+	done
 	# The biped (robo/testing/fake_biped.py): taken and armed, at both sizes; then the setup tab; then a fall.
 	for size in 1220x760 1440x900; do \
 	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-biped ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \

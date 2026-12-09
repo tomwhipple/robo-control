@@ -7,16 +7,18 @@ import time
 import numpy as np
 import pytest
 from PyQt6.QtCore import QPoint, QPointF, Qt
-from PyQt6.QtGui import QImage
+from PyQt6.QtGui import QColor, QImage
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo import slam
+from robo.console.camera import CameraView
 from robo.console.settings import Settings
 from robo.console.tabs.map import MapTab
 from robo.console.usb_scan import UsbScanner
 from robo.console.window import ConsoleWindow
 from robo.testing.fake_pad import FakePadBackend
+from robo.testing import mjpeg_source
 from robo.testing.slam_fake import MAP_ID, OBJECTS, FakeSlam
 from robo.testing.wire import Wire
 from tests.test_schematic import description, state
@@ -292,6 +294,94 @@ def test_it_paints_at_the_smallest_and_the_largest_size(qtbot, run, size):
     assert t.canvas.width() >= 360 and t.canvas.height() >= 300
 
 
+# -- the camera inset ------------------------------------------------------------------------------------
+def frame(colour, w=320, h=240) -> QImage:
+    img = QImage(w, h, QImage.Format.Format_RGB32)
+    img.fill(QColor(colour))
+    return img
+
+
+def test_the_camera_inset_is_off_until_asked_and_then_mirrors_a_camera(qtbot, tab, run):
+    feed(tab, run)
+    mast, side = CameraView("mast"), CameraView("overview")
+    qtbot.addWidget(mast)
+    qtbot.addWidget(side)
+    tab.set_cameras({"overview": side, "mast": mast})
+    inset = tab.canvas.inset
+    assert tab.camera_box.isEnabled() and not tab.camera_box.isChecked() and not inset.isVisible()
+    assert tab.camera_combo.currentText() == "mast"               # the mast first, as on the State tab
+    saved = []
+    tab.camera_inset_changed.connect(saved.append)
+    mast._on_frame(frame("#ff0000"), time.time(), time.time())
+    tab.camera_box.setChecked(True)
+    assert inset.isVisible() and inset.image is mast.image and inset.name == "mast"
+    assert saved[-1] == {"shown": True, "camera": "mast"}
+    # the top-right corner, within its share of the picture, clear of the legend and the scale bar at the bottom
+    g, c = inset.geometry(), tab.canvas.rect()
+    assert g.right() == c.right() - 10 and g.top() == 10
+    assert g.width() <= c.width() * 0.32 + 1 and g.height() <= c.height() * 0.45 + 1
+    assert g.width() / g.height() == pytest.approx(4 / 3, abs=0.02)
+    later = frame("#00ff00")
+    mast._on_frame(later, time.time(), time.time())
+    assert inset.image == later                                   # a frame reaches the inset as it arrives
+    tab.camera_combo.setCurrentText("overview")
+    assert inset.name == "overview" and inset.image is None and saved[-1]["camera"] == "overview"
+    mast._on_frame(frame("#0000ff"), time.time(), time.time())
+    assert inset.image is None                                    # the camera it no longer shows reaches it no more
+    side._on_frame(frame("#ffffff", 640, 360), time.time(), time.time())
+    assert inset.geometry().width() / inset.geometry().height() == pytest.approx(16 / 9, abs=0.02)
+    tab.camera_box.setChecked(False)
+    assert not inset.isVisible() and saved[-1] == {"shown": False, "camera": "overview"}
+
+
+def test_a_drag_or_click_on_the_inset_leaves_the_map_alone(qtbot, tab, run):
+    feed(tab, run)
+    mast = CameraView("mast")
+    qtbot.addWidget(mast)
+    tab.set_cameras({"mast": mast})
+    tab.camera_box.setChecked(True)
+    inset, canvas = tab.canvas.inset, tab.canvas
+    before = canvas.centre
+    assert canvas.childAt(inset.geometry().center()) is inset
+    centre = inset.rect().center()
+    qtbot.mousePress(inset, Qt.MouseButton.LeftButton, pos=centre)
+    qtbot.mouseMove(inset, centre + QPoint(-40, 30))
+    qtbot.mouseRelease(inset, Qt.MouseButton.LeftButton, pos=centre + QPoint(-40, 30))
+    assert canvas.centre == before and canvas.auto_fit
+    qtbot.mouseClick(inset, Qt.MouseButton.LeftButton, pos=centre)
+    assert canvas.selected == 0
+    # the same drag beside the inset pans the map
+    qtbot.mousePress(canvas, Qt.MouseButton.LeftButton, pos=QPoint(200, 300))
+    qtbot.mouseMove(canvas, QPoint(260, 330))
+    qtbot.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=QPoint(260, 330))
+    assert canvas.centre != before
+
+
+def test_without_cameras_the_inset_cannot_be_turned_on(tab):
+    tab.set_cameras({})
+    assert not tab.camera_box.isEnabled() and not tab.camera_combo.isEnabled()
+    assert "no cameras" in tab.camera_box.toolTip()
+    tab.camera_box.setChecked(True)
+    assert not tab.canvas.inset.isVisible()
+
+
+def test_the_inset_shows_a_live_stream_without_a_second_connection(qtbot, tab):
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=20).start()
+    view = CameraView("mast")
+    qtbot.addWidget(view)
+    try:
+        view.set_url(src.url)
+        tab.set_cameras({"mast": view})
+        tab.camera_box.setChecked(True)
+        qtbot.waitUntil(lambda: tab.canvas.inset.image is not None, timeout=10000)
+        first = tab.canvas.inset.image
+        qtbot.waitUntil(lambda: tab.canvas.inset.image is not first, timeout=5000)
+        assert tab.canvas.inset.status == "live" and src.connections == 1
+    finally:
+        view.close_stream()
+        src.close()
+
+
 # -- in the window ----------------------------------------------------------------------------------------
 @pytest.fixture
 def wire(monkeypatch):
@@ -373,3 +463,31 @@ def test_the_tab_does_not_raise_the_windows_minimum_size(qtbot, console):
     console.tabs.setCurrentWidget(console.map_tab)
     qtbot.wait(100)
     assert console.minimumSize() == before, (before, console.minimumSize(), console.map_tab.minimumSizeHint())
+
+
+def test_the_robots_cameras_reach_the_inset_and_the_choice_is_kept(qtbot, wire, tmp_path, monkeypatch):
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("overview"), fps=20).start()
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
+    settings = Settings("rover", tmp_path / "cfg")
+    settings.set("map_camera_inset", {"shown": True, "camera": "overview"})
+    wire.adapter.cameras = {"mast": "http://127.0.0.1:9/none", "overview": src.url}
+    win = ConsoleWindow(wire.description, wire.bus(), label="test console", pad_backend=FakePadBackend(),
+                        settings=settings, usb_scanner=UsbScanner(enabled=False))
+    try:
+        win.show()
+        win.show_map_tab(True)
+        win.tabs.setCurrentWidget(win.map_tab)
+        tab = win.map_tab
+        qtbot.waitUntil(lambda: tab.camera_combo.count() == 2, timeout=8000)
+        assert tab.camera_box.isChecked() and tab.camera_combo.currentText() == "overview"
+        qtbot.waitUntil(lambda: tab.canvas.inset.image is not None, timeout=10000)
+        assert tab.canvas.inset.isVisible() and tab.canvas.inset.name == "overview"
+        assert tab.canvas.inset.source is win.state_tab.perception.views["overview"]
+        assert src.connections == 1                                 # the State tab's stream, shown twice
+        tab.camera_combo.setCurrentText("mast")
+        tab.camera_box.setChecked(False)
+        assert Settings("rover", tmp_path / "cfg").get("map_camera_inset") == {"shown": False, "camera": "mast"}
+    finally:
+        win.shutdown()
+        win.deleteLater()
+        src.close()
