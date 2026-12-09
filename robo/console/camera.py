@@ -126,7 +126,13 @@ class MjpegReader(QObject):
 
 
 class CameraView(QWidget):
-    """One stream, letterboxed, with name, frame age and an optional overlay line."""
+    """One stream, letterboxed, with name, frame age and an optional overlay line.
+
+    A view either reads a stream (`set_url`) or shows another view's (`mirror`), so a second place that shows a camera
+    costs no second connection to it. `frame_shown` and `status_changed` pass on what this view receives."""
+
+    frame_shown = pyqtSignal(QImage, float)
+    status_changed = pyqtSignal(str)
 
     def __init__(self, name: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -140,6 +146,7 @@ class CameraView(QWidget):
         self.align_top = False
         self.reader: MjpegReader | None = None
         self.url = ""
+        self.source: CameraView | None = None
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(160, 120)
 
@@ -160,7 +167,28 @@ class CameraView(QWidget):
         if self.reader:
             self.reader.close()
 
+    def mirror(self, source: "CameraView | None") -> None:
+        """Show what `source` shows, frame for frame, without a stream of this view's own (None: show nothing)."""
+        if source is self.source:
+            return
+        if self.source is not None:
+            self.source.frame_shown.disconnect(self._on_shown)
+            self.source.status_changed.disconnect(self._on_status)
+        self.source = source
+        self.name = source.name if source is not None else self.name
+        self.image = source.image if source is not None else None
+        self.capture_t = source.capture_t if source is not None else 0.0
+        self.status = source.status if source is not None else "no stream"
+        if source is not None:
+            source.frame_shown.connect(self._on_shown)
+            source.status_changed.connect(self._on_status)
+        self.update()
+
     def _on_frame(self, img: QImage, cap: float, _rx: float) -> None:
+        self._on_shown(img, cap)
+        self.frame_shown.emit(img, cap)
+
+    def _on_shown(self, img: QImage, cap: float) -> None:
         self.image, self.capture_t = img, cap
         if self.isVisible():
             self.update()
@@ -170,6 +198,7 @@ class CameraView(QWidget):
         if text != "live":
             self.image = None
         self.update()
+        self.status_changed.emit(text)
 
     def age_s(self) -> float | None:
         return None if self.image is None else max(0.0, time.time() - self.capture_t)

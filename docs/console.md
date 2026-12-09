@@ -129,8 +129,12 @@ nothing to the robot.
   two poses as the same place now and draws it with that offset. A tile is used when its revision is not older
   than the one that last wrote it, so tiles in any order give the same map; a gap in the revisions asks the robot for
   the whole map. The grid is cached as one image of a pixel a cell and only changed tiles are painted again
-  (`robo/console/mapmodel.py` holds the state without Qt; `tabs/map.py` paints). The side panel scrolls when the
-  window is too short for all of it.
+  (`robo/console/mapmodel.py` holds the state without Qt; `tabs/map.py` paints). *Camera* in the View panel puts one
+  of the robot's cameras (the mast first) in the map's top-right corner, with its frame age, so the map and the
+  camera are seen at once; the inset shows the frames the Current state tab's view of that camera already reads (no
+  second connection to the camera), keeps the mouse (a drag on it never pans the map), and whether it is shown and
+  which camera are kept in the robot's settings (`map_camera_inset`). The side panel scrolls when the window is too
+  short for all of it.
 - **History.** The robot's recorded sessions, this machine's and the lab server's (below), and the Rerun viewer
   (`robo/console/tabs/history.py`): per robot its plots, state and messages, and the lab frame from above when
   the lab tag service saw it ([recording.md](recording.md#opening-a-session)).
