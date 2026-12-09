@@ -3,6 +3,7 @@
     python -m robo.console --robot rover --description PATH [--screenshot OUT.png --screenshot-after S]
                            [--exit-after S] [--tab state|map|history|events|setup] [--new-connection]
                            [--press WIDGET:S] [--fill WIDGET=TEXT:S] [--tick WIDGET[=0]:S] [--mark 'X0 Y0 X1 Y1:S']
+                           [--hover 'X Y:S']
     python -m robo.console [--screenshot OUT.png --screenshot-after S] [--exit-after S]
 
 A window's bus session comes from its environment (ROBO_NS, ROBO_ZENOH_*), set by whoever started it: the
@@ -88,6 +89,15 @@ def _timers(widget, args, close) -> None:
             tab.canvas.rect_marked.emit(mapcontrol.snap_rect(x0, y0, x1, y1, tab.model.cell_m))
 
         QTimer.singleShot(int(float(after) * 1000), mark)
+    for spec in args.hover or []:        # "1.9 0.9:12": as if the mouse were over that map point in the Map tab
+        left, _, after = spec.rpartition(":")
+
+        def hover(text: str = left) -> None:
+            x, y = (float(v) for v in text.replace(",", " ").split())
+            canvas = widget.map_tab.canvas
+            canvas.hover_at(canvas.to_screen(x, y))
+
+        QTimer.singleShot(int(float(after) * 1000), hover)
     for spec in args.tick or []:         # "map_tab.layer_boxes.surface_gain:4": tick that box after 4 s (=0 unticks)
         left, _, after = spec.rpartition(":")
         path, _, value = left.partition("=")
@@ -131,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
                     "(an attribute path of the window, e.g. map_tab.explore_button) after S seconds")
     ap.add_argument("--fill", action="append", metavar="WIDGET=TEXT:S", help="screenshots and demos: put TEXT in this "
                     "field (e.g. map_tab.map_name=kitchen) after S seconds")
+    ap.add_argument("--hover", action="append", metavar="'X Y:S'", help="screenshots and demos: after S seconds, "
+                    "put the mouse over that map point (map frame, metres) in the Map tab")
     ap.add_argument("--tick", action="append", metavar="WIDGET[=0]:S", help="screenshots and demos: tick this box "
                     "(=0: untick it) after S seconds, e.g. map_tab.layer_boxes.surface_gain:4 (a dict by its key)")
     ap.add_argument("--mark", action="append", metavar="'X0 Y0 X1 Y1:S'", help="screenshots and demos: after S seconds, "

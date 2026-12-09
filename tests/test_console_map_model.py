@@ -8,7 +8,7 @@ import pytest
 
 import robo_v1_pb2 as pb
 from robo import slam
-from robo.console.mapmodel import MapModel
+from robo.console.mapmodel import MapModel, footprint_corners, project
 from robo.testing.slam_fake import MAP_ID, FakeSlam
 from tests.test_schematic import description, state
 
@@ -334,3 +334,49 @@ def test_the_stuck_layer_is_red_and_surface_gain_follows_its_scale():
     low, high = img[62, 1], img[61, 2]
     assert low[3] > 0 and high[3] > 0 and tuple(low[:3]) != tuple(high[:3])
     assert _rgba(m, {"surface_gain"})[58, 5, 3] == 0            # stuck is off: that cell shows nothing
+
+
+# -- where an object is in a keyframe's picture --------------------------------------------------------------
+def test_a_map_point_projects_to_the_pixel_whose_ray_reaches_it():
+    """project() is the inverse of the labeller's ray(): a pixel's ray down to the floor comes back to that pixel."""
+    from robo.labeller import placement
+    from robo.testing.slam_fake import CAMERA
+    kf = pb.Keyframe(pose=pb.Pose2D(x_m=0.3, y_m=-0.2, yaw_rad=0.4), pan_rad=-0.3, camera=CAMERA)
+    cam = placement.camera_from_pb(CAMERA)
+    psi = kf.pose.yaw_rad + kf.pan_rad
+    lx, ly = placement.camera_position(kf.pose, cam)
+    for u, v in ((100, 400), (320, 300), (600, 470)):
+        fwd, right, down = placement.ray(cam, u, v)
+        t = CAMERA.mount_height_m / down
+        x = lx + t * (fwd * math.cos(psi) + right * math.sin(psi))
+        y = ly + t * (fwd * math.sin(psi) - right * math.cos(psi))
+        assert project(kf, x, y) == pytest.approx((u, v), abs=1e-6)
+    behind = (kf.pose.x_m - 2 * math.cos(psi), kf.pose.y_m - 2 * math.sin(psi))
+    assert project(kf, *behind) is None
+    assert project(pb.Keyframe(pose=kf.pose), 1.0, 1.0) is None              # no camera model
+
+
+def test_an_objects_picture_is_the_newest_keyframe_that_frames_it():
+    from robo.testing.slam_fake import CAMERA
+    m = MapModel()
+    o = pb.MapObject(id=1, label="crate", x_m=2.0, y_m=0.0, size_x_m=0.3, size_y_m=0.3, height_m=0.2,
+                     keyframe_ids=[1, 2, 3, 4])
+    m.objects[1] = o
+    assert m.object_view(o) is None                                         # no keyframe of it received
+    facing = dict(pose=pb.Pose2D(x_m=0.0, y_m=0.0), camera=CAMERA, image_url="http://h/k.jpg")
+    m.apply_keyframe(pb.Keyframe(id=1, pan_rad=0.0, **facing))                # sees it whole
+    m.apply_keyframe(pb.Keyframe(id=2, pan_rad=0.0, **{**facing, "image_url": ""}))   # no picture
+    m.apply_keyframe(pb.Keyframe(id=3, pan_rad=math.pi, **facing))            # looks away
+    v = m.object_view(o)
+    assert v.keyframe.id == 1
+    u0, v0, u1, v1 = v.box
+    assert 0 <= u0 < 320 < u1 <= CAMERA.width and 0 <= v0 < v1 <= CAMERA.height
+    pts = [project(v.keyframe, *c) for c in footprint_corners(o)]
+    assert u0 == pytest.approx(min(q[0] for q in pts)) and v1 == pytest.approx(max(q[1] for q in pts))
+    m.apply_keyframe(pb.Keyframe(id=4, pan_rad=0.52, **facing))               # newer, its centre in view, cut off
+    assert m.object_view(o).keyframe.id == 1                                  # the whole box wins over the newer
+    del m.keyframes[1]
+    assert m.object_view(o).keyframe.id == 4 and m.object_view(o).box is not None
+    del m.keyframes[4]
+    v = m.object_view(o)
+    assert v.keyframe.id == 3 and v.box is None                               # a picture, though not of it

@@ -82,6 +82,11 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     if args.demo_agent:
         from robo.testing.demo_agent import DemoAgent
         agent = DemoAgent(bus, adapter.d).start()
+    keyframes = None
+    if (args.slam or args.mapper) and not args.no_cameras:
+        from robo.testing.keyframe_server import KeyframeServer
+        keyframes = KeyframeServer().start()          # the fake room's keyframe pictures (a mouse over an object)
+    image_base = keyframes.base if keyframes else ""
     if args.slam or args.slam_recording:
         import threading
         import time
@@ -94,13 +99,13 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
             if args.slam_recording:
                 recorded_map.publish_live(bus, adapter.robot_id, args.slam_recording, args.slam_speed)
             else:
-                FakeSlam(robot=adapter.robot_id).publish_live(bus, 40.0, args.slam_speed)
+                FakeSlam(robot=adapter.robot_id, image_base=image_base).publish_live(bus, 40.0, args.slam_speed)
 
         threading.Thread(target=publish_slam, name="fake-slam", daemon=True).start()
     mapper = None
     if args.mapper:
         from robo.testing.slam_fake import FakeMapper
-        mapper = FakeMapper(bus, adapter.d, speed=args.mapper_speed).start()
+        mapper = FakeMapper(bus, adapter.d, speed=args.mapper_speed, image_base=image_base).start()
     try:
         code = subprocess.call([sys.executable, "-m", args.console_module, "--robot", adapter.robot_id,
                                 "--description", args.description, *console_args], env=child_env, cwd=ROOT)
@@ -116,6 +121,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
         adapter.close()
         for s in sources:
             s.close()
+        if keyframes:
+            keyframes.close()
         bus.close()
     return code
 

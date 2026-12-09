@@ -21,7 +21,9 @@ import robo_v1_pb2 as pb
 from robo import mapcontrol
 from robo.console import theme
 from robo.console.camera import CameraView
-from robo.console.mapmodel import DEFAULT_LAYERS, FLAG_ORDER, LAYER_LABELS, LAYERS, OFF_LIMITS_RGB, MapModel, TileKey
+from robo.console.keyframe_images import KeyframeImages
+from robo.console.mapmodel import (DEFAULT_LAYERS, FLAG_ORDER, LAYER_LABELS, LAYERS, OFF_LIMITS_RGB, MapModel, ObjectView,
+                                   TileKey)
 from robo.console.widgets import Pill
 from robo.controller import RobotDescription
 
@@ -40,6 +42,8 @@ BOX_EDIT_MAX_W = 240        # pixels: the area field holds four numbers
 SIDE_W = 244                # the side panel, with room for its scroll bar
 INSET_W, INSET_H = 0.32, 0.45   # the camera inset's largest share of the picture's width and height
 INSET_MIN_W, INSET_MARGIN = 160, 10
+PEEK_MAX_W, PEEK_MAX_H, PEEK_MIN_W = 280, 200, 180   # the hovered object's picture, at most (pixels)
+PEEK_PAD = 0.35            # the crop around an object's box, as a share of the box's size on each side
 
 
 class TileAtlas:
@@ -143,12 +147,109 @@ class CameraInset(CameraView):
     def wheelEvent(self, ev) -> None:
         ev.accept()
 
+    def enterEvent(self, ev) -> None:
+        self.parentWidget().hover_at(None)        # the map under the inset is not being pointed at
+        super().enterEvent(ev)
+
+
+class ObjectPeek(QWidget):
+    """The picture of the object under the mouse: the keyframe it was seen in, cropped to it with its box outlined,
+    and its label. It never takes the mouse, so moving on keeps hovering the map."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.object: pb.MapObject | None = None
+        self.view: ObjectView | None = None
+        self.image: QImage | None = None
+        self.note = ""
+        self.crop = QRectF()            # the part of the image shown, in its pixels
+        self.box = QRectF()             # the object's box, in the same pixels
+        self.hide()
+
+    @property
+    def url(self) -> str:
+        return self.view.keyframe.image_url if self.view is not None else ""
+
+    def set(self, o: pb.MapObject, view: ObjectView | None, image: QImage | None, note: str) -> None:
+        self.object, self.view, self.image, self.note = o, view, image, note
+        self.crop, self.box = QRectF(), QRectF()
+        pic_w, pic_h = PEEK_MIN_W, 0
+        if image is not None and view is not None:
+            cam = view.keyframe.camera
+            iw, ih = image.width(), image.height()
+            self.crop = QRectF(0, 0, iw, ih)
+            if view.box is not None:
+                sx, sy = iw / cam.width, ih / cam.height
+                u0, v0, u1, v1 = view.box
+                self.box = QRectF(u0 * sx, v0 * sy, (u1 - u0) * sx, (v1 - v0) * sy)
+                pad = max(self.box.width(), self.box.height(), 0.1 * iw) * PEEK_PAD
+                self.crop = self.box.adjusted(-pad, -pad, pad, pad).intersected(QRectF(0, 0, iw, ih))
+            k = min(PEEK_MAX_W / self.crop.width(), PEEK_MAX_H / self.crop.height())
+            pic_w, pic_h = max(PEEK_MIN_W, int(self.crop.width() * k)), int(self.crop.height() * k)
+        fm = self.fontMetrics()
+        self.resize(pic_w + 12, pic_h + (6 if pic_h else 0) + 2 * fm.height() + 14)
+        self.update()
+
+    def place(self, at: QPointF) -> None:
+        """Beside the mouse, on whichever side keeps it inside the map."""
+        pw, ph = self.parentWidget().width(), self.parentWidget().height()
+        x, y = at.x() + 18, at.y() + 18
+        if x + self.width() > pw - 6:
+            x = at.x() - 18 - self.width()
+        if y + self.height() > ph - 6:
+            y = at.y() - 18 - self.height()
+        self.move(int(max(6, x)), int(max(6, y)))
+
+    def paintEvent(self, _ev) -> None:
+        o = self.object
+        if o is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(theme.qc(OBJECT_COLOUR), 1.5))
+        p.setBrush(theme.qc(theme.PANEL, 240))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75), 6, 6)
+        y = 6.0
+        if self.image is not None and not self.crop.isEmpty():
+            target_w = self.width() - 12
+            k = min(target_w / self.crop.width(), PEEK_MAX_H / self.crop.height())
+            w, h = self.crop.width() * k, self.crop.height() * k
+            target = QRectF(6 + (target_w - w) / 2, y, w, h)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.drawImage(target, self.image, self.crop)
+            if not self.box.isEmpty():
+                b = self.box.translated(-self.crop.x(), -self.crop.y())
+                p.setPen(QPen(theme.qc(OBJECT_COLOUR), 2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(target.x() + b.x() * k, target.y() + b.y() * k, b.width() * k, b.height() * k))
+            y += h + 6
+        fm = self.fontMetrics()
+        f = p.font()
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(theme.qc(OBJECT_COLOUR))
+        p.drawText(QPointF(8, y + fm.ascent()), f"{o.label or '(no label)'}  {o.confidence * 100:.0f}%")
+        f.setBold(False)
+        p.setFont(f)
+        p.setPen(theme.qc(theme.MUTED))
+        if self.note:
+            line = self.note
+        else:
+            kf = self.view.keyframe
+            line = f"keyframe {kf.id}, station {kf.station_id}" + ("" if self.view.box else ", not framed")
+        p.drawText(QRectF(8, y + fm.height() + 2, self.width() - 16, fm.height()),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   fm.elidedText(line, Qt.TextElideMode.ElideRight, self.width() - 16))
+        p.end()
+
 
 class MapCanvas(QWidget):
     """The picture: grid, path, objects, the robot. Pan by dragging, zoom with the wheel, click an object. In marking
     mode (`marking`) a drag draws a rectangle instead, grown to whole cells, and `rect_marked` gives it on release."""
     view_moved_by_user = pyqtSignal()
     object_clicked = pyqtSignal(int)          # a MapObject id, 0 for a click on nothing
+    object_hovered = pyqtSignal(int, QPointF)   # the MapObject id under the mouse (0: none) and where the mouse is
     rect_marked = pyqtSignal(object)          # (x0, y0, x1, y1) in the map frame: a rectangle dragged in marking mode
 
     def __init__(self, model: MapModel, body_radius_m: float, parent: QWidget | None = None) -> None:
@@ -163,6 +264,7 @@ class MapCanvas(QWidget):
         self.follow = False
         self.cone = None
         self.selected = 0
+        self.hovered = 0
         self.simulated = False
         self._press: QPointF | None = None
         self._dragged = False
@@ -174,7 +276,7 @@ class MapCanvas(QWidget):
         self.setMinimumSize(360, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys keep driving the robot
-        self.setMouseTracking(False)
+        self.setMouseTracking(True)                    # hovering an object shows its picture
         self.inset = CameraInset(self)
         self.inset.hide()
 
@@ -243,6 +345,7 @@ class MapCanvas(QWidget):
 
     def mouseMoveEvent(self, ev) -> None:
         if self._press is None:
+            self.hover_at(ev.position())
             return
         if self._mark_from is not None:
             x, y = self.to_map(ev.position())
@@ -272,6 +375,19 @@ class MapCanvas(QWidget):
         if ev.button() == Qt.MouseButton.LeftButton and self._press is not None and not self._dragged:
             self.click_at(ev.position())
         self._press = None
+
+    def hover_at(self, p: QPointF | None) -> None:
+        """The mouse is at p (None: off the map): says which object it is over, as `object_hovered`."""
+        o = None if p is None or self.marking else self.model.object_at(*self.to_map(p), 4.0 / self.scale)
+        oid = o.id if o else 0
+        if oid != self.hovered:
+            self.hovered = oid
+            self.update()
+        self.object_hovered.emit(oid, p if p is not None else QPointF())
+
+    def leaveEvent(self, ev) -> None:
+        self.hover_at(None)
+        super().leaveEvent(ev)
 
     def click_at(self, p: QPointF) -> None:
         x, y = self.to_map(p)
@@ -386,7 +502,7 @@ class MapCanvas(QWidget):
         for o in self.model.objects.values():
             c = self.to_screen(o.x_m, o.y_m)
             w, h = max(o.size_x_m * self.scale, 6.0), max(o.size_y_m * self.scale, 6.0)
-            sel = o.id == self.selected
+            sel = o.id in (self.selected, self.hovered)
             p.save()
             p.translate(c)
             p.rotate(-math.degrees(o.yaw_rad))
@@ -554,6 +670,11 @@ class MapTab(QWidget):
         self.canvas = MapCanvas(self.model, float(g.get("body_radius_m", 0.1)))
         self.canvas.view_moved_by_user.connect(self._sync_follow)
         self.canvas.object_clicked.connect(self._show_object)
+        self.images = KeyframeImages(self)
+        self.images.loaded.connect(self._image_loaded)
+        self.peek = ObjectPeek(self.canvas)
+        self._hover_at = QPointF()
+        self.canvas.object_hovered.connect(self._hovered)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 8, 0, 0)
@@ -811,6 +932,8 @@ class MapTab(QWidget):
         self.model.apply_keyframe(msg)
         if self.canvas.selected:
             self._show_object(self.canvas.selected)
+        if self.canvas.hovered:
+            self._refresh_peek()
 
     def show_objects(self, msg: pb.MapObjects) -> None:
         before = self.model.map_id
@@ -821,6 +944,8 @@ class MapTab(QWidget):
             self._header()
             if self.canvas.selected:
                 self._show_object(self.canvas.selected)
+            if self.canvas.hovered:
+                self._refresh_peek()
 
     def show_lab_pose(self, msg: pb.LabPose) -> None:
         self.model.apply_lab_pose(msg)
@@ -840,6 +965,37 @@ class MapTab(QWidget):
 
     def set_simulated(self, simulated: bool) -> None:
         self.canvas.simulated = simulated
+
+    # -- the hovered object's picture --------------------------------------------------------------------------
+    def _hovered(self, _oid: int, at: QPointF) -> None:
+        self._hover_at = at
+        self._refresh_peek()
+
+    def _refresh_peek(self) -> None:
+        o = self.model.objects.get(self.canvas.hovered)
+        if o is None:
+            self.peek.hide()
+            return
+        view = self.model.object_view(o)
+        image, note = None, ""
+        if view is None:
+            note = "no picture: no keyframe of it received" if o.keyframe_ids else "no picture: seen in no keyframe"
+        else:
+            url = view.keyframe.image_url
+            image = self.images.get(url)
+            if image is None:
+                note = "loading the picture" if self.images.pending(url) else f"no picture: {self.images.problem(url)}"
+        self.peek.set(o, view, image, note)
+        self.peek.place(self._hover_at)
+        self.peek.show()
+        self.peek.raise_()
+
+    def _image_loaded(self, url: str) -> None:
+        if self.peek.isVisible() and url == self.peek.url:
+            self._refresh_peek()
+
+    def close_images(self) -> None:
+        self.images.close()
 
     # -- the camera inset: one of the robot's cameras over the map's corner ------------------------------------
     def set_cameras(self, views: dict[str, CameraView]) -> None:
@@ -1058,7 +1214,8 @@ class MapTab(QWidget):
         """The robot is on another map: nothing drawn of the last one remains."""
         self.canvas.atlas.reset()
         self._undo.clear()                      # the rectangles of the old map were in its frame
-        self.canvas.selected = 0
+        self.canvas.selected = self.canvas.hovered = 0
+        self.peek.hide()
         self.selected_text.setText("click an object")
         self.canvas.auto_fit = not self.canvas.follow
 

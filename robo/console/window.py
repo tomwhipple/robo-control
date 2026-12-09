@@ -680,6 +680,7 @@ class ConsoleWindow(QMainWindow):
             self.binding.close()
             self.setup_tab.usb.close()
             self.state_tab.perception.close_streams()
+            self.map_tab.close_images()
             app = QApplication.instance()
             if app is not None:
                 app.removeEventFilter(self)
