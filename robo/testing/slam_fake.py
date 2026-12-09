@@ -56,10 +56,14 @@ class _Leg:
 class FakeSlam:
     """The fake robot's world. `messages()` runs it for `seconds` and returns what it published."""
 
-    def __init__(self, robot: str = "rover", tile_cells: int = slam.TILE_CELLS, map_id: str = MAP_ID) -> None:
+    def __init__(self, robot: str = "rover", tile_cells: int = slam.TILE_CELLS, map_id: str = MAP_ID,
+                 image_base: str = "") -> None:
+        """image_base: where the keyframes' pictures are served (robo/testing/keyframe_server.py); '' gives them
+        the robot's address, where nothing answers."""
         assert tile_cells == slam.TILE_CELLS
         self.robot = robot
         self.map_id = map_id
+        self.image_base = image_base
         xs = (np.arange(_N) + _ORIGIN_CELL + 0.5) * slam.CELL_M
         self.gx, self.gy = np.meshgrid(xs, xs)       # cell centres, [row = y, col = x]
         truth = (self.gx < ROOM[0] + 0.05) | (self.gx > ROOM[2] - 0.05) | (self.gy < ROOM[1] + 0.05) | \
@@ -217,11 +221,15 @@ class FakeSlam:
                                              relative=pb.Pose2D()))
         for j, pan in enumerate((-0.5, 0.5)):
             kid = 2 * sid - 2 + j + 1
-            kf = pb.Keyframe(map_id=self.map_id, id=kid, station_id=sid,
-                             pose=pb.Pose2D(x_m=at[0], y_m=at[1], yaw_rad=yaw), pan_rad=pan,
+            pose = pb.Pose2D(x_m=at[0], y_m=at[1], yaw_rad=yaw)
+            if self.image_base:
+                from robo.testing.keyframe_server import keyframe_url
+                url = keyframe_url(self.image_base, kid, pose, pan)
+            else:
+                url = f"http://{self.robot}.local:8081/keyframes/{kid}.jpg"
+            kf = pb.Keyframe(map_id=self.map_id, id=kid, station_id=sid, pose=pose, pan_rad=pan,
                              capture_ns=t_ns - 20_000_000, capture_clock=pb.TIME_BASE_UTC, camera=CAMERA,
-                             image_url=f"http://{self.robot}.local:8081/keyframes/{kid}.jpg",
-                             map_revision=self.revision)
+                             image_url=url, map_revision=self.revision)
             self.keyframes.append(kf)
             put(robo_bus.map_keyframe_key(self.robot), kf, t_ns + 3_000_000)
         self._snapshot_dirty = True
@@ -285,7 +293,7 @@ class FakeMapper:
     T0_NS = 10_000_000_000       # the script's first moment (stamps inside it look back a few ms: they stay positive)
 
     def __init__(self, bus: robo_bus.Bus, description: Any, *, speed: float = 1.0, pose_lost: bool = False,
-                 map_unverified: bool = False, has_map_store: bool = True) -> None:
+                 map_unverified: bool = False, has_map_store: bool = True, image_base: str = "") -> None:
         import queue
         import threading
 
@@ -298,6 +306,7 @@ class FakeMapper:
         self.pose_lost = pose_lost
         self.map_unverified = map_unverified
         self.has_map_store = has_map_store
+        self.image_base = image_base
         self.controller = Controller(bus, description, role=pb.ROLE_AGENT, label="explorer",
                                      controller_id="fake-mapper-explore")
         self.commands: "queue.Queue[pb.MapCommand]" = queue.Queue()
@@ -336,7 +345,7 @@ class FakeMapper:
 
     # -- the world -----------------------------------------------------------------------------------
     def _reset_world(self, map_id: str) -> None:
-        self.slam = FakeSlam(robot=self.robot, map_id=map_id)
+        self.slam = FakeSlam(robot=self.robot, map_id=map_id, image_base=self.image_base)
         self.map_id = map_id
         self.map_revision = 0
         self._off_tiles = set()

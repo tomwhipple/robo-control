@@ -382,6 +382,71 @@ def test_the_inset_shows_a_live_stream_without_a_second_connection(qtbot, tab):
         src.close()
 
 
+# -- the picture of the object under the mouse -------------------------------------------------------------
+@pytest.fixture(scope="module")
+def keyframe_server():
+    from robo.testing.keyframe_server import KeyframeServer
+    srv = KeyframeServer().start()
+    yield srv
+    srv.close()
+
+
+def test_the_fake_keyframes_show_the_objects_where_the_camera_puts_them(keyframe_server):
+    import urllib.request
+
+    from robo.console.mapmodel import project
+    msgs = FakeSlam(robot="rover", image_base=keyframe_server.base).messages(40.0, T0)
+    kfs = {m.id: m for _, m, _ in msgs if isinstance(m, pb.Keyframe)}
+    crate = next(o for _, m, _ in msgs if isinstance(m, pb.MapObjects) for o in m.objects if o.label == "crate")
+    kf = next(kfs[k] for k in crate.keyframe_ids
+              if (q := project(kfs[k], crate.x_m, crate.y_m, 0.1)) and 0 < q[0] < 640 and 0 < q[1] < 480)
+    img = QImage.fromData(urllib.request.urlopen(kf.image_url, timeout=5).read())
+    u, v = project(kf, crate.x_m, crate.y_m, 0.1)
+    c = img.pixelColor(int(u), int(v))
+    assert c.red() > c.blue() + 60                       # the crate's orange, not the floor or the wall
+
+
+def hover(tab: MapTab, x: float, y: float) -> None:
+    tab.canvas.hover_at(tab.canvas.to_screen(x, y))
+
+
+def test_the_mouse_over_an_object_shows_its_picture(qtbot, tab, keyframe_server):
+    feed(tab, FakeSlam(robot="rover", image_base=keyframe_server.base).messages(40.0, T0))
+    crate = next(o for o in tab.model.objects.values() if o.label == "crate")
+    before = keyframe_server.requests
+    hover(tab, crate.x_m, crate.y_m)
+    peek = tab.peek
+    assert tab.canvas.hovered == crate.id and peek.isVisible() and peek.object.id == crate.id
+    qtbot.waitUntil(lambda: peek.image is not None, timeout=8000)
+    assert peek.note == "" and not peek.crop.isEmpty() and not peek.box.isEmpty()
+    assert peek.crop.contains(peek.box.center())
+    assert keyframe_server.requests == before + 1
+    g, c = peek.geometry(), tab.canvas.rect()
+    assert c.contains(g)                                 # beside the mouse, inside the map
+    hover(tab, crate.x_m + 0.01, crate.y_m)               # moving over it again fetches nothing more
+    assert keyframe_server.requests == before + 1 and peek.image is not None
+    hover(tab, -0.8, -0.8)                                # an empty corner of the room
+    assert tab.canvas.hovered == 0 and not peek.isVisible()
+    tab.mark_button.setEnabled(True)
+    tab.canvas.set_marking(True)                          # marking: the mouse draws rectangles, no pictures
+    hover(tab, crate.x_m, crate.y_m)
+    assert not peek.isVisible()
+
+
+def test_an_object_without_a_picture_says_why(qtbot, tab, run):
+    feed(tab, run)                                        # keyframes at rover.local: not fetched here
+    crate = next(o for o in tab.model.objects.values() if o.label == "crate")
+    for kid in crate.keyframe_ids:
+        kf = tab.model.keyframes[kid]
+        kf.image_url = f"http://127.0.0.1:9/keyframes/{kid}.jpg"     # nothing listens there
+    hover(tab, crate.x_m, crate.y_m)
+    assert tab.peek.isVisible() and tab.peek.note == "loading the picture"
+    qtbot.waitUntil(lambda: tab.peek.note.startswith("no picture: could not fetch"), timeout=8000)
+    tab.model.keyframes.clear()
+    hover(tab, crate.x_m, crate.y_m)
+    assert tab.peek.note == "no picture: no keyframe of it received"
+
+
 # -- in the window ----------------------------------------------------------------------------------------
 @pytest.fixture
 def wire(monkeypatch):

@@ -31,6 +31,48 @@ OCC_FULL = 3.0               # log-odds at which a cell is drawn as sure
 TileKey = tuple[int, int]
 
 
+def project(kf: pb.Keyframe, x: float, y: float, z: float = 0.0) -> tuple[float, float] | None:
+    """The pixel (u, v), at the size of the keyframe's CameraModel, where the map point (x, y) at height z above the
+    floor appears in that keyframe; None when it is behind the camera or the camera model is unusable. A pinhole
+    without the lens distortion: near enough to frame an object, not to measure one (the inverse of
+    robo/labeller/placement.py's `ray`)."""
+    cam = kf.camera
+    if not (cam.fx > 0 and cam.fy > 0 and cam.width > 0 and cam.height > 0):
+        return None
+    yaw = kf.pose.yaw_rad
+    lens_x, lens_y = kf.pose.x_m + cam.mount_x_m * math.cos(yaw), kf.pose.y_m + cam.mount_x_m * math.sin(yaw)
+    psi = yaw + kf.pan_rad
+    dx, dy = x - lens_x, y - lens_y
+    fwd = dx * math.cos(psi) + dy * math.sin(psi)
+    right = dx * math.sin(psi) - dy * math.cos(psi)
+    down = cam.mount_height_m - z
+    sp, cp = math.sin(cam.mount_pitch_rad), math.cos(cam.mount_pitch_rad)
+    depth = fwd * cp + down * sp
+    if depth < 0.05:
+        return None
+    return cam.cx + cam.fx * right / depth, cam.cy + cam.fy * (down * cp - fwd * sp) / depth
+
+
+def footprint_corners(o: pb.MapObject) -> list[tuple[float, float, float]]:
+    """The corners of an object's box in the map frame: its footprint on the floor and, when its height is known, at
+    that height."""
+    c, s = math.cos(o.yaw_rad), math.sin(o.yaw_rad)
+    out = []
+    for z in ((0.0, o.height_m) if o.height_m > 0 else (0.0,)):
+        for ex, ey in ((1, 1), (1, -1), (-1, -1), (-1, 1)):
+            lx, ly = ex * o.size_x_m / 2, ey * o.size_y_m / 2
+            out.append((o.x_m + c * lx - s * ly, o.y_m + s * lx + c * ly, z))
+    return out
+
+
+@dataclass(frozen=True)
+class ObjectView:
+    """Where to see an object: a keyframe it was seen in, and its box in that picture as (u0, v0, u1, v1) pixels at
+    the size of the keyframe's CameraModel (None: it does not project into the picture; show it whole)."""
+    keyframe: pb.Keyframe
+    box: tuple[float, float, float, float] | None
+
+
 def _ramp(t: np.ndarray, stops: list[tuple[float, tuple[int, int, int]]]) -> np.ndarray:
     xs = [s[0] for s in stops]
     return np.stack([np.interp(t, xs, [s[1][c] for s in stops]) for c in range(3)], axis=-1)
@@ -300,6 +342,31 @@ class MapModel:
                 if d < best_d:
                     best, best_d = o, d
         return best
+
+    def object_view(self, o: pb.MapObject) -> ObjectView | None:
+        """The picture to show of an object: the newest keyframe it was seen in that has a picture and shows the whole
+        box, else the newest that shows its centre, else the newest with a picture (shown whole); None when none of
+        its keyframes with a picture has been received."""
+        fallback = centred = None
+        for kid in reversed(o.keyframe_ids):
+            kf = self.keyframes.get(kid)
+            if kf is None or not kf.image_url:
+                continue
+            fallback = fallback or ObjectView(kf, None)
+            pts = [project(kf, *c) for c in footprint_corners(o)]
+            if any(q is None for q in pts):
+                continue
+            us, vs = [q[0] for q in pts], [q[1] for q in pts]
+            w, h = kf.camera.width, kf.camera.height
+            box = (max(min(us), 0.0), max(min(vs), 0.0), min(max(us), w), min(max(vs), h))
+            if box[2] - box[0] < 2 or box[3] - box[1] < 2:
+                continue
+            if min(us) >= 0 and min(vs) >= 0 and max(us) <= w and max(vs) <= h:
+                return ObjectView(kf, box)
+            centre = project(kf, o.x_m, o.y_m, o.height_m / 2)
+            if centred is None and centre is not None and 0 <= centre[0] <= w and 0 <= centre[1] <= h:
+                centred = ObjectView(kf, box)
+        return centred or fallback
 
     def describe_object(self, o: pb.MapObject) -> str:
         """What a click on an object shows: label, confidence, and the keyframes it was seen in (with where each

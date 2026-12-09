@@ -122,7 +122,11 @@ nothing to the robot.
   *Follow robot*, *Fit map*), the robot with its heading, its position uncertainty (2 sigma, from the covariance) and
   the range sensor's cone at the head's pan (from the State and the description's geometry), the path through the
   stations (redrawn when a correction moves them, the places recognised again dashed), the labelled objects (a click
-  shows label, confidence and the keyframes it was seen in), and switchable layers: surface gain, obstacles found
+  shows label, confidence and the keyframes it was seen in; the mouse over one shows its picture beside it: the
+  newest keyframe it was seen in that frames its whole box, else the newest that shows its centre, cropped to the
+  box and outlined, its place in the picture found by projecting the box through the keyframe's `CameraModel` (a
+  pinhole, `mapmodel.project`); the JPEG at `image_url` is fetched off the GUI thread and kept,
+  `robo/console/keyframe_images.py`), and switchable layers: surface gain, obstacles found
   by getting stuck, how often a cell was seen, cells marked off limits. The pose's state and flags (`STUCK`, `SLIP`, `VISION_LOST`, `LOST`)
   are in the header. The lab cameras' pose of the robot (`LabPose`; in simulation the twin's true pose) is listed
   in the side panel; the lab frame and the map frame are not related on the bus, so *Draw on the map* takes the
@@ -407,7 +411,9 @@ New Connection → **+ New simulator** starts the robot's simulated twin in a wi
 `make console-shots` writes screenshots of the tabs to `build/console-shots/`, the Map tab (a fake pose and map
 from `robo/testing/slam_fake.py`, `fake_session --slam`) at the window's smallest and largest size, its surface-gain
 layer alone (`--tick map_tab.layer_boxes.surface_gain:3`: the screenshot options `--press`, `--fill` and `--tick` reach a
-widget through a dict by its key), two off-limits rectangles marked while the fake mapper explores (`--mark`), and the
+widget through a dict by its key), two off-limits rectangles marked while the fake mapper explores (`--mark`), the
+camera inset over the map, the mouse over the crate showing its keyframe picture (`--hover 'X Y:S'`; with `--slam` or
+`--mapper` the fake session serves the fake room's keyframe pictures, `robo/testing/keyframe_server.py`), and the
 biped against its fake adapter (`robo/testing/fake_biped.py`, `fake_session --description
 robo/testing/fake_biped.json`): armed at two sizes, its Setup tab, and fallen (`--biped-fall 5`: tipped
 over, a servo fault, a battery warning, benched by itself).
