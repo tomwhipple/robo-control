@@ -728,7 +728,6 @@ message MapStatus {
                                       // stopped (the last agreeing finds' spread plus the blind drive), or, when the marker
                                       // was not seen, the position filter's own uncertainty; 0 otherwise
   bool home_seen = 29;                // with home_phase "parked": the home marker was seen and agreed upon during the approach
-<<<<<<< HEAD
   // A continued map whose pose nobody has checked yet (rover-bot#46): a start is refused (REFUSAL_MAP_UNVERIFIED) until the robot's first
   // frame at rest agrees with the saved one, a home-marker fix measures the pose, or the operator confirms it (MAP_COMMAND_CONFIRM_POSE).
   bool map_unverified = 30;

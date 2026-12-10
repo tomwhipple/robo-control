@@ -185,7 +185,7 @@ nothing to the robot.
   ![Frontiers over a recorded real run](img/frontiers-recorded-1220x760.png)
   **Home layer.** The home marker, the 30 cm tape triangle (outline, its centre at the map's origin, its point toward +x), drawn
   in true size (never under a few pixels) and orientation under the view's rotation, named "home", in the legend. Only
-  for a map whose mapper says its origin is the home marker: `MapStatus.home_map` (additive, field 30, with `home_fixes`,
+  for a map whose mapper says its origin is the home marker: `MapStatus.home_map` (additive, field 31, with `home_fixes`,
   `home_fix_age_s`, `home_fix_shift_m` for the tooltip: when the last home fix was applied and how far it moved the pose).
   Nothing is assumed: a mapper that does not publish `home_map` shows no marker, and the box's tooltip says why (the rover's
   mapper keeps the fact in the map's manifest line `home 1` and in `run.txt`; publishing it is the field to add in rover-bot).
