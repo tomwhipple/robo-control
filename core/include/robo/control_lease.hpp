@@ -42,6 +42,15 @@ enum class HomeResult {
     DenyStopped,     // a Stop is latched -> HOME_DENIED
 };
 
+// A line for the robot's own text command line (docs/interfaces.md section 12): only the holder, only a human holder
+// (an agent may not, as it may not arm), and not while a Stop is latched.
+enum class CliResult {
+    Accept,          // relay the line to the robot
+    DenyNotHolder,   // no holder, or someone else holds control -> CLI_DENIED
+    DenyNotHuman,    // the holder is not ROLE_HUMAN -> CLI_DENIED
+    DenyStopped,     // a Stop is latched -> CLI_DENIED
+};
+
 // Every operation first expires a lease that ran out by `now_ms`. When that happens, `expired`
 // is true: the adapter reports CONTROL_EXPIRED (and sends the firmware's stop) before acting on
 // `result`.
@@ -72,6 +81,9 @@ public:
     // From the holder it is a heartbeat like an Intent, accepted or not. Denials are not counted
     // in dropped().
     Outcome<HomeResult> accept_home(const std::string& controller_id, int64_t now_ms);
+    // A CLI line: accepted only from a human holder with no Stop latched. From the holder it is a
+    // heartbeat like an Intent, accepted or not. Denials are not counted in dropped().
+    Outcome<CliResult> accept_cli(const std::string& controller_id, int64_t now_ms);
     // Call regularly; true when the lease expired at this call (-> CONTROL_EXPIRED, firmware stop).
     // A lease expires once `now_ms - last heartbeat >= timeout`.
     bool tick(int64_t now_ms);

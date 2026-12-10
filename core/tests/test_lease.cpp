@@ -5,6 +5,7 @@
 #include "robo/control_lease.hpp"
 
 using robo::ControlLease;
+using robo::CliResult;
 using robo::HomeResult;
 using robo::IntentResult;
 using robo::ReleaseResult;
@@ -339,6 +340,74 @@ static void test_home_and_expiry() {
     CHECK(!l.accept_home("c", 10000 + robo::LEASE_TIMEOUT_MS + 1).expired);  // expires once
 }
 
+// A CLI line (docs/interfaces.md section 12): only from a human holder with no stop latched.
+static void test_cli_from_human_holder() {
+    ControlLease l;
+    l.take("c", H, "console", 0);
+    const uint64_t v = l.version();
+    auto r = l.accept_cli("c", 100);
+    CHECK(r.result == CliResult::Accept);
+    CHECK(!r.expired);
+    CHECK(l.last_heartbeat_ms() == 100);
+    CHECK(l.version() == v);
+    CHECK(l.dropped() == 0);
+}
+
+static void test_cli_denied_to_agents_and_unspecified_holders() {
+    for (const Role role : {A, U}) {
+        ControlLease l;
+        l.take("a", role, "agent", 0);
+        auto r = l.accept_cli("a", 10);
+        CHECK(r.result == CliResult::DenyNotHuman);
+        CHECK(l.last_heartbeat_ms() == 10);   // still the holder's heartbeat
+        CHECK(l.held() && l.holder_id() == "a");
+        CHECK(l.dropped() == 0);
+    }
+}
+
+static void test_cli_denied_when_free_or_not_holder() {
+    ControlLease l;
+    CHECK(l.accept_cli("c", 0).result == CliResult::DenyNotHolder);   // free
+    CHECK(l.accept_cli("", 0).result == CliResult::DenyNotHolder);
+    l.take("c", H, "console", 0);
+    CHECK(l.accept_cli("x", 10).result == CliResult::DenyNotHolder);
+    CHECK(l.accept_cli("", 20).result == CliResult::DenyNotHolder);
+    // A non-holder's line is not the holder's heartbeat.
+    for (int64_t t = 100; t < robo::LEASE_TIMEOUT_MS; t += 100) l.accept_cli("x", t);
+    CHECK(l.tick(robo::LEASE_TIMEOUT_MS));
+    // A human pre-empted by another human loses the CLI with control.
+    ControlLease p;
+    p.take("h1", H, "console one", 0);
+    p.take("h2", H, "console two", 10);
+    CHECK(p.accept_cli("h1", 20).result == CliResult::DenyNotHolder);
+    CHECK(p.accept_cli("h2", 30).result == CliResult::Accept);
+}
+
+static void test_cli_denied_while_stopped() {
+    ControlLease l;
+    l.take("c", H, "console", 0);
+    l.stop(10);
+    auto r = l.accept_cli("c", 1000);
+    CHECK(r.result == CliResult::DenyStopped);
+    CHECK(l.last_heartbeat_ms() == 1000);
+    l.take("c", H, "console", 1100);   // a granted take clears the stop
+    CHECK(l.accept_cli("c", 1150).result == CliResult::Accept);
+    // An agent holder with a stop latched is refused as an agent.
+    ControlLease a;
+    a.take("a", A, "agent", 0);
+    a.stop(5);
+    CHECK(a.accept_cli("a", 10).result == CliResult::DenyNotHuman);
+}
+
+static void test_cli_after_deadline_reports_expiry() {
+    ControlLease l;
+    l.take("c", H, "console", 0);
+    auto late = l.accept_cli("c", robo::LEASE_TIMEOUT_MS);
+    CHECK(late.expired);
+    CHECK(late.result == CliResult::DenyNotHolder);
+    CHECK(!l.held());
+}
+
 static void test_custom_timeout() {
     ControlLease l(100);
     CHECK(l.timeout_ms() == 100);
@@ -386,6 +455,11 @@ int main() {
     test_home_denied_when_free_or_not_holder();
     test_home_denied_while_stopped();
     test_home_and_expiry();
+    test_cli_from_human_holder();
+    test_cli_denied_to_agents_and_unspecified_holders();
+    test_cli_denied_when_free_or_not_holder();
+    test_cli_denied_while_stopped();
+    test_cli_after_deadline_reports_expiry();
     test_custom_timeout();
     test_negative_and_large_times();
     test_role_names();

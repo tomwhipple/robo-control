@@ -780,3 +780,28 @@ message ExploreChoice {
   float took_s = 7;               // how long the director took from the ExploreCandidates to this message
   string map_id = 8;              // the map of the ExploreCandidates answered
 }
+
+// A robot's own text command line on the bus (docs/interfaces.md section 12): the biped's ESP32 CLI, relayed by its
+// adapter. Added for robo-control#132; additive, nothing above changed.
+
+// robot/<id>/cli/in: one line for the robot's command line. Reliable, never dropped. The adapter relays it only from
+// the controller holding control, only when that holder is ROLE_HUMAN, with no stop latched; otherwise it refuses
+// with Event CLI_DENIED and nothing reaches the robot.
+message CliLine {
+  Header header = 1;
+  string controller_id = 2;
+  uint64 line_seq = 3;            // the sender's own, rising; the robot's lines after it carry it (CliOutput)
+  string text = 4;                // one line without its line end: printable ASCII, at most Info.limits cli_max_line
+}
+
+// robot/<id>/cli/out: every text line the robot's command line prints, the answers and its own asynchronous lines,
+// and each line the adapter relayed to it (input = true), so the stream reads as a transcript. From the adapter,
+// whoever holds control; anyone may read it. Reliable, dropped on congestion (it never stalls the adapter).
+message CliOutput {
+  Header header = 1;
+  string text = 2;                // one line without its line end
+  bool input = 3;                 // a line the adapter relayed to the robot, not one the robot printed
+  string controller_id = 4;       // who sent the latest line relayed before this one ("" = none since the start)
+  uint64 line_seq = 5;            // that line's CliLine.line_seq: a loose correlation, the robot says nothing
+                                  // about which line a reply belongs to
+}

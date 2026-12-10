@@ -50,6 +50,12 @@ int main() {
     CHECK(!drop_on_congestion(TOPIC_MAP_COMMAND));  // a command is never dropped
     CHECK(!best_effort(TOPIC_MAP_COMMAND));
     CHECK(!best_effort(TOPIC_MAP_STATUS));
+    CHECK(robot_key("biped", TOPIC_CLI_IN) == "robo/robot/biped/cli/in");
+    CHECK(robot_key("biped", TOPIC_CLI_OUT) == "robo/robot/biped/cli/out");
+    CHECK(!drop_on_congestion(TOPIC_CLI_IN));   // a typed line is never dropped
+    CHECK(drop_on_congestion(TOPIC_CLI_OUT));   // the robot's text never stalls its adapter
+    CHECK(!best_effort(TOPIC_CLI_IN));
+    CHECK(!best_effort(TOPIC_CLI_OUT));
     CHECK(!drop_on_congestion("event"));
     CHECK(!drop_on_congestion("cmd/stop"));
     CHECK(!best_effort("event"));

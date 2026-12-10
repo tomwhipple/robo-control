@@ -114,6 +114,22 @@ Outcome<HomeResult> ControlLease::accept_home(const std::string& controller_id, 
     return out;
 }
 
+Outcome<CliResult> ControlLease::accept_cli(const std::string& controller_id, int64_t now_ms) {
+    Outcome<CliResult> out{};
+    out.expired = tick(now_ms);
+    if (!held() || holder_id_ != controller_id) {
+        out.result = CliResult::DenyNotHolder;
+        return out;
+    }
+    last_heartbeat_ms_ = now_ms;
+    if (holder_role_ != Role::Human) {
+        out.result = CliResult::DenyNotHuman;
+    } else {
+        out.result = stopped_ ? CliResult::DenyStopped : CliResult::Accept;
+    }
+    return out;
+}
+
 const char* to_string(Role role) {
     switch (role) {
         case Role::Human: return "human";

@@ -36,13 +36,16 @@ MESSAGE_TYPES: dict[str, type] = {
     "map/status": pb.MapStatus,
     "map/candidates": pb.ExploreCandidates,
     "map/choice": pb.ExploreChoice,
+    "cli/in": pb.CliLine,
+    "cli/out": pb.CliOutput,
 }
 # Published best effort (a lost message is replaced by the next) and dropped on congestion.
 BEST_EFFORT = {"state", "cmd/intent", "pose"}
 # Reliable, but dropped rather than blocking the publisher when the link is congested: a robot's map messages
 # must never stall its control loop. Each repairs itself (a revision gap, a periodic full message, a query).
+# A robot's text command line out (docs/interfaces.md §12) is the same: its text must never stall its adapter.
 DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects", "map/status",
-                                    "map/candidates"}
+                                    "map/candidates", "cli/out"}
 
 
 def namespace() -> str:
@@ -116,6 +119,16 @@ def map_candidates_key(robot_id: str) -> str:
 def map_choice_key(robot_id: str) -> str:
     """`<ns>/robot/<id>/map/choice`: `ExploreChoice`, the explore director's answer (docs/interfaces.md §11)."""
     return robot_key(robot_id, "map/choice")
+
+
+def cli_in_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/cli/in`: `CliLine`, a line for the robot's own command line (docs/interfaces.md §12)."""
+    return robot_key(robot_id, "cli/in")
+
+
+def cli_out_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/cli/out`: `CliOutput`, the robot's command line's text and the lines relayed to it."""
+    return robot_key(robot_id, "cli/out")
 
 
 def lab_pose_key(robot_id: str) -> str:

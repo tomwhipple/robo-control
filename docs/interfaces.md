@@ -30,6 +30,8 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/status` | `MapStatus` | the robot's mapper | on change, 1 Hz while exploring, every 2 s otherwise; reliable, dropped on congestion (§10) |
 | `<ns>/robot/<id>/map/candidates` | `ExploreCandidates` | the robot's mapper, in a run whose director is external | before each choice of the run; reliable, dropped on congestion (§11) |
 | `<ns>/robot/<id>/map/choice` | `ExploreChoice` | the explore director (lab server) | one per `ExploreCandidates`, in time; reliable, never dropped (§11) |
+| `<ns>/robot/<id>/cli/in` | `CliLine` | the human holding control | on demand, reliable, never dropped (§12) |
+| `<ns>/robot/<id>/cli/out` | `CliOutput` | adapter | every line of the robot's command line and each line relayed to it; reliable, dropped on congestion (§12) |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 | `<ns>/lab/simulators` | `LabSimulators` | the lab simulator service | every 1 s and on each change; reliable (§7) |
@@ -409,7 +411,9 @@ bus-level facts a controller needs:
   `pack`, `rail`, `batt_level` (the battery guard, 0 ok … 3 safe), `loop_late_pct`.
 - **Events** beyond §2's: `ARMED`, `BENCHED`, `BENCH_REASON` (why the robot is benched, or refused an
   arm), `LINK_STATE`, `NO_LINK` / `LINK_OK`, `BATT_WARN` / `BATT_LAND` / `BATT_SAFE`, `SERVO_ERR`,
-  `BOARD_RESTART`.
+  `BOARD_RESTART`, `CLI_DENIED` (§12).
+- **Its command line** (the ESP32's CLI: `stat`, `cal`, `tether`, `track`, ...) is on the bus as §12's
+  `cli/in` and `cli/out`; `Info.limits` says `cli_max_line`.
 
 ## 6. Cameras
 
@@ -824,3 +828,49 @@ chose and why. `robo.mapcontrol.director_text` and `robo.maprun status` print it
 **The director's side.** One request to the model at a time, only the newest offer is worked on, an answer is sent only if it is
 valid and in time (`wait_s` less a margin for the transport), and otherwise nothing is sent: never a late answer, never a
 made-up one. [director.md](director.md) has what the model is given, the settings, and the measurements.
+
+## 12. A robot's own command line
+
+A robot whose firmware has a text command line can put it on the bus: lines in from the person holding control, the
+robot's text out to everyone, both recorded like any message. The biped's adapter (`bipedd`, §5a) carries its ESP32's
+CLI this way, over the board's UART (its USB tether's port) or the board's Wi-Fi CLI; what that relay does on the
+robot's side is its README's. Added for robo-control#132 (`schemas/robo_v1.proto`, after `ExploreChoice`; additive,
+nothing above changed). Keys: `bus.cli_in_key`, `bus.cli_out_key` (C++: `TOPIC_CLI_IN`, `TOPIC_CLI_OUT`).
+
+**`CliLine`** (`robot/<id>/cli/in`, reliable, never dropped): `controller_id`, the sender; `line_seq`, the sender's
+own, rising (a sender starts from the time in microseconds, as a `MapCommand`'s `request_id`); `text`, one line
+without its line end. A typed line is activity for the recorder.
+
+**Who may send.** The rule is `core/`'s (`ControlLease::accept_cli`), used by every adapter that has a command line:
+
+- only the controller holding control: a line from anyone else is refused, as a `Home` is;
+- only a `ROLE_HUMAN` holder: an agent holding control may not send one, as it may not arm (§3, [agent.md](agent.md)).
+  A command line reaches everything the robot can do, its arming and its stored calibration included;
+- not while a Stop is latched: the holder takes control again first (which clears it), as for an `Intent`.
+
+From the holder a line counts as a heartbeat, relayed or refused, as a `Home` does. The adapter also refuses a line
+it cannot pass on as one: empty, longer than the robot's limit (`Info.limits` `cli_max_line`; the biped's is 192, its
+firmware's `linkproto::kMaxCliLine`), or holding anything but printable ASCII (a control character, a line end, a
+byte above 126); and every line while it has no way to the robot (no board configured: `NO_LINK`). Each refusal is an
+`Event` `CLI_DENIED` (warning) whose text names the sender, the `line_seq` and the reason; nothing reaches the robot.
+`robo.cli_relay.line_problem` is the same text rule for a client, which checks before it sends.
+
+**`CliOutput`** (`robot/<id>/cli/out`, from the adapter, reliable but dropped on congestion, so the robot's text
+never stalls its adapter): one message per line, `text` without its line end. `input` is true for a line the
+adapter has just passed to the robot (its echo, so the stream reads as a transcript) and false for a line the robot
+printed: an answer, or something it says by itself (a verdict, a link edge, its boot log), published whoever holds
+control and whether or not anyone does. `controller_id` and `line_seq` name the latest line relayed before this one
+(empty and 0 when none since the adapter started): a loose correlation only, because the robot's command line says
+nothing about which line a reply answers, and its own lines come between.
+
+| Code | Severity | When |
+|---|---|---|
+| `CLI_DENIED` | warning | a line was refused: not the holder, not a human, a stop latched, too long, not printable, no link |
+
+**Clients.** `robo.cli_relay.CliClient(bus, robot_id, controller_id)` sends lines (`send(text)` returns the `line_seq`;
+`ValueError` when `line_problem` refuses it) and collects `outputs` and `denials`. `python -m robo.cli_relay
+[--robot biped] [--connect HOST]` is a terminal for a person: it takes control as a human (pre-empting whoever
+holds it), keeps it with neutral `Intent`s at 20 Hz, sends each line typed, prints `> line` for each relayed line,
+the robot's lines as they come and `! ...` for a refusal; at the end of its input (Ctrl-D) or on Ctrl-C it sends
+`Stop` and releases control, as every controller does (§2). `--listen` only prints `cli/out`. The console has no
+command-line pane yet.

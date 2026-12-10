@@ -191,7 +191,7 @@ class Recorder:
             return msg.mode not in RESTING_MODES or (last is not None and acts != last)
         if topic == "session/note":
             return msg.author != LOGGER_AUTHOR
-        return topic in ("cmd/stop", "cmd/home", "control/request", "event")
+        return topic in ("cmd/stop", "cmd/home", "control/request", "event", "cli/in")
 
     def _observe(self, e: _Entry) -> None:
         rid, topic = robo_bus.topic_of(e.key)
