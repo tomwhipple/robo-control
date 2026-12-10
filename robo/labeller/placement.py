@@ -181,6 +181,9 @@ class Placement:
     width_m: float            # across the bearing
     depth_m: float            # along it (assumed)
     height_m: float           # 0 = not known
+    sigma_range_m: float = 0.0    # one-sigma error of the range alone (the weak part; the bearing is good to a degree)
+    cam_x_m: float = 0.0          # the camera's map position the bearing starts from
+    cam_y_m: float = 0.0
 
 
 def camera_position(pose: pb.Pose2D, cam: Camera) -> tuple[float, float]:
@@ -252,7 +255,8 @@ def place_box(pose: pb.Pose2D, pan_rad: float, cam: Camera, box: tuple[float, fl
     r_centre = r_front + depth / 2.0
     sigma = math.hypot(sig_r, r_front * BEARING_SIGMA_RAD, depth / 4.0)
     return Placement(x_m=cam_x + r_centre * math.cos(phi), y_m=cam_y + r_centre * math.sin(phi), range_m=r_front,
-                     bearing_rad=phi, sigma_m=sigma, source=source, width_m=width, depth_m=depth, height_m=height)
+                     bearing_rad=phi, sigma_m=sigma, source=source, width_m=width, depth_m=depth, height_m=height,
+                     sigma_range_m=sig_r, cam_x_m=cam_x, cam_y_m=cam_y)
 
 
 def in_view(pose: pb.Pose2D, pan_rad: float, cam: Camera, x: float, y: float, *, margin: float = 0.1,

@@ -24,6 +24,8 @@ beyond the Ollama endpoint it is given.*
 | `--num-ctx`, `$ROBO_LABELLER_NUM_CTX` | 8192 | the context window asked of Ollama; see "The GPU" |
 | `--keep-alive` | `2m` | how long Ollama keeps the model on the GPU after the last frame |
 | `--queue` | 8 | keyframes kept waiting |
+| `--no-appearance` | appearance on | merge by position and name only, keep no crops (the rule before robo-control#99's view matching) |
+| `--pair-check-per-min` | 0 (off) | the optional yes/no question to the model about undecided pairs, at most this many a minute |
 | `--robot` | every robot | |
 
 The request is the benchmark's: full-size frame, thinking off, structured output (`reply.SCHEMA`), temperature 0, seed
@@ -65,9 +67,10 @@ placed.
 
 ## Merging
 
-`robo/labeller/merge.py`. A sighting becomes part of the nearest compatible object within a gate (0.3 m, more where
-the positions are uncertain, at most 1.2 m); otherwise it is a new object. Position and size are inverse-variance
-averages.
+`robo/labeller/merge.py`. A sighting becomes part of an object the geometry, the crops and the names agree on ("Seeing
+the same thing twice", below); otherwise it is a new object. (With `--no-appearance`, and for a sighting that carries no
+camera position, the old rule: the nearest compatible object within a gate of 0.3 m, more where the positions are
+uncertain, at most 1.2 m; position and size are inverse-variance averages.)
 
 **Names are reconciled without a model.** Labels vary between frames ("box", "cardboard box", "boxes", "carton"). Two are
 compatible when, with each word singular and articles dropped, their last words are the same (carton and crate count as
@@ -82,6 +85,78 @@ should have shown the object (inside its field of view, within 6 m, not hidden b
 0.35 m, and the model's list complete: not cut off) and did not name it. Under 0.15 an object is not published; it keeps
 its id and comes back with it if it is seen again. **Ids** rise from 1 within a map, are never reused and never change; a
 new `map_id` starts a new set.
+
+## Seeing the same thing twice
+
+`robo/labeller/geometry.py`, `appearance.py`, `merge.py` (robo-control#99). Merging by position and name alone made
+one real thing into several objects (a map of a small room held twelve "cable"s, several of one cardboard box, objects
+drawn on open carpet): the single-view distance is weak and the pose drifts, so one thing seen from two places lands in
+two places. Three things are used together.
+
+**1. What an object looked like.** Each object keeps up to `MAX_VIEWS` = 6 *views*, chosen to differ in the direction
+the camera looked from (when there are more, the smaller crop of the two closest directions goes; a new view within
+12 degrees of an existing one is kept only if it is larger): the crop of the JPEG inside the box with an 8 % border, the
+keyframe id, the camera's map position and the bearing, SIFT features of the crop (computed once, at most 120, on the
+crop shrunk to 192 px) and a 16-bin colour signature. It also keeps up to 12 *rays* (the camera position, the bearing and
+the sigma of the single-view range) and the set of every keyframe that named it. Memory: a view is a JPEG crop (about
+3 to 15 KB), at most 120 x 128 bytes of descriptors (15 KB) and 1 KB of points, so 20 to 35 KB, and the bound for the
+300 objects the store holds is 300 x 6 x 35 KB = 63 MB at the worst; the status reports what is held (`views`,
+`view_bytes`, `rays`). Nothing is kept of the keyframe beyond the crops. A crop under 16 px on a side has no view.
+
+**2. The decision.** A sighting is a bearing ray from the camera position, good to a degree or two, and a weak range
+along it. Its position is compared with each object's in units of their combined covariance, which is not round: the
+range's sigma along the ray (`sigma_range`, growing as r squared) and `hypot(0.03 r, 0.05 m)` across it (the bearing and
+the pose), plus a slack for the object's size (a quarter of the larger width, at most 0.15 m). The squared
+Mahalanobis distance must be at most 3.5^2 (`NARROW_D2`), and the two positions at most 1.5 m apart. An object never
+takes two sightings of one keyframe (things seen together are different things). The nearest four candidates inside
+5.5 sigma are compared by appearance:
+
+| what the crops say | meaning | decision |
+|---|---|---|
+| features: at least 12 inliers (SIFT, Lowe ratio 0.8, RANSAC homography at 5 px, spread over a quarter of the crop) | same | merge by *appearance* if the names are compatible, or the inliers are 15 or more; the gate widens to 4.5 sigma (12 to 14 inliers) or 5.5 sigma (15 or more) |
+| features: both crops have 40 or more points, the views were taken from within 1 m and 30 degrees of each other, and at most 2 inliers | different | kept apart whatever the names (`kept_apart_by_appearance`) |
+| colour: Bhattacharyya distance 0.55 or more | different | kept apart |
+| colour 0.30 or less, names not compatible, inside 3.5 sigma | open | the model's yes/no question, if configured and under its budget; else kept apart |
+| anything else (poor texture, no near viewpoint, no crop) | neutral | names compatible and inside 3.5 sigma: merge by *ray* |
+
+The features are silent from a very different viewpoint (a failed match then proves nothing) and the colour fallback is
+the honest cheap path for the white desk leg and the cable on carpet. The status counts what each candidate comparison
+said (`appearance_paths`: `features_same`, `features_different`, `colour_different`, `colour_similar`, `neutral`,
+`no_crop`) and which rule decided each merge (`merged_by_appearance`, `merged_by_ray`, `merged_by_model`; a sighting with
+no camera, which the service does not send, still merges by position: `merged_by_position`).
+
+**The optional question** (`--pair-check-per-min N`, default 0, off): for a pair the features and names leave open the
+service asks the same local model, with the two crops, "are these the same physical object?" (JSON `{"same": bool}`, 40
+tokens). It is asked from the keyframe worker, so never beside a keyframe's own request, at most N times in 60 s; over
+budget or on a failure the answer is "unknown" and the pair stays apart. It is off because it did not earn its time: replaying the 190 keyframes of map-20261209-204438 with an unlimited budget
+it was asked 232 times (about 1.2 a keyframe, 3 to 5 s each, more than the keyframes' own labelling would leave room
+for), answered yes 33 times and took the published objects from 130 to 126
+([the record](2026-12-09-labeller-view-matching.md)).
+
+**3. Where a merged object is.** With two or more rays that cross by at least 8 degrees, the position is the weighted
+least-squares intersection of the rays on the floor plane (weights 1 / `perp_sigma(range)`^2) with its covariance, and the
+single-view ranges are no longer used (they are the weak part). The fit is refused when the covariance is wider than
+0.35 m (one sigma), when the point is not ahead of every camera, or when it is more than 1 m (or three sigma) from the
+single-view average; then the position is the information-form (matrix inverse-variance) average of the single-view
+placements, as before. The check against the map stays where it was, in each sighting's own placement
+(`floor+map`, `map-ray`); an intersection is not moved to an occupied cell.
+
+**4. What is already there.** `Store.consolidate` runs the same decision over pairs of existing objects (not named by one
+keyframe, the nearest first, at most 60 pairs a pass, each pair by the strongest thing any pair of their views says).
+It runs at the start for a store that has objects, every 60 s (`consolidate_period_s`) and at the end of a replay. The
+older id survives and takes the other's sightings, names, views and rays. **What a consumer sees when an id is retired:**
+the retired id disappears from `MapObjects` (the whole list is republished; an object absent from it is gone), and the
+survivor's `keyframe_ids` now include the retired one's. Ids are never reused: a later object gets a new, higher id.
+The store keeps the map `retired id -> survivor` (`Store.retired`; the status counts `retired_ids`). A console that held
+the retired id's object selected has to drop it; nothing says which object replaced it on the wire (no schema change was
+made).
+
+Status counters added (nothing removed): `merged_by_appearance`, `merged_by_ray`, `merged_by_model`, `merged_by_position`,
+`kept_apart_by_appearance`, `tracks_consolidated`, `consolidation_passes`, `consolidation_kept_apart_by_appearance`,
+`triangulated` (objects that became triangulated), `triangulated_now`, `appearance_paths`, `consolidation_paths`,
+`pair_checks_asked`, `retired_ids`, `views`, `view_bytes`, `rays`, `view_ms_median` (making the crops' features, per
+keyframe), `merge_ms_median` (the merge, per keyframe) and in `counts` `views_made`, `views_too_small`. `--no-appearance`
+turns all of this off (the old rule).
 
 ## Failures and the queue
 
@@ -177,4 +252,14 @@ objects. Another model or endpoint: `~/.config/robo-control/labeller-robo.env` w
 benchmark's recorded replies (`~/rover-data/vision-bench/2026-12-06`, `$ROBO_LABELLER_BENCH`; skipped, saying so, where
 it is absent) through a stub Ollama and the fake map publisher to the console's `MapModel`. `tests/test_labeller_live.py`
 runs the benchmark's 15 frames through the service against the real Ollama and its GPU (`ROBO_LABELLER_LIVE=1`; never in
-the gate).
+the gate). `tests/test_labeller_views.py` (in the gate) tests the view matching on synthetic geometry and textures: two
+and three views triangulate to within 0.15 m and 0.12 m, two objects 0.4 m apart seen from four places stay two, a pose
+0.2 m and 5 degrees off still merges the object and not its neighbour, ids survive consolidation and are not reused.
+
+`tools/labeller_replay.py` replays a saved map's keyframes (`objects/kf-N.rvkf` and `.jpg`, the rover's map store, copied
+to `~/rover-data/maps/<map_id>/`) through `Labeller.label` offline, once with the old rule and once with the new, with
+the model's replies cached under `~/rover-data/labeller-replay/cache` and no model request between 21:45 and 07:00. It
+writes per-map JSON (objects, counts per name, objects on the driven path and on free cells, the status counters, the
+cost per keyframe) and contact sheets of every merged object's views. Run it with the main checkout's interpreter:
+`PYTHONPATH=<worktree>:<worktree>/build/gen/py <main>/.venv/bin/python tools/labeller_replay.py --map <map dir> ...`.
+Results of the first replay: [2026-12-09-labeller-view-matching.md](2026-12-09-labeller-view-matching.md).

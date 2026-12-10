@@ -27,7 +27,7 @@ from typing import Any, Callable
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import slam
-from robo.labeller import merge, ollama, placement, reply
+from robo.labeller import appearance, merge, ollama, placement, reply
 
 NOTE_AUTHOR = "labeller"
 STATUS_LOG_S = 60.0
@@ -51,11 +51,37 @@ class Settings:
     request_timeout_s: float = 180.0
     robots: frozenset[str] | None = None     # None: every robot that publishes keyframes
     unload_on_stop: bool = True
+    appearance: bool = True              # keep crops and compare them; False: position and names only (the old rule)
+    pair_check_per_min: int = 0          # yes/no questions to the model about undecided pairs, at most; 0 = off
+    consolidate_period_s: float = 60.0   # how often the objects already there are merged by the same rule
+
+
+class PairChecker:
+    """The optional question to the model, with a budget: at most `per_min` answers asked in any 60 s. Asked from the
+    worker thread, so it never runs beside a keyframe's own request; returns None when over budget or on a failure."""
+
+    def __init__(self, model: ollama.Ollama, per_min: int) -> None:
+        self.model, self.per_min = model, per_min
+        self._times: collections.deque[float] = collections.deque()
+        self.asked = 0
+
+    def __call__(self, a: appearance.View, b: appearance.View) -> bool | None:
+        now = time.monotonic()
+        while self._times and now - self._times[0] > 60.0:
+            self._times.popleft()
+        if len(self._times) >= self.per_min:
+            return None
+        self._times.append(now)
+        self.asked += 1
+        try:
+            return self.model.same_object(a.crop_jpeg, b.crop_jpeg, timeout_s=30.0)
+        except ollama.ModelError:
+            return None
 
 
 class _Robot:
-    def __init__(self) -> None:
-        self.store = merge.Store()
+    def __init__(self, pair_check=None) -> None:
+        self.store = merge.Store(pair_check=pair_check)
         self.mirror = slam.MapMirror()
         self.occ_rev: tuple[str, int] | None = None
         self.occ: placement.OccupancyView | None = None
@@ -90,6 +116,10 @@ class Labeller:
         self._counts: dict[str, int] = collections.Counter()
         self._refused: dict[str, int] = collections.Counter()
         self._seconds: list[float] = []
+        self._view_ms: list[float] = []
+        self._pair_check = (PairChecker(self.model, self.s.pair_check_per_min)
+                            if self.s.appearance and self.s.pair_check_per_min > 0 else None)
+        self._last_consolidation = time.monotonic()
 
     # -- bus ---------------------------------------------------------------------------------------------
     def start(self) -> "Labeller":
@@ -99,7 +129,10 @@ class Labeller:
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
             self._threads.append(t)
-        self.log(f"following {robo_bus.robot_key('*', 'map/keyframe')} with {self.model.model} at {self.model.host}")
+        if self.s.appearance:
+            self.consolidate()          # a store that already has objects (none, for a service that has just started)
+        self.log(f"following {robo_bus.robot_key('*', 'map/keyframe')} with {self.model.model} at {self.model.host}"
+                 + ("" if self.s.appearance else " (appearance matching off)"))
         return self
 
     def stop(self) -> None:
@@ -131,7 +164,7 @@ class Labeller:
     def _robot(self, rid: str) -> _Robot:
         rb = self._robots.get(rid)
         if rb is None:
-            rb = self._robots[rid] = _Robot()
+            rb = self._robots[rid] = _Robot(self._pair_check)
         return rb
 
     # -- the queue ---------------------------------------------------------------------------------------
@@ -215,20 +248,37 @@ class Labeller:
         parsed = reply.parse_reply(answer.content, self.s.max_objects)
         cam = placement.camera_from_pb(kf.camera, w, h)
         t_ns = kf.capture_ns if kf.capture_ns and kf.capture_clock != pb.TIME_BASE_BOOT else time.time_ns()
+        pixels = appearance.decode_jpeg(jpeg) if self.s.appearance else None
         with self._lock:
             rb = self._robot(rid)
             if rb.store.map_id != kf.map_id:
-                rb.store = merge.Store(kf.map_id)
+                rb.store = merge.Store(kf.map_id, pair_check=self._pair_check)
             occ = rb.occupancy() if rb.mirror.map_id == kf.map_id else None
-            sightings = []
-            for det in parsed.detections:
-                p = placement.place_box(kf.pose, kf.pan_rad, cam, det.box, occ)
-                if p is None:
-                    self._counts["unplaced"] += 1
-                    continue
-                sightings.append(merge.Sighting(det.label, p.x_m, p.y_m, p.sigma_m, p.width_m, p.depth_m, p.height_m,
-                                                p.bearing_rad, kf.id, t_ns))
-                self._counts["placed_" + p.source] += 1
+        # Placement and the crops' features are the keyframe's own work: done outside the lock.
+        t_views = 0.0
+        sightings = []
+        local: collections.Counter = collections.Counter()
+        for det in parsed.detections:
+            p = placement.place_box(kf.pose, kf.pan_rad, cam, det.box, occ)
+            if p is None:
+                local["unplaced"] += 1
+                continue
+            view = None
+            if pixels is not None:
+                tv = time.monotonic()
+                view = appearance.make_view(pixels, placement.box_pixels(det.box, cam), kf.id, p.cam_x_m,
+                                            p.cam_y_m, p.bearing_rad)
+                t_views += time.monotonic() - tv
+                local["views_made" if view is not None else "views_too_small"] += 1
+            sightings.append(merge.Sighting(det.label, p.x_m, p.y_m, p.sigma_m, p.width_m, p.depth_m, p.height_m,
+                                            p.bearing_rad, kf.id, t_ns,
+                                            cam_x=p.cam_x_m if self.s.appearance else None,
+                                            cam_y=p.cam_y_m if self.s.appearance else None,
+                                            sigma_range_m=p.sigma_range_m, view=view))
+            local["placed_" + p.source] += 1
+        with self._lock:
+            for k, n in local.items():
+                self._counts[k] += n
 
             def visible(t: merge.Track) -> bool:
                 """The keyframe should have shown this object, and the model's list was complete."""
@@ -242,6 +292,7 @@ class Labeller:
                 return occ.first_hit(cx, cy, phi, placement.MIN_RAY_M, r - LOS_CLEARANCE_M - t.depth_m / 2) is None
 
             rb.store.add_keyframe(sightings, t_ns, kf.id, visible)
+            self._view_ms = (self._view_ms + [t_views * 1000.0])[-200:]
             self._counts["labelled"] += 1
             self._counts["objects_seen"] += len(parsed.detections)
             if answer.done_reason == "length":
@@ -265,12 +316,30 @@ class Labeller:
 
     def _snapshot_loop(self) -> None:
         while not self._stop.wait(self.s.snapshot_period_s):
+            if self.s.appearance and time.monotonic() - self._last_consolidation >= self.s.consolidate_period_s:
+                self.consolidate()
             with self._lock:
                 todo = [(rid, rb.store.map_id, rb.revision, rb.store.snapshot()) for rid, rb in self._robots.items()
                         if rb.store.map_id and rb.store.tracks]
             for rid, map_id, revision, objects in todo:
                 self._publish(rid, map_id, revision, objects)
             self._maybe_log_status()
+
+    def consolidate(self) -> int:
+        """Merge the objects already held that now match by the rule for sightings (merge.Store.consolidate); the
+        older id survives. Returns how many objects were retired. Held for as long as the pass takes (milliseconds)."""
+        retired = 0
+        with self._lock:
+            self._last_consolidation = time.monotonic()
+            for rid, rb in self._robots.items():
+                retired += len(rb.store.consolidate())
+            todo = [(rid, rb.store.map_id, rb.revision, rb.store.snapshot()) for rid, rb in self._robots.items()
+                    if rb.store.map_id and rb.store.tracks and rb.store.take_dirty()]
+        for rid, map_id, revision, objects in todo:
+            self._publish(rid, map_id, revision, objects)
+        if retired:
+            self.log(f"consolidated: {retired} objects merged into older ids")
+        return retired
 
     # -- status ------------------------------------------------------------------------------------------
     def _failed(self, error: str) -> None:
@@ -299,14 +368,39 @@ class Labeller:
         with self._lock:
             stores = [rb.store for rb in self._robots.values()]
             secs = sorted(self._seconds)
-            return {"state": "failing" if self._failing else ("working" if self._busy else "idle"),
-                    "model": self.model.model, "host": self.model.host, "num_ctx": self.model.num_ctx,
-                    "queued": len(self._queue), "last_error": self._last_error,
-                    "counts": dict(self._counts), "refused": dict(self._refused),
-                    "seconds_median": secs[len(secs) // 2] if secs else None,
-                    "objects": sum(len(s.snapshot()) for s in stores),
-                    "names_reconciled": sum(s.reconciled for s in stores),
-                    "names_exact": sum(s.exact for s in stores)}
+            stats: collections.Counter = collections.Counter()
+            paths: collections.Counter = collections.Counter()
+            cons_paths: collections.Counter = collections.Counter()
+            mem: collections.Counter = collections.Counter()
+            merge_ms: list[float] = []
+            for s in stores:
+                stats.update(s.stats)
+                paths.update(s.paths)
+                cons_paths.update(s.cons_paths)
+                mem.update(s.memory())
+                merge_ms += s.merge_ms
+
+            def med(xs: list[float]) -> float | None:
+                return round(sorted(xs)[len(xs) // 2], 2) if xs else None
+            return {**self._status_base(stores, secs), **{
+                k: stats.get(k, 0) for k in ("merged_by_appearance", "merged_by_ray", "merged_by_model",
+                                             "merged_by_position", "tracks_consolidated", "triangulated",
+                                             "kept_apart_by_appearance", "consolidation_passes",
+                                             "consolidation_kept_apart_by_appearance")},
+                "appearance_paths": dict(paths), "consolidation_paths": dict(cons_paths),
+                "pair_checks_asked": self._pair_check.asked if self._pair_check else 0,
+                "retired_ids": sum(len(s.retired) for s in stores), **dict(mem),
+                "view_ms_median": med(self._view_ms), "merge_ms_median": med(merge_ms)}
+
+    def _status_base(self, stores, secs) -> dict[str, Any]:
+        return {"state": "failing" if self._failing else ("working" if self._busy else "idle"),
+                "model": self.model.model, "host": self.model.host, "num_ctx": self.model.num_ctx,
+                "queued": len(self._queue), "last_error": self._last_error,
+                "counts": dict(self._counts), "refused": dict(self._refused),
+                "seconds_median": secs[len(secs) // 2] if secs else None,
+                "objects": sum(len(s.snapshot()) for s in stores),
+                "names_reconciled": sum(s.reconciled for s in stores),
+                "names_exact": sum(s.exact for s in stores)}
 
     def _maybe_log_status(self) -> None:
         now = time.monotonic()
