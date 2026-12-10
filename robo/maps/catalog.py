@@ -17,7 +17,8 @@ def map_summaries(archive: Archive, robot: str | None = None) -> list[dict]:
         runs = archive.runs(rid, map_id)
         mm = archive.map_meta(rid, map_id)
         real = [r for r in runs if not r.get("imported")]
-        last = snaps[-1] if snaps else {}
+        newest = archive.latest_seq(rid, map_id)
+        last = next((s for s in snaps if s["seq"] == newest), snaps[-1] if snaps else {})
         first_ns = mm.get("first_seen_ns") or (min([r["start_ns"] for r in runs] + [s.get("time_ns", 0) for s in snaps])
                                               if (runs or snaps) else 0)
         st = last.get("stats") or {}

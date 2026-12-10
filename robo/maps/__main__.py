@@ -61,6 +61,9 @@ def parser() -> argparse.ArgumentParser:
     rp.add_argument("--robot", action="append", default=[])
     rp.add_argument("--interval-s", type=float)
     rp.add_argument("--keep-open", action="store_true", help="leave a run still going at the end open, not closed as OPEN")
+    rp.add_argument("--merge", action="store_true",
+                    help="fill an archive that already holds runs (a service may be running): skip runs it has, write "
+                         "only run-end snapshots, keep map metadata, renumber the runs in time order")
 
     an = sub.add_parser("annotate", help="say whether a map began on the home marker (the bus does not say)")
     an.add_argument("map")
@@ -154,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "replay":
         from robo.maps.replay import replay
         arc = replay(arch, args.sessions, robots=frozenset(args.robot) or None, interval_s=args.interval_s,
-                     close_open=not args.keep_open)
+                     close_open=not args.keep_open, merge=args.merge)
         print(json.dumps(arc.health()))
         return 0
     if args.cmd == "annotate":

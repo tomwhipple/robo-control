@@ -123,7 +123,10 @@ class _Robot:
 
 class Archiver:
     def __init__(self, archive: Archive, namespace: str = "", robots: frozenset[str] | None = None,
-                 interval_s: float = INTERVAL_S) -> None:
+                 interval_s: float = INTERVAL_S, merge: bool = False) -> None:
+        # `merge`: fill an archive a live service is also writing. It reads and writes no state file, takes no
+        # snapshot but a run's end, leaves a map's metadata as it is, and skips a run the index already holds.
+        self.merge = merge
         self.archive = archive
         self.namespace = namespace or robo_bus.namespace()
         self.robots_filter = robots
@@ -166,7 +169,7 @@ class Archiver:
         r = self.r.get(rid)
         if r is None:
             r = self.r[rid] = _Robot(rid)
-            saved = self.archive.read_state(rid).get("run")
+            saved = None if self.merge else self.archive.read_state(rid).get("run")
             if saved:
                 r.resume, r.resume_t = saved, t
         return r
@@ -183,7 +186,8 @@ class Archiver:
             mp.name = meta.get("map_name", "")
             mp.began_at_home = meta.get("began_at_home")
             mp.home_evidence = meta.get("home_evidence", "")
-            mp.runs = len([x for x in self.archive.runs(r.id, map_id)])
+            mp.runs = 0 if self.merge else max([x.get("run") or 0 for x in self.archive.runs(r.id, map_id)
+                                                if not x.get("imported")] or [0])
             while len(r.maps) > KEEP_MAPS:
                 old = next((k for k in r.maps if k != r.cur and k != map_id), None)
                 if old is None:
@@ -313,7 +317,8 @@ class Archiver:
         start = max(0, t - int(st.explore_time_s * 1e9))
         sid, spath = self._lab_session(t)
         d = self._director_view(r, t)
-        mp.runs += 1
+        mp.runs = max([mp.runs] + [x.get("run") or 0 for x in self.archive.runs(r.id, mp.map_id)
+                                   if not x.get("imported")]) + 1     # the index may have been filled by a replay
         r.run = {
             "robot": r.id, "namespace": self.namespace, "map_id": mp.map_id, "run": mp.runs,
             "start_ns": start, "joined_late": bool(joined), "kind": "go_home" if st.home_phase in
@@ -408,7 +413,15 @@ class Archiver:
         self.counts["runs"] += 1
         return line
 
+    def _known(self, run: dict) -> bool:
+        """True if the index already holds this run (same map, began within 30 s): a replay must not write it twice."""
+        return any(abs(x.get("start_ns", 0) - run["start_ns"]) < 30e9 for x in self.archive.runs(run["robot"], run["map_id"])
+                   if not x.get("imported"))
+
     def _finalize(self, r: _Robot, run: dict, t: int) -> None:
+        if self.merge and self._known(run):
+            self.counts["known_runs"] = self.counts.get("known_runs", 0) + 1
+            return
         mp = r.maps.get(run["map_id"])
         snap = None
         if mp is not None:
@@ -421,6 +434,8 @@ class Archiver:
     # ------------------------------------------------------------------ snapshots
     def _snapshot(self, r: _Robot, mp: _Map, kind: str, t: int, run: dict | None = None) -> dict | None:
         """Write a snapshot of the map as held; the meta it wrote (with `seq`, `stats`) or None."""
+        if self.merge and kind != "run_end":
+            return None
         if not mp.has_grid():
             if kind == "run_end":
                 self.counts["no_grid"] += 1
@@ -455,10 +470,14 @@ class Archiver:
             except Exception as e:
                 log(f"{r.id}/{mp.map_id}: could not draw the picture: {type(e).__name__}: {e}")
         seq = self.archive.write_snapshot(r.id, mp.map_id, meta, layers, png)
-        self.archive.update_map_meta(r.id, mp.map_id, map_name=mp.name, namespace=self.namespace,
-                                     first_seen_ns=self.archive.map_meta(r.id, mp.map_id).get("first_seen_ns", mp.first_t),
-                                     began_at_home=mp.began_at_home, home_evidence=mp.home_evidence,
-                                     cell_m=cell, imported=False)
+        have = self.archive.map_meta(r.id, mp.map_id)
+        fields = dict(map_name=mp.name, namespace=self.namespace, first_seen_ns=have.get("first_seen_ns", mp.first_t),
+                      began_at_home=mp.began_at_home, home_evidence=mp.home_evidence, cell_m=cell, imported=False)
+        if self.merge:      # a map the archive already holds keeps what it says; only blanks are filled
+            fields = {k: v for k, v in fields.items() if have.get(k) in (None, "") and v not in (None, "")}
+            if mp.name and not have.get("map_name"):
+                fields["map_name"] = mp.name
+        self.archive.update_map_meta(r.id, mp.map_id, **fields)
         mp.last_sig = sig
         mp.next_snap_t = t + self.interval_ns
         self.counts["snapshots"] += 1
@@ -499,7 +518,7 @@ class Archiver:
             return None
 
     def _persist(self, r: _Robot, t: int, force: bool = False) -> None:
-        if not force and (r.run is None or t - r.state_t < STATE_EVERY_S * 1e9):
+        if self.merge or (not force and (r.run is None or t - r.state_t < STATE_EVERY_S * 1e9)):
             return
         r.state_t = t
         try:
