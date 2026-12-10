@@ -78,6 +78,7 @@ def test_nothing_that_existed_changed():
     assert {k: kinds[k].number for k in ("MAP_COMMAND_SAVE_MAP", "MAP_COMMAND_SET_OFF_LIMITS", "MAP_COMMAND_LOAD_MAP")} == \
         {"MAP_COMMAND_SAVE_MAP": 4, "MAP_COMMAND_SET_OFF_LIMITS": 5, "MAP_COMMAND_LOAD_MAP": 6}
     assert kinds["MAP_COMMAND_GO_HOME"].number == 7
+    assert kinds["MAP_COMMAND_CONFIRM_POSE"].number == 8
     refusals = pb.DESCRIPTOR.enum_types_by_name["MapRefusal"].values_by_name
     assert (refusals["REFUSAL_CONTROL_NOT_GRANTED"].number, refusals["REFUSAL_BAD_OFF_LIMITS"].number,
             refusals["REFUSAL_NO_SUCH_MAP"].number) == (12, 13, 14)
@@ -355,6 +356,20 @@ def test_other_refusals_name_their_reason(mapper):
     c.wait(lambda: not c.person.control_state.holder_id and c.person.stopped, what="free but stopped")
     assert _answered(c, c.control.explore()).reply_refusal == pb.REFUSAL_STOP_LATCHED
     assert mapcontrol.REFUSAL_TEXT[pb.REFUSAL_STOP_LATCHED] in c.control.status_line()
+
+
+def test_confirm_pose_lifts_the_unverified_refusal_and_not_during_a_run(mapper):
+    c, m, _ = mapper
+    m.map_unverified = True
+    assert _answered(c, c.control.explore()).reply_refusal == pb.REFUSAL_MAP_UNVERIFIED
+    st = _answered(c, c.control.confirm_pose())
+    assert st.reply_accepted and st.reply_kind == pb.MAP_COMMAND_CONFIRM_POSE and not m.map_unverified
+    assert _answered(c, c.control.explore(pb.ExploreLimits(time_limit_s=300, speed_cap_mps=0.1))).reply_accepted
+    c.wait(lambda: c.status.explore_state == pb.EXPLORE_EXPLORING, what="exploring")
+    m.map_unverified = True                                                          # (a run is on: the word is refused)
+    st = _answered(c, c.control.confirm_pose())
+    assert not st.reply_accepted and st.reply_refusal == pb.REFUSAL_BUSY and m.map_unverified
+    _answered(c, c.control.stop_exploring())
 
 
 def test_a_persons_take_ends_the_run_at_once_and_it_does_not_resume(mapper):

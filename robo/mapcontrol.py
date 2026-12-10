@@ -312,6 +312,13 @@ class MapControl:
         self._publish(cmd)
         return cmd
 
+    def confirm_pose(self) -> pb.MapCommand:
+        """Say the robot is where the map says (a continued map's pose was never checked; a person may have driven it by hand since:
+        the robot's own pose estimate now is the one vouched for). Refused while a run is on."""
+        cmd = self._command(pb.MAP_COMMAND_CONFIRM_POSE)
+        self._publish(cmd)
+        return cmd
+
     def go_home(self, limits: pb.ExploreLimits | None = None) -> pb.MapCommand:
         """Drive to the map's origin and park on it. Only the limits' time limit and speed cap are used (the box is not)."""
         cmd = self._command(pb.MAP_COMMAND_GO_HOME)

@@ -744,6 +744,12 @@ after a restart: its `map_id` and off-limits list come back and the pose is unve
 start) until the robot's place on it has been checked. Refused while a run is on (`BUSY`), without a map store
 (`NO_MAP_STORE`), for a name that is not usable (`BAD_NAME`) or that no saved map has (`REFUSAL_NO_SUCH_MAP`).
 
+**Confirming the pose.** `MAP_COMMAND_CONFIRM_POSE` (added for rover-bot#46) is the operator saying the robot is where the map
+says: a continued map's pose is unverified until something checks it, and a start is refused with `REFUSAL_MAP_UNVERIFIED`. The
+robot's own pose estimate at that moment is the one vouched for, so it covers a person having driven the robot by hand since the
+map was continued. The robot logs who sent it. Refused while a run is on (`BUSY`); on a map already verified it changes nothing
+and is accepted. A robot whose mapper does not know the kind refuses it as `REFUSAL_NOT_SUPPORTED`. `maprun confirm-pose` sends it.
+
 **Going home.** `MAP_COMMAND_GO_HOME` (added for rover-bot#149) asks the robot to drive to the origin of the map it is on and
 park on it: for a map begun on the home marker (a yellow tape triangle on the floor, the map's origin at its centre, map +x
 along its centre line toward its point), centred on the triangle and facing the point. `limits.time_limit_s` and

@@ -580,6 +580,9 @@ enum MapCommandKind {
   // Added for go home (rover-bot#149); nothing above changed.
   MAP_COMMAND_GO_HOME = 7;          // drive to the map's origin (the home marker, when the map began there) and park on it;
                                     // `limits.time_limit_s` and `limits.speed_cap_mps` apply, the box is ignored
+  // Added for continued maps (rover-bot#46, robo-control#97); nothing above changed.
+  MAP_COMMAND_CONFIRM_POSE = 8;     // the operator says the robot is where the map says: a continued map's "unverified"
+                                    // ends (REFUSAL_MAP_UNVERIFIED no longer refuses a start). Refused while a run is on.
 }
 
 // A rectangle in the map frame with its sides along the frame's axes (docs/interfaces.md section 10); min <= max.
