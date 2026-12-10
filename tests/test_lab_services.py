@@ -27,7 +27,7 @@ def test_every_placeholder_is_filled(tmp_path):
     units = rendered(tmp_path)
     assert set(units) == {"robo-cam-relay.service", "robo-bench-video@.service", "robo-logger@.service",
                           "robo-labsim@.service", "robo-lab-tags@.service", "robo-sessions@.service",
-                          "robo-robot-video@.service", "robo-labeller@.service"}
+                          "robo-robot-video@.service", "robo-labeller@.service", "robo-director@.service"}
     for text in units.values():
         assert "@MAIN@" not in text and "@BIPED@" not in text and "@PY@" not in text
         assert "[Install]" in text and "WantedBy=default.target" in text and "Restart=always" in text
@@ -119,9 +119,25 @@ def test_the_labeller_unit(tmp_path):
     assert "Nice=5" in unit and "MemoryMax=" in unit and "KillSignal=SIGTERM" in unit
 
 
+def test_the_director_unit(tmp_path):
+    unit = rendered(tmp_path)["robo-director@.service"]
+    argv = exec_start(unit)
+    assert argv == ["/srv/robo-control/.venv/bin/python", "-m", "robo.director"], "the defaults: the Mac's Ollama, qwen4"
+    from robo.director import __main__ as director_main
+    args = director_main.parser().parse_args(argv[3:])
+    assert args.model == "qwen4:35b-a3b-nvfp4" and args.host == "http://100.122.143.78:11434" and not args.robot
+    assert "Environment=ROBO_NS=%i" in unit and "Environment=ROBO_ZENOH_LISTEN=tcp/[::]:7452" in unit
+    assert "PYTHONPATH=/srv/robo-control:/srv/robo-control/build/gen/py" in unit
+    assert "cloud" not in "".join(ln for ln in unit.splitlines() if ln.startswith(("Environment", "ExecStart")))
+    env_files = [ln for ln in unit.splitlines() if ln.startswith("EnvironmentFile=")]
+    assert env_files[-1] == "EnvironmentFile=-%h/.config/robo-control/director-%i.env"
+    assert "Nice=5" in unit and "MemoryMax=" in unit and "KillSignal=SIGTERM" in unit
+
+
 def test_namespaced_units_are_enabled_per_namespace():
     names = [lab.instance(t, "robo") for t in lab.templates()]
-    assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-lab-tags@robo.service",
+    assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-director@robo.service",
+                             "robo-lab-tags@robo.service",
                              "robo-labeller@robo.service", "robo-labsim@robo.service",
                              "robo-logger@robo.service", "robo-robot-video@robo.service", "robo-sessions@robo.service"]
 
@@ -136,7 +152,9 @@ def test_systemd_accepts_the_units(tmp_path):
     (tmp_path / "robo-sessions@robo.service").write_text(units["robo-sessions@.service"])
     (tmp_path / "robo-robot-video@robo.service").write_text(units["robo-robot-video@.service"])
     (tmp_path / "robo-labeller@robo.service").write_text(units["robo-labeller@.service"])
+    (tmp_path / "robo-director@robo.service").write_text(units["robo-director@.service"])
     out = subprocess.run(["systemd-analyze", "verify", "--man=no", "robo-cam-relay.service", "robo-labeller@robo.service",
+                          "robo-director@robo.service",
                           "robo-bench-video@robo.service", "robo-logger@robo.service", "robo-labsim@robo.service",
                           "robo-lab-tags@robo.service", "robo-sessions@robo.service", "robo-robot-video@robo.service"],
                          cwd=tmp_path,

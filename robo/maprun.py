@@ -1,7 +1,7 @@
 """A robot's mapper from the command line: what the console's Map tab does, without a window (docs/console.md).
 
     python -m robo.maprun [--robot rover] [--connect HOST] explore [--box X0 Y0 X1 Y1] [--time-limit S]
-                          [--speed MPS] [--wait]
+                          [--speed MPS] [--director onboard|external] [--wait]
     python -m robo.maprun stop | new-map | save NAME | load NAME | off-limits [X0 Y0 X1 Y1 ...] | status
 
 The commands are `robo.mapcontrol.MapControl`'s: this file only puts them on a bus, follows `MapStatus` and says what it
@@ -39,6 +39,7 @@ ANSWER_S = 8.0             # how long to wait for the answer to a command
 STOP_CONFIRM_S = 30.0      # how long after an interrupt to wait for the robot to say the run is over
 STOP_RESEND_S = 3.0        # a Stop that has no answer is sent again this often
 START_WAIT_S = 15.0        # an accepted start that never shows EXPLORING: how long until the status is believed
+DIRECTORS = {"onboard": pb.DIRECTOR_ONBOARD, "external": pb.DIRECTOR_EXTERNAL}
 
 
 class Interrupted(Exception):
@@ -138,7 +139,16 @@ class MapRun:
             bits.append("END: " + why)
         if s.explore_state != pb.EXPLORE_IDLE:
             bits.append(f"{s.explore_time_s:.0f} s")
+        if self.director_shown(s):
+            bits.append("director: " + mapcontrol.director_text(s))
         return " | ".join(bits)
+
+    @staticmethod
+    def director_shown(s: pb.MapStatus) -> bool:
+        """The status line says who chooses only when it matters: an external director, or the robot's own choice taken
+        in its place (late, invalid, none heard). An on-board run's line is as it always was."""
+        return (s.director or s.limits.director) == pb.DIRECTOR_EXTERNAL or s.last_choice_source not in (
+            pb.CHOICE_SOURCE_UNSPECIFIED, pb.CHOICE_ONBOARD)
 
     def say(self, text: str) -> None:
         self.emit(f"[{time.monotonic() - self._t0:6.1f} s] {text}")
@@ -202,7 +212,8 @@ class MapRun:
             if s is not None:
                 believed = seen_exploring = seen_exploring or s.explore_state == pb.EXPLORE_EXPLORING
                 believed = believed or time.monotonic() - began > self.start_wait_s
-                key = (s.explore_state, s.activity, s.end_reason, s.refusal, s.end_text, self.stations)
+                key = (s.explore_state, s.activity, s.end_reason, s.refusal, s.end_text, self.stations,
+                   mapcontrol.director_text(s) if self.director_shown(s) else "")
                 if believed and key != last:
                     last = key
                     self.say(self.line())
@@ -236,7 +247,8 @@ class MapRun:
 
 
 def _limits(args: argparse.Namespace) -> pb.ExploreLimits:
-    lim = pb.ExploreLimits(time_limit_s=args.time_limit or 0.0, speed_cap_mps=args.speed or 0.0)
+    lim = pb.ExploreLimits(time_limit_s=args.time_limit or 0.0, speed_cap_mps=args.speed or 0.0,
+                           director=DIRECTORS[args.director] if args.director else pb.DIRECTOR_UNSPECIFIED)
     if args.box:
         lim.has_box = True
         lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m = args.box
@@ -259,6 +271,9 @@ def _parser() -> argparse.ArgumentParser:
                     help="the area, in the map frame, metres (at least 0.5 on a side); default the robot's own")
     ex.add_argument("--time-limit", type=float, metavar="S", help="seconds, at most 3600 (default the robot's)")
     ex.add_argument("--speed", type=float, metavar="MPS", help="speed cap, 0.03 to 0.5 m/s (default the robot's)")
+    ex.add_argument("--director", choices=sorted(DIRECTORS), metavar="onboard|external",
+                    help="who chooses the next frontier: the robot's own rule (default), or an external director "
+                         "(python -m robo.director; docs/director.md) that the robot waits a bounded time for")
     ex.add_argument("--wait", action="store_true", help="follow the run to its end; Ctrl-C or SIGTERM stops it first")
     sub.add_parser("stop", help="end the run: zero, home, release")
     sub.add_parser("new-map", help="keep this map and begin another here")

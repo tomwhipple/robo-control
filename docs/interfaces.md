@@ -28,6 +28,8 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/objects` | `MapObjects` | the labeller (lab server) | on change and every 30 s; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/command` | `MapCommand` | the console (or any controller of the map) | on demand, reliable, never dropped (§10) |
 | `<ns>/robot/<id>/map/status` | `MapStatus` | the robot's mapper | on change, 1 Hz while exploring, every 2 s otherwise; reliable, dropped on congestion (§10) |
+| `<ns>/robot/<id>/map/candidates` | `ExploreCandidates` | the robot's mapper, in a run whose director is external | before each choice of the run; reliable, dropped on congestion (§11) |
+| `<ns>/robot/<id>/map/choice` | `ExploreChoice` | the explore director (lab server) | one per `ExploreCandidates`, in time; reliable, never dropped (§11) |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 | `<ns>/lab/simulators` | `LabSimulators` | the lab simulator service | every 1 s and on each change; reliable (§7) |
@@ -675,8 +677,9 @@ below) and `MAP_COMMAND_LOAD_MAP` (`name`, as for save). `request_id` is the sen
 `requester` is for the log. `ExploreLimits`: `has_box` with `box_min_x_m`, `box_min_y_m`, `box_max_x_m`,
 `box_max_y_m` (the area, in the map frame of §9: nothing outside it is driven; at least 0.5 m on a side), `time_limit_s`
 (0 = the robot's default, at most 3600), `speed_cap_mps` (0 = default, else 0.03 to 0.5; the robot's cruise speed is at
-most this and never above its own default). `robo.mapcontrol.limits_problem` and `name_problem` are the rules; a robot
-applies the same and answers `REFUSAL_BAD_LIMITS` or `REFUSAL_BAD_NAME` otherwise.
+most this and never above its own default). `director` (`ExploreDirector`: `DIRECTOR_UNSPECIFIED` = the robot's own rule,
+`DIRECTOR_ONBOARD`, `DIRECTOR_EXTERNAL`) says who chooses the next frontier (§11). `robo.mapcontrol.limits_problem` and
+`name_problem` are the rules; a robot applies the same and answers `REFUSAL_BAD_LIMITS` or `REFUSAL_BAD_NAME` otherwise.
 
 **`MapStatus`** (`robot/<id>/map/status`): on every change, once a second while a run is on, and every 2 s otherwise,
 so a console that has heard nothing for 6 s (`mapcontrol.STATUS_STALE_S`) knows the robot has no mapper (or it is
@@ -692,7 +695,8 @@ Also `frontiers_known`/`frontiers_left`, `explore_time_s`, `path_m`, `limits` (t
 in), `map_id`, `map_name` and `saved_revision` (what the last save did). `MapRefusal`: `CONTROL_HELD`,
 `STOP_LATCHED`, `POSE_LOST`, `MAP_UNVERIFIED`, `ROBOT_UNFIT`, `ALREADY_EXPLORING`, `BAD_LIMITS`, `BAD_NAME`,
 `NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`, `BAD_OFF_LIMITS`, `NO_SUCH_MAP`. A robot that does not
-know a command answers `NOT_SUPPORTED`. Also `off_limits` and `saved_maps` (below).
+know a command answers `NOT_SUPPORTED`. Also `off_limits` and `saved_maps` (below), and `director`,
+`last_choice_source`, `last_choice_reason`, `last_choice_decision_id` and `last_choice_candidate_id` (§11).
 
 **How exploring meets the control rules (§2).** The robot's mapper explores as an agent, through the same rules as any
 controller. A start is refused, with the reason in the reply and in the status (`END_REFUSED`), when someone holds
@@ -725,3 +729,78 @@ newest saved first, at most 16). The robot keeps the map it is on and goes on wi
 after a restart: its `map_id` and off-limits list come back and the pose is unverified (`REFUSAL_MAP_UNVERIFIED` for a
 start) until the robot's place on it has been checked. Refused while a run is on (`BUSY`), without a map store
 (`NO_MAP_STORE`), for a name that is not usable (`BAD_NAME`) or that no saved map has (`REFUSAL_NO_SUCH_MAP`).
+
+## 11. The explore director: who chooses the next frontier
+
+An exploring run picks, again and again, a frontier (floor the robot has seen, next to floor it has not) to drive to.
+`ExploreLimits.director` of the `MAP_COMMAND_EXPLORE` says who picks: `DIRECTOR_UNSPECIFIED` and `DIRECTOR_ONBOARD`, the
+robot's own rule (the nearest it can reach); `DIRECTOR_EXTERNAL`, a service on the lab network, which for the rover is the
+explore director (`python -m robo.director`, [director.md](director.md)): a local language model that is shown the map, the
+objects and the run so far. The robot still plans the way, drives it and keeps every safety rule; the director only chooses
+among the places the robot offers. Added for robo-control#122 (`schemas/robo_v1.proto`, after `MapStatus`; additive, nothing
+above changed). Keys: `bus.map_candidates_key`, `bus.map_choice_key` (C++: `TOPIC_MAP_CANDIDATES`, `TOPIC_MAP_CHOICE`). Neither
+is activity for the recorder. `robo.maprun explore --director onboard|external` sets the field; `robo/testing/slam_fake.py`
+`FakeMapper` is a fake robot that makes the offers and takes the choices.
+
+**`ExploreCandidates`** (`robot/<id>/map/candidates`, from the mapper, reliable but dropped on congestion, so it never blocks
+the mapper): sent each time the mapper is about to choose in a run whose director is external, and only then.
+`map_id`; `decision_id`, rising within the run from 1; `wait_s`, how long the mapper will wait for a choice, counted from
+this message; `pose` (x, y, yaw in the map frame of §9); `explore_time_s` and `path_m`, the run's time and path so far;
+`limits`, the limits in force (`time_limit_s - explore_time_s` is the time left); and `candidates`, each an
+`ExploreCandidate`:
+
+| field | |
+|---|---|
+| `id` | stable for the same frontier within a run: a frontier offered again keeps its id, a new one gets a new one, an id is not reused |
+| `x_m`, `y_m` | its middle, map frame |
+| `size_m` | its length along the edge of the known floor |
+| `path_m` | the length of the way the robot's planner found to it; 0 when it found none |
+| `reachable` | the planner found a way its safety rules allow; a candidate that is not reachable is offered for the record and cannot be chosen |
+| `tries` | legs already driven at it in this run |
+| `stops` | of those, how many ended on a stop short of it (a bump, stuck, blocked, a safety stop) |
+| `own_choice` | the one the robot's own rule would take (exactly one candidate has it) |
+
+**`ExploreChoice`** (`robot/<id>/map/choice`, from the director, reliable, never dropped): `decision_id` and `map_id` of the
+`ExploreCandidates` answered; `candidate_id`, the `ExploreCandidate.id` chosen (0 = no opinion: the robot takes its own);
+`end`, the director thinks the run is done (`candidate_id` is then ignored); `reason`, one sentence, at most 200 characters;
+`director`, who chose, for the log (`"qwen4:35b-a3b-nvfp4@100.122.143.78"`: the model and the host it ran on); `took_s`, how long the
+director took from the offer to this message. One `ExploreChoice` per offer; the mapper ignores a second.
+
+**The mapper's promise.**
+
+- It **never waits while moving.** It stops, offers, and waits; the robot does not drive during `wait_s`, and an offer is made
+  only when it is standing and ready to choose. A run with an external director still ends on its time limit, a person taking
+  control, a stop and every other end of §10, whatever the director does or does not say.
+- **No valid choice within `wait_s` means its own choice.** A choice counts only if its `decision_id` is the one being waited on,
+  its `map_id` is the map's, and it arrives within `wait_s` of the offer. The mapper may choose earlier than `wait_s` once a valid
+  choice has come. A director that is switched off, unreachable, slow or wrong costs `wait_s` per decision, never a run: the
+  robot takes the choice its own rule would have made, and says so (`MapStatus` below).
+- **A choice naming an unknown or unreachable candidate is invalid** (an id that was not in the offer, or one with `reachable`
+  false) and the robot takes its own choice; the same for a choice that names no candidate and does not `end`.
+- **The director can never make it drive anywhere its planner and safety rules would not.** It chooses among candidates the
+  robot offers, each already planned and checked by the robot; the way, the speed, the box, the off-limits rectangles, the stop
+  and the time limit are the robot's. A director cannot name a place, only an id. `end` ends the run the orderly way (zero,
+  HOME, RELEASE) as `END_DONE` with an `end_text` that says the director ended it and why; it is the only thing a director
+  can do that makes the robot do less, and a robot may refuse to honour it while it has unvisited candidates (it then says
+  so in `last_choice_reason`).
+
+**`MapStatus`** (§10) says who chose: `director` (the `ExploreDirector` in force, the same as `limits.director`);
+`last_choice_source` (`ChoiceSource`) with `last_choice_decision_id` and `last_choice_candidate_id` (0 when the run was ended
+or there is no choice yet) and `last_choice_reason`:
+
+| `ChoiceSource` | meaning |
+|---|---|
+| `CHOICE_SOURCE_UNSPECIFIED` | the run has made no choice yet |
+| `CHOICE_ONBOARD` | the robot's own rule, because the run's director is on-board |
+| `CHOICE_DIRECTOR` | the director's choice, valid and in time; `last_choice_reason` is its `reason` |
+| `CHOICE_ONBOARD_LATE` | the robot's own: no valid choice for this decision came within `wait_s`, though a director has been heard in this run (a choice that came after `wait_s` counts here too) |
+| `CHOICE_ONBOARD_INVALID` | the robot's own: the director's choice named an unknown or unreachable candidate |
+| `CHOICE_ONBOARD_NONE_HEARD` | the robot's own: no choice came within `wait_s` and no director has been heard in this run |
+
+For the four fallbacks `last_choice_reason` is the robot's words for it. A report of a run can therefore say, for every leg, who
+chose and why. `robo.mapcontrol.director_text` and `robo.maprun status` print it ("director: external, last choice: director
+(decision 7, candidate 7): ...").
+
+**The director's side.** One request to the model at a time, only the newest offer is worked on, an answer is sent only if it is
+valid and in time (`wait_s` less a margin for the transport), and otherwise nothing is sent: never a late answer, never a
+made-up one. [director.md](director.md) has what the model is given, the settings, and the measurements.

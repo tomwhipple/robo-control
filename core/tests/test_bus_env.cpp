@@ -42,6 +42,10 @@ int main() {
     CHECK(robot_key("rover", TOPIC_MAP_OBJECTS) == "robo/robot/rover/map/objects");
     CHECK(robot_key("rover", TOPIC_MAP_COMMAND) == "robo/robot/rover/map/command");
     CHECK(robot_key("rover", TOPIC_MAP_STATUS) == "robo/robot/rover/map/status");
+    CHECK(robot_key("rover", TOPIC_MAP_CANDIDATES) == "robo/robot/rover/map/candidates");
+    CHECK(robot_key("rover", TOPIC_MAP_CHOICE) == "robo/robot/rover/map/choice");
+    CHECK(drop_on_congestion(TOPIC_MAP_CANDIDATES));
+    CHECK(!drop_on_congestion(TOPIC_MAP_CHOICE));  // a choice is never dropped
     CHECK(drop_on_congestion(TOPIC_MAP_STATUS));
     CHECK(!drop_on_congestion(TOPIC_MAP_COMMAND));  // a command is never dropped
     CHECK(!best_effort(TOPIC_MAP_COMMAND));

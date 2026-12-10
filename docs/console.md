@@ -107,7 +107,8 @@ nothing to the robot.
   `off_limits` layer, a layer box like the others.
   **The same without a window:** `make map-run CMD="explore --wait --time-limit 300" HOST=rover.local` (or
   `python -m robo.maprun --connect rover.local explore --wait`) sends the same `MapCommand`s through the same
-  `MapControl` (`robo/maprun.py`; `CMD` is `explore [--box X0 Y0 X1 Y1] [--time-limit S] [--speed MPS] [--wait]`,
+  `MapControl` (`robo/maprun.py`; `CMD` is `explore [--box X0 Y0 X1 Y1] [--time-limit S] [--speed MPS] [--director onboard|external] [--wait]`
+  (`--director external` asks for the explore director, [director.md](director.md); `status` and the followed lines then say who chose last and why),
   `stop`, `new-map`, `save NAME`, `load NAME`, `off-limits [X0 Y0 X1 Y1 ...]` (the whole list; none clears it) or
   `status`). With `--wait` it follows `MapStatus` and prints one line for each
   change (state and activity, the pose, the path so far, the stations, how the run ended, a refusal's words) until

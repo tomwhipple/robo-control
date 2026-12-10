@@ -587,6 +587,15 @@ message MapRect {
   float max_y_m = 4;
 }
 
+// Who chooses which frontier an exploring run drives to next (robo-control#122; docs/interfaces.md section 11). The
+// robot plans the way, drives it and keeps every safety rule itself whoever chooses: a director only picks among the
+// places the robot offers.
+enum ExploreDirector {
+  DIRECTOR_UNSPECIFIED = 0;       // in a command: the robot's own rule, as DIRECTOR_ONBOARD
+  DIRECTOR_ONBOARD = 1;           // the robot's own rule chooses
+  DIRECTOR_EXTERNAL = 2;          // the robot offers its candidates (ExploreCandidates) and waits a bounded time for an ExploreChoice
+}
+
 // What bounds an exploring run. In a command a field at 0 (has_box false) means "the robot's own default"; in a
 // MapStatus every field is the value in force, never 0 for the time and the speed.
 message ExploreLimits {
@@ -597,6 +606,9 @@ message ExploreLimits {
   float box_max_y_m = 5;
   float time_limit_s = 6;         // the run ends after this long
   float speed_cap_mps = 7;        // the cruise speed is at most this (the robot may be slower, never faster)
+  // Added for the explore director (robo-control#122). In a command DIRECTOR_UNSPECIFIED is the robot's own rule; in a
+  // MapStatus it is the value in force (DIRECTOR_ONBOARD or DIRECTOR_EXTERNAL, never UNSPECIFIED).
+  ExploreDirector director = 8;
 }
 
 // robot/<id>/map/command: from the console (or any controller of the map) to the robot's mapper. Reliable, not
@@ -690,4 +702,66 @@ message MapStatus {
   // Added for off-limits marking and loading (robo-control#98).
   repeated MapRect off_limits = 20;   // the rectangles the robot keeps out of now, as the robot holds them (always all)
   repeated string saved_maps = 21;    // names a MAP_COMMAND_LOAD_MAP can use, newest saved first (at most 16)
+  // Added for the explore director (robo-control#122); nothing above changed.
+  ExploreDirector director = 22;      // who chooses in the run on (or the last one); the same as limits.director
+  // Who made the newest choice of the run and why; CHOICE_UNSPECIFIED until the run has made one.
+  ChoiceSource last_choice_source = 23;
+  string last_choice_reason = 24;     // the director's reason (ExploreChoice.reason), or the words for an on-board fallback
+  uint64 last_choice_decision_id = 25;  // the ExploreCandidates.decision_id it was for; 0 = none yet
+  uint32 last_choice_candidate_id = 26; // the candidate that was taken (0 = the run was ended, or none yet)
+}
+
+// Who made a choice (MapStatus.last_choice_source).
+enum ChoiceSource {
+  CHOICE_SOURCE_UNSPECIFIED = 0;      // the run has made no choice yet
+  CHOICE_ONBOARD = 1;                 // the robot's own rule, because the run's director is on-board
+  CHOICE_DIRECTOR = 2;                // the external director's choice, valid and in time
+  CHOICE_ONBOARD_LATE = 3;            // the robot's own: no valid choice for this decision came within wait_s, though a director
+                                      // has been heard in this run (one that came after wait_s counts here too)
+  CHOICE_ONBOARD_INVALID = 4;         // the robot's own, because the director's choice named an unknown or unreachable candidate
+  CHOICE_ONBOARD_NONE_HEARD = 5;      // the robot's own: no choice came within wait_s and no director has been heard in this run
+}
+
+// ---- The explore director (robo-control#122, docs/interfaces.md section 11) ----
+// An exploring run whose ExploreLimits.director is DIRECTOR_EXTERNAL offers its candidates before each choice and takes
+// the director's answer if it comes in time and is valid; otherwise it takes its own choice and says so (MapStatus).
+
+// One place at the edge of the known floor that the robot could drive to next.
+message ExploreCandidate {
+  uint32 id = 1;                  // stable for the same frontier within a run (it may be offered again, with its tries up)
+  float x_m = 2;                  // the middle of the frontier, map frame
+  float y_m = 3;
+  float size_m = 4;               // its length along the edge of the known floor
+  float path_m = 5;               // the length of the way the robot's planner found to it; 0 when it found none
+  bool reachable = 6;             // the planner found a way that its safety rules allow
+  uint32 tries = 7;               // legs already driven at it in this run
+  uint32 stops = 8;               // of those, how many ended on a stop (bump, stuck, blocked) short of it
+  bool own_choice = 9;            // the one the robot's own rule would take
+}
+
+// robot/<id>/map/candidates: from the mapper each time it is about to choose, in a run whose director is external.
+// Reliable, never dropped (it is small); the mapper then waits wait_s for an ExploreChoice and never moves meanwhile.
+message ExploreCandidates {
+  Header header = 1;
+  string map_id = 2;
+  uint64 decision_id = 3;         // rising within the run, from 1
+  float wait_s = 4;               // how long the robot will wait for a choice, from this message
+  Pose2D pose = 5;                // the robot, map frame
+  float explore_time_s = 6;       // the run's time so far
+  float path_m = 7;               // the run's path so far
+  ExploreLimits limits = 8;       // the limits in force (time_limit_s less explore_time_s is the time left)
+  repeated ExploreCandidate candidates = 9;
+}
+
+// robot/<id>/map/choice: from the director, in answer to an ExploreCandidates. Reliable, never dropped. The mapper acts
+// on a choice only if its decision_id is the one it waits on and it arrived within wait_s; anything else is ignored.
+message ExploreChoice {
+  Header header = 1;
+  string director = 2;            // who chose, for the log: "qwen4:35b-a3b-nvfp4@100.122.143.78"
+  uint64 decision_id = 3;         // the ExploreCandidates.decision_id answered
+  uint32 candidate_id = 4;        // the ExploreCandidate.id chosen; 0 = no opinion (the robot takes its own)
+  bool end = 5;                   // the director thinks the run is done; candidate_id is then ignored
+  string reason = 6;              // one sentence, at most 200 characters
+  float took_s = 7;               // how long the director took from the ExploreCandidates to this message
+  string map_id = 8;              // the map of the ExploreCandidates answered
 }
