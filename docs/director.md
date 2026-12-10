@@ -36,11 +36,55 @@ Nothing here is installed or started by this change.
 | `--no-picture` | picture on | send the brief as text only |
 | `--allow-end` | off | let the model end the run; off, it only chooses a candidate |
 | `--show-own` | off | tell the model which candidate the robot's own rule would take |
+| `--goal-file`, `$ROBO_DIRECTOR_GOAL_FILE` | `~/.config/robo-control/director-goal-<ns>.txt` | the operator's goal, re-read when the file changes; see "The operator's goal" |
+| `--goal`, `$ROBO_DIRECTOR_GOAL` | none | the goal as text; the goal file wins when it has text |
 | `--margin` | 0.6 s | kept back from `wait_s` for the transport and the publish |
 | `--robot` | every robot | |
 
 The service is one process with one worker: one request at a time, so the Mac (shared) is never asked two things at once.
 `robo-director@.service` is the labeller's unit with its own port (7452) and `~/.config/robo-control/director-<ns>.env`.
+
+## The operator's goal
+
+Free text that says what the operator wants from this exploration ("find the bedroom"). The brief gives it to the model as a
+preference among the offered frontiers. Where it comes from, in order of precedence:
+
+1. the **goal file**, `--goal-file PATH` / `$ROBO_DIRECTOR_GOAL_FILE`, default `~/.config/robo-control/director-goal-<ns>.txt`
+   (`<ns>` is the unit's instance: `robo` for `robo-director@robo`). The service looks at the file's modification time and size
+   before every decision and re-reads it when they changed, so the goal can be set, changed and cleared **during a run, without a
+   restart**. An empty (or blank) or missing file means no goal from the file;
+2. `--goal TEXT` / `$ROBO_DIRECTOR_GOAL`, used when the file has none;
+3. none: the brief is exactly what it is without this feature.
+
+The goal is cleaned and bounded: control characters and newlines become single spaces, and at most 400 characters are used (more is cut
+and a note is logged). It is operator text in a line of its own, with an instruction after it; with the goal below, the brief
+gets these two lines, before "Choose the frontier ...":
+
+```
+The operator's goal for this run: Find the bedroom: prefer frontiers that lead through doorways and into rooms not yet seen; a bed, a nightstand or a dresser nearby is a strong sign.
+The goal is a preference among the frontiers listed above: use it to weigh them, but answer only with an id from that list. Never invent a frontier; the rover still plans every leg and refuses anything unsafe.
+```
+
+The goal changes what the model is asked, nothing else: the answer schema still lists only the offered ids, the answer is validated
+the same way, and the robot accepts only an offered, reachable candidate. A goal that tells the model to answer an id that was not
+offered gets an `invalid` answer, nothing is sent and the robot takes its own choice (a test). The size: about 600 characters (150
+tokens) with a 400-character goal, about 110 tokens for the example, so the brief stays within the 8192-token `--num-ctx` with the picture.
+
+What the brief gives the model to act on a goal like that: the labelled objects within 1 m of each candidate (a bed, a chair), the
+compass point and distance of each candidate, and the edge's length. It says nothing about a doorway: the offer
+(`ExploreCandidate`) carries only a candidate's place, edge length, way length, tries, stops and view gain, nothing about whether the
+way passes a narrow gap, and the schema is not changed here. The map picture shows the walls and openings.
+
+**Setting a goal** is writing the file (the unit needs nothing new):
+
+```
+mkdir -p ~/.config/robo-control
+echo "Find the bedroom: prefer frontiers that lead through doorways and into rooms not yet seen; a bed, a nightstand or a dresser nearby is a strong sign." > ~/.config/robo-control/director-goal-robo.txt
+: > ~/.config/robo-control/director-goal-robo.txt      # no goal again
+```
+
+`status()` (logged every 60 s, and the record of a run) says the goal in force: `"goal": "Find the bedroom: ...", "goal_source": "file"`
+(`"argument"`, or `""` and `"none"`). The log also has a line each time the goal changes.
 
 ## The time budget
 
@@ -118,7 +162,7 @@ JSON, logged every 60 s:
 
 ```
 {"state": "idle|deciding|failing", "model": ..., "host": ..., "director": "qwen4:35b-a3b-nvfp4@100.122.143.78", "think": false,
- "picture": true, "allow_end": false, "last_error": "", "counts": {"offers", "asked", "sent", "failed", "invalid", "late", "outdated",
+ "picture": true, "allow_end": false, "goal": "", "goal_source": "none|file|argument", "last_error": "", "counts": {"offers", "asked", "sent", "failed", "invalid", "late", "outdated",
  "no_time", "no_candidates", "superseded", "text_only_no_map", "model_failures", "errors"}, "seconds_median", "seconds_p95",
  "robots": {"rover": {"decisions": 12, "map_id": ...}}, "recent": [the last 20 decisions: id, outcome, candidate, reason, seconds]}
 ```
