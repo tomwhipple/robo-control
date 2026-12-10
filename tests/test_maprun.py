@@ -196,6 +196,18 @@ def test_off_limits_and_load(wire, mapper):
     assert code == 2 and "no saved map called 'attic'" in out
     code, out = Tool(wire, "load", "porch").finish()
     assert code == 0 and mapper.map_name == "porch" and len(mapper.off_limits) == 2, out
+    assert mapper.map_unverified, "a plain load is unverified"
+    code, out = Tool(wire, "load", "porch", "--at-home").finish()
+    assert code == 0 and "home marker" in out and not mapper.map_unverified, out       # the operator's word: the robot is at home
+    code, out = Tool(wire, "status").finish()
+    assert code == 0 and "NOT verified" not in out, out
+    assert mapper.map_unverified is False
+    code, out = Tool(wire, "load", "porch").finish()
+    assert code == 0 and mapper.map_unverified
+    code, out = Tool(wire, "status").finish()
+    assert code == 0 and "position NOT verified" in out, out
+    code, out = Tool(wire, "confirm-pose").finish()
+    assert code == 0 and not mapper.map_unverified, out
 
 
 def test_home_goes_in_phases_and_says_where_it_parked(wire, mapper):

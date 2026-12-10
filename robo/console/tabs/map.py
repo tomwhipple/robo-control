@@ -1008,7 +1008,12 @@ class MapTab(QWidget):
         # Not the top bar's HOME, which homes the servos: this one drives the robot back to the map's origin (rover-bot#149).
         self.go_home_button = QPushButton("Go home")
         self.go_home_button.clicked.connect(self._go_home)
+        # Only while the map's position is unverified (a continued map): the operator's word that the robot is where the map says.
+        self.confirm_pose_button = QPushButton("Confirm position")
+        self.confirm_pose_button.clicked.connect(self._confirm_pose)
+        self.confirm_pose_button.setVisible(False)
         buttons.addWidget(self.explore_button)
+        buttons.addWidget(self.confirm_pose_button)
         buttons.addWidget(self.go_home_button)
         buttons.addWidget(self.stop_button)
         self.mapper_status = QLabel("mapper: not heard from")
@@ -1051,6 +1056,9 @@ class MapTab(QWidget):
         self.save_button.clicked.connect(self._save)
         self.load_button = QPushButton("Load")
         self.load_button.clicked.connect(self._load)
+        # Ticked: the robot was set ON THE HOME MARKER (facing along its centre line) and the map is loaded with it there.
+        self.load_at_home = QCheckBox("at home")
+        self.load_at_home.setToolTip("Load with the robot on the home marker")
         self.new_map_button = QPushButton("New map")
         self.new_map_button.clicked.connect(self._new_map_clicked)
         self.map_name.setMinimumWidth(110)
@@ -1063,6 +1071,7 @@ class MapTab(QWidget):
         limits.addWidget(self.map_name, 1)
         limits.addWidget(self.save_button)
         limits.addWidget(self.load_button)
+        limits.addWidget(self.load_at_home)
         limits.addWidget(self.new_map_button)
         ml.addLayout(limits)
         # Who chooses the next frontier, and the operator's words for the director (robo-control#122, docs/director.md).
@@ -1531,12 +1540,18 @@ class MapTab(QWidget):
                                         name=self.map_name.text(), limits=limits, map_loaded=self.model.has_data)
         if problem and can.explore.ok:
             can = mapcontrol.Availability(mapcontrol.Can(False, problem), can.stop, can.new_map, can.save, can.mark,
-                                          can.load, can.go_home)
+                                          can.load, can.go_home, can.confirm_pose, can.load_at_home)
         for button, c in ((self.explore_button, can.explore), (self.stop_button, can.stop),
                           (self.new_map_button, can.new_map), (self.save_button, can.save),
-                          (self.load_button, can.load), (self.go_home_button, can.go_home)):
+                          (self.load_button, can.load), (self.go_home_button, can.go_home),
+                          (self.confirm_pose_button, can.confirm_pose)):
             button.setEnabled(c.ok and not self.control.pending)
             button.setToolTip(c.why if c.ok or not c.why else f"Not now: {c.why}")
+        # Shown only while the mapper says the position was never checked (a continued map), so a verified map has no such button.
+        self.confirm_pose_button.setVisible(self.control.unverified)
+        self.load_at_home.setEnabled(can.load_at_home.ok and not self.control.pending)
+        self.load_at_home.setToolTip(can.load_at_home.why if can.load_at_home.ok or not can.load_at_home.why
+                                     else f"Not now: {can.load_at_home.why}")
         self._refresh_off_limits(can.mark)
         line = self.control.status_line()
         self.mapper_status.setText(line)
@@ -1678,8 +1693,14 @@ class MapTab(QWidget):
 
     def _load(self) -> None:
         if not mapcontrol.name_problem(self.map_name.text()):
-            self.control.load_map(self.map_name.text())
+            self.control.load_map(self.map_name.text(), at_home=self.load_at_home.isChecked())
+            self.load_at_home.setChecked(False)  # a tick is for one load: it is never carried over to the next
             self._refresh_mapper()
+
+    def _confirm_pose(self) -> None:
+        """The operator's word that the robot is where the map says (rover-bot#46): ends 'unverified' on the robot."""
+        self.control.confirm_pose()
+        self._refresh_mapper()
 
     # -- off limits: drag on the map to mark a rectangle, Undo, Clear (docs/interfaces.md section 10) ------------
     def _off_limits_base(self) -> list[mapcontrol.Rect]:

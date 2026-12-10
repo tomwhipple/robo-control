@@ -199,6 +199,8 @@ class Availability:
     mark: Can = field(default_factory=lambda: Can(False))   # set the off-limits rectangles (mark, undo)
     load: Can = field(default_factory=lambda: Can(False))   # go on with a saved map
     go_home: Can = field(default_factory=lambda: Can(False))   # drive to the map's origin and park on it (rover-bot#149)
+    confirm_pose: Can = field(default_factory=lambda: Can(False))   # the robot is where the map says (rover-bot#46); only while unverified
+    load_at_home: Can = field(default_factory=lambda: Can(False))   # load a saved map with the robot on the home marker (rover-bot#46)
 
 
 class MapControl:
@@ -265,6 +267,11 @@ class MapControl:
         return self.restart()[0] == "restarting"
 
     @property
+    def unverified(self) -> bool:
+        """The mapper says the map's pose was never checked (a continued map): the Map tab offers "Confirm position"."""
+        return self.status is not None and self.present() and self.status.map_unverified
+
+    @property
     def exploring(self) -> bool:
         return self.status is not None and self.status.explore_state == pb.EXPLORE_EXPLORING
 
@@ -306,9 +313,13 @@ class MapControl:
         self._publish(cmd)
         return cmd
 
-    def load_map(self, name: str) -> pb.MapCommand:
+    def load_map(self, name: str, at_home: bool = False) -> pb.MapCommand:
+        """Go on with the saved map of this name. `at_home`: the operator says the robot is on the home marker, facing along
+        its centre line (it was switched off and set there): the map's pose is then its origin and counts as verified."""
         cmd = self._command(pb.MAP_COMMAND_LOAD_MAP)
         cmd.name = name.strip()
+        if at_home:
+            cmd.at_home = True
         self._publish(cmd)
         return cmd
 
@@ -357,13 +368,13 @@ class MapControl:
         map or its pose) with no run on."""
         if not online:
             gone = Can(False, "the robot is not online")
-            return Availability(gone, gone, gone, gone, gone, gone, gone)
+            return Availability(gone, gone, gone, gone, gone, gone, gone, gone, gone)
         if self.restarting:
             gone = Can(False, "the mapper is restarting for the new or loaded map: a few seconds")
-            return Availability(gone, gone, gone, gone, gone, gone, gone)
+            return Availability(gone, gone, gone, gone, gone, gone, gone, gone, gone)
         if not self.present():
             gone = Can(False, "the robot's mapper has not been heard from")
-            return Availability(gone, gone, gone, gone, gone, gone, gone)
+            return Availability(gone, gone, gone, gone, gone, gone, gone, gone, gone)
         exploring = self.exploring
         if exploring:
             explore = Can(False, "already exploring")
@@ -414,7 +425,19 @@ class MapControl:
             go_home = Can(False, f"the time limit must be between 0 (the default) and {MAX_TIME_LIMIT_S:g} s")
         else:
             go_home = Can(True, "plan a way over the map to its origin, find the home marker and park on it")
-        return Availability(explore, stop, new_map, save, mark, load, go_home)
+        if exploring:
+            confirm = Can(False, "stop exploring first")
+        elif not self.unverified:
+            confirm = Can(False, "the map's position is verified already")
+        else:
+            confirm = Can(True, "say the robot is where the map says it is (nothing has checked it since the map was continued): "
+                                "a start is then allowed")
+        if load.ok:
+            load_at_home = Can(True, "load the saved map with the robot ON THE HOME MARKER, facing along its centre line: the "
+                                     "robot is taken to be at the map's origin, and the position counts as verified")
+        else:
+            load_at_home = load
+        return Availability(explore, stop, new_map, save, mark, load, go_home, confirm, load_at_home)
 
     def limits_in_force(self) -> str:
         """The limits of the run on, as the robot states them (not as the fields say): "" when no run is on."""
@@ -440,6 +463,8 @@ class MapControl:
         if s is None or not self.present():
             return "mapper: not heard from"
         bits = [STATE_TEXT.get(s.explore_state, "?")]
+        if s.map_unverified:
+            bits.append("position NOT verified")
         going = home_going(s)
         if going:
             bits = [going]

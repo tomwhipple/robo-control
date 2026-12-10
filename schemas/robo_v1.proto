@@ -627,6 +627,10 @@ message MapCommand {
   ExploreLimits limits = 5;       // MAP_COMMAND_EXPLORE, and MAP_COMMAND_GO_HOME (its time limit and speed cap only)
   string name = 6;                // MAP_COMMAND_SAVE_MAP and MAP_COMMAND_LOAD_MAP: what the map is called (1 to 64 characters)
   repeated MapRect off_limits = 7;  // MAP_COMMAND_SET_OFF_LIMITS only: every rectangle to keep out of (at most 64)
+  // MAP_COMMAND_LOAD_MAP only (rover-bot#46): the operator says the robot is ON THE HOME MARKER, facing along its centre line (the map's
+  // +x): the loaded map's pose is then its origin, placed by hand (about 5 cm, 5 degrees), and verified by that word. For a robot that
+  // was switched off and set on the marker, whose saved pose is the drifted estimate. Only a map begun on the home marker has such an origin.
+  bool at_home = 8;
 }
 
 enum ExploreState {
@@ -724,6 +728,9 @@ message MapStatus {
                                       // stopped (the last agreeing finds' spread plus the blind drive), or, when the marker
                                       // was not seen, the position filter's own uncertainty; 0 otherwise
   bool home_seen = 29;                // with home_phase "parked": the home marker was seen and agreed upon during the approach
+  // A continued map whose pose nobody has checked yet (rover-bot#46): a start is refused (REFUSAL_MAP_UNVERIFIED) until the robot's first
+  // frame at rest agrees with the saved one, a home-marker fix measures the pose, or the operator confirms it (MAP_COMMAND_CONFIRM_POSE).
+  bool map_unverified = 30;
 }
 
 // Who made a choice (MapStatus.last_choice_source).

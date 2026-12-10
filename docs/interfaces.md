@@ -750,6 +750,17 @@ says: a continued map's pose is unverified until something checks it, and a star
 robot's own pose estimate at that moment is the one vouched for, so it covers a person having driven the robot by hand since the
 map was continued. The robot logs who sent it. Refused while a run is on (`BUSY`); on a map already verified it changes nothing
 and is accepted. A robot whose mapper does not know the kind refuses it as `REFUSAL_NOT_SUPPORTED`. `maprun confirm-pose` sends it.
+`MapStatus.map_unverified` (30, rover-bot#46) is set while the map's pose is unverified, and the Map tab shows its **Confirm
+position** button only then. A start of the mapper continues the newest cleanly saved map by itself, verified, when the first
+frame at rest agrees with the one saved with it; if the views differ it begins a new map and says why; a `LOAD_MAP` is checked the
+same way, and continued unverified when the check fails.
+
+**Loading with the robot on the home marker.** `MapCommand.at_home` (8, rover-bot#46) on `MAP_COMMAND_LOAD_MAP` is the operator
+saying the robot was switched off and set ON THE HOME MARKER, facing along its centre line: the loaded map's pose is then the map's
+origin (a hand placement: 5 cm and 5 degrees standard deviation) instead of the pose the map was saved with (a drifted estimate),
+and counts as verified by that word, with the sender logged. It only means something for a map that was begun on the home marker;
+for another map the mapper takes the saved pose and says so. `maprun load NAME --at-home` and the Map tab's **at home** box beside
+Load send it.
 
 **Going home.** `MAP_COMMAND_GO_HOME` (added for rover-bot#149) asks the robot to drive to the origin of the map it is on and
 park on it: for a map begun on the home marker (a yellow tape triangle on the floor, the map's origin at its centre, map +x
