@@ -138,7 +138,12 @@ nothing to the robot.
   camera are seen at once; the inset shows the frames the Current state tab's view of that camera already reads (no
   second connection to the camera), keeps the mouse (a drag on it never pans the map), and whether it is shown and
   which camera are kept in the robot's settings (`map_camera_inset`). The side panel scrolls when the window is too
-  short for all of it.
+  short for all of it. **Orientation.** The map is drawn with its +x axis pointing down the screen and +y to the right
+  (*Map +x points* in the View panel: down, right, up or left, a quarter turn and never a mirror). A map begun at the
+  lab's home triangle with the rover facing south has +x south and +y east, so the default puts north up and east right;
+  the compass mark in the top-left corner points to north on that assumption (and says so in its tooltip). One pair of
+  functions, `MapCanvas.to_screen` and `to_map`, carries every drawing and pick; the choice is kept per robot in the
+  settings (`map_orientation`).
 - **History.** The robot's recorded sessions, this machine's and the lab server's (below), and the Rerun viewer
   (`robo/console/tabs/history.py`): per robot its plots, state and messages, and the lab frame from above when
   the lab tag service saw it ([recording.md](recording.md#opening-a-session)).
