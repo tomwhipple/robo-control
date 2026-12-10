@@ -35,7 +35,8 @@ def test_the_contract_keys_types_delivery_and_numbers(monkeypatch):
     # the mapper's offer never blocks it; the director's choice is never dropped
     assert "map/candidates" in bus.DROP_ON_CONGESTION and "map/choice" not in bus.DROP_ON_CONGESTION
     nums = lambda m: {f.name: f.number for f in m.DESCRIPTOR.fields}          # noqa: E731
-    assert nums(pb.ExploreCandidate) == dict(id=1, x_m=2, y_m=3, size_m=4, path_m=5, reachable=6, tries=7, stops=8, own_choice=9)
+    assert nums(pb.ExploreCandidate) == dict(id=1, x_m=2, y_m=3, size_m=4, path_m=5, reachable=6, tries=7, stops=8, own_choice=9,
+                                           unknown_m2=10)
     assert nums(pb.ExploreCandidates) == dict(header=1, map_id=2, decision_id=3, wait_s=4, pose=5, explore_time_s=6, path_m=7,
                                               limits=8, candidates=9)
     assert nums(pb.ExploreChoice) == dict(header=1, director=2, decision_id=3, candidate_id=4, end=5, reason=6, took_s=7, map_id=8)
@@ -71,6 +72,17 @@ def test_the_brief_says_the_frame_and_lists_each_choosable_candidate_on_one_line
     assert "own rule" not in text, "the robot's own choice is not hinted unless the setting says so"
     assert "own rule" in brief.brief_text(offer(), [], [], brief.Settings(show_own=True))
     assert "north-up" not in brief.brief_text(offer(), [], [], brief.Settings(picture=False))
+
+
+def test_a_candidate_with_a_view_gain_says_how_much_unseen_floor_a_look_would_show():
+    cands = [pb.ExploreCandidate(id=1, x_m=1.0, y_m=0.0, size_m=0.6, path_m=1.2, reachable=True, unknown_m2=0.8),
+             pb.ExploreCandidate(id=2, x_m=0.0, y_m=-2.0, size_m=1.5, path_m=3.1, reachable=True)]
+    text = brief.brief_text(offer(candidates=cands), [], [])
+    lines = {ln.split(":")[0]: ln for ln in text.splitlines() if ln.startswith("#")}
+    assert "would show about 0.8 m2 of unseen floor" in lines["#1"]
+    assert "would show" not in lines["#2"]
+    assert "would show = the unseen floor" in text
+    assert "would show" not in brief.brief_text(offer(), [], []), "no estimate anywhere: the brief is as it was"
 
 
 def test_the_brief_tells_the_last_decisions_and_how_the_legs_went():

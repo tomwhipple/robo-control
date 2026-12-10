@@ -110,14 +110,17 @@ def brief_text(msg: pb.ExploreCandidates, objects: Sequence[Obj], past: Sequence
         "",
         "Frontiers you may choose (an edge between floor the rover has seen and floor it has not). Direction and distance are "
         "straight-line from the rover; way = the length of the path the planner found; tried = legs already driven at it; "
-        "stopped = how many of those ended on a stop short of it:",
+        "stopped = how many of those ended on a stop short of it"
+        + ("; would show = the unseen floor a look from there would uncover:" if any(c.unknown_m2 > 0 for c in cands) else ":"),
     ]
     for c in cands:
         dx, dy = c.x_m - px, c.y_m - py
         near = sorted(((math.hypot(o.x_m - c.x_m, o.y_m - c.y_m), o) for o in objects), key=lambda t: t[0])
         near = [f"{o.label} {d:.1f} m" for d, o in near if d <= NEAR_OBJECT_M][:MAX_OBJECTS_PER_CANDIDATE]
         lines.append(f"#{c.id}: {compass(dx, dy)} {math.hypot(dx, dy):.1f} m, edge {c.size_m:.1f} m long, way {c.path_m:.1f} m, "
-                     f"tried {c.tries}, stopped {c.stops}" + (f", near: {', '.join(near)}" if near else "")
+                     f"tried {c.tries}, stopped {c.stops}"
+                     + (f", would show about {c.unknown_m2:.1f} m2 of unseen floor" if c.unknown_m2 > 0 else "")
+                     + (f", near: {', '.join(near)}" if near else "")
                      + (" (the rover's own rule would take this one)" if s.show_own and c.own_choice else ""))
     hidden = [c.id for c in msg.candidates if not c.reachable]
     if hidden:

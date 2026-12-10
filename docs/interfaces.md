@@ -759,6 +759,7 @@ this message; `pose` (x, y, yaw in the map frame of §9); `explore_time_s` and `
 | `tries` | legs already driven at it in this run |
 | `stops` | of those, how many ended on a stop short of it (a bump, stuck, blocked, a safety stop) |
 | `own_choice` | the one the robot's own rule would take (exactly one candidate has it) |
+| `unknown_m2` | how much unseen floor (m2) a look from the place the robot would stand to look at this frontier would show (the robot's view-gain estimate); 0 when the robot does not estimate it |
 
 **`ExploreChoice`** (`robot/<id>/map/choice`, from the director, reliable, never dropped): `decision_id` and `map_id` of the
 `ExploreCandidates` answered; `candidate_id`, the `ExploreCandidate.id` chosen (0 = no opinion: the robot takes its own);
