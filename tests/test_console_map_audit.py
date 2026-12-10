@@ -20,7 +20,7 @@ from robo.console.usb_scan import UsbScanner
 from robo.console.window import ConsoleWindow
 from robo.testing.fake_pad import FakePadBackend
 from robo.testing.slam_fake import MAP_ID, FakeMapper, FakeSlam
-from tests.test_console_map import OCC, T0, feed, pixels, tab, tile_msg  # noqa: F401  (tab is a fixture)
+from tests.test_console_map import OCC, T0, feed, pixels, run, tab, tile_msg  # noqa: F401  (tab, run are fixtures)
 from tests.test_console_map_orientation import ALL, view
 from tests.test_console_mapper_ui import FREE, drag, wire  # noqa: F401  (wire is a fixture)
 from tests.test_schematic import description, state
@@ -296,6 +296,81 @@ def test_the_typed_box_and_the_box_in_force_are_drawn_where_they_are(tab, name):
                                                    box_max_y_m=0.4, time_limit_s=600)))
     assert tab.canvas.explore_box == (-0.5, -0.5, 0.2, 0.4) and tab.canvas.explore_box_draft is None
     assert "in force: 600 s, its own speed, x -0.5..0.2, y -0.5..0.4 m" == tab.force_note.text() and tab.force_note.isVisible()
+
+
+def changed(a: np.ndarray, b: np.ndarray) -> int:
+    """How many pixels differ visibly between two grabs."""
+    return int((np.abs(a.astype(int) - b.astype(int)).sum(axis=2) > 30).sum())
+
+
+def test_the_explore_box_layer_box_is_on_by_default_and_hides_both_outlines(tab):
+    """robo-control#124 / rover-bot#148: the box is a checkbox of the Layers panel, ticked, and it covers the typed box
+    (a preview while idle) and the box the robot says it works in (while a run is on)."""
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(status())
+    assert tab.explore_box_check.isChecked() and tab.canvas.show_explore_box
+    tab.box_edit.setText("0.4 -0.3 1.2 0.5")
+    shown = pixels(tab)
+    assert "explore box" in _legend_rows(tab)
+    tab.explore_box_check.setChecked(False)
+    hidden = pixels(tab)
+    assert changed(shown, hidden) > 40 and "explore box" not in _legend_rows(tab)      # the outline is gone
+    tab.explore_box_check.setChecked(True)
+    assert changed(pixels(tab), shown) == 0
+    tab.show_status(status(explore_state=pb.EXPLORE_EXPLORING,
+                           limits=pb.ExploreLimits(has_box=True, box_min_x_m=-2.5, box_min_y_m=-2.5, box_max_x_m=3.5,
+                                                   box_max_y_m=2.5, time_limit_s=600)))
+    assert tab.canvas.explore_box == (-2.5, -2.5, 3.5, 2.5)
+    on = pixels(tab)
+    tab.explore_box_check.setChecked(False)
+    assert changed(on, pixels(tab)) > 40
+
+
+def test_screenshots_of_the_typed_box_and_the_box_in_force(tab, run):
+    """Two pictures to look at (build/console-shots/explore-box-*.png): the typed box while idle, the box in force during a run."""
+    from pathlib import Path
+    feed(tab, run)
+    out = Path("build/console-shots")
+    out.mkdir(parents=True, exist_ok=True)
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(status())
+    tab.box_edit.setText("-0.5 -0.5 3.5 3")
+    assert tab.grab().save(str(out / "explore-box-typed.png"))
+    tab.box_edit.setText("")
+    tab.show_status(status(explore_state=pb.EXPLORE_EXPLORING,
+                           limits=pb.ExploreLimits(has_box=True, box_min_x_m=-1.5, box_min_y_m=-3, box_max_x_m=4.5,
+                                                   box_max_y_m=3, time_limit_s=600)))
+    assert tab.grab().save(str(out / "explore-box-in-force.png"))
+
+
+def test_a_refusal_for_the_box_is_shown_whole_and_the_status_line_carries_it(tab):
+    words = ("the robot is at (-7.7, 3.2), outside the explore box (-3 -3 3 3): clear the box or give one that "
+             "contains it")
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(status())
+    tab.box_edit.setText("-3 -3 3 3")
+    tab.explore_button.click()
+    cmd = sent[-1]
+    tab.show_status(status(reply_to=cmd.request_id, reply_kind=cmd.kind, reply_accepted=False,
+                           reply_refusal=pb.REFUSAL_BAD_LIMITS, reply_text=words, explore_state=pb.EXPLORE_ENDED,
+                           end_reason=pb.END_REFUSED, refusal=pb.REFUSAL_BAD_LIMITS, end_text=words))
+    assert " ".join(tab.mapper_note.text().split()) == "refused: " + words        # every word, only wrapped
+    assert tab.mapper_note.toolTip() == "refused: " + words
+    assert words in tab.control.status_line() and "refused: the limits are not usable" in tab.control.status_line()
+
+
+def test_the_status_says_the_box_in_force(tab):
+    c = mapcontrol.MapControl(lambda _m: None)
+    assert c.box_text() == ""
+    c.apply_status(status(limits=pb.ExploreLimits(has_box=True, box_min_x_m=-3, box_min_y_m=-3, box_max_x_m=10.7,
+                                                  box_max_y_m=3)))
+    assert c.box_text() == "explore box (the last run's, or the default): x -3..10.7, y -3..3 m"
+    c.apply_status(status(explore_state=pb.EXPLORE_EXPLORING,
+                          limits=pb.ExploreLimits(has_box=True, box_min_x_m=-3, box_min_y_m=-4, box_max_x_m=10.7,
+                                                  box_max_y_m=3)))
+    assert c.box_text() == "explore box in force: x -3..10.7, y -4..3 m"
 
 
 # -- off limits: where they are drawn, in every orientation ---------------------------------------------------------------

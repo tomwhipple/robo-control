@@ -163,7 +163,7 @@ def test_a_robot_that_goes_silent_is_lost(wire, mapper):
 
 def test_stop_status_save_and_new_map(wire, mapper):
     code, out = Tool(wire, "status").finish()
-    assert code == 0 and "idle" in out
+    assert code == 0 and "idle" in out and "explore box (the last run's, or the default): x " in out    # rover-bot#148
     code, out = Tool(wire, "stop").finish()
     assert code == 0 and "nothing to stop" in out
     code, out = Tool(wire, "save", "front room").finish()

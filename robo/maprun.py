@@ -185,6 +185,8 @@ class MapRun:
     def status(self) -> int:
         self.say(self.line())
         s = self.control.status
+        if self.control.box_text():
+            self.say(self.control.box_text())
         if s is not None and (s.director or s.limits.director) == pb.DIRECTOR_EXTERNAL:
             self._until(self.director.heard, DIRECTOR_STATE_S)      # it speaks every 5 s: one beat is enough to wait
         if self.director.heard() and self.director.state is not None:

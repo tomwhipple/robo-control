@@ -178,7 +178,7 @@ def describe_rect(r: Rect) -> str:
 
 def describe_limits(limits: pb.ExploreLimits) -> str:
     box = (f"box x {limits.box_min_x_m:g}..{limits.box_max_x_m:g}, y {limits.box_min_y_m:g}..{limits.box_max_y_m:g} m"
-           if limits.has_box else "default area")
+           if limits.has_box else "default area (around the robot and the map)")
     out = f"{box}; {limits.time_limit_s:g} s; {limits.speed_cap_mps:g} m/s"
     return out + ("; external director" if limits.director == pb.DIRECTOR_EXTERNAL else "")
 
@@ -427,6 +427,17 @@ class MapControl:
         return (f"in force: {lim.time_limit_s:g} s, " + (f"at most {lim.speed_cap_mps:g} m/s, " if lim.speed_cap_mps
                                                           else "its own speed, ") + box)
 
+    def box_text(self) -> str:
+        """The explore box the status carries, in words: "explore box in force: x a..b, y c..d m" while a run is on, else
+        "explore box (the last run's, or the default): ..."; "" when the status names none."""
+        s = self.status
+        if s is None or not s.limits.has_box:
+            return ""
+        lim = s.limits
+        r = describe_rect((lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m))
+        return ("explore box in force: " if s.explore_state == pb.EXPLORE_EXPLORING
+                else "explore box (the last run's, or the default): ") + r
+
     # -- words for the status line --------------------------------------------------------------------
     def status_line(self) -> str:
         """The status as one line: state, activity, frontiers left, time exploring."""
@@ -460,8 +471,8 @@ class MapControl:
             if s.end_reason == pb.END_REFUSED and s.refusal:
                 why += ": " + REFUSAL_TEXT.get(s.refusal, "")
             bits.append(why)
-            if s.end_text and s.end_reason not in (pb.END_DONE, pb.END_STOPPED_BY_REQUEST, pb.END_TIME_LIMIT,
-                                                   pb.END_REFUSED) and s.end_text not in why:
-                bits.append(s.end_text)
+            if s.end_text and s.end_reason not in (pb.END_DONE, pb.END_STOPPED_BY_REQUEST, pb.END_TIME_LIMIT) \
+                    and s.end_text not in why:
+                bits.append(s.end_text)           # (a refusal's own words too: "the robot is at ..., outside the explore box ...")
             bits.append(f"after {s.explore_time_s:.0f} s")
         return "mapper: " + ", ".join(bits)

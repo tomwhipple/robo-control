@@ -363,6 +363,7 @@ class MapCanvas(QWidget):
         self.mark_preview: mapcontrol.Rect | None = None
         self.explore_box: mapcontrol.Rect | None = None          # the box the run on is limited to (its status)
         self.explore_box_draft: mapcontrol.Rect | None = None    # the box typed in the field, a valid one, not yet in force
+        self.show_explore_box = True                             # the "Explore box" box of the Layers panel
         self.setMinimumSize(360, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys keep driving the robot
@@ -619,10 +620,13 @@ class MapCanvas(QWidget):
             p.drawRect(self._rect_on_screen(self.mark_preview))
 
     def _explore_boxes(self, p: QPainter) -> None:
-        """The box the run is limited to (solid) and the one typed in the field for the next run (dashed)."""
-        for r, style in ((self.explore_box_draft, Qt.PenStyle.DashLine), (self.explore_box, Qt.PenStyle.SolidLine)):
+        """The box the run is limited to and the one typed in the field for the next run: thin dashed outlines (the typed
+        one fainter), on the "Explore box" layer."""
+        if not self.show_explore_box:
+            return
+        for r, alpha in ((self.explore_box_draft, 150), (self.explore_box, 255)):
             if r is not None:
-                p.setPen(QPen(theme.qc(EXPLORE_BOX_COLOUR), 2, style))
+                p.setPen(QPen(theme.qc(EXPLORE_BOX_COLOUR, alpha), 1.5, Qt.PenStyle.DashLine))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(self._rect_on_screen(r))
 
@@ -827,7 +831,7 @@ class MapCanvas(QWidget):
             rows.append((theme.COMMANDED, "sonar cone"))
         rows += [(PATH_COLOUR, "path through stations"), (OBJECT_COLOUR, "labelled object"),
                  (theme.BAD, "found by getting stuck"), (OFF_LIMITS_COLOUR, "off limits")]
-        if self.explore_box is not None or self.explore_box_draft is not None:
+        if self.show_explore_box and (self.explore_box is not None or self.explore_box_draft is not None):
             rows.append((EXPLORE_BOX_COLOUR, "explore box"))
         return rows
 
@@ -1032,9 +1036,11 @@ class MapTab(QWidget):
         self.speed_cap.setSpecialValueText("default")
         self.speed_cap.setSuffix(" m/s")
         self.box_edit = QLineEdit()
-        self.box_edit.setPlaceholderText("x0 y0 x1 y1, m (default area)")
-        self.box_edit.setToolTip("Limit the exploring to a box in the map's frame: x0 y0 x1 y1 in metres, "
-                                 "the origin where the map began (x ahead, y left). Empty: the robot's own area.")
+        self.box_edit.setPlaceholderText("x0 y0 x1 y1, m (empty: auto box)")
+        self.box_edit.setToolTip("The explore box: limit the exploring to x0 y0 x1 y1 in metres in the map's frame, "
+                                 "the origin where the map began (x ahead, y left); the robot must stand inside it. "
+                                 "Empty: the robot picks one that holds where it stands and the map so far, "
+                                 "with a margin (3 m), the 6 m square around the origin included; at most 40 m a side.")
         # The area is four numbers: wide enough for them, never the whole strip (a 2560-pixel window put a field
         # 1500 pixels wide here, with four numbers in its left end).
         self.box_edit.setMinimumWidth(150)
@@ -1207,6 +1213,12 @@ class MapTab(QWidget):
         self.layers_note.setStyleSheet(f"color:{theme.MUTED};")
         self.layers_note.hide()
         ll.addWidget(self.layers_note, (len(LAYERS) + 1) // 2, 0, 1, 2)
+        self.explore_box_check = QCheckBox("Explore box")       # not a map layer: the box in force, or the one typed
+        self.explore_box_check.setChecked(True)
+        self.explore_box_check.setToolTip("draw the explore box: the one the run works inside (while it is on), or the one "
+                                          "typed in the area field (dashed outline)")
+        self.explore_box_check.toggled.connect(self._explore_box_toggled)
+        ll.addWidget(self.explore_box_check, (len(LAYERS) + 1) // 2 + 1, 0, 1, 2)
         side.addWidget(layers)
 
         off = QGroupBox("Off limits")
@@ -1563,7 +1575,10 @@ class MapTab(QWidget):
             pb.MAP_COMMAND_EXPLORE, pb.MAP_COMMAND_STOP_EXPLORING, pb.MAP_COMMAND_GO_HOME)) or \
             self.control.last_reply_kind == pb.MAP_COMMAND_SET_OFF_LIMITS   # the status line says what a start or stop
         # did, and the Off limits panel what became of a change to the rectangles
-        self.mapper_note.setText("" if quiet or reply is None else (reply[1] if reply[0] else f"refused: {reply[1]}"))
+        said = "" if quiet or reply is None else (reply[1] if reply[0] else f"refused: {reply[1]}")
+        # wrapped here (a wrapping label is clipped in a scrolling panel), so that a refusal is shown whole, not cut at the strip's end
+        self.mapper_note.setText("\n".join(textwrap.wrap(said, 70)))
+        self.mapper_note.setToolTip(said)
         self.mapper_note.setStyleSheet(f"color:{theme.MUTED if reply is None or reply[0] else theme.WARN};")
         if s is not None and s.map_name and not self.map_name.hasFocus() and not self.map_name.text():
             self.map_name.setPlaceholderText(f"saved as {s.map_name}")
@@ -1901,6 +1916,10 @@ class MapTab(QWidget):
             text += textwrap.wrap("nothing in it yet: " + ", ".join(empty), 30)
         self.layers_note.setText("\n".join(text))
         self.layers_note.setVisible(bool(text))
+
+    def _explore_box_toggled(self, on: bool) -> None:
+        self.canvas.show_explore_box = on
+        self.canvas.update()
 
     def _layers_changed(self) -> None:
         on = frozenset(n for n, b in self.layer_boxes.items() if b.isChecked())
