@@ -17,13 +17,14 @@ GOAL_MAX = 400
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ]+")
 
 
-def clean(text: str | None, log=None) -> str:
-    """Control characters and newlines collapsed to single spaces, stripped, cut at GOAL_MAX characters (with a note to `log`)."""
+def clean(text: str | None, log=None, limit: int = GOAL_MAX, what: str = "goal") -> str:
+    """Control characters and newlines collapsed to single spaces, stripped, cut at `limit` characters (GOAL_MAX for a goal;
+    with a note to `log`). Also what a hint, a sender's name and the like go through (instructions.py)."""
     out = " ".join(_CONTROL.sub(" ", text or "").split())
-    if len(out) > GOAL_MAX:
+    if len(out) > limit:
         if log:
-            log(f"goal is {len(out)} characters; using the first {GOAL_MAX}")
-        out = out[:GOAL_MAX].rstrip()
+            log(f"{what} is {len(out)} characters; using the first {limit}")
+        out = out[:limit].rstrip()
     return out
 
 

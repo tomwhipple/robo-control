@@ -4,6 +4,8 @@
                           [--speed MPS] [--director onboard|external] [--wait]
     python -m robo.maprun [--robot rover] [--connect HOST] home [--time-limit S] [--speed MPS] [--wait]
     python -m robo.maprun stop | new-map | save NAME | load NAME | off-limits [X0 Y0 X1 Y1 ...] | status
+    python -m robo.maprun goal "TEXT" | hint "TEXT" | clear-goal      (to the explore director; docs/director.md)
+    python -m robo.maprun explore --goal "TEXT" ...                    (the goal first, then the run, with the external director)
 
 The commands are `robo.mapcontrol.MapControl`'s: this file only puts them on a bus, follows `MapStatus` and says what it
 sees. `explore --wait` prints one line for each change of state (state, activity, pose, path so far, stations, how it
@@ -32,7 +34,7 @@ from typing import Callable, TextIO
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
-from robo import mapcontrol
+from robo import directorcontrol, mapcontrol
 from robo.endpoints import robot_endpoint
 
 OK, ENDED_BADLY, REFUSED, LOST, STOP_UNCONFIRMED, USAGE = 0, 1, 2, 3, 4, 64
@@ -42,6 +44,7 @@ ANSWER_S = 8.0             # how long to wait for the answer to a command
 STOP_CONFIRM_S = 30.0      # how long after an interrupt to wait for the robot to say the run is over
 STOP_RESEND_S = 3.0        # a Stop that has no answer is sent again this often
 START_WAIT_S = 15.0        # an accepted start that never shows EXPLORING: how long until the status is believed
+DIRECTOR_STATE_S = 5.5     # `status` of a run with an external director waits this long for the director's state (it sends every 5 s)
 DIRECTORS = {"onboard": pb.DIRECTOR_ONBOARD, "external": pb.DIRECTOR_EXTERNAL}
 
 
@@ -62,6 +65,8 @@ class MapRun:
         self.silent_s, self.hear_s, self.answer_s = silent_s, hear_s, answer_s
         self.stop_confirm_s, self.stop_resend_s, self.start_wait_s = stop_confirm_s, stop_resend_s, start_wait_s
         self.control = mapcontrol.MapControl(lambda c: bus.publish(robo_bus.map_command_key(robot), c), requester=requester)
+        self.director = directorcontrol.DirectorControl(lambda m: bus.publish(robo_bus.map_instruction_key(robot), m),
+                                                        sender=requester)
         self.pose: pb.PoseEstimate | None = None
         self.stations = 0
         self._parts: dict[tuple[str, int], dict[int, int]] = {}
@@ -70,6 +75,7 @@ class MapRun:
         self._t0 = time.monotonic()
         self._stopping = False
         bus.subscribe(robo_bus.map_status_key(robot), lambda _k, m: self._inbox.put(("status", m)), pb.MapStatus)
+        bus.subscribe(robo_bus.map_director_key(robot), lambda _k, m: self._inbox.put(("director", m)), pb.DirectorState)
         bus.subscribe(robo_bus.pose_key(robot), lambda _k, m: self._inbox.put(("pose", m)), pb.PoseEstimate)
         bus.subscribe(robo_bus.map_stations_key(robot), lambda _k, m: self._inbox.put(("stations", m)), pb.MapStations)
 
@@ -89,6 +95,8 @@ class MapRun:
         if kind == "status":
             self.control.apply_status(msg)            # type: ignore[arg-type]
             self._last_rx = time.monotonic()
+        elif kind == "director":
+            self.director.apply_state(msg)            # type: ignore[arg-type]
         elif kind == "pose":
             self.pose = msg                           # type: ignore[assignment]
         else:
@@ -176,6 +184,46 @@ class MapRun:
 
     def status(self) -> int:
         self.say(self.line())
+        s = self.control.status
+        if s is not None and (s.director or s.limits.director) == pb.DIRECTOR_EXTERNAL:
+            self._until(self.director.heard, DIRECTOR_STATE_S)      # it speaks every 5 s: one beat is enough to wait
+        if self.director.heard() and self.director.state is not None:
+            for text in directorcontrol.state_lines(self.director.state):
+                self.say(text)
+        elif s is not None and (s.director or s.limits.director) == pb.DIRECTOR_EXTERNAL:
+            self.say("director: none heard")
+        return OK
+
+    # -- instructions to the explore director (docs/director.md) -------------------------------------
+    def hear_director(self) -> bool:
+        return self._until(self.director.heard, self.hear_s)
+
+    def instruct(self, kind: int, text: str = "") -> int:
+        """Sends a goal, a hint or a clear and waits for the director to say it holds it (its state names the instruction).
+        Exit status: 0 held; 3 no director heard, or it did not confirm; 64 no text."""
+        if kind != pb.INSTRUCTION_CLEAR and not directorcontrol.normalised(text):
+            self.say("nothing to send: the text is empty")
+            return USAGE
+        if not self.hear_director():
+            self.say(f"no director heard on robot {self.robot} (namespace {robo_bus.namespace()}) within {self.hear_s:g} s: "
+                     "is python -m robo.director running?")
+            return LOST
+        before = self.director.state.last_instruction if self.director.state else ""
+        if kind == pb.INSTRUCTION_CLEAR:
+            self.director.clear()
+        elif kind == pb.INSTRUCTION_GOAL:
+            self.director.set_goal(text)
+        else:
+            self.director.add_hint(text)
+        note = directorcontrol.length_note(text, kind)
+        if note:
+            self.say(f"the text is long: {note}")
+        if not self._until(lambda: self.director.state is not None and self.director.state.last_instruction != before,
+                           self.answer_s):
+            self.say(f"sent, but the director did not say it holds it within {self.answer_s:g} s")
+            return LOST
+        for line in directorcontrol.state_lines(self.director.state)[1:]:       # type: ignore[arg-type]
+            self.say(line)
         return OK
 
     def plain(self, make: Callable[[], pb.MapCommand]) -> int:
@@ -200,7 +248,12 @@ class MapRun:
         self.say(self.line())
         return OK
 
-    def explore(self, limits: pb.ExploreLimits, wait: bool) -> int:
+    def explore(self, limits: pb.ExploreLimits, wait: bool, goal: str = "") -> int:
+        if goal:
+            code = self.instruct(pb.INSTRUCTION_GOAL, goal)      # the goal is held before the first offer is made
+            if code != OK:
+                self.say("not starting: the goal was not taken")
+                return code
         reply = self.ask(lambda: self.control.explore(limits))
         if reply is None:
             return self._no_answer()
@@ -295,8 +348,17 @@ def _parser() -> argparse.ArgumentParser:
     ex.add_argument("--director", choices=sorted(DIRECTORS), metavar="onboard|external",
                     help="who chooses the next frontier: the robot's own rule (default), or an external director "
                          "(python -m robo.director; docs/director.md) that the robot waits a bounded time for")
+    ex.add_argument("--goal", metavar="TEXT", help="first send this goal to the explore director and wait for it to say it holds "
+                    "it (the same as `goal TEXT`); implies --director external. Nothing starts if no director takes it.")
     ex.add_argument("--wait", action="store_true", help="follow the run to its end; Ctrl-C or SIGTERM stops it first")
-    gh = sub.add_parser("home", help="go to the map's origin (the home marker) and park on it")
+    gl = sub.add_parser("goal", help="tell the explore director what the run is for (replaces the goal sent from a console "
+                        "or here; at most 400 characters); it prefers frontiers that serve it")
+    gl.add_argument("text")
+    hn = sub.add_parser("hint", help="add a hint to the goal (at most 200 characters; the director keeps the newest 6)")
+    hn.add_argument("text")
+    sub.add_parser("clear-goal", help="drop the goal and the hints sent from a console or here (the director's goal file or "
+                   "--goal applies again)")
+    gh =sub.add_parser("home", help="go to the map's origin (the home marker) and park on it")
     gh.add_argument("--time-limit", type=float, metavar="S", help="seconds, at most 3600 (default the robot's)")
     gh.add_argument("--speed", type=float, metavar="MPS", help="speed cap, 0.03 to 0.5 m/s (default the robot's)")
     gh.add_argument("--wait", action="store_true", help="follow the run to its end; Ctrl-C or SIGTERM stops it first")
@@ -309,7 +371,7 @@ def _parser() -> argparse.ArgumentParser:
     ol = sub.add_parser("off-limits", help="the rectangles the robot keeps out of, the whole list (none: clear it)")
     ol.add_argument("coords", nargs="*", type=float, metavar="X0 Y0 X1 Y1",
                     help="four numbers a rectangle, map frame, metres (corners in either order)")
-    sub.add_parser("status", help="print the mapper's state once")
+    sub.add_parser("status", help="print the mapper's state once, and the director's goal and hints when one is heard")
     return ap
 
 
@@ -321,6 +383,14 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
         print(line, file=out, flush=True)
 
     limits = pb.ExploreLimits()
+    if args.cmd == "explore" and args.goal is not None:
+        if args.director == "onboard":
+            print("maprun: --goal needs the external director: the robot's own rule never reads it", file=sys.stderr)
+            return USAGE
+        if not directorcontrol.normalised(args.goal):
+            print("maprun: --goal has no text", file=sys.stderr)
+            return USAGE
+        args.director = "external"
     if args.cmd in ("explore", "home"):
         limits = _limits(args)          # (home has no box or director: _limits reads them off the namespace)
         if mapcontrol.limits_problem(limits):
@@ -361,13 +431,16 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
         run = MapRun(bus, args.robot, emit, interrupt, requester=f"{getpass.getuser()}@{socket.gethostname()} maprun",
                      signals=signals, silent_s=args.silent_s, hear_s=args.hear_s)
         try:
+            if args.cmd in ("goal", "hint", "clear-goal"):          # for the director, not the mapper: no mapper needed
+                return run.instruct({"goal": pb.INSTRUCTION_GOAL, "hint": pb.INSTRUCTION_HINT,
+                                     "clear-goal": pb.INSTRUCTION_CLEAR}[args.cmd], getattr(args, "text", ""))
             if not run.hear():
                 emit(f"no mapper heard from on robot {args.robot} (namespace {robo_bus.namespace()}) within {args.hear_s:g} s")
                 return LOST
             if args.cmd == "status":
                 return run.status()
             if args.cmd == "explore":
-                return run.explore(limits, args.wait)
+                return run.explore(limits, args.wait, args.goal or "")
             if args.cmd == "home":
                 return run.go_home(limits, args.wait)
             if args.cmd == "stop":

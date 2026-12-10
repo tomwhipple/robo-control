@@ -198,6 +198,9 @@ class ConsoleWindow(QMainWindow):
         self.map_tab.full_requested.connect(self.bridge.fetch_map)
         self.bridge.map_status.connect(self.map_tab.show_status)
         self.map_tab.command_requested.connect(self.bridge.send_map_command)
+        self.bridge.director_state.connect(self.map_tab.show_director)
+        self.map_tab.instruction_requested.connect(self.bridge.send_instruction)
+        self.map_tab.director.sender = self.controller.label     # who the director logs an instruction against
 
         app = QApplication.instance()
         app.installEventFilter(self)

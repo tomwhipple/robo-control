@@ -1,6 +1,8 @@
 # The explore director: follows <ns>/robot/*/map/candidates (instance = the bus namespace, robo-director@robo for the lab
 # bus), asks a local model (qwen4:35b-a3b-nvfp4 on the Mac's Ollama by default) which frontier the rover should drive to
-# next, and publishes <ns>/robot/<id>/map/choice before the offer's wait_s runs out. Publishes nothing else but a session
+# next, and publishes <ns>/robot/<id>/map/choice before the offer's wait_s runs out. Also takes an operator's goal and hints
+# (<ns>/robot/<id>/map/instruction, from a console) and publishes what it holds (<ns>/robot/<id>/map/director); those are kept
+# in ~/.local/state/robo-control/director-<ns>.json across restarts. Publishes nothing else but a session
 # note when the model fails and when it answers again; never a command. An answer that is late, invalid or missing is
 # not sent: the robot takes its own choice. Installed by `make lab-services` (tools/lab_services.py), which fills in the
 # paths; docs/director.md.

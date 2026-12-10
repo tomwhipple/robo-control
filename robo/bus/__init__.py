@@ -36,6 +36,8 @@ MESSAGE_TYPES: dict[str, type] = {
     "map/status": pb.MapStatus,
     "map/candidates": pb.ExploreCandidates,
     "map/choice": pb.ExploreChoice,
+    "map/instruction": pb.DirectorInstruction,
+    "map/director": pb.DirectorState,
     "cli/in": pb.CliLine,
     "cli/out": pb.CliOutput,
     "flight": pb.FlightRecord,
@@ -47,7 +49,7 @@ BEST_EFFORT = {"state", "cmd/intent", "pose"}
 # A robot's text command line out (docs/interfaces.md §12) and its flight records (§13) are the same: neither may
 # stall its adapter.
 DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects", "map/status",
-                                    "map/candidates", "cli/out", "flight"}
+                                    "map/candidates", "map/director", "cli/out", "flight"}
 
 
 def namespace() -> str:
@@ -121,6 +123,16 @@ def map_candidates_key(robot_id: str) -> str:
 def map_choice_key(robot_id: str) -> str:
     """`<ns>/robot/<id>/map/choice`: `ExploreChoice`, the explore director's answer (docs/interfaces.md §11)."""
     return robot_key(robot_id, "map/choice")
+
+
+def map_instruction_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/instruction`: `DirectorInstruction`, an operator's goal or hint for the explore director (§11)."""
+    return robot_key(robot_id, "map/instruction")
+
+
+def map_director_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/director`: `DirectorState`, what the explore director holds for the robot (§11)."""
+    return robot_key(robot_id, "map/director")
 
 
 def cli_in_key(robot_id: str) -> str:

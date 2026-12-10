@@ -22,6 +22,7 @@ class Settings:
     margin_s: float = 0.6           # kept back from wait_s for the transport and the publish
     min_budget_s: float = 1.0       # with less than this left the model is not asked at all
     goal: str = ""                  # the operator's goal for the run (goal.py); "" = none
+    hints: Sequence[str] = ()       # the operator's hints, oldest first (instructions.py)
 
 
 @dataclass
@@ -46,7 +47,7 @@ def ask(model: Ollama, msg: pb.ExploreCandidates, *, occupancy: tuple[np.ndarray
     png = render.render_png(occupancy, cell_m, msg.pose, msg.candidates, trail, objects) if s.picture else None
     prompt = brief.brief_text(msg, objects, past, brief.Settings(allow_end=s.allow_end, show_own=s.show_own,
                                                                  picture=png is not None, history_lines=s.history_lines,
-                                                                 goal=s.goal))
+                                                                 goal=s.goal, hints=s.hints))
     schema = brief.answer_schema(ids, s.allow_end)
     try:
         left = max(0.05, timeout_s - (time.monotonic() - t0))
