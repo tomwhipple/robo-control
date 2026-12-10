@@ -27,7 +27,7 @@ from robo.console.pad_binding import PadBinding
 from robo.console.safety_bar import SafetyBar
 from robo.console.settings import Settings
 from robo.console.tabs.cli import CliTab, input_state
-from robo.console.tabs.events import EventsTab
+from robo.console.tabs.events import FIRMWARE_RESTART, EventsTab
 from robo.console.tabs.map import MapTab
 from robo.console.tabs.setup import SetupTab
 from robo.console.tabs.state import StateTab
@@ -40,6 +40,7 @@ NO_DATA_S = 1.0
 NO_LOGGER_S = 3.0
 CONTROL_STALE_S = 1.5
 UI_REFRESH_MS = 100
+RESTART_NOTICE_S = 60  # how long a FIRMWARE_RESTART notice stays up unless dismissed
 
 K = Qt.Key
 MOTION_KEYS = {K.Key_W: "forward", K.Key_Up: "forward", K.Key_S: "back", K.Key_Down: "back",
@@ -131,8 +132,14 @@ class ConsoleWindow(QMainWindow):
         self.crash_notice = Notice(theme.BAD, dismissable=True)
         self.open_notice = Notice(theme.INFO)          # a window being opened from a closed New Connection dialog
         self.open_failed_notice = Notice(theme.WARN, dismissable=True)
+        # The robot's own controller restarted (an adapter's FIRMWARE_RESTART event, with its cause): the wheels
+        # stopped and the pan went to centre whatever was commanded. Shown for RESTART_NOTICE_S, or until dismissed.
+        self.restart_notice = Notice(theme.BAD, dismissable=True)
+        self._restart_timer = QTimer(self)
+        self._restart_timer.setSingleShot(True)
+        self._restart_timer.timeout.connect(self.restart_notice.hide)
         for n in (self.stop_notice, self.preempt_notice, self.bench_notice, self.pad_notice, self.crash_notice,
-                  self.open_notice, self.open_failed_notice):
+                  self.open_notice, self.open_failed_notice, self.restart_notice):
             lay.addWidget(n)
         self.stop_notice.action.connect(self.take_control)
         self.preempt_notice.action.connect(self.take_control)
@@ -185,6 +192,7 @@ class ConsoleWindow(QMainWindow):
         self.bridge.state.connect(self._on_state)
         self.bridge.info.connect(self._on_info)
         self.bridge.event.connect(self.events_tab.add_event)
+        self.bridge.event.connect(self._on_event)
         self.bridge.control.connect(self._on_control)
         self.bridge.stop.connect(self._on_stop)
         self.bridge.session.connect(self._on_session)
@@ -547,6 +555,11 @@ class ConsoleWindow(QMainWindow):
             return
         self._last_stop = (stop.sender_id, stop.reason, now)
         self.events_tab.add_stop(stop, stop.sender_id == self.controller.id)
+
+    def _on_event(self, ev: pb.Event) -> None:
+        if ev.code == FIRMWARE_RESTART:
+            self.restart_notice.show_text(f"The robot's controller restarted. {ev.text}")
+            self._restart_timer.start(RESTART_NOTICE_S * 1000)
 
     def _on_crash(self, record: dict) -> None:
         where = record.get("function", "?")

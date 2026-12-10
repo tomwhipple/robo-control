@@ -239,7 +239,12 @@ Event codes (`Event.code`) from the adapter:
 | `HOMED` | info | the robot reached its HOME state after a `Home` |
 | `HOME_TIMEOUT` | warning | it did not within the adapter's HOME timeout (`home_timeout_ms`; 3 s when `Info.limits` does not say) |
 
-Robot-specific codes (firmware flags, link and serial events) are listed with each adapter.
+Robot-specific codes (firmware flags, link and serial events) are listed with each adapter. One is known
+to the console by name: `FIRMWARE_RESTART` (warning), an adapter's report that the robot's own controller
+restarted (the rover's `roverd`: the firmware's clock started over, or it said it had just booted). The
+text says why and how many times (`the controller restarted (cause: external reset), restart 3 since
+roverd started`). The console shows it as a red strip above the tabs for a minute (until dismissed) and
+as an error row in the Events tab: the wheels stopped and the pan went to centre, whatever was commanded.
 
 ## 3. Robot repository
 
