@@ -16,6 +16,10 @@ SEVERITY = {pb.SEVERITY_UNSPECIFIED: ("info", 1), pb.SEVERITY_INFO: ("info", 1),
             pb.SEVERITY_WARNING: ("warning", 2), pb.SEVERITY_ERROR: ("error", 3)}
 SEV_COLOUR = {1: theme.MUTED, 2: theme.WARN, 3: theme.BAD}
 LEVEL_ROLE = Qt.ItemDataRole.UserRole + 1
+# An adapter's report that the robot's own controller restarted (the rover's roverd: the cause is in the text).
+# The wheels stopped and the pan went to centre, whatever was commanded, so it is shown as an error however
+# the adapter graded it.
+FIRMWARE_RESTART = "FIRMWARE_RESTART"
 
 
 def _time(header: pb.Header) -> str:
@@ -160,7 +164,8 @@ class EventsTab(QWidget):
 
     # -- typed entry points ------------------------------------------------------------------------
     def add_event(self, ev: pb.Event) -> None:
-        self.add(ev.header, SEVERITY.get(ev.severity, ("info", 1))[1], "robot", ev.code, ev.text)
+        level = 3 if ev.code == FIRMWARE_RESTART else SEVERITY.get(ev.severity, ("info", 1))[1]
+        self.add(ev.header, level, "robot", ev.code, ev.text)
 
     def add_stop(self, stop: pb.Stop, mine: bool) -> None:
         who = "this console" if mine else stop.sender_id

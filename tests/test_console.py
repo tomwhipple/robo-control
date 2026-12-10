@@ -5,7 +5,7 @@ import time
 import pytest
 from PyQt6.QtCore import QEvent, QPoint, QRect, Qt
 from PyQt6.QtGui import QKeyEvent
-from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.QtWidgets import QApplication, QPushButton, QWidget
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
@@ -661,6 +661,31 @@ def homes(wire, win):
 def event_codes(win):
     m = win.events_tab.model
     return [m.item(r, 3).text() for r in range(m.rowCount())]
+
+
+def test_firmware_restart_is_a_visible_notice(qtbot, wire, console):
+    """The adapter's FIRMWARE_RESTART (the rover's roverd says the controller restarted, and why) is a strip
+    over the tabs and an error row in the Events tab, with the cause; a dismiss clears the strip."""
+    assert not console.restart_notice.isVisible()
+    text = "the controller restarted (cause: external reset), restart 3 since roverd started"
+    wire.adapter._event(pb.SEVERITY_WARNING, "FIRMWARE_RESTART", text)
+    qtbot.waitUntil(console.restart_notice.isVisible, timeout=3000)
+    shown = console.restart_notice.label.text()
+    assert "controller restarted" in shown and "external reset" in shown and "restart 3" in shown
+    m = console.events_tab.model
+    rows = [r for r in range(m.rowCount()) if m.item(r, 3).text() == "FIRMWARE_RESTART"]
+    assert len(rows) == 1
+    assert m.item(rows[0], 1).text() == "error" and m.item(rows[0], 4).text() == text
+    # Other events are no notice.
+    wire.adapter._event(pb.SEVERITY_WARNING, "NO_LINK", "no telemetry for 500 ms")
+    qtbot.waitUntil(lambda: "NO_LINK" in event_codes(console), timeout=3000)
+    assert console.restart_notice.label.text() == shown
+    # A second restart replaces the text, and the strip goes away with its Dismiss button.
+    wire.adapter._event(pb.SEVERITY_WARNING, "FIRMWARE_RESTART", text.replace("restart 3", "restart 4"))
+    qtbot.waitUntil(lambda: "restart 4" in console.restart_notice.label.text(), timeout=3000)
+    dismiss = [b for b in console.restart_notice.findChildren(QPushButton) if b.text() == "Dismiss"][0]
+    qtbot.mouseClick(dismiss, Qt.MouseButton.LeftButton)
+    assert not console.restart_notice.isVisible()
 
 
 def pan_to_50(qtbot, wire, win):
