@@ -783,7 +783,7 @@ seen: `home_seen` says so), `END_BLOCKED` with "no known way home" when no floor
 does not explore to find one), or the explore run's other ends (`TIME_LIMIT`, `STOPPED_BY_PERSON`, `POSE_LOST`, ...). It is
 refused while a run is on (`REFUSAL_ALREADY_EXPLORING`). A robot may also return home at the end of an explore run it
 was set up to (rover-bot `slam_explore_return_home`): then `home_phase` is set during that part of the run and the end
-is the explore run's. Also for the console's Home layer (robo-control#124; additive): `home_map` (field 30), this map's origin is
+is the explore run's. Also for the console's Home layer (robo-control#124; additive): `home_map` (field 31; 30 is `map_unverified`), this map's origin is
 the home marker (the tape triangle's centre is map (0, 0), its point toward +x); `home_fixes`, `home_fix_age_s` and
 `home_fix_shift_m`, the home fixes applied to this map's frame, how long ago the last one was and how far it moved the pose. A
 mapper that does not publish them leaves them 0/false and the console draws no marker. `python -m robo.maprun home [--wait] [--time-limit S]` sends it; the Map tab's Mapper group has a
