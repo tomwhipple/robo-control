@@ -23,6 +23,9 @@ DEFAULT_MODEL = "qwen3.5:ctx96k"
 # gave identical replies on all 15) and holds 6.7 GB on the GPU against 8.5 GB at 98304 (docs/labeller.md, "The GPU").
 DEFAULT_NUM_CTX = 8192
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+SAME_OBJECT_PROMPT = ("Two photos of crops from a small rover's camera, taken from different places. Are they the same "
+                      "single physical object (the same box, the same chair), not just the same kind of object? "
+                      'Reply with JSON {"same": true} or {"same": false} and nothing else.')
 
 
 class Refused(ValueError):
@@ -159,6 +162,21 @@ class Ollama:
         return Answer(content=msg["content"], done_reason=str(r.get("done_reason") or ""),
                       seconds=float(r.get("total_duration", 0)) / 1e9, out_tokens=int(r.get("eval_count") or 0),
                       prompt_tokens=int(r.get("prompt_eval_count") or 0), load_s=float(r.get("load_duration", 0)) / 1e9)
+
+    def same_object(self, jpeg_a: bytes, jpeg_b: bytes, timeout_s: float = 60.0) -> bool | None:
+        """One yes/no question with two crops: are they the same physical object? None when the reply is not an answer."""
+        body = {"model": self.model, "stream": False, "think": False, "keep_alive": self.keep_alive,
+                "format": {"type": "object", "properties": {"same": {"type": "boolean"}}, "required": ["same"]},
+                "options": {"temperature": 0, "seed": self.seed, "num_predict": 40,
+                            **({"num_ctx": self.num_ctx} if self.num_ctx else {})},
+                "messages": [{"role": "user", "content": SAME_OBJECT_PROMPT,
+                              "images": [base64.b64encode(jpeg_a).decode(), base64.b64encode(jpeg_b).decode()]}]}
+        r = self._post("/api/chat", body, timeout_s)
+        try:
+            same = json.loads(r["message"]["content"])["same"]
+        except (KeyError, TypeError, ValueError):
+            return None
+        return same if isinstance(same, bool) else None
 
     def unload(self, timeout_s: float = 10.0) -> None:
         """Free the model's GPU memory now (keep_alive 0). Best effort; only this model."""

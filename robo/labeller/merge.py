@@ -13,10 +13,30 @@ object's name is the normalised label most often given to it (the longer one on 
 changes only when another label has strictly more votes. `Store.reconciled` counts the sightings that merged
 into an object whose name was written differently (the rule firing); `Store.exact` those with the same words.
 
-**Where.** A sighting merges into the nearest compatible object whose position is within
-`max(GATE_MIN_M, GATE_SIGMAS * hypot(sigma_object, sigma_sighting))`, at most `GATE_MAX_M`; each object takes at
-most one sighting per keyframe. Position and size are inverse-variance averages (a better placed sighting counts
-for more); two things of one kind closer together than the gate become one object, which is a limit of this rule.
+**Where, a sighting with no camera (the old rule, kept for callers that have none).** It merges into the nearest
+compatible object whose position is within `max(GATE_MIN_M, GATE_SIGMAS * hypot(sigma_object, sigma_sighting))`, at
+most `GATE_MAX_M`; each object takes at most one sighting per keyframe. Position and size are inverse-variance
+averages (a better placed sighting counts for more).
+
+**Where, a sighting with its camera position and bearing (the labeller's).** Geometry, appearance and names decide
+together (docs/labeller.md, "Seeing the same thing twice"; geometry.py, appearance.py):
+
+  * *Geometry.* The sighting's position and the object's are compared in units of their combined covariance
+    (anisotropic: the bearing is good, the range is not), plus a slack for the object's size: a squared distance of
+    at most `NARROW_D2` (3.5 sigma) passes, up to `MID_D2` / `WIDE_D2` (4.5 / 5.5 sigma) when the crops match by
+    features. An object never takes two sightings of one keyframe, so things seen together stay apart.
+  * *Appearance.* The sighting's crop against the object's stored views: features (SIFT, ratio test, RANSAC
+    homography; `SAME_INLIERS` = 12) or, when the features are silent, the colour signature.
+  * *Decision.* Features say same (and the names are compatible, or the inliers are `SAME_INLIERS_CONFIDENT` = 15):
+    merged *by appearance*. Features or colours say different: kept apart whatever the names. Otherwise compatible
+    names and the narrow geometry: merged *by ray*. Incompatible names with a similar colour inside the narrow
+    geometry go to the pair check (a yes/no question to the local model) when one is configured and has budget.
+  * The object's position is the intersection of its rays when it has two that cross by 8 degrees or more
+    (geometry.triangulate), else the information-form average of the single-view placements.
+
+`Store.consolidate` runs the same decision over pairs of existing objects (not co-seen in one keyframe); the older id
+survives and the other is *retired*: gone from `snapshot()` (so from `MapObjects`), never reused, listed in
+`Store.retired` with the id that took its place.
 
 **Confidence and fading.** With `hits` sightings and `misses` (keyframes that should have shown the object, by
 `in_view`, and did not name it), `n = max(0, hits - MISS_WEIGHT * misses)` and `confidence = 1 - CONF_BASE ** n`:
@@ -27,11 +47,18 @@ An object under `PUBLISH_MIN` is not published (it keeps its id, and is publishe
 """
 from __future__ import annotations
 
+import collections
+import functools
 import math
 import re
+import time
 from dataclasses import dataclass, field
+from typing import Callable
+
+import numpy as np
 
 import robo_v1_pb2 as pb
+from robo.labeller import appearance, geometry
 
 GATE_MIN_M = 0.30
 GATE_SIGMAS = 2.5
@@ -42,6 +69,16 @@ MISS_WEIGHT = 0.5
 PUBLISH_MIN = 0.15
 MAX_OBJECTS = 300
 MAX_KEYFRAME_IDS = 12
+NARROW_D2 = 3.5 ** 2          # squared Mahalanobis gate, geometry alone
+MID_D2 = 4.5 ** 2             # with features matching (12 to 14 inliers)
+WIDE_D2 = 5.5 ** 2            # with features matching confidently (15 or more)
+FEATURE_REACH_M = 1.0         # two crops that match by features (15 or more inliers; 0.7 m at 12 to 14) are one thing
+                              # if the places are this near, whatever the covariances (which are overconfident
+                              # when a pose has drifted)
+MAX_SEPARATION_M = 1.5       # whatever the covariance says, two sightings further apart than this are two things
+MAX_CANDIDATES = 5            # appearance is compared with the nearest this many objects of a compatible name ...
+MAX_OTHER_NAMES = 2           # ... and this many of other names
+CONSOLIDATE_PAIRS = 60        # appearance comparisons of one consolidation pass, at most
 
 ARTICLES = frozenset({"a", "an", "the"})
 SYNONYMS = {"carton": "box", "crate": "box", "tub": "bin", "bucket": "bin", "basket": "bin", "tote": "bin",
@@ -91,6 +128,11 @@ class Sighting:
     yaw_rad: float
     keyframe_id: int
     t_ns: int
+    # What the labeller adds: where the bearing started, the range's own sigma, what the box looked like. None: the old rule.
+    cam_x: float | None = None
+    cam_y: float | None = None
+    sigma_range_m: float = 0.0
+    view: "appearance.View | None" = None
 
 
 @dataclass
@@ -113,6 +155,18 @@ class Track:
     name: tuple[str, ...] = ()
     keyframe_ids: list[int] = field(default_factory=list)
     dirty: bool = True
+    cov: np.ndarray = field(default=None)                     # of (x, y); isotropic sigma_m**2 unless triangulated
+    fused: tuple = field(default=None)                        # (point, covariance) of the single-view average
+    rays: list = field(default_factory=list)                  # geometry.Ray, at most MAX_RAYS
+    views: list = field(default_factory=list)                 # appearance.View, at most MAX_VIEWS
+    kfs: set = field(default_factory=set)                     # every keyframe that named it
+    triangulated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.cov is None:
+            self.cov = geometry.isotropic_cov(self.sigma_m)
+        if self.fused is None:
+            self.fused = (np.array([self.x_m, self.y_m]), self.cov.copy())
 
     @property
     def confidence(self) -> float:
@@ -130,13 +184,20 @@ class Track:
 class Store:
     """The objects of one map."""
 
-    def __init__(self, map_id: str = "") -> None:
+    def __init__(self, map_id: str = "", *,
+                 pair_check: "Callable[[appearance.View, appearance.View], bool | None] | None" = None) -> None:
         self.map_id = map_id
         self.tracks: dict[int, Track] = {}
         self._next = 1
         self.reconciled = 0       # sightings merged under a differently written, compatible name
         self.exact = 0            # merged under the same words
         self.created = 0
+        self.pair_check = pair_check      # (view, view) -> same? | None when it has no budget; asked of the local model
+        self.retired: dict[int, int] = {}                  # retired id -> the id that took its place
+        self.stats: collections.Counter = collections.Counter()   # merged_by_*, kept_apart_*, triangulated, ...
+        self.paths: collections.Counter = collections.Counter()   # what the appearance said, per candidate looked at
+        self.cons_paths: collections.Counter = collections.Counter()   # the same, for consolidation's pairs
+        self.merge_ms: list[float] = []                    # per keyframe, the last 200
 
     def _gate(self, t: Track, s: Sighting) -> float:
         return min(GATE_MAX_M, max(GATE_MIN_M, GATE_SIGMAS * math.hypot(t.sigma_m, s.sigma_m)))
@@ -146,18 +207,13 @@ class Store:
         """Merge one keyframe's sightings; objects that `visible(track)` says the keyframe should have shown and
         that no sighting named take a miss. Returns {track id: "new" | "merged"} for the objects the sightings
         went to."""
+        t0 = time.monotonic()
         taken: dict[int, str] = {}
         for s in sightings:
             words = normalise(s.label)
             if not words:
                 continue
-            best, best_d = None, 0.0
-            for t in self.tracks.values():
-                if t.id in taken or not compatible(words, t.name):
-                    continue
-                d = math.hypot(t.x_m - s.x_m, t.y_m - s.y_m)
-                if d <= self._gate(t, s) and (best is None or d < best_d):
-                    best, best_d = t, d
+            best = self._best_track(s, words, taken)
             if best is None:
                 best = self._new(s, words)
                 taken[best.id] = "new"
@@ -176,22 +232,167 @@ class Store:
                 if abs(before - t.confidence) > 1e-9:
                     t.dirty = True
         self._trim()
+        self.merge_ms = (self.merge_ms + [(time.monotonic() - t0) * 1000.0])[-200:]
         return taken
+
+    # -- deciding ----------------------------------------------------------------------------------------
+    @staticmethod
+    def _sighting_cov(s: Sighting) -> np.ndarray:
+        if s.cam_x is None or s.cam_y is None:
+            return geometry.isotropic_cov(max(SIGMA_FLOOR_M, s.sigma_m))
+        r = math.hypot(s.x_m - s.cam_x, s.y_m - s.cam_y)
+        sa = max(SIGMA_FLOOR_M, math.hypot(s.sigma_range_m, s.depth_m / 4.0))
+        # a pose that has drifted (a few centimetres to a few decimetres between keyframes) moves everything it placed
+        return geometry.anisotropic_cov(s.yaw_rad, sa, geometry.perp_sigma(r)) + geometry.POSE_DRIFT_M ** 2 * np.eye(2)
+
+    @staticmethod
+    def _d2(ax: float, ay: float, ca: np.ndarray, wa: float, bx: float, by: float, cb: np.ndarray,
+            wb: float) -> tuple[float, float]:
+        """(squared distance of two estimates of one place in units of their covariances and the objects' size, the
+        plain distance in metres)."""
+        dist = math.hypot(ax - bx, ay - by)
+        if dist > MAX_SEPARATION_M:
+            return float("inf"), dist
+        slack = geometry.extent_slack(wa, wb)
+        return geometry.mahalanobis2(ax - bx, ay - by, ca + cb + slack ** 2 * np.eye(2)), dist
+
+    def _decide(self, d2: float, dist: float, names_ok: bool, v: appearance.Verdict, ask,
+                counts: collections.Counter, prefix: str) -> tuple[str, tuple] | None:
+        """Whether two things are one: (path, rank) to merge, None to keep apart (module docstring)."""
+        counts[v.kind] += 1
+        kind = v.kind
+        if kind == appearance.FEATURES_SAME:
+            need = appearance.SAME_INLIERS if names_ok else appearance.SAME_INLIERS_CONFIDENT
+            confident = v.inliers >= appearance.SAME_INLIERS_CONFIDENT
+            limit = WIDE_D2 if confident else MID_D2
+            reach = FEATURE_REACH_M if confident else FEATURE_REACH_M * 0.7
+            if v.inliers >= need and (d2 <= limit or dist <= reach):
+                return "appearance", (0, -v.inliers, d2)
+            if names_ok and d2 <= NARROW_D2:
+                return "ray", (1, d2, 0)
+            return None
+        if kind in (appearance.FEATURES_DIFFERENT, appearance.COLOUR_DIFF):
+            if names_ok and d2 <= NARROW_D2:
+                self.stats[prefix + "kept_apart_by_appearance"] += 1
+            return None
+        if d2 > NARROW_D2:
+            return None
+        if kind == appearance.NEUTRAL and v.colour > appearance.COLOUR_NEUTRAL_MAX:
+            if names_ok:
+                self.stats[prefix + "kept_apart_by_colour"] += 1
+            return None
+        if names_ok:
+            return "ray", (1, d2, 0)
+        if kind == appearance.COLOUR_SIMILAR and ask is not None:
+            got = ask()
+            if got is True:
+                counts["model_same"] += 1
+                return "model", (0.5, d2, 0)
+            counts["model_different" if got is False else "model_skipped"] += 1
+        return None
+
+    def _best_track(self, s: Sighting, words: tuple[str, ...], taken: dict[int, str]) -> Track | None:
+        if s.cam_x is None or s.cam_y is None:        # the old rule
+            best, best_d = None, 0.0
+            for t in self.tracks.values():
+                if t.id in taken or not compatible(words, t.name):
+                    continue
+                d = math.hypot(t.x_m - s.x_m, t.y_m - s.y_m)
+                if d <= self._gate(t, s) and (best is None or d < best_d):
+                    best, best_d = t, d
+            if best is not None:
+                self.stats["merged_by_position"] += 1
+            return best
+        cs = self._sighting_cov(s)
+        cands = []
+        for t in self.tracks.values():
+            if t.id in taken or s.keyframe_id in t.kfs:
+                continue
+            d2, dist = self._d2(t.x_m, t.y_m, t.cov, t.width_m, s.x_m, s.y_m, cs, s.width_m)
+            if d2 <= WIDE_D2 or dist <= FEATURE_REACH_M:
+                cands.append((d2, dist, t, compatible(words, t.name)))
+        # The nearest in metres, not in sigmas (an object with a wide covariance is "near" everything): up to
+        # MAX_CANDIDATES with compatible names, and a few with other names (only a confident match joins those).
+        cands.sort(key=lambda c: c[1])
+        cands = ([c for c in cands if c[3]][:MAX_CANDIDATES] + [c for c in cands if not c[3]][:MAX_OTHER_NAMES])
+        accepted = []
+        for d2, dist, t, names_ok in cands:
+            v = appearance.compare(s.view, t.views)
+            ask = None
+            if self.pair_check is not None and s.view is not None and t.views:
+                ask = functools.partial(self.pair_check, s.view, v.best or t.views[-1])
+            got = self._decide(d2, dist, names_ok, v, ask, self.paths, "")
+            if got is not None:
+                accepted.append((got[1], got[0], t))
+        if not accepted:
+            return None
+        accepted.sort(key=lambda a: a[0])
+        _, path, t = accepted[0]
+        self.stats["merged_by_" + path] += 1
+        return t
+
+    def _refit(self, t: Track) -> None:
+        """Position from the rays when they pin it down, else from the single-view average."""
+        point, cov = t.fused
+        fix = geometry.triangulate(t.rays, float(point[0]), float(point[1]), geometry.sigma_of(cov))
+        if fix is not None:
+            t.x_m, t.y_m, t.cov = fix
+            if not t.triangulated:
+                self.stats["triangulated"] += 1
+            t.triangulated = True
+        else:
+            t.x_m, t.y_m, t.cov = float(point[0]), float(point[1]), cov
+            t.triangulated = False
+        t.sigma_m = max(SIGMA_FLOOR_M, geometry.sigma_of(t.cov))
+
+    def _take_view(self, t: Track, s: Sighting) -> None:
+        if s.view is None:
+            return
+        v = s.view
+        v._sift_inliers.clear()
+        gap = min((appearance._angle_gap(appearance.azimuth(v, t.x_m, t.y_m), appearance.azimuth(o, t.x_m, t.y_m))
+                   for o in t.views), default=math.pi)
+        if gap < appearance.MIN_AZIMUTH_GAP_RAD and len(t.views) >= appearance.MAX_VIEWS:
+            near = min(t.views, key=lambda o: appearance._angle_gap(appearance.azimuth(v, t.x_m, t.y_m),
+                                                                    appearance.azimuth(o, t.x_m, t.y_m)))
+            if v.area <= near.area:
+                return
+        t.views.append(v)
+        t.views = appearance.keep_diverse(t.views, t.x_m, t.y_m)
 
     def _new(self, s: Sighting, words: tuple[str, ...]) -> Track:
         t = Track(id=self._next, x_m=s.x_m, y_m=s.y_m, sigma_m=max(SIGMA_FLOOR_M, s.sigma_m), width_m=s.width_m,
                   depth_m=s.depth_m, height_m=s.height_m, yaw_rad=s.yaw_rad, first_seen_ns=s.t_ns,
                   last_seen_ns=s.t_ns, hits=1, names={words: 1}, name_order=[words], name=words,
-                  display={words: " ".join(s.label.lower().split())}, keyframe_ids=[s.keyframe_id])
+                  display={words: " ".join(s.label.lower().split())}, keyframe_ids=[s.keyframe_id],
+                  kfs={s.keyframe_id})
+        if s.cam_x is not None and s.cam_y is not None:
+            t.cov = self._sighting_cov(s)
+            t.fused = (np.array([s.x_m, s.y_m]), t.cov.copy())
+            t.sigma_m = max(SIGMA_FLOOR_M, geometry.sigma_of(t.cov))
+            t.rays = [geometry.Ray(s.cam_x, s.cam_y, s.yaw_rad, max(SIGMA_FLOOR_M, s.sigma_range_m), s.keyframe_id)]
+            if s.view is not None:
+                t.views = [s.view]
         self._next += 1
         self.tracks[t.id] = t
         return t
 
     def _merge(self, t: Track, s: Sighting, words: tuple[str, ...]) -> None:
-        wo, wn = 1.0 / t.sigma_m ** 2, 1.0 / max(SIGMA_FLOOR_M, s.sigma_m) ** 2
-        t.x_m = (wo * t.x_m + wn * s.x_m) / (wo + wn)
-        t.y_m = (wo * t.y_m + wn * s.y_m) / (wo + wn)
-        t.sigma_m = max(SIGMA_FLOOR_M, 1.0 / math.sqrt(wo + wn))
+        if s.cam_x is None or s.cam_y is None:
+            wo, wn = 1.0 / t.sigma_m ** 2, 1.0 / max(SIGMA_FLOOR_M, s.sigma_m) ** 2
+            t.x_m = (wo * t.x_m + wn * s.x_m) / (wo + wn)
+            t.y_m = (wo * t.y_m + wn * s.y_m) / (wo + wn)
+            t.sigma_m = max(SIGMA_FLOOR_M, 1.0 / math.sqrt(wo + wn))
+            t.cov = geometry.isotropic_cov(t.sigma_m)
+            t.fused = (np.array([t.x_m, t.y_m]), t.cov.copy())
+        else:
+            p, c = geometry.fuse(t.fused[0], t.fused[1], np.array([s.x_m, s.y_m]), self._sighting_cov(s))
+            t.fused = (p, c)
+            t.rays = geometry.thin_rays(t.rays + [geometry.Ray(s.cam_x, s.cam_y, s.yaw_rad,
+                                                                max(SIGMA_FLOOR_M, s.sigma_range_m), s.keyframe_id)])
+            self._refit(t)
+            self._take_view(t, s)
+        t.kfs.add(s.keyframe_id)
         n = t.hits
         t.width_m = (t.width_m * n + s.width_m) / (n + 1)
         t.depth_m = (t.depth_m * n + s.depth_m) / (n + 1)
@@ -209,6 +410,93 @@ class Store:
             t.keyframe_ids.append(s.keyframe_id)
             del t.keyframe_ids[:-MAX_KEYFRAME_IDS]
         t.dirty = True
+
+    # -- consolidating what is there ---------------------------------------------------------------------
+    def _pair_verdict(self, a: Track, b: Track) -> appearance.Verdict:
+        """b's views against a's: the strongest thing any pair of them says."""
+        verdicts = [appearance.compare(vb, a.views) for vb in b.views] if a.views else []
+        same = [v for v in verdicts if v.kind == appearance.FEATURES_SAME]
+        if same:
+            return max(same, key=lambda v: v.inliers)
+        for kind in (appearance.FEATURES_DIFFERENT,):
+            for v in verdicts:
+                if v.kind == kind:
+                    return v
+        real = [v for v in verdicts if v.kind != appearance.NO_CROP]
+        if real and all(v.kind == appearance.COLOUR_DIFF for v in real):
+            return real[0]
+        for v in real:
+            if v.kind == appearance.COLOUR_SIMILAR:
+                return v
+        return real[0] if real else appearance.Verdict(appearance.NO_CROP)
+
+    def consolidate(self, max_pairs: int = CONSOLIDATE_PAIRS) -> list[tuple[int, int]]:
+        """Merge pairs of existing objects that match by the rule for sightings (module docstring). The older id
+        survives; returns [(survivor, retired)]. Two objects named by one keyframe are never merged. At most
+        `max_pairs` pairs are compared by appearance in one pass (the nearest first)."""
+        self.stats["consolidation_passes"] += 1
+        tracks = sorted(self.tracks.values(), key=lambda t: t.id)
+        pairs = []
+        for i, a in enumerate(tracks):
+            for b in tracks[i + 1:]:
+                if a.kfs & b.kfs:
+                    continue
+                d2, dist = self._d2(a.x_m, a.y_m, a.cov, a.width_m, b.x_m, b.y_m, b.cov, b.width_m)
+                if d2 <= WIDE_D2 or dist <= FEATURE_REACH_M:
+                    pairs.append((dist, a.id, b.id))
+        pairs.sort()
+        done: list[tuple[int, int]] = []
+        for d2, ia, ib in pairs[:max_pairs]:
+            a, b = self.tracks.get(ia), self.tracks.get(ib)
+            if a is None or b is None or (a.kfs & b.kfs):
+                continue
+            d2, dist = self._d2(a.x_m, a.y_m, a.cov, a.width_m, b.x_m, b.y_m, b.cov, b.width_m)
+            v = self._pair_verdict(a, b)
+            ask = None
+            if self.pair_check is not None and a.views and b.views:
+                ask = functools.partial(self.pair_check, b.views[-1], a.views[-1])
+            got = self._decide(d2, dist, compatible(b.name, a.name), v, ask, self.cons_paths, "consolidation_")
+            if got is not None:
+                self.stats["consolidated_by_" + got[0]] += 1
+                self._absorb(a, b)
+                done.append((a.id, b.id))
+        return done
+
+    def _absorb(self, a: Track, b: Track) -> None:
+        """Fold b into a (a is the older id) and retire b."""
+        n = a.hits + b.hits
+        a.width_m = (a.width_m * a.hits + b.width_m * b.hits) / n
+        a.depth_m = (a.depth_m * a.hits + b.depth_m * b.hits) / n
+        heights = [(t.height_m, t.hits) for t in (a, b) if t.height_m > 0]
+        a.height_m = sum(h * k for h, k in heights) / sum(k for _, k in heights) if heights else 0.0
+        a.yaw_rad = a.yaw_rad if a.last_seen_ns >= b.last_seen_ns else b.yaw_rad
+        a.hits = n
+        a.misses = min(a.misses, b.misses)
+        a.first_seen_ns = min(a.first_seen_ns, b.first_seen_ns)
+        a.last_seen_ns = max(a.last_seen_ns, b.last_seen_ns)
+        for w in b.name_order:
+            if w not in a.names:
+                a.name_order.append(w)
+                a.display[w] = b.display[w]
+            a.names[w] = a.names.get(w, 0) + b.names[w]
+        a.name = a.best_name()
+        a.keyframe_ids = sorted(set(a.keyframe_ids) | set(b.keyframe_ids))[-MAX_KEYFRAME_IDS:]
+        a.kfs |= b.kfs
+        a.fused = geometry.fuse(a.fused[0], a.fused[1], b.fused[0], b.fused[1])
+        a.rays = geometry.thin_rays(a.rays + b.rays)
+        self._refit(a)
+        a.views = appearance.keep_diverse(a.views + b.views, a.x_m, a.y_m)
+        a.dirty = True
+        del self.tracks[b.id]
+        self.retired[b.id] = a.id
+        self.stats["tracks_consolidated"] += 1
+
+    def memory(self) -> dict[str, int]:
+        """What the views hold: their number and bytes (crop JPEGs, features, colours), the rays' number."""
+        views = [v for t in self.tracks.values() for v in t.views]
+        return {"views": len(views), "view_bytes": sum(v.nbytes for v in views),
+                "rays": sum(len(t.rays) for t in self.tracks.values()),
+                "triangulated_now": sum(1 for t in self.tracks.values() if t.triangulated)}
 
     def _trim(self) -> None:
         if len(self.tracks) <= MAX_OBJECTS:

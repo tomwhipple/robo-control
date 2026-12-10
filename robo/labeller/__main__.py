@@ -23,6 +23,11 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--robot", action="append", default=[], metavar="ID",
                     help="label only this robot's keyframes (repeatable; default: every robot)")
     ap.add_argument("--queue", type=int, default=8, help="keyframes kept waiting; the oldest beyond it is dropped")
+    ap.add_argument("--no-appearance", action="store_true",
+                    help="merge by position and name only (the old rule): no crops kept, no features, no rays")
+    ap.add_argument("--pair-check-per-min", type=int, default=0, metavar="N",
+                    help="ask the model at most N times a minute whether two crops show one object, for the pairs the "
+                         "features leave undecided (default 0: off)")
     return ap
 
 
@@ -37,7 +42,8 @@ def main(argv: list[str] | None = None) -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     settings = Settings(host=args.host, model=args.model, num_ctx=args.num_ctx, keep_alive=args.keep_alive,
-                        queue_max=args.queue, robots=frozenset(args.robot) or None)
+                        queue_max=args.queue, robots=frozenset(args.robot) or None,
+                        appearance=not args.no_appearance, pair_check_per_min=args.pair_check_per_min)
     bus = robo_bus.Bus()
     labeller = Labeller(bus, settings).start()
     stop.wait()
