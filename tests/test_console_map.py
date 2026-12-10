@@ -203,7 +203,7 @@ def test_pan_zoom_and_follow(qtbot, tab, run):
     qtbot.mouseMove(c, end)
     qtbot.mouseRelease(c, Qt.MouseButton.LeftButton, pos=end)
     assert not c.follow and not tab.follow_box.isChecked()          # dragging the view lets go of the robot
-    assert c.centre[0] < 2.2
+    assert c.centre[1] < 1.1             # (the default view has map +y to the right, so a drag right moves the centre's y)
     tab.fit_button.click()
     assert c.auto_fit and c.scale == pytest.approx(s0, rel=0.3)
 
@@ -556,3 +556,26 @@ def test_the_robots_cameras_reach_the_inset_and_the_choice_is_kept(qtbot, wire, 
         win.shutdown()
         win.deleteLater()
         src.close()
+
+
+def test_the_map_orientation_is_kept_per_robot(qtbot, wire, tmp_path, monkeypatch):
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
+
+    def window(settings):
+        return ConsoleWindow(wire.description, wire.bus(), label="test console", pad_backend=FakePadBackend(),
+                             settings=settings, usb_scanner=UsbScanner(enabled=False))
+
+    win = window(Settings("rover", tmp_path / "cfg"))
+    try:
+        assert win.map_tab.canvas.orientation == "down"                 # the default
+        win.map_tab.orientation_combo.setCurrentIndex(win.map_tab.orientation_combo.findData("left"))
+        assert Settings("rover", tmp_path / "cfg").get("map_orientation") == "left"
+    finally:
+        win.shutdown()
+        win.deleteLater()
+    win = window(Settings("rover", tmp_path / "cfg"))
+    try:
+        assert win.map_tab.canvas.orientation == "left" and win.map_tab.orientation_combo.currentData() == "left"
+    finally:
+        win.shutdown()
+        win.deleteLater()

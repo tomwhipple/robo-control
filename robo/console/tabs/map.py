@@ -12,9 +12,9 @@ from __future__ import annotations
 import math
 import time
 
-from PyQt6.QtCore import QPointF, QRect, QRectF, QStringListModel, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRect, QRectF, QStringListModel, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF, QTransform
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QToolTip, QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
                              QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
@@ -98,6 +98,15 @@ class TileAtlas:
     def origin_m(self) -> tuple[float, float]:
         """The map position of the image's top-left corner."""
         return self.tx0 * self.n * self.cell_m, (self.ty1 + 1) * self.n * self.cell_m
+
+
+# Where the map's +x points on the screen, and so (a quarter turn, never a mirror) where +y points: the screen's unit
+# vectors (x right, y down) of the map's +x and +y axes. A map begun at home facing south has +x south, +y east, so
+# "down" puts north up and east right.
+ORIENTATIONS = {"down": ((0, 1), (1, 0)), "right": ((1, 0), (0, -1)), "up": ((0, -1), (-1, 0)), "left": ((-1, 0), (0, 1))}
+DEFAULT_ORIENTATION = "down"
+ORIENTATION_LABELS = {"down": "down (north up from home)", "right": "right", "up": "up", "left": "left"}
+SOUTH_NOTE = "North is drawn for a map begun at home, facing south."
 
 
 def nice_step(target_m: float) -> float:
@@ -259,6 +268,7 @@ class MapCanvas(QWidget):
         self.atlas = TileAtlas()
         self.layers = frozenset(DEFAULT_LAYERS)
         self.scale = 80.0
+        self.orientation = DEFAULT_ORIENTATION
         self.centre = (0.0, 0.0)
         self.auto_fit = True
         self.follow = False
@@ -281,13 +291,31 @@ class MapCanvas(QWidget):
         self.inset.hide()
 
     # -- the view ---------------------------------------------------------------------------------------
+    def set_orientation(self, orientation: str) -> None:
+        if orientation not in ORIENTATIONS:
+            orientation = DEFAULT_ORIENTATION
+        if orientation != self.orientation:
+            self.orientation = orientation
+            if self.auto_fit and not self.follow:
+                self.fit()
+            self.update()
+
+    # The one pair every drawing and every pick goes through, and the screen angle of a map heading.
     def to_screen(self, x: float, y: float) -> QPointF:
-        return QPointF(self.width() / 2 + (x - self.centre[0]) * self.scale,
-                       self.height() / 2 - (y - self.centre[1]) * self.scale)
+        (ax, ay), (bx, by) = ORIENTATIONS[self.orientation]
+        dx, dy = (x - self.centre[0]) * self.scale, (y - self.centre[1]) * self.scale
+        return QPointF(self.width() / 2 + dx * ax + dy * bx, self.height() / 2 + dx * ay + dy * by)
 
     def to_map(self, p: QPointF) -> tuple[float, float]:
-        return (self.centre[0] + (p.x() - self.width() / 2) / self.scale,
-                self.centre[1] - (p.y() - self.height() / 2) / self.scale)
+        (ax, ay), (bx, by) = ORIENTATIONS[self.orientation]
+        sx, sy = (p.x() - self.width() / 2) / self.scale, (p.y() - self.height() / 2) / self.scale
+        return self.centre[0] + sx * ax + sy * ay, self.centre[1] + sx * bx + sy * by      # a rotation: the transpose
+
+    def screen_deg(self, yaw_rad: float) -> float:
+        """A map heading as a QPainter.rotate() angle (degrees, clockwise on the screen, 0 = screen right)."""
+        (ax, ay), (bx, by) = ORIENTATIONS[self.orientation]
+        return math.degrees(math.atan2(math.cos(yaw_rad) * ay + math.sin(yaw_rad) * by,
+                                       math.cos(yaw_rad) * ax + math.sin(yaw_rad) * bx))
 
     def fit(self) -> None:
         """Frame everything known (the grid, the stations, the robot)."""
@@ -295,6 +323,8 @@ class MapCanvas(QWidget):
         if b is None or self.width() < 20:
             return
         w, h = max(b[2] - b[0], 0.5), max(b[3] - b[1], 0.5)
+        if ORIENTATIONS[self.orientation][0][0] == 0:        # map x runs along the screen's height
+            w, h = h, w
         margin = 0.92
         self.scale = min(MAX_SCALE, max(MIN_SCALE, min(self.width() * margin / w, self.height() * margin / h)))
         self.centre = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
@@ -357,7 +387,8 @@ class MapCanvas(QWidget):
             return
         self._dragged = True
         self._user_moved(pan=True)
-        self.centre = (self.centre[0] - d.x() / self.scale, self.centre[1] + d.y() / self.scale)
+        was, now = self.to_map(self._press), self.to_map(ev.position())      # the map point under the mouse stays
+        self.centre = (self.centre[0] + was[0] - now[0], self.centre[1] + was[1] - now[1])
         self._press = ev.position()
         self.update()
 
@@ -416,6 +447,7 @@ class MapCanvas(QWidget):
         self._robot(p)
         self._scale_bar(p)
         self._legend(p)
+        self._compass(p)
         if self.model.pose is None and not self.model.tiles:
             p.setPen(theme.qc(theme.MUTED))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "waiting for the robot's pose and map")
@@ -423,15 +455,14 @@ class MapCanvas(QWidget):
 
     def _grid(self, p: QPainter) -> None:
         step = nice_step(60.0 / self.scale)
-        x0, y1 = self.to_map(QPointF(0, 0))
-        x1, y0 = self.to_map(QPointF(self.width(), self.height()))
+        corners = [self.to_map(QPointF(a, b)) for a in (0, self.width()) for b in (0, self.height())]
+        x0, x1 = min(c[0] for c in corners), max(c[0] for c in corners)
+        y0, y1 = min(c[1] for c in corners), max(c[1] for c in corners)
         p.setPen(QPen(theme.qc("#1c2029"), 1))
         for i in range(math.floor(x0 / step), math.ceil(x1 / step) + 1):
-            a = self.to_screen(i * step, 0).x()
-            p.drawLine(QPointF(a, 0), QPointF(a, self.height()))
+            p.drawLine(self.to_screen(i * step, y0), self.to_screen(i * step, y1))
         for j in range(math.floor(y0 / step), math.ceil(y1 / step) + 1):
-            b = self.to_screen(0, j * step).y()
-            p.drawLine(QPointF(0, b), QPointF(self.width(), b))
+            p.drawLine(self.to_screen(x0, j * step), self.to_screen(x1, j * step))
         o = self.to_screen(0, 0)                                 # the origin: where the map began
         p.setPen(QPen(theme.qc("#2b3140"), 1.5))
         p.drawLine(QPointF(o.x() - 7, o.y()), QPointF(o.x() + 7, o.y()))
@@ -444,15 +475,17 @@ class MapCanvas(QWidget):
         ox, oy = self.atlas.origin_m()
         top_left = self.to_screen(ox, oy)
         k = self.atlas.cell_m * self.scale
+        (ax, ay), (bx, by) = ORIENTATIONS[self.orientation]
         p.save()
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, k < 1.0)
-        p.setTransform(QTransform().translate(top_left.x(), top_left.y()).scale(k, k))
+        # image column u is map +x, image row v is map -y
+        p.setTransform(QTransform(k * ax, k * ay, -k * bx, -k * by, top_left.x(), top_left.y()))
         p.drawImage(0, 0, img)
         p.restore()
 
     def _rect_on_screen(self, r: mapcontrol.Rect) -> QRectF:
         a, b = self.to_screen(r[0], r[3]), self.to_screen(r[2], r[1])
-        return QRectF(a, b)
+        return QRectF(a, b).normalized()
 
     def _off_limits(self, p: QPainter) -> None:
         """The rectangles the robot keeps out of (solid, hatched), a list sent and not answered yet (dashed, in place of
@@ -505,7 +538,7 @@ class MapCanvas(QWidget):
             sel = o.id in (self.selected, self.hovered)
             p.save()
             p.translate(c)
-            p.rotate(-math.degrees(o.yaw_rad))
+            p.rotate(self.screen_deg(o.yaw_rad))
             p.setPen(QPen(theme.qc(OBJECT_COLOUR), 3 if sel else 1.5, Qt.PenStyle.SolidLine if o.height_m else
                           Qt.PenStyle.DotLine))
             p.setBrush(theme.qc(OBJECT_COLOUR, 55 if sel else 25))
@@ -534,7 +567,7 @@ class MapCanvas(QWidget):
         colour = theme.SIM if self.simulated else LAB_COLOUR
         p.save()
         p.translate(c)
-        p.rotate(-math.degrees(yaw))
+        p.rotate(self.screen_deg(yaw))
         p.setPen(QPen(theme.qc(colour), 2, Qt.PenStyle.DashLine))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(QPointF(0, 0), r, r)
@@ -555,7 +588,7 @@ class MapCanvas(QWidget):
         colour = theme.BAD if lost else theme.OK
         p.save()
         p.translate(c)
-        p.rotate(-math.degrees(mp.yaw_rad))
+        p.rotate(self.screen_deg(mp.yaw_rad))
         p.setPen(QPen(theme.qc("#0d0f12"), 1.5))
         p.setBrush(theme.qc(colour, 170))
         p.drawEllipse(QPointF(0, 0), r, r)
@@ -569,7 +602,7 @@ class MapCanvas(QWidget):
             major, minor = 2 * ell[0] * self.scale, 2 * ell[1] * self.scale
             p.save()
             p.translate(c)
-            p.rotate(-math.degrees(ang))
+            p.rotate(self.screen_deg(ang))
             p.setPen(QPen(theme.qc(theme.WARN), 1.5))
             p.setBrush(theme.qc(theme.WARN, 60))
             p.drawEllipse(QPointF(0, 0), max(major, 3.0), max(minor, 3.0))
@@ -578,7 +611,7 @@ class MapCanvas(QWidget):
     def _cone(self, p: QPainter, cone) -> None:
         o = self.to_screen(cone.x, cone.y)
         reach = cone.reach_m * self.scale
-        deg = math.degrees(cone.yaw)
+        deg = -self.screen_deg(cone.yaw)               # arcTo counts degrees anticlockwise on the screen
         half = math.degrees(cone.half_angle)
         rect = QRectF(o.x() - reach, o.y() - reach, 2 * reach, 2 * reach)
         path = QPainterPath(o)
@@ -622,6 +655,38 @@ class MapCanvas(QWidget):
             p.setPen(theme.qc(theme.TEXT))
             p.drawText(QPointF(x + 24, yy + 9), text)
 
+    def _compass_rect(self) -> QRectF:
+        return QRectF(10, 10, 48, 48)
+
+    def event(self, ev) -> bool:
+        if ev.type() == QEvent.Type.ToolTip:
+            QToolTip.showText(ev.globalPos(), SOUTH_NOTE if self._compass_rect().contains(QPointF(ev.pos())) else "", self)
+            return True
+        return super().event(ev)
+
+    def _compass(self, p: QPainter) -> None:
+        """An arrow to north, with an N: north is map -x for a map begun at home facing south (SOUTH_NOTE)."""
+        (ax, ay), _ = ORIENTATIONS[self.orientation]
+        r = self._compass_rect()
+        c = r.center()
+        p.setPen(QPen(theme.qc(theme.BORDER), 1))
+        p.setBrush(theme.qc(theme.PANEL, 215))
+        p.drawRoundedRect(r, 5, 5)
+        n = QPointF(-ax, -ay)                                     # screen direction of north
+        tail, tip = c - n * 7, c + n * 7
+        p.setPen(QPen(theme.qc(theme.TEXT), 2))
+        p.drawLine(tail, tip)
+        side = QPointF(-n.y(), n.x())
+        p.setBrush(theme.qc(theme.TEXT))
+        p.drawPolygon(QPolygonF([tip + n * 3, tip - n * 4 + side * 4, tip - n * 4 - side * 4]))
+        f = p.font()
+        f.setPixelSize(12)
+        f.setBold(True)
+        p.setFont(f)
+        at = c + n * 17                                           # the N, beyond the tip
+        p.setPen(theme.qc(theme.WARN))
+        p.drawText(QRectF(at.x() - 6, at.y() - 6, 12, 12), Qt.AlignmentFlag.AlignCenter, "N")
+
     def _scale_bar(self, p: QPainter) -> None:
         step = nice_step(80.0 / self.scale)
         px = step * self.scale
@@ -647,12 +712,14 @@ class MapTab(QWidget):
     first_data = pyqtSignal()           # the robot published a pose or a map: the window shows the tab
     full_requested = pyqtSignal()       # the tiles show a gap: ask the robot for the whole map
     command_requested = pyqtSignal(object)   # a MapCommand for the robot's mapper (the window sends it on the bus)
-    camera_inset_changed = pyqtSignal(object)   # {"shown": bool, "camera": name}: the window keeps it in the settings
+    orientation_changed = pyqtSignal(str)       # where map +x points on the screen: the window keeps it in the settings
+    camera_inset_changed = pyqtSignal(object)  # {"shown": bool, "camera": name}: the window keeps it in the settings
 
     def __init__(self, description: RobotDescription, parent: QWidget | None = None,
-                 clock=time.monotonic, camera_inset: dict | None = None) -> None:
+                 clock=time.monotonic, camera_inset: dict | None = None, orientation: str | None = None) -> None:
         super().__init__(parent)
         self.d = description
+        self._orientation = orientation if orientation in ORIENTATIONS else DEFAULT_ORIENTATION
         inset = camera_inset if isinstance(camera_inset, dict) else {}
         self._inset_camera = str(inset.get("camera", ""))
         self.cameras: dict[str, CameraView] = {}
@@ -795,6 +862,24 @@ class MapTab(QWidget):
         self.fit_button.clicked.connect(self._fit)
         vl.addWidget(self.fit_button)
         vv.addLayout(vl)
+        ol = QVBoxLayout()
+        ol.setSpacing(2)
+        olabel = QLabel("Map +x points:")
+        self.orientation_combo = QComboBox()
+        for key, text in ORIENTATION_LABELS.items():
+            self.orientation_combo.addItem(text, key)
+        tip = ("Which way the map's +x axis points on the screen. " + SOUTH_NOTE + " (A map begun there has +x south and "
+               "+y east.)")
+        olabel.setToolTip(tip)
+        self.orientation_combo.setToolTip(tip)
+        self.orientation_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.orientation_combo.setMinimumContentsLength(8)
+        self.orientation_combo.setCurrentIndex(max(0, self.orientation_combo.findData(self._orientation)))
+        self.canvas.set_orientation(self._orientation)
+        self.orientation_combo.currentIndexChanged.connect(self._orientation_changed)
+        ol.addWidget(olabel)
+        ol.addWidget(self.orientation_combo)
+        vv.addLayout(ol)
         cl = QHBoxLayout()
         self.camera_box = QCheckBox("Camera")
         self.camera_box.setChecked(bool(inset.get("shown", False)))
@@ -1259,6 +1344,11 @@ class MapTab(QWidget):
             self.canvas.auto_fit = False
             self.canvas.follow_pose()
         self.canvas.update()
+
+    def _orientation_changed(self, _i: int) -> None:
+        key = self.orientation_combo.currentData()
+        self.canvas.set_orientation(key)
+        self.orientation_changed.emit(key)
 
     def _sync_follow(self) -> None:
         if self.follow_box.isChecked() and not self.canvas.follow:
