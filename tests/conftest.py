@@ -18,6 +18,8 @@ os.environ.setdefault("ROBO_SESSIONS_DIR", os.path.join(_scratch, "sessions"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # The New Connection dialog's multicast discovery stays off the network: tests reach fake adapters by endpoint.
 os.environ["ROBO_DISCOVERY"] = "0"
+# The console's fallback to the lab server's keyframe mirror stays off the network (http://mira:7453 by default).
+os.environ["ROBO_KEYFRAME_MIRROR"] = ""
 # A lab server endpoint of the operator's environment is never connected to.
 for _var in ("ROBO_LAB_SERVER", "ROBO_DISCOVERY_SCOUTING"):
     os.environ.pop(_var, None)

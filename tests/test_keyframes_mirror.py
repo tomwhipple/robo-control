@@ -1,0 +1,478 @@
+"""The keyframe mirror (robo/keyframes, robo-control#125): the store, the read-only HTTP side and its refusals, and
+the follower that fetches each announced keyframe from the rover."""
+import io
+import json
+import os
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+from PIL import Image
+
+import robo_v1_pb2 as pb
+from robo import bus as robo_bus
+from robo.keyframes import server as server_mod
+from robo.keyframes import service as service_mod
+from robo.keyframes.server import Server
+from robo.keyframes.service import FetchError, Follower, check_url, fetch_jpeg
+from robo.keyframes.store import Store, is_jpeg, valid_names
+from robo.testing.wire import Wire
+
+pytestmark = pytest.mark.timeout(60)
+
+
+def jpeg(colour=(200, 30, 30), size=(64, 48)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, colour).save(buf, "JPEG")
+    return buf.getvalue()
+
+
+GOOD = jpeg()
+
+
+def pulled(maps, map_id, n, data=GOOD):
+    d = maps / map_id / "objects"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"kf-{n:06d}.jpg").write_bytes(data)
+
+
+@pytest.fixture
+def roots(tmp_path):
+    return tmp_path / "store", tmp_path / "maps"
+
+
+@pytest.fixture
+def store(roots):
+    return Store(*roots)
+
+
+@pytest.fixture
+def srv(store):
+    s = Server(("127.0.0.1", 0), store, lambda: {"waiting": 0})
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    s.base = f"http://127.0.0.1:{s.server_address[1]}"
+    yield s
+    s.shutdown()
+    s.server_close()
+
+
+def raw(srv, request: bytes, wait=2.0) -> tuple[int, dict, bytes]:
+    """Send the bytes as they are (a client library would tidy a hostile path) and read the whole answer."""
+    with socket.create_connection(srv.server_address, timeout=wait) as c:
+        data = b""
+        try:
+            c.sendall(request)
+            while chunk := c.recv(65536):
+                data += chunk
+        except OSError:
+            pass
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    code = int(lines[0].split()[1]) if lines and len(lines[0].split()) > 1 else 0
+    return code, dict(ln.split(": ", 1) for ln in lines[1:] if ": " in ln), body
+
+
+def get(srv, path: str, method="GET"):
+    return raw(srv, f"{method} {path} HTTP/1.0\r\nHost: x\r\n\r\n".encode("latin-1"))
+
+
+# -- the store --------------------------------------------------------------------------------------------
+def test_a_jpeg_is_kept_whole_and_found(store, roots):
+    assert store.put("rover", "map-1", 12, GOOD)
+    assert (roots[0] / "rover" / "map-1" / "12.jpg").read_bytes() == GOOD
+    assert not list((roots[0] / "rover" / "map-1").glob(".*")), "no temporary file is left"
+    assert store.has("rover", "map-1", 12) and not store.has("rover", "map-1", 13)
+    assert store.ids("rover", "map-1") == [12]
+
+
+def test_what_is_not_a_whole_jpeg_is_never_written(store, roots):
+    for bad in (b"", b"<html>no</html>", GOOD[:-20], GOOD[:100], b"\xff\xd8\xff" + b"x" * 50 + b"\xff\xd9"):
+        assert not is_jpeg(bad)
+        assert not store.put("rover", "map-1", 1, bad)
+    assert not (roots[0] / "rover").exists()
+
+
+def test_a_good_file_is_not_overwritten_but_a_bad_one_is_replaced(store, roots):
+    assert store.put("rover", "m", 1, GOOD)
+    other = jpeg((10, 200, 10))
+    assert not store.put("rover", "m", 1, other)
+    assert (roots[0] / "rover" / "m" / "1.jpg").read_bytes() == GOOD
+    (roots[0] / "rover" / "m" / "2.jpg").write_bytes(GOOD[:50])        # a torn file from some crash
+    assert store.put("rover", "m", 2, other)
+    assert (roots[0] / "rover" / "m" / "2.jpg").read_bytes() == other
+
+
+def test_a_failed_write_leaves_the_old_file_and_no_part_file(store, roots, monkeypatch):
+    (roots[0] / "rover" / "m").mkdir(parents=True)
+    (roots[0] / "rover" / "m" / "2.jpg").write_bytes(GOOD[:50])
+    monkeypatch.setattr("robo.keyframes.store.os.replace", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        store.put("rover", "m", 2, GOOD)
+    assert (roots[0] / "rover" / "m" / "2.jpg").read_bytes() == GOOD[:50]
+    assert not list((roots[0] / "rover" / "m").glob(".*"))
+
+
+def test_the_pulled_maps_are_the_second_place_to_look(store, roots):
+    pulled(roots[1], "map-9", 5)
+    pulled(roots[1], "map-9", 6, jpeg((1, 2, 3)))
+    assert store.has("rover", "map-9", 5) and store.has("anyrobot", "map-9", 6)
+    assert store.ids("rover", "map-9") == [5, 6]
+    store.put("rover", "map-9", 7, GOOD)
+    assert store.ids("rover", "map-9") == [5, 6, 7]
+
+
+def test_the_oldest_maps_go_first_when_the_store_is_over_its_cap(roots, capfd):
+    s = Store(*roots, cap_bytes=int(len(GOOD) * 4.5))
+    t = [1000.0]
+    for i, m in enumerate(("old", "mid", "new")):
+        for k in (1, 2):
+            assert s.put("rover", m, k, jpeg((i * 50, 9, 9), (64 + k, 48)))
+            for f in (roots[0] / "rover" / m).glob("*.jpg"):
+                os.utime(f, (t[0] + i, t[0] + i))
+    # 6 pictures, cap 4.5: the oldest map goes, with a line in the log
+    assert not (roots[0] / "rover" / "old").exists()
+    assert (roots[0] / "rover" / "mid").exists() and (roots[0] / "rover" / "new").exists()
+    assert s.dropped_maps == ["rover/old"]
+    assert "dropped map rover/old" in capfd.readouterr().err
+    assert s.size_bytes() <= s.cap_bytes
+
+
+def test_the_map_being_written_is_never_dropped(roots):
+    s = Store(*roots, cap_bytes=10)
+    assert s.put("rover", "only", 1, GOOD)
+    assert s.has("rover", "only", 1)
+
+
+@pytest.mark.parametrize("robot,map_id,kid", [("..", "m", "1"), ("r", "..", "1"), ("r/x", "m", "1"), ("r", "m/x", "1"),
+                                              ("", "m", "1"), ("r", "", "1"), ("r", "m", "-1"), ("r", "m", "1.5"),
+                                              ("r", "m", "x"), ("r", "m", ""), ("r", "m", "1" * 10), (".r", "m", "1"),
+                                              ("r", "m\n", "1"), ("r", "m", "٣"), ("a" * 65, "m", "1"),
+                                              ("-r", "m", "1"), ("r", "m%2f", "1"), ("r", "m\x00", "1")])
+def test_only_plain_names_pass(store, robot, map_id, kid):
+    assert not valid_names(robot, map_id, kid)
+    assert store.open_jpeg(robot, map_id, kid) is None
+    assert not store.put(robot, map_id, kid, GOOD)
+
+
+# -- the HTTP side -----------------------------------------------------------------------------------------
+def test_a_picture_is_served_from_the_store_then_from_the_pulled_maps(srv, store, roots):
+    store.put("rover", "map-1", 3, GOOD)
+    other = jpeg((5, 5, 200))
+    pulled(roots[1], "map-2", 4, other)
+    code, hdr, body = get(srv, "/keyframes/rover/map-1/3.jpg")
+    assert code == 200 and body == GOOD and hdr["Content-Type"] == "image/jpeg"
+    assert hdr["Content-Length"] == str(len(GOOD)) and hdr["X-Content-Type-Options"] == "nosniff"
+    code, _, body = get(srv, "/keyframes/rover/map-2/4.jpg")
+    assert code == 200 and body == other
+    store.put("rover", "map-2", 4, GOOD)               # the store comes first
+    assert get(srv, "/keyframes/rover/map-2/4.jpg")[2] == GOOD
+    assert get(srv, "/keyframes/rover/map-2/5.jpg")[0] == 404
+    code, hdr, body = get(srv, "/keyframes/rover/map-1/3.jpg", "HEAD")
+    assert code == 200 and body == b"" and hdr["Content-Length"] == str(len(GOOD))
+    assert get(srv, "/keyframes/rover/map-1/003.jpg")[2] == GOOD       # an id with leading zeros is the same id
+
+
+def test_the_index_and_health(srv, store, roots):
+    store.put("rover", "map-1", 3, GOOD)
+    pulled(roots[1], "map-1", 1)
+    code, hdr, body = get(srv, "/keyframes/rover/map-1/index.json")
+    assert code == 200 and json.loads(body) == {"robot": "rover", "map_id": "map-1", "count": 2, "keyframes": [1, 3]}
+    assert get(srv, "/keyframes/rover/nope/index.json")[0] == 404
+    code, hdr, body = get(srv, "/health")
+    assert code == 200 and json.loads(body) == {"ok": True, "waiting": 0}
+
+
+HOSTILE = [
+    "/keyframes/../../etc/passwd",
+    "/keyframes/rover/../../../etc/passwd",
+    "/keyframes/rover/map-1/../../../../etc/passwd",
+    "/keyframes/rover/map-1/../map-1/3.jpg",
+    "/keyframes/rover/..%2f..%2fmap-1/3.jpg",
+    "/keyframes/rover/map-1%2f..%2f..%2f3.jpg",
+    "/keyframes/rover%2fx/map-1/3.jpg",
+    "/keyframes/rover/map-1/3%2ejpg",
+    "/keyframes/rover/map-1/%33.jpg",
+    "/keyframes/rover/%2e%2e/3.jpg",
+    "/keyframes/rover/%2E%2E%2F3.jpg",
+    "/keyframes/rover/map-1/..%5c3.jpg",
+    "//etc/passwd",
+    "/etc/passwd",
+    "/keyframes//etc/passwd",
+    "/keyframes/rover/map-1//3.jpg",
+    "/keyframes/rover//3.jpg",
+    "/keyframes/rover/map-1/3.jpg?x=1",
+    "/keyframes/rover/map-1/3.jpg#frag",
+    "/keyframes/rover/map-1/3.JPG",
+    "/keyframes/rover/map-1/3.jpg/",
+    "/keyframes/rover/map-1/3.jpg/extra",
+    "/keyframes/rover/map-1/-3.jpg",
+    "/keyframes/rover/map-1/3.5.jpg",
+    "/keyframes/rover/map-1/x.jpg",
+    "/keyframes/rover/map-1/.jpg",
+    "/keyframes/rover/map-1/3.jpg%00.png",
+    "/keyframes/rover/.hidden/3.jpg",
+    "/keyframes/.rover/map-1/3.jpg",
+    "/keyframes/rover/map-1/é.jpg",
+    "/keyframes/rover/map-1/index.json?x",
+    "/keyframes/rover/map-1/",
+    "/keyframes/rover/map-1",
+    "/keyframes/rover/",
+    "/keyframes/",
+    "/keyframes",
+    "/",
+    "/health/",
+    "/health?x",
+    "/index.json",
+    "http://evil/keyframes/rover/map-1/3.jpg",
+    "*",
+]
+
+
+@pytest.mark.parametrize("path", HOSTILE)
+def test_the_urls_it_does_not_serve_get_an_error_and_never_a_file(srv, store, path):
+    store.put("rover", "map-1", 3, GOOD)
+    request = f"GET {path} HTTP/1.0\r\n\r\n".encode("latin-1", "replace")
+    code, _, body = raw(srv, request)
+    assert code in (400, 404, 414), (path, code)
+    assert GOOD not in body and b"root:" not in body
+
+
+def test_a_listing_of_a_directory_is_never_given(srv, store):
+    store.put("rover", "map-1", 3, GOOD)
+    for p in ("/keyframes/rover", "/keyframes/rover/map-1/", "/keyframes/rover/map-1", "/keyframes/", "/"):
+        code, _, body = get(srv, p)
+        assert code == 404 and b"3.jpg" not in body
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "CONNECT"])
+def test_only_get_and_head_are_answered(srv, store, method):
+    store.put("rover", "map-1", 3, GOOD)
+    code, hdr, body = raw(srv, f"{method} /keyframes/rover/map-1/3.jpg HTTP/1.0\r\nContent-Length: 4\r\n\r\nabcd".encode())
+    assert code == 405 and hdr["Allow"] == "GET, HEAD" and GOOD not in body
+    assert store.has("rover", "map-1", 3)
+
+
+def test_an_unknown_method_is_refused_too(srv):
+    code, _, _ = raw(srv, b"BREW /keyframes/rover/map-1/3.jpg HTTP/1.0\r\n\r\n")
+    assert code in (400, 501)
+
+
+def test_a_path_over_the_limit_is_refused(srv):
+    code, _, _ = get(srv, "/keyframes/rover/map-1/" + "9" * 300 + ".jpg")
+    assert code == 414
+
+
+def test_a_symlinked_file_is_not_followed(srv, store, roots, tmp_path):
+    secret = tmp_path / "secret.jpg"
+    secret.write_bytes(GOOD)
+    d = roots[0] / "rover" / "map-1"
+    d.mkdir(parents=True)
+    (d / "3.jpg").symlink_to(secret)
+    assert get(srv, "/keyframes/rover/map-1/3.jpg")[0] == 404
+
+
+def test_a_symlinked_directory_is_not_followed(srv, store, roots, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "3.jpg").write_bytes(GOOD)
+    (roots[0] / "rover").mkdir(parents=True)
+    (roots[0] / "rover" / "map-1").symlink_to(outside)
+    (roots[0] / "linked").symlink_to(tmp_path / "outside")
+    assert get(srv, "/keyframes/rover/map-1/3.jpg")[0] == 404
+    assert get(srv, "/keyframes/linked/map-1/3.jpg")[0] == 404
+    assert get(srv, "/keyframes/rover/map-1/index.json")[0] == 404
+    # the pulled maps: a map directory, its objects directory and a picture, each a link out
+    roots[1].mkdir()
+    (outside / "objects").mkdir()
+    (outside / "objects" / "kf-000003.jpg").write_bytes(GOOD)
+    (roots[1] / "map-x").symlink_to(outside)
+    assert get(srv, "/keyframes/rover/map-x/3.jpg")[0] == 404
+    (roots[1] / "map-y" / "objects").mkdir(parents=True)
+    (roots[1] / "map-y" / "objects" / "kf-000003.jpg").symlink_to(outside / "3.jpg")
+    assert get(srv, "/keyframes/rover/map-y/3.jpg")[0] == 404
+    (roots[1] / "map-z").mkdir()
+    (roots[1] / "map-z" / "objects").symlink_to(outside / "objects")
+    assert get(srv, "/keyframes/rover/map-z/3.jpg")[0] == 404
+    assert get(srv, "/keyframes/rover/map-z/index.json")[0] == 404
+
+
+def test_a_file_that_is_not_a_regular_file_or_is_too_big_is_not_served(srv, roots):
+    d = roots[0] / "rover" / "map-1"
+    d.mkdir(parents=True)
+    os.mkfifo(d / "4.jpg")                                  # opening it must not hang the server
+    (d / "5.jpg").mkdir()
+    (d / "6.jpg").write_bytes(b"\xff\xd8\xff" + b"0" * (9 << 20))
+    for n in (4, 5, 6):
+        assert get(srv, f"/keyframes/rover/map-1/{n}.jpg")[0] == 404
+    assert get(srv, "/health")[0] == 200
+
+
+def test_a_client_that_stalls_is_cut_off(store, monkeypatch):
+    monkeypatch.setattr(server_mod, "TIMEOUT_S", 0.5)
+    s = Server(("127.0.0.1", 0), store)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(s.server_address, timeout=5) as c:
+            c.sendall(b"GET /keyframes/rover/map-1/3.jp")        # and nothing more
+            t0 = time.monotonic()
+            assert c.recv(100) == b""                              # closed on us, no answer to half a request
+            assert time.monotonic() - t0 < 3
+        assert get(s, "/health")[0] == 200
+    finally:
+        s.shutdown()
+        s.server_close()
+
+
+def test_connections_over_the_limit_are_dropped_not_queued(store, monkeypatch):
+    monkeypatch.setattr(server_mod, "MAX_CONNECTIONS", 2)
+    monkeypatch.setattr(server_mod, "TIMEOUT_S", 3.0)
+    s = Server(("127.0.0.1", 0), store)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    held = [socket.create_connection(s.server_address, timeout=3) for _ in range(2)]
+    try:
+        time.sleep(0.3)
+        code, _, body = get(s, "/health")
+        assert code == 0 and body == b""                       # no answer: dropped
+    finally:
+        for c in held:
+            c.close()
+        time.sleep(0.3)
+        assert get(s, "/health")[0] == 200                     # and served again when there is room
+        s.shutdown()
+        s.server_close()
+
+
+# -- the follower: the bus in, the rover's pictures fetched, the store out ----------------------------------------
+class Rover:
+    """A stand-in for the rover's own HTTP server: /keyframes/<n>.jpg, failing the first `fail` requests with 500."""
+
+    def __init__(self, pictures: dict[int, bytes], fail=0):
+        self.pictures, self.fail, self.requests = pictures, fail, []
+        rover = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                rover.requests.append(self.path)
+                if self.path == "/keyframes/99.jpg":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1/keyframes/1.jpg")
+                    self.end_headers()
+                    return
+                if rover.fail > 0:
+                    rover.fail -= 1
+                    self.send_error(500)
+                    return
+                n = self.path.split("?")[0].removeprefix("/keyframes/").removesuffix(".jpg")
+                data = rover.pictures.get(int(n)) if n.isdigit() else None
+                if data is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def rover():
+    r = Rover({1: GOOD, 2: jpeg((9, 99, 9)), 3: b"not a jpeg at all"})
+    yield r
+    r.close()
+
+
+def kf(rover, n, map_id="map-1", url=None):
+    return pb.Keyframe(map_id=map_id, id=n, image_url=url if url is not None else f"{rover.base}/keyframes/{n}.jpg")
+
+
+def wait_until(cond, timeout=10.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    raise AssertionError("timed out")
+
+
+def test_the_rovers_urls_are_checked_before_anything_is_fetched():
+    for good in ("http://rover.local:8081/keyframes/12.jpg", "https://h/keyframes/0.jpg", "http://1.2.3.4/keyframes/5.jpg?x=1"):
+        check_url(good)
+    for bad in ("file:///etc/passwd", "ftp://h/keyframes/1.jpg", "http://h/other/1.jpg", "http://h/keyframes/../x/1.jpg",
+                "http://h/keyframes/1.png", "http://h/keyframes/a.jpg", "http://h/keyframes/1/2.jpg", "http:///keyframes/1.jpg",
+                "http://h/keyframes/٣.jpg", "http://h/api/keyframes/1.jpg", ""):
+        with pytest.raises(FetchError):
+            check_url(bad)
+
+
+def test_a_fetch_checks_what_came_back(rover):
+    assert fetch_jpeg(f"{rover.base}/keyframes/1.jpg") == GOOD
+    with pytest.raises(FetchError, match="not a whole JPEG"):
+        fetch_jpeg(f"{rover.base}/keyframes/3.jpg")
+    with pytest.raises(FetchError):
+        fetch_jpeg(f"{rover.base}/keyframes/7.jpg")                    # 404
+    with pytest.raises(FetchError):
+        fetch_jpeg(f"{rover.base}/keyframes/99.jpg")                   # a redirect is not followed
+    assert rover.requests.count("/keyframes/99.jpg") == 1
+
+
+def test_a_keyframe_is_fetched_with_a_few_retries_and_stored(rover, store):
+    rover.fail = 2
+    f = Follower(None, store, delays_s=(0.01, 0.01, 0.01))
+    assert f.handle("rover", "map-1", 1, f"{rover.base}/keyframes/1.jpg")
+    assert store.has("rover", "map-1", 1) and f.counts["stored"] == 1
+    assert len(rover.requests) == 3
+
+
+def test_a_keyframe_is_given_up_after_the_tries_and_nothing_bad_is_stored(rover, store, capfd):
+    f = Follower(None, store, delays_s=(0.01, 0.01))
+    assert not f.handle("rover", "map-1", 3, f"{rover.base}/keyframes/3.jpg")         # not a JPEG, three times
+    assert len(rover.requests) == 3 and f.counts["gave_up"] == 1
+    assert not store.has("rover", "map-1", 3)
+    assert "keyframe 3 of map-1: not fetched after 3 tries" in capfd.readouterr().err
+
+
+def test_every_keyframe_the_bus_announces_is_mirrored(monkeypatch, rover, store):
+    wire = Wire(monkeypatch).start()
+    try:
+        f = Follower(wire.bus(), store, delays_s=(0.01,)).start()
+        pub = wire.bus()
+        time.sleep(0.5)
+        pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 1))
+        pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 2, map_id="map-2"))
+        wait_until(lambda: store.has("rover", "map-1", 1) and store.has("rover", "map-2", 2))
+        assert (store.store / "rover" / "map-2" / "2.jpg").read_bytes() == rover.pictures[2]
+        before = len(rover.requests)
+        pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 1))            # announced again: not fetched again
+        pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 5, url="http://127.0.0.1:1/other/5.jpg"))
+        pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 6, map_id="../x"))
+        pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 7, url=""))
+        wait_until(lambda: f.counts["refused"] >= 2 and f.counts["already_held"] >= 1)
+        time.sleep(0.3)
+        assert len(rover.requests) == before
+        assert f.health()["stored"] == 2
+        f.stop()
+    finally:
+        wire.close()
+
+
+def test_a_robot_filter_and_a_keyframe_in_a_pulled_map_are_not_fetched(monkeypatch, rover, store, roots):
+    pulled(roots[1], "map-1", 1)
+    f = Follower(None, store, robots=frozenset({"rover"}), delays_s=())
+    f.submit("rover", kf(rover, 1))
+    assert f.counts["already_held"] == 1 and not f._queue
+    f._on_msg(robo_bus.map_keyframe_key("biped"), kf(rover, 2))
+    assert not f._queue
+    f._on_msg(robo_bus.map_keyframe_key("rover"), kf(rover, 2))
+    assert len(f._queue) == 1
