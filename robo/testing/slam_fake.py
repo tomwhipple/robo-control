@@ -506,6 +506,14 @@ class FakeMapper:
 
                 self._answer(cmd, True, text=f"going on with {name!r} ({map_id}): its place on the map is unverified")
                 self._restart(begin, now)
+        elif cmd.kind == pb.MAP_COMMAND_CONFIRM_POSE:
+            if exploring:
+                self._answer(cmd, False, pb.REFUSAL_BUSY, "stop exploring first")
+            elif not self.map_unverified:
+                self._answer(cmd, True, text="the pose is already verified: nothing changed")
+            else:
+                self.map_unverified = False
+                self._answer(cmd, True, text="pose confirmed by the operator: exploring may start")
         else:
             self._answer(cmd, False, pb.REFUSAL_NOT_SUPPORTED, "unknown command")
         self._publish_status(now, force=True)
