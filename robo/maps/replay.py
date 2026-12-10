@@ -44,12 +44,17 @@ def namespace_of(session: Path) -> str:
 
 
 def replay(archive: Archive, sessions: Iterable[Path], *, robots: frozenset[str] | None = None,
-           interval_s: float | None = None, close_open: bool = True, namespace: str | None = None) -> Archiver:
-    """Feed every session (a directory with `bus.mcap`, or a .mcap file) in order; returns the finished Archiver."""
+           interval_s: float | None = None, close_open: bool = True, namespace: str | None = None,
+           merge: bool = False) -> Archiver:
+    """Feed every session (a directory with `bus.mcap`, or a .mcap file) in order; returns the finished Archiver.
+
+    `merge` fills an archive that already holds runs (a live service may be writing to it): a run the index already
+    has is skipped, a map keeps its metadata, only run-end snapshots are written, no state file is read or written, and
+    at the end the robot's index is put in time order with the runs renumbered (see `Archive.renumber_runs`)."""
     sessions = [Path(s).expanduser() for s in sessions]
     ns = namespace or (namespace_of(sessions[0]) if sessions else "")
     kw = {} if interval_s is None else {"interval_s": interval_s}
-    arc = Archiver(archive, ns, robots, **kw)
+    arc = Archiver(archive, ns, robots, merge=merge, **kw)
     for s in sessions:
         n = 0
         for rec in iter_messages(s):
@@ -63,4 +68,9 @@ def replay(archive: Archive, sessions: Iterable[Path], *, robots: frozenset[str]
             n += 1
         log(f"replayed {s.name}: {n} messages")
     arc.finish(close_open=close_open)
+    if merge:
+        for rid in sorted(arc.r):
+            n = archive.renumber_runs(rid)
+            log(f"{rid}: index renumbered ({n} lines changed)" if n >= 0 else
+                f"{rid}: the index grew while it was being renumbered; left as it is, run the replay again")
     return arc

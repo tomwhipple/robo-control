@@ -280,6 +280,7 @@ before it has repaired is marked `stale`). Two robots in a namespace are two dir
 | `compare A B [--align auto\|home\|search\|none] [--out F] [--json]` | a side-by-side PNG (A, B, and B's walls over A's after alignment) and a table |
 | `import DIR [--robot R] [--force]` | the maps the rover saved, read only (below) |
 | `replay SESSION... [--robot R]` | feed recorded lab sessions through the same code, in the order given; a run still going at the end is closed as `OPEN` |
+| `replay --merge SESSION...` | the same into an archive that already holds runs, a running service included: a run the index has (same map, start within 30 s) is skipped, only run-end snapshots are written, map metadata is kept (blanks are filled), no state file is touched, and at the end the index is put in time order with each map's runs renumbered 1..n (the snapshots' `run` follows). Repeating it changes nothing. The index is replaced atomically, and left alone if the service appended to it meanwhile (run it again) |
 | `annotate MAP --began-at-home\|--not-at-home` | say whether the map began on the home marker, which the bus does not say |
 | `serve` | the service |
 
@@ -313,7 +314,9 @@ off-limits rectangles, the save time and last pose, and writes a snapshot of kin
 index line (`imported: true`, `end_reason: IMPORTED`, `station_path_m` the station-to-station length, `path_m` null).
 It does not take what the saved map does not hold: the labelled objects, when it drove and why it stopped, the director,
 the lab session (and none of the keyframe features and sweeps, which no comparison uses). A map imported twice is not
-imported again without `--force`. Imported and live maps of the same id share a directory.
+imported again without `--force`. A map the archive already holds from the bus is not imported at all (its runs, name
+and objects are richer than the rover's saved copy, and importing used to overwrite its `map.json`). Imported and live
+maps of the same id share a directory; "the newest snapshot" is by the time it shows, an imported one yielding to a bus one.
 
 **Things the mapper could publish that it does not** (follow-ups for rover-bot; the archive works without them):
 `MapStatus` fields for whether the map began on the home marker (the manifest's `home` flag), for the mapper's own build

@@ -166,6 +166,10 @@ def import_map(archive: Archive, map_dir: Path, robot: str = "rover", namespace:
         return {"map_id": map_id, "status": "skipped", "why": "not a plain map id"}
     if not force and any(m.get("imported") for m in archive.snapshots(robot, map_id)):
         return {"map_id": map_id, "status": "exists"}
+    if any(not m.get("imported") for m in archive.snapshots(robot, map_id)):
+        # the bus already gave the archive this map, with its runs and name: the rover's copy adds nothing, and
+        # importing would overwrite the map's metadata (namespace, name, first seen)
+        return {"map_id": map_id, "status": "exists", "why": "the archive already holds it from the bus"}
     try:
         man, layers, rev = load_map(map_dir)
     except ImportError_ as e:

@@ -388,6 +388,69 @@ def test_a_run_crossing_two_files_of_a_session_is_one_run_and_a_run_still_open_i
     assert line["end_reason"] == "DONE" and line["complete"]
 
 
+def two_run_script(map_id="room-1"):
+    slam = FakeSlam("rover", map_id=map_id)
+    msgs = slam.messages(80, T0, full_period_s=60.0)
+    msgs += statuses("rover", map_id, 40, (1.0, 25.0), name="lab-am") + statuses("rover", map_id, 40, (1.0, 25.0), name="lab-am", t_shift=40)
+    msgs += context("rover", seconds=80, map_id=map_id)
+    return sorted(msgs, key=lambda m: m[2])
+
+
+def test_a_merge_replay_fills_the_runs_a_live_service_missed_and_touches_nothing_else(tmp_path):
+    script = two_run_script()
+    sess = write_session(tmp_path / "20261210-120000Z-lab", script)
+    live = Archive(tmp_path / "live")
+    arc = Archiver(live, "robo")                                    # the service joined after the first run
+    feed(arc, [m for m in script if m[2] >= T0 + 38 * S])
+    arc.finish()
+    (second,) = live.runs("rover")
+    assert second["start_ns"] == T0 + 41 * S and second["run"] == 1
+    state_before = (live.robot_dir("rover") / "_state.json").read_bytes()
+    kept = {p.name: p.read_bytes() for p in live.map_dir("rover", "room-1").iterdir() if p.suffix == ".npz"}
+    meta_before = live.map_meta("rover", "room-1")
+    replay(live, [sess], merge=True)
+    first, second = live.runs("rover")
+    assert (first["run"], first["start_ns"]) == (1, T0 + 1 * S) and (second["run"], second["start_ns"]) == (2, T0 + 41 * S)
+    assert live.snapshot_meta("rover", "room-1", second["snapshot"])["run"] == 2          # the snapshot follows the number
+    assert first["snapshot"] != second["snapshot"] and first["end_reason"] == "DONE" and first["lab_session"]["id"]
+    assert (live.robot_dir("rover") / "_state.json").read_bytes() == state_before
+    assert all(live.snap_path("rover", "room-1", int(n[5:9]), "npz").read_bytes() == b for n, b in kept.items())
+    assert live.map_meta("rover", "room-1") == meta_before
+    again = [live.runs("rover"), sorted(p.name for p in live.map_dir("rover", "room-1").iterdir())]
+    replay(live, [sess], merge=True)                                # a second merge changes nothing
+    assert [live.runs("rover"), sorted(p.name for p in live.map_dir("rover", "room-1").iterdir())] == again
+
+
+def test_a_merge_replay_leaves_an_imported_maps_metadata_alone(tmp_path):
+    script = two_run_script("map-20261210-170000")
+    sess = write_session(tmp_path / "20261210-120000Z-lab", script)
+    a = Archive(tmp_path / "a")
+    src = tmp_path / "maps"
+    make_rover_map(src, "map-20261210-170000")
+    importer.import_dir(a, src)
+    before = a.map_meta("rover", "map-20261210-170000")
+    replay(a, [sess], merge=True)
+    assert a.map_meta("rover", "map-20261210-170000") == {**before, "map_name": "lab-am"}     # only a blank is filled
+    assert before["imported"] is True and before["namespace"] == "imported" and before["began_at_home"] is True
+    runs = [r for r in a.runs("rover") if not r["imported"]]
+    assert [r["run"] for r in runs] == [1, 2] and len(a.runs("rover")) == 3
+
+
+def test_importing_a_map_the_bus_already_gave_the_archive_changes_nothing(tmp_path):
+    script, _ = scenario(map_id="map-20261210-170000", name="lab-am")
+    a = Archive(tmp_path / "a")
+    arc = Archiver(a, "robo")
+    feed(arc, script)
+    arc.finish()
+    before = (a.map_meta("rover", "map-20261210-170000"), a.runs("rover"), a.seqs("rover", "map-20261210-170000"))
+    src = tmp_path / "maps"
+    make_rover_map(src, "map-20261210-170000")
+    (res,) = importer.import_dir(a, src)
+    assert res["status"] == "exists" and "bus" in res["why"]
+    assert (a.map_meta("rover", "map-20261210-170000"), a.runs("rover"), a.seqs("rover", "map-20261210-170000")) == before
+    assert before[0]["map_name"] == "lab-am" and before[0]["namespace"] == "robo"
+
+
 @pytest.mark.skipif(os.environ.get("ROBO_MAPS_REPLAY_REAL") != "1", reason="set ROBO_MAPS_REPLAY_REAL=1 (reads ~/lab-sessions)")
 def test_the_real_session_of_the_day_gives_one_entry_per_run():
     root = Path.home() / "lab-sessions" / "robo"

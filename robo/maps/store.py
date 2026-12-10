@@ -185,10 +185,15 @@ class Archive:
         return meta, decode_layers(self.snap_path(robot, map_id, seq, "npz"), meta.get("layers", {}))
 
     def latest_seq(self, robot: str, map_id: str, kinds: tuple[str, ...] | None = None) -> int | None:
-        for m in reversed(self.snapshots(robot, map_id)):
+        """The newest snapshot by the time it shows (a merge replay writes earlier ones after later ones, so the
+        sequence number alone is not the order); an imported one yields to a bus one made at or after its time."""
+        best = None
+        for m in self.snapshots(robot, map_id):
             if kinds is None or m.get("kind") in kinds:
-                return int(m["seq"])
-        return None
+                key = (m.get("time_ns", 0), not m.get("imported"), int(m["seq"]))
+                if best is None or key > best[0]:
+                    best = (key, int(m["seq"]))
+        return best[1] if best else None
 
     def thin(self, robot: str, map_id: str) -> list[int]:
         """Drop old interval snapshots: the newest KEEP_RECENT_INTERVALS stay, of the older ones the first of each
@@ -257,6 +262,46 @@ class Archive:
                     out.append(d)
         out.sort(key=lambda d: (d.get("start_ns", 0), d.get("robot", ""), d.get("map_id", "")))
         return out
+
+    def renumber_runs(self, robot: str) -> int:
+        """Put the robot's index in time order and number each map's runs 1..n by start (imported lines have no
+        number); the `run` of the snapshots the lines name follows. The index is replaced atomically, and not at all if
+        a service appended to it while this ran (returns -1). Returns the number of lines whose number changed."""
+        with self._lock:
+            path = self.robot_dir(robot) / "sessions.jsonl"
+            if not path.exists():
+                return 0
+            raw = path.read_bytes()
+            lines = []
+            for ln in raw.decode().split("\n"):
+                try:
+                    lines.append(json.loads(ln))
+                except ValueError:
+                    continue
+            lines.sort(key=lambda d: (d.get("start_ns", 0), d.get("map_id", "")))
+            count: dict[str, int] = {}
+            changed = []
+            for d in lines:
+                if d.get("imported"):
+                    continue
+                n = count[d["map_id"]] = count.get(d["map_id"], 0) + 1
+                if d.get("run") != n:
+                    d["run"] = n
+                    changed.append(d)
+            if path.stat().st_size != len(raw):
+                return -1
+            write_atomic(path, "".join(json.dumps(d, sort_keys=True) + "\n" for d in lines).encode())
+            for d in changed:
+                if d.get("snapshot") is None:
+                    continue
+                try:
+                    meta = self.snapshot_meta(robot, d["map_id"], d["snapshot"])
+                    if meta.get("run") != d["run"]:
+                        meta["run"] = d["run"]
+                        write_json(self.snap_path(robot, d["map_id"], d["snapshot"], "json"), meta)
+                except (OSError, ValueError):
+                    continue
+            return len(changed)
 
     # ---- the open run's state ----
     def read_state(self, robot: str) -> dict:
