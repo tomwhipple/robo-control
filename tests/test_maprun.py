@@ -198,6 +198,31 @@ def test_off_limits_and_load(wire, mapper):
     assert code == 0 and mapper.map_name == "porch" and len(mapper.off_limits) == 2, out
 
 
+def test_home_goes_in_phases_and_says_where_it_parked(wire, mapper):
+    code, out = Tool(wire, "home", "--wait", "--time-limit", "120").finish(60)
+    assert code == 0, out
+    assert "accepted" in out and "going home: approach" in out and "going home: final" in out
+    assert "parked at home, marker seen" in out and mapper.end == pb.END_DONE
+
+
+def test_home_without_the_marker_and_with_no_way(wire, mapper):
+    mapper.home_seen = False
+    code, out = Tool(wire, "home", "--wait").finish(60)
+    assert code == 0 and "NOT seen" in out, out
+    mapper.home_blocked = True
+    code, out = Tool(wire, "home", "--wait").finish(60)
+    assert code != 0 and "no known way home" in out, out
+
+
+def test_home_is_refused_while_a_run_is_on(wire, mapper):
+    mapper.speed = 1.0
+    assert Tool(wire, "explore", "--time-limit", "300").finish()[0] == 0
+    wait(lambda: mapper.state == pb.EXPLORE_EXPLORING, what="exploring")
+    code, out = Tool(wire, "home").finish()
+    assert code == 2 and "already" in out, out
+    assert Tool(wire, "stop").finish(60)[0] == 0
+
+
 def test_no_mapper_is_exit_3(wire):
     code, out = Tool(wire, "--hear-s", "1.5", "status").finish()
     assert code == 3 and "no mapper heard" in out

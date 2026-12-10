@@ -2,11 +2,14 @@
 
     python -m robo.maprun [--robot rover] [--connect HOST] explore [--box X0 Y0 X1 Y1] [--time-limit S]
                           [--speed MPS] [--director onboard|external] [--wait]
+    python -m robo.maprun [--robot rover] [--connect HOST] home [--time-limit S] [--speed MPS] [--wait]
     python -m robo.maprun stop | new-map | save NAME | load NAME | off-limits [X0 Y0 X1 Y1 ...] | status
 
 The commands are `robo.mapcontrol.MapControl`'s: this file only puts them on a bus, follows `MapStatus` and says what it
 sees. `explore --wait` prints one line for each change of state (state, activity, pose, path so far, stations, how it
-ended, a refusal's words) until the run ends. Ctrl-C or SIGTERM while it waits sends Stop first and waits for the robot to
+ended, a refusal's words) until the run ends. `home` sends MAP_COMMAND_GO_HOME (the robot drives to the map's origin, the
+home marker, and parks on it); with `--wait` the lines say the phase ("going home: approach", "search", "final") and the
+end ("parked at home, marker seen, about 6 cm from its centre"); a run that ends "no known way home" exits 1. Ctrl-C or SIGTERM while it waits sends Stop first and waits for the robot to
 say the run is over, so the robot is never left exploring because this tool died.
 
 Exit status: 0 done (a run that ended by finishing, a stop, or a limit it was given; a command the robot accepted);
@@ -120,7 +123,12 @@ class MapRun:
         if s is None:
             return "mapper: not heard from"
         head = mapcontrol.STATE_TEXT.get(s.explore_state, "?")
-        if s.explore_state == pb.EXPLORE_EXPLORING and mapcontrol.ACTIVITY_TEXT.get(s.activity):
+        going = mapcontrol.home_going(s)
+        if going:
+            head = going
+            if mapcontrol.ACTIVITY_TEXT.get(s.activity) and s.activity != pb.ACTIVITY_DRIVING:
+                head += ", " + mapcontrol.ACTIVITY_TEXT[s.activity]
+        elif s.explore_state == pb.EXPLORE_EXPLORING and mapcontrol.ACTIVITY_TEXT.get(s.activity):
             head += ", " + mapcontrol.ACTIVITY_TEXT[s.activity]
         bits = [head]
         if self.pose is not None:
@@ -128,10 +136,12 @@ class MapRun:
             bits.append(f"pose x {p.x_m:.2f} y {p.y_m:.2f} yaw {math.degrees(p.yaw_rad):.0f} deg")
         bits.append(f"path {s.path_m:.2f} m")
         bits.append(f"stations {self.stations}")
-        if s.frontiers_known:
+        if s.frontiers_known and not going:
             bits.append(f"frontiers {s.frontiers_left}")
         if s.explore_state == pb.EXPLORE_ENDED:
             why = mapcontrol.END_TEXT.get(s.end_reason, "ended") or "ended"
+            if mapcontrol.home_result(s):
+                why = mapcontrol.home_result(s)
             if s.end_reason == pb.END_REFUSED and s.refusal:
                 why += ": " + mapcontrol.REFUSAL_TEXT.get(s.refusal, "")
             if s.end_text and s.end_text not in why:
@@ -200,6 +210,17 @@ class MapRun:
         self.say("accepted: " + reply[1])
         return self.follow() if wait else OK
 
+    def go_home(self, limits: pb.ExploreLimits, wait: bool) -> int:
+        """Drive to the map's origin and park there (docs/interfaces.md section 10, "Going home")."""
+        reply = self.ask(lambda: self.control.go_home(limits))
+        if reply is None:
+            return self._no_answer()
+        if not reply[0]:
+            self.say("refused: " + reply[1])
+            return REFUSED
+        self.say("accepted: " + reply[1])
+        return self.follow() if wait else OK
+
     def follow(self) -> int:
         """Prints a line for each change until the run ends. A status that still says ENDED from before the start is not
         believed until the run has been seen exploring (or START_WAIT_S has passed)."""
@@ -212,7 +233,7 @@ class MapRun:
             if s is not None:
                 believed = seen_exploring = seen_exploring or s.explore_state == pb.EXPLORE_EXPLORING
                 believed = believed or time.monotonic() - began > self.start_wait_s
-                key = (s.explore_state, s.activity, s.end_reason, s.refusal, s.end_text, self.stations,
+                key = (s.explore_state, s.activity, s.end_reason, s.refusal, s.end_text, self.stations, s.home_phase,
                    mapcontrol.director_text(s) if self.director_shown(s) else "")
                 if believed and key != last:
                     last = key
@@ -248,8 +269,8 @@ class MapRun:
 
 def _limits(args: argparse.Namespace) -> pb.ExploreLimits:
     lim = pb.ExploreLimits(time_limit_s=args.time_limit or 0.0, speed_cap_mps=args.speed or 0.0,
-                           director=DIRECTORS[args.director] if args.director else pb.DIRECTOR_UNSPECIFIED)
-    if args.box:
+                           director=DIRECTORS[args.director] if getattr(args, "director", None) else pb.DIRECTOR_UNSPECIFIED)
+    if getattr(args, "box", None):
         lim.has_box = True
         lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m = args.box
     return lim
@@ -275,6 +296,10 @@ def _parser() -> argparse.ArgumentParser:
                     help="who chooses the next frontier: the robot's own rule (default), or an external director "
                          "(python -m robo.director; docs/director.md) that the robot waits a bounded time for")
     ex.add_argument("--wait", action="store_true", help="follow the run to its end; Ctrl-C or SIGTERM stops it first")
+    gh = sub.add_parser("home", help="go to the map's origin (the home marker) and park on it")
+    gh.add_argument("--time-limit", type=float, metavar="S", help="seconds, at most 3600 (default the robot's)")
+    gh.add_argument("--speed", type=float, metavar="MPS", help="speed cap, 0.03 to 0.5 m/s (default the robot's)")
+    gh.add_argument("--wait", action="store_true", help="follow the run to its end; Ctrl-C or SIGTERM stops it first")
     sub.add_parser("stop", help="end the run: zero, home, release")
     sub.add_parser("new-map", help="keep this map and begin another here")
     sv = sub.add_parser("save", help="keep the map as it is, under a name")
@@ -296,8 +321,8 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
         print(line, file=out, flush=True)
 
     limits = pb.ExploreLimits()
-    if args.cmd == "explore":
-        limits = _limits(args)
+    if args.cmd in ("explore", "home"):
+        limits = _limits(args)          # (home has no box or director: _limits reads them off the namespace)
         if mapcontrol.limits_problem(limits):
             print(f"maprun: {mapcontrol.limits_problem(limits)}", file=sys.stderr)
             return USAGE
@@ -343,6 +368,8 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
                 return run.status()
             if args.cmd == "explore":
                 return run.explore(limits, args.wait)
+            if args.cmd == "home":
+                return run.go_home(limits, args.wait)
             if args.cmd == "stop":
                 return run.stop()
             if args.cmd == "new-map":

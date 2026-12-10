@@ -577,6 +577,9 @@ enum MapCommandKind {
   // Added for off-limits marking and loading (robo-control#98); nothing above changed.
   MAP_COMMAND_SET_OFF_LIMITS = 5;   // the rectangles the robot keeps out of become `off_limits`: the whole list (empty: none)
   MAP_COMMAND_LOAD_MAP = 6;         // keep this map and go on with the saved map called `name`
+  // Added for go home (rover-bot#149); nothing above changed.
+  MAP_COMMAND_GO_HOME = 7;          // drive to the map's origin (the home marker, when the map began there) and park on it;
+                                    // `limits.time_limit_s` and `limits.speed_cap_mps` apply, the box is ignored
 }
 
 // A rectangle in the map frame with its sides along the frame's axes (docs/interfaces.md section 10); min <= max.
@@ -618,7 +621,7 @@ message MapCommand {
   string requester = 2;           // who asks, for the log: "<user>@<host> console"
   uint64 request_id = 3;          // the sender's own, rising; the robot says in MapStatus.reply_to what became of it
   MapCommandKind kind = 4;
-  ExploreLimits limits = 5;       // MAP_COMMAND_EXPLORE only
+  ExploreLimits limits = 5;       // MAP_COMMAND_EXPLORE, and MAP_COMMAND_GO_HOME (its time limit and speed cap only)
   string name = 6;                // MAP_COMMAND_SAVE_MAP and MAP_COMMAND_LOAD_MAP: what the map is called (1 to 64 characters)
   repeated MapRect off_limits = 7;  // MAP_COMMAND_SET_OFF_LIMITS only: every rectangle to keep out of (at most 64)
 }
@@ -709,6 +712,15 @@ message MapStatus {
   string last_choice_reason = 24;     // the director's reason (ExploreChoice.reason), or the words for an on-board fallback
   uint64 last_choice_decision_id = 25;  // the ExploreCandidates.decision_id it was for; 0 = none yet
   uint32 last_choice_candidate_id = 26; // the candidate that was taken (0 = the run was ended, or none yet)
+  // Added for go home (rover-bot#149); nothing above changed. A go-home run is an EXPLORING run (the same states, activities
+  // and end reasons: END_DONE when it parked, END_BLOCKED with end_text "no known way home" when no known floor leads there).
+  string home_phase = 27;             // "approach", "search" or "final" while the robot goes home (also at the end of an
+                                      // explore run that returns home before it reports its end); "parked" once a go-home run
+                                      // has parked, until the next run begins; "" otherwise
+  float home_park_error_m = 28;       // with home_phase "parked": how far from the triangle's centre the robot believes it
+                                      // stopped (the last agreeing finds' spread plus the blind drive), or, when the marker
+                                      // was not seen, the position filter's own uncertainty; 0 otherwise
+  bool home_seen = 29;                // with home_phase "parked": the home marker was seen and agreed upon during the approach
 }
 
 // Who made a choice (MapStatus.last_choice_source).

@@ -999,7 +999,11 @@ class MapTab(QWidget):
         self.explore_button.clicked.connect(self._explore)
         self.stop_button = QPushButton("Stop")
         self.stop_button.clicked.connect(self._stop_exploring)
+        # Not the top bar's HOME, which homes the servos: this one drives the robot back to the map's origin (rover-bot#149).
+        self.go_home_button = QPushButton("Go home")
+        self.go_home_button.clicked.connect(self._go_home)
         buttons.addWidget(self.explore_button)
+        buttons.addWidget(self.go_home_button)
         buttons.addWidget(self.stop_button)
         self.mapper_status = QLabel("mapper: not heard from")
         self.mapper_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -1251,6 +1255,7 @@ class MapTab(QWidget):
     def _available(self) -> None:
         if not self._announced and self.model.has_data:
             self._announced = True
+            self._refresh_mapper()          # Go home needs a map: it can work from now
             self.first_data.emit()
 
     def show_pose(self, msg: pb.PoseEstimate) -> None:
@@ -1447,13 +1452,13 @@ class MapTab(QWidget):
         online, control, holds = self._ctx
         limits, problem = self._limits()
         can = self.control.availability(online=online, control=control, holds_control=holds,
-                                        name=self.map_name.text(), limits=limits)
+                                        name=self.map_name.text(), limits=limits, map_loaded=self.model.has_data)
         if problem and can.explore.ok:
             can = mapcontrol.Availability(mapcontrol.Can(False, problem), can.stop, can.new_map, can.save, can.mark,
-                                          can.load)
+                                          can.load, can.go_home)
         for button, c in ((self.explore_button, can.explore), (self.stop_button, can.stop),
                           (self.new_map_button, can.new_map), (self.save_button, can.save),
-                          (self.load_button, can.load)):
+                          (self.load_button, can.load), (self.go_home_button, can.go_home)):
             button.setEnabled(c.ok and not self.control.pending)
             button.setToolTip(c.why if c.ok or not c.why else f"Not now: {c.why}")
         self._refresh_off_limits(can.mark)
@@ -1479,7 +1484,7 @@ class MapTab(QWidget):
             self.canvas.update()
         reply = self.control.last_reply
         quiet = reply is None or (reply[0] and self.control.last_reply_kind in (
-            pb.MAP_COMMAND_EXPLORE, pb.MAP_COMMAND_STOP_EXPLORING)) or \
+            pb.MAP_COMMAND_EXPLORE, pb.MAP_COMMAND_STOP_EXPLORING, pb.MAP_COMMAND_GO_HOME)) or \
             self.control.last_reply_kind == pb.MAP_COMMAND_SET_OFF_LIMITS   # the status line says what a start or stop
         # did, and the Off limits panel what became of a change to the rectangles
         self.mapper_note.setText("" if quiet or reply is None else (reply[1] if reply[0] else f"refused: {reply[1]}"))
@@ -1495,6 +1500,13 @@ class MapTab(QWidget):
 
     def _stop_exploring(self) -> None:
         self.control.stop_exploring()
+        self._refresh_mapper()
+
+    def _go_home(self) -> None:
+        """Drive back to the map's origin and park on it: the run's time limit and speed cap are the fields' (the box is
+        not used). The status line says "going home ..." and the result."""
+        limits, _ = self._limits()
+        self.control.go_home(limits)
         self._refresh_mapper()
 
     def _save(self) -> None:

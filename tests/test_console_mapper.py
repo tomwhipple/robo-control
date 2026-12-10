@@ -33,7 +33,7 @@ def _full_status() -> pb.MapStatus:
         limits=_full_command().limits, reply_to=1_700_000_000_123, reply_kind=pb.MAP_COMMAND_EXPLORE,
         reply_accepted=True, reply_refusal=pb.REFUSAL_CONTROL_HELD, reply_text="control is held by tom",
         director=pb.DIRECTOR_EXTERNAL, last_choice_source=pb.CHOICE_ONBOARD_LATE, last_choice_reason="no choice came within wait_s",
-        last_choice_decision_id=7, last_choice_candidate_id=3)
+        last_choice_decision_id=7, last_choice_candidate_id=3, home_phase="parked", home_park_error_m=0.07, home_seen=True)
 
 
 def test_keys_types_and_delivery(monkeypatch):
@@ -70,13 +70,14 @@ def test_nothing_that_existed_changed():
                  "ChoiceSource"):
         assert pb.DESCRIPTOR.enum_types_by_name[enum].values[0].number == 0
     numbers = [f.number for f in pb.MapStatus.DESCRIPTOR.fields]
-    assert numbers == sorted(numbers) == list(range(1, 27))          # 22 to 26: the explore director (#122)
+    assert numbers == sorted(numbers) == list(range(1, 30))          # 22 to 26: the explore director (#122); 27 to 29: go home (#149)
     assert [f.number for f in pb.ExploreLimits.DESCRIPTOR.fields] == list(range(1, 9))   # 8: director
     # Off limits and loading (#98) only added: the earlier commands, refusals and fields are where they were.
     assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 8))
     kinds = pb.DESCRIPTOR.enum_types_by_name["MapCommandKind"].values_by_name
     assert {k: kinds[k].number for k in ("MAP_COMMAND_SAVE_MAP", "MAP_COMMAND_SET_OFF_LIMITS", "MAP_COMMAND_LOAD_MAP")} == \
         {"MAP_COMMAND_SAVE_MAP": 4, "MAP_COMMAND_SET_OFF_LIMITS": 5, "MAP_COMMAND_LOAD_MAP": 6}
+    assert kinds["MAP_COMMAND_GO_HOME"].number == 7
     refusals = pb.DESCRIPTOR.enum_types_by_name["MapRefusal"].values_by_name
     assert (refusals["REFUSAL_CONTROL_NOT_GRANTED"].number, refusals["REFUSAL_BAD_OFF_LIMITS"].number,
             refusals["REFUSAL_NO_SUCH_MAP"].number) == (12, 13, 14)
@@ -465,3 +466,64 @@ def test_a_saved_map_can_be_loaded_by_name_with_its_off_limits(mapper):
     c.control.explore()                                  # a continued map is unverified: the robot will not explore it
     c.wait(lambda: c.status.explore_state == pb.EXPLORE_ENDED and c.status.refusal == pb.REFUSAL_MAP_UNVERIFIED,
            what="refused as unverified")
+
+
+def test_go_home_drives_in_phases_and_parks_with_what_it_saw(mapper):
+    c, m, _ = mapper
+    st = _answered(c, c.control.go_home(pb.ExploreLimits(time_limit_s=120, speed_cap_mps=0.1)))
+    assert st.reply_accepted and st.reply_kind == pb.MAP_COMMAND_GO_HOME
+    c.wait(lambda: c.status.explore_state == pb.EXPLORE_ENDED, timeout=25, what="the run ends")
+    phases = [s.home_phase for s in c.statuses if s.explore_state == pb.EXPLORE_EXPLORING]
+    assert [p for i, p in enumerate(phases) if p and p not in phases[:i]] == ["approach", "search", "final"]
+    end = c.status
+    assert end.end_reason == pb.END_DONE and end.home_phase == "parked" and end.home_seen
+    assert 0 < end.home_park_error_m < 0.1 and "parked" in end.end_text
+    assert "parked at home, marker seen" in c.control.status_line()
+    assert c.poses[-1].map_pose.x_m == pytest.approx(0, abs=0.01)
+    c.wait(lambda: c.person.control_state.holder_id == "", what="control is released")
+
+
+def test_go_home_without_the_marker_says_so(mapper):
+    c, m, _ = mapper
+    m.home_seen = False
+    c.control.go_home()
+    c.wait(lambda: c.status.explore_state == pb.EXPLORE_ENDED, timeout=25, what="the run ends")
+    assert c.status.home_phase == "parked" and not c.status.home_seen and c.status.home_park_error_m > 0.2
+    assert "NOT seen" in c.control.status_line()
+
+
+def test_go_home_with_no_known_way_ends_blocked(mapper):
+    c, m, _ = mapper
+    m.home_blocked = True
+    c.control.go_home()
+    c.wait(lambda: c.status.explore_state == pb.EXPLORE_ENDED, timeout=10, what="the run ends")
+    assert c.status.end_reason == pb.END_BLOCKED and "no known way home" in c.status.end_text and c.status.home_phase == ""
+
+
+def test_go_home_follows_the_explore_rules_and_stop_ends_it(mapper):
+    c, m, _ = mapper
+    c.control.go_home()
+    c.wait(lambda: c.status.explore_state == pb.EXPLORE_EXPLORING and c.status.home_phase, what="going home")
+    assert "going home" in c.control.status_line()
+    assert not _answered(c, c.control.go_home()).reply_accepted               # one run at a time
+    c.control.stop_exploring()
+    c.wait(lambda: c.status.explore_state == pb.EXPLORE_ENDED, what="stopped")
+    assert c.status.end_reason == pb.END_STOPPED_BY_REQUEST and c.status.home_phase == ""
+    c.person.take()
+    c.wait(lambda: c.person.holds_control, what="the person holds control")
+    st = _answered(c, c.control.go_home())
+    assert not st.reply_accepted and st.reply_refusal == pb.REFUSAL_CONTROL_HELD
+
+
+def test_go_home_availability_needs_a_map_and_no_run():
+    ctl = mapcontrol.MapControl(lambda cmd: None, requester="t")
+    ctl.apply_status(pb.MapStatus(map_id="m", explore_state=pb.EXPLORE_IDLE))
+    free = pb.ControlState(holder_id="")
+    ok = ctl.availability(online=True, control=free, holds_control=False)
+    assert ok.go_home.ok
+    assert "no map" in ctl.availability(online=True, control=free, holds_control=False, map_loaded=False).go_home.why
+    assert not ctl.availability(online=True, control=free, holds_control=True).go_home.ok
+    ctl.apply_status(pb.MapStatus(map_id="m", explore_state=pb.EXPLORE_EXPLORING))
+    assert "stop it first" in ctl.availability(online=True, control=free, holds_control=False).go_home.why
+    cmd = ctl.go_home(pb.ExploreLimits(time_limit_s=90, speed_cap_mps=0.2, has_box=True, box_max_x_m=3))
+    assert cmd.kind == pb.MAP_COMMAND_GO_HOME and cmd.limits.time_limit_s == 90 and not cmd.limits.has_box

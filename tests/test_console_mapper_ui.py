@@ -110,6 +110,28 @@ def test_the_status_line_follows_the_run(tab):
     assert tab.stop_button.isEnabled() and not tab.explore_button.isEnabled() and not tab.new_map_button.isEnabled()
 
 
+def test_go_home_button_is_beside_explore_and_is_not_the_servo_home(tab):
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    assert tab.go_home_button.text() == "Go home" and not tab.go_home_button.isEnabled()
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(idle())
+    assert not tab.go_home_button.isEnabled() and "no map" in tab.go_home_button.toolTip()   # nothing loaded yet
+    tab.show_pose(pb.PoseEstimate(map_id="m"))
+    assert tab.go_home_button.isEnabled()
+    tab.time_limit.setValue(90)
+    tab.go_home_button.click()
+    cmd = sent[-1]
+    assert cmd.kind == pb.MAP_COMMAND_GO_HOME and cmd.limits.time_limit_s == 90
+    tab.show_status(idle(reply_to=cmd.request_id, reply_kind=pb.MAP_COMMAND_GO_HOME, reply_accepted=True))
+    tab.show_status(pb.MapStatus(map_id="m", explore_state=pb.EXPLORE_EXPLORING, home_phase="search", explore_time_s=12,
+                                 limits=pb.ExploreLimits(time_limit_s=90)))
+    assert tab.mapper_status.text().startswith("mapper: going home: search") and not tab.go_home_button.isEnabled()
+    tab.show_status(pb.MapStatus(map_id="m", explore_state=pb.EXPLORE_ENDED, end_reason=pb.END_DONE, home_phase="parked",
+                                 home_seen=True, home_park_error_m=0.06, explore_time_s=40))
+    assert "parked at home, marker seen, about 6 cm" in tab.mapper_status.text() and tab.go_home_button.isEnabled()
+
+
 def drag(qtbot, canvas, a, b) -> None:
     """A left-button drag on the canvas from map point a to map point b."""
     pa, pb_ = canvas.to_screen(*a).toPoint(), canvas.to_screen(*b).toPoint()
