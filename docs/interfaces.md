@@ -872,5 +872,6 @@ nothing about which line a reply answers, and its own lines come between.
 [--robot biped] [--connect HOST]` is a terminal for a person: it takes control as a human (pre-empting whoever
 holds it), keeps it with neutral `Intent`s at 20 Hz, sends each line typed, prints `> line` for each relayed line,
 the robot's lines as they come and `! ...` for a refusal; at the end of its input (Ctrl-D) or on Ctrl-C it sends
-`Stop` and releases control, as every controller does (§2). `--listen` only prints `cli/out`. The console has no
-command-line pane yet.
+`Stop` and releases control, as every controller does (§2). `--listen` only prints `cli/out`. The console's
+Command line tab ([console.md](console.md)) is the same client in a window; `cli_relay.cli_path`, `no_path` and
+`parse_denial` read the Info's `cli` and a `CLI_DENIED` text for it.

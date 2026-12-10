@@ -37,6 +37,9 @@ from robo import bus as robo_bus
 from robo.endpoints import robot_endpoint
 
 DENIED = "CLI_DENIED"
+# Info.limits key: the robot has a command line on the bus, and how its adapter reaches it ("uart", "wifi", or
+# "none (why)": the biped's bipedd).
+PATH_LIMIT = "cli"
 # Info.limits key: the longest line the robot's command line takes (the biped: 192, linkproto::kMaxCliLine).
 MAX_LINE_LIMIT = "cli_max_line"
 TICK_S = 0.05
@@ -64,6 +67,32 @@ def max_line(info: pb.Info | None) -> int | None:
         return None
 
 
+def cli_path(info: pb.Info | None) -> str | None:
+    """How the robot's adapter reaches its command line (Info.limits `cli`), or None when it has no `cli` topic."""
+    return info.limits[PATH_LIMIT] if info is not None and PATH_LIMIT in info.limits else None
+
+
+def no_path(info: pb.Info | None) -> str | None:
+    """Why the adapter has no way to the robot's command line now ("none (why)": the why, or "none"), else None."""
+    p = cli_path(info)
+    if p is None or not p.startswith("none"):
+        return None
+    why = p[len("none"):].strip()
+    if why.startswith("(") and why.endswith(")"):
+        why = why[1:-1].strip()
+    return why or "none"
+
+
+def parse_denial(text: str) -> tuple[str, int, str] | None:
+    """A `CLI_DENIED` text, "<controller_id> line <line_seq>: <reason>", as (controller_id, line_seq, reason); None
+    when it does not read so."""
+    head, sep, reason = text.partition(": ")
+    who, _, seq = head.rpartition(" line ")
+    if not sep or not who or not seq.isdigit():
+        return None
+    return who, int(seq), reason
+
+
 @dataclass
 class Output:
     text: str
@@ -76,16 +105,18 @@ class CliClient:
     """Sends lines for one robot's command line as `controller_id` and collects `cli/out` and `CLI_DENIED`.
 
     `on_output(Output)` and `on_denied(text)` run on the bus's threads. Sending does not check control: the adapter
-    does, and answers a refusal with `CLI_DENIED`."""
+    does, and answers a refusal with `CLI_DENIED`. `keep=False` keeps no `outputs` and `denials` (the callbacks
+    only), for a client that runs for hours and keeps its own bounded view (the console's command-line pane)."""
 
     def __init__(self, bus: robo_bus.Bus, robot_id: str, controller_id: str, *,
                  on_output: Callable[[Output], None] | None = None,
-                 on_denied: Callable[[str], None] | None = None) -> None:
+                 on_denied: Callable[[str], None] | None = None, keep: bool = True) -> None:
         self.bus = bus
         self.robot_id = robot_id
         self.controller_id = controller_id
         self._on_output = on_output
         self._on_denied = on_denied
+        self._keep = keep
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         # The sender's own sequence, rising across runs as a MapCommand's request_id does.
@@ -117,7 +148,8 @@ class CliClient:
     def _out(self, _key: str, m: pb.CliOutput) -> None:
         o = Output(m.text, m.input, m.controller_id, m.line_seq)
         with self._cond:
-            self.outputs.append(o)
+            if self._keep:
+                self.outputs.append(o)
             self._cond.notify_all()
         if self._on_output:
             self._on_output(o)
@@ -126,7 +158,8 @@ class CliClient:
         if m.code != DENIED:
             return
         with self._cond:
-            self.denials.append(m.text)
+            if self._keep:
+                self.denials.append(m.text)
             self._cond.notify_all()
         if self._on_denied:
             self._on_denied(m.text)

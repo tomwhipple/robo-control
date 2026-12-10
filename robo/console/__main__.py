@@ -1,7 +1,7 @@
 """Open one robot's console window, or with no robot the New Connection dialog to choose one.
 
     python -m robo.console --robot rover --description PATH [--screenshot OUT.png --screenshot-after S]
-                           [--exit-after S] [--tab state|map|history|events|setup] [--new-connection]
+                           [--exit-after S] [--tab state|map|cli|history|events|setup] [--new-connection]
                            [--press WIDGET:S] [--fill WIDGET=TEXT:S] [--tick WIDGET[=0]:S] [--mark 'X0 Y0 X1 Y1:S']
                            [--hover 'X Y:S'] [--click 'X Y:S']
     python -m robo.console [--screenshot OUT.png --screenshot-after S] [--exit-after S]
@@ -20,7 +20,7 @@ import sys
 import time
 from pathlib import Path
 
-TABS = {"state": "state_tab", "map": "map_tab", "history": "history_tab", "events": "events_tab",
+TABS = {"state": "state_tab", "map": "map_tab", "cli": "cli_tab", "history": "history_tab", "events": "events_tab",
         "setup": "setup_tab"}     # the window attribute of each tab
 
 
@@ -198,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     win.resize(w, h)
     if args.tab == "map":
         win.show_map_tab(True)         # otherwise it joins when the robot publishes a pose or a map
+    if args.tab == "cli":
+        win.show_cli_tab(True)         # otherwise it joins when the robot's Info offers a command line
     win.tabs.setCurrentWidget(getattr(win, TABS[args.tab]))
     win.show()
     win.raise_()

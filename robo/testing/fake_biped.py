@@ -13,7 +13,11 @@ stop latch, Home only from the holder) and adds what makes the biped different o
   joints (`measured` only, `active` false for a joint with a servo fault), the sensors `up_x/up_y/up_z`,
   `vbat`, `pack`, `rail`, `batt_level`, `loop_late_pct`;
 - a Home is a servo reset that takes `home_s` (HOMED) and never longer than `home_timeout_s`
-  (HOME_TIMEOUT); Info.limits says `home_timeout_ms`.
+  (HOME_TIMEOUT); Info.limits says `home_timeout_ms`;
+- the board's command line (docs/interfaces.md §12): Info.limits `cli` (`cli_path`, "uart" unless a test says
+  "none (...)") and `cli_max_line`; a `CliLine` from the human holding control, with no stop latched, is echoed on
+  `cli/out` and answered as link_twin.py's stand-in CLI answers (`tether`, else "? (try `help`)"); `run` and every
+  other line are refused with `CLI_DENIED` in bipedd's words. The lines received are kept in `cli_received`.
 
 What it received and every frame it "sent to the board" (`firmware`: ("F", channels, L) per relayed
 Intent) are kept for tests to assert on.
@@ -32,6 +36,7 @@ from pathlib import Path
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
+from robo import cli_relay
 from robo.controller import ARM_CHANNEL, ARMED_FLAG, RobotDescription
 from robo.testing.fake_adapter import FakeAdapter, Relayed
 
@@ -40,6 +45,7 @@ SELF_BENCH_S = 1.5       # bipedd drops L this long after it rose when the robot
 STAND_AFTER_S = 0.25     # the firmware's watchdog: no frame for 250 ms -> STAND
 HOME_S = 1.0             # the fake's servo reset
 HOME_TIMEOUT_S = 20.0    # bipedd's
+CLI_MAX_LINE = 192       # linkproto::kMaxCliLine
 
 
 class FakeBiped(FakeAdapter):
@@ -66,6 +72,9 @@ class FakeBiped(FakeAdapter):
         self._phase = 0.0
         self._home_done_at: float | None = None
         self.state_paused = False            # a test holds the State back (the robot unheard)
+        self.cli_path = "uart"               # Info.limits `cli`: "none (why)" when the adapter has no way to the board
+        self.cli_received: list[pb.CliLine] = []
+        self._cli_last: tuple[str, int] = ("", 0)
 
     # -- test helpers ------------------------------------------------------------------------------
     def bench_self(self, verdict: str = "DISARMED_FALL", reason: str = "torso past 45 deg") -> None:
@@ -78,6 +87,48 @@ class FakeBiped(FakeAdapter):
         self.up = (x, y, z)
 
     # -- commands ----------------------------------------------------------------------------------
+    def _on_sample(self, key: str, msg) -> None:
+        if busmod.topic_of(key)[1] == "cli/in":
+            self._inbox.put(("_call", lambda: self._on_cli(msg)))
+        else:
+            super()._on_sample(key, msg)
+
+    def _on_cli(self, msg: pb.CliLine) -> None:
+        """bipedd's onCli, its rules in its words: the lease's, the link's, the line's, `run`'s."""
+        self.cli_received.append(msg)
+        who = f"{msg.controller_id or 'anonymous'} line {msg.line_seq}"
+        why = ""
+        if not self.holder_id or msg.controller_id != self.holder_id:
+            why = "does not hold control"
+        else:
+            self._heartbeat = time.monotonic()
+            if self.holder_role != pb.ROLE_HUMAN:
+                why = "holds control as agent: only a person may use the robot's command line"
+            elif self.stopped:
+                why = "a stop is latched: take control again first"
+            elif self.cli_path.startswith("none"):
+                why = "no board address is configured (NO_LINK): nothing is sent to the robot"
+        if not why:
+            problem = cli_relay.line_problem(msg.text, CLI_MAX_LINE)
+            if problem:
+                why = "not a line for the board's CLI: " + problem
+            elif msg.text.split()[0] == "run":
+                why = ("`run` is not relayed: it would arm the robot behind bipedd's arm level; arm with the `arm` "
+                       "channel (the console's ARM) instead")
+        if why:
+            self._event(pb.SEVERITY_WARNING, cli_relay.DENIED, f"{who}: {why}")
+            return
+        self._cli_last = (msg.controller_id, msg.line_seq)
+        self._cli_out(msg.text, True)
+        if msg.text.strip() == "tether":
+            self._cli_out(f"tether: commander yes, frames {len(self.firmware)}", False)
+        else:
+            self._cli_out("? (try `help`)", False)
+
+    def _cli_out(self, text: str, line_in: bool) -> None:
+        self.bus.publish(busmod.cli_out_key(self.robot_id), pb.CliOutput(
+            text=text, input=line_in, controller_id=self._cli_last[0], line_seq=self._cli_last[1]))
+
     def _set_L(self, on: bool, why: str) -> None:
         if on == self.L:
             return
@@ -270,7 +321,8 @@ class FakeBiped(FakeAdapter):
                        hostname=self.hostname, endpoints=self.endpoints)
         info.cameras.update(self.cameras)
         limits = {f"{c.name}_{end}": f"{getattr(c, end):g}" for c in self.d.channels for end in ("min", "max")}
-        limits.update(home_timeout_ms=str(int(self.home_timeout_s * 1000)), link_version="2", board="fake")
+        limits.update(home_timeout_ms=str(int(self.home_timeout_s * 1000)), link_version="2", board="fake",
+                      cli=self.cli_path, cli_max_line=str(CLI_MAX_LINE))
         info.limits.update(limits)
         self.bus.publish(self._keys["info"], info)
 

@@ -79,6 +79,20 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-biped ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
 	$(PY) -m robo.testing.fake_session --description robo/testing/fake_biped.json -- --tab setup \
 	  --screenshot $(CONSOLE_SHOTS)/biped-setup.png --screenshot-after 4 --exit-after 5 || exit 1
+	# The biped's command line (the Command line tab): taken, `tether` and `stat` answered, `run` refused under its
+	# line, at both sizes; then a STOP, which turns the input off and says why.
+	for size in 1220x760 1440x900; do \
+	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-biped ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	  $(PY) -m robo.testing.fake_session --description robo/testing/fake_biped.json -- --tab cli --size $$size \
+	    --press bar.take:2 --fill cli_tab.line=tether:3 --press cli_tab.send_button:3.2 \
+	    --fill cli_tab.line=stat:3.6 --press cli_tab.send_button:3.8 --fill cli_tab.line=run:4.2 \
+	    --press cli_tab.send_button:4.4 --fill 'cli_tab.line=help:4.8' \
+	    --screenshot $(CONSOLE_SHOTS)/biped-cli-$$size.png --screenshot-after 6 --exit-after 7 || exit 1; \
+	done
+	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-biped ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	$(PY) -m robo.testing.fake_session --description robo/testing/fake_biped.json -- --tab cli --size 1220x760 \
+	  --press bar.take:2 --fill cli_tab.line=tether:3 --press cli_tab.send_button:3.2 --press bar.stop:4 \
+	  --screenshot $(CONSOLE_SHOTS)/biped-cli-stopped-1220x760.png --screenshot-after 6 --exit-after 7 || exit 1
 	# The fall at the default size and at the smallest (1220 asks for the window's minimum, which a robot
 	# with ARM raises a little): the safety bar at its most crowded.
 	for size in 1220x760 1440x900; do \

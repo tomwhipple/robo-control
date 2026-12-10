@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, 
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
+from robo import cli_relay
 from robo.console import cameras, theme
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
@@ -25,6 +26,7 @@ from robo.console.new_connection import FAILED, OPEN, NewConnectionDialog, Openi
 from robo.console.pad_binding import PadBinding
 from robo.console.safety_bar import SafetyBar
 from robo.console.settings import Settings
+from robo.console.tabs.cli import CliTab, input_state
 from robo.console.tabs.events import EventsTab
 from robo.console.tabs.map import MapTab
 from robo.console.tabs.setup import SetupTab
@@ -149,6 +151,8 @@ class ConsoleWindow(QMainWindow):
         self.map_tab.orientation_changed.connect(lambda v: self.settings.set("map_orientation", v))
         self.map_tab.first_data.connect(lambda: self.show_map_tab(True))
         self.map_tab.camera_inset_changed.connect(lambda v: self.settings.set("map_camera_inset", v))
+        # The Command line tab joins the others once the robot's Info offers a `cli` topic (the biped's adapter).
+        self.cli_tab = CliTab(bus, description.id, self.controller.id)
         self.history_tab = self._history_tab()
         self.tabs.addTab(self.history_tab, "History")
         self.events_tab = EventsTab()
@@ -217,6 +221,15 @@ class ConsoleWindow(QMainWindow):
             self.tabs.insertTab(1, self.map_tab, "Map")
         elif not show and shown:
             self.tabs.removeTab(self.tabs.indexOf(self.map_tab))
+
+    def show_cli_tab(self, show: bool) -> None:
+        """The Command line tab sits after Current state (and Map) while the robot offers a command line."""
+        shown = self.tabs.indexOf(self.cli_tab) >= 0
+        if show and not shown:
+            self.cli_tab.start()
+            self.tabs.insertTab(self.tabs.indexOf(self.history_tab), self.cli_tab, "Command line")
+        elif not show and shown:
+            self.tabs.removeTab(self.tabs.indexOf(self.cli_tab))
 
     def _history_tab(self) -> QWidget:
         try:
@@ -489,6 +502,8 @@ class ConsoleWindow(QMainWindow):
         pane = self.state_tab.perception
         self.map_tab.set_cameras({n: v for n, v in pane.views.items() if n in pane.urls})
         self.state_tab.show_info(info)
+        self.show_cli_tab(cli_relay.cli_path(info) is not None)
+        self.cli_tab.set_info(info)
 
     def _on_session(self, s: pb.SessionState) -> None:
         self._session, self._session_rx = s, time.monotonic()
@@ -555,6 +570,8 @@ class ConsoleWindow(QMainWindow):
         # is free, so they depend on the robot being there and on who holds control.
         known = cs is not None and cs_age is not None and cs_age <= CONTROL_STALE_S
         self.map_tab.set_control_context(fresh, cs if known else None, holding)
+        if self.cli_tab.client is not None:
+            self.cli_tab.set_input(*input_state(self._info, cs if known else None, holding, c.id, c.role))
         if cs is None or cs_age is None or cs_age > CONTROL_STALE_S:
             self.bar.set_control("Unknown", "no control state from the robot", theme.MUTED, False)
         elif not cs.holder_id:
@@ -681,6 +698,7 @@ class ConsoleWindow(QMainWindow):
             if shutdown_history is not None:
                 shutdown_history()
             self.bridge.close()
+            self.cli_tab.close_client()
             self.binding.close()
             self.setup_tab.usb.close()
             self.state_tab.perception.close_streams()

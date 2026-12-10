@@ -162,6 +162,15 @@ nothing to the robot.
   the compass mark in the top-left corner points to north on that assumption (and says so in its tooltip). One pair of
   functions, `MapCanvas.to_screen` and `to_map`, carries every drawing and pick; the choice is kept per robot in the
   settings (`map_orientation`).
+- **Command line.** Shown, before History, while the robot's Info offers a command line (`limits` `cli`, the
+  biped's `bipedd`; docs/interfaces.md §12; never for the rover): the robot's own lines (`cli/out`) scroll in a
+  monospace transcript of the newest 2000 lines, whoever holds control, with each relayed line as `> line`. A line
+  typed below (Enter or *Send*; Up and Down recall the lines typed in this window) goes out as a `CliLine` only while
+  this console holds control as a person, with no stop latched, and while the adapter has a way to the robot
+  (`cli` not `none (...)`); otherwise the input is off and a line under it says why (nobody or someone else holds
+  control, an agent holds it, a stop is latched, the adapter's own reason). A line the adapter refuses
+  (`CLI_DENIED`) shows the refusal right under it; a line the robot could not take (too long, not printable ASCII)
+  is not sent and says so the same way (`robo/console/tabs/cli.py`, the client is `robo.cli_relay.CliClient`).
 - **History.** The robot's recorded sessions, this machine's and the lab server's (below), and the Rerun viewer
   (`robo/console/tabs/history.py`): per robot its plots, state and messages, and the lab frame from above when
   the lab tag service saw it ([recording.md](recording.md#opening-a-session)).
@@ -504,8 +513,9 @@ camera inset and the field-of-view wedge over the map on a range sensor that hea
 on the crate showing the frame it was seen in (`--click 'X Y:S'`), the mouse over the crate showing its keyframe picture (`--hover 'X Y:S'`; with `--slam` or
 `--mapper` the fake session serves the fake room's keyframe pictures, `robo/testing/keyframe_server.py`), and the
 biped against its fake adapter (`robo/testing/fake_biped.py`, `fake_session --description
-robo/testing/fake_biped.json`): armed at two sizes, its Setup tab, and fallen (`--biped-fall 5`: tipped
-over, a servo fault, a battery warning, benched by itself).
+robo/testing/fake_biped.json`): armed at two sizes, its Setup tab, its Command line tab at two sizes (`tether` and
+`stat` answered, `run` refused under its line) and after a STOP (the input off, saying why), and fallen
+(`--biped-fall 5`: tipped over, a servo fault, a battery warning, benched by itself).
 
 Crash records go to `crashes/` in the checkout (`robo/crash.py`). A new fingerprint is filed as a GitHub
 issue with `gh`, but only for a crash in published code: a clean checkout of a commit that is on the
