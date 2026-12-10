@@ -882,3 +882,90 @@ message DirectorState {
   string last_error = 19;         // the model's newest failure or invalid answer ("" = none)
   uint64 started_ns = 20;         // when this director process started, UTC
 }
+
+// What a robot believes it sees with its camera (docs/interfaces.md section 14). Added for robo-control#125 (rover-bot#123);
+// additive, nothing above changed.
+
+// What the floor follower decided for one column band of the picture.
+enum CameraBandState {
+  CAMERA_BAND_NOT_DECIDED = 0;    // the frame was not followed (turning, no pose, no floor model yet): nothing to say
+  CAMERA_BAND_UNKNOWN = 1;        // no floor model, or no floor in view in this band
+  CAMERA_BAND_CLEAR = 2;          // the floor was followed up the band to the reach (the row given); nothing stopped it
+  CAMERA_BAND_FOOT = 3;           // the floor ended here (the row given): the foot of something
+}
+
+// Which stop rule is in force (rover-bot docs/2026-12-09-close-approach.md).
+enum CameraStopRule {
+  CAMERA_STOP_RULE_UNSPECIFIED = 0;
+  CAMERA_STOP_FAR = 1;            // stop when the nearest foot in the corridor is nearer than stop_range_mm
+  CAMERA_STOP_NEAR = 2;           // remember feet, drive on floor certified earlier, come to rest rest_gap_mm from the nearest
+}
+
+// A foot the near rule remembers (it is no longer, or not only, in this frame).
+message CameraRememberedFoot {
+  sint32 range_mm = 1;            // from the lens along the heading, as the rule holds it now (it moves as the robot drives)
+  bool visible = 2;               // its place is inside this picture (not in the blind strip); then line is set
+  repeated sint32 line = 3;       // when visible: u0, v0, u1, v1, the corridor's width at that range, picture pixels
+}
+
+// The stop rule in force and what it is acting on.
+message CameraStopView {
+  CameraStopRule rule = 1;
+  sint32 stop_range_mm = 2;       // the stop distance: from the lens along the heading, the run-on at the speed it drives included
+  sint32 rest_gap_mm = 3;         // NEAR: where the body's front comes to rest from the nearest remembered foot (0 for FAR)
+  repeated sint32 stop_line = 4;  // u0, v0, u1, v1: the stop distance across the corridor in the picture (empty: not in view)
+  bool foot = 5;                  // a foot in the corridor, as this frame saw it
+  sint32 foot_range_mm = 6;       // from the lens along the heading
+  sint32 foot_bearing_mrad = 7;   // from the lens, to the left of the heading
+  sint32 foot_band = 8;           // the band it is in, -1 none
+  bool foot_trusted = 9;          // near enough that the rule acts on it (farther feet are floor-colour guesses)
+  uint32 foot_frames = 10;        // frames in a row the rule has held a trusted foot
+  repeated CameraRememberedFoot remembered = 11;
+  bool stopping = 12;             // the rule has just stopped the rover; verdict says why
+  string verdict = 13;            // the decision in words as the robot's log has it, "" when none in the last few seconds
+  uint32 verdict_age_ms = 14;     // how long ago that decision was made (0 when this message is made for it)
+}
+
+// robot/<id>/map/camera_view: from the robot's mapper, about 4 a second while the camera runs and at every stop
+// decision. Describes ONE camera frame (frame_ns, frame_seq): a viewer draws it only over that frame, or over
+// pictures taken while the head has not moved. Picture coordinates are pixels of the full-size picture
+// (image_width x image_height) the frame was published as. Ranges are millimetres along the floor, from the lens
+// along the robot's heading (what the stop rule and the robot's log use); lens_ahead_of_front_mm is how far the lens
+// is ahead of the body's front. A viewer needs no camera model: every row it draws, and the range it labels it with,
+// is in this message. Reliable, dropped on congestion (the next one replaces it).
+message CameraView {
+  Header header = 1;
+  string camera = 2;              // the camera of Info.cameras this describes ("mast")
+  uint64 frame_ns = 3;            // the frame's exposure start
+  TimeBase frame_clock = 4;       // the clock of frame_ns (UTC, as X-Timestamp-Ns of the video)
+  uint64 frame_seq = 5;           // the robot's count of frames it dealt with; rising, not every one is published
+  uint32 image_width = 6;
+  uint32 image_height = 7;
+  float pan_rad = 8;              // the head's pan at the exposure, left positive; 0 straight ahead
+  string status = 9;              // "used", or why the frame was not followed ("blur (turning)", "no floor model yet", ...)
+  bool used = 10;                 // the frame was followed and judged to show the floor: the bands are what the robot acts on
+  float horizon_row = 11;         // the horizon's row at the picture's middle column, picture pixels (may be off the picture)
+  float blind_row = 12;           // the nearest floor the picture shows, as a row (the blind strip lies below it)
+  sint32 blind_range_mm = 13;     // ... and its range (the strip's edge), 0 when the camera is not described
+  // The column bands (about 40, equal width): band b spans u = band_x0 + b * band_width, that wide.
+  uint32 band_x0 = 14;
+  uint32 band_width = 15;
+  uint32 bands = 16;
+  bytes band_state = 17;          // CameraBandState, one byte per band
+  repeated sint32 band_row = 18;  // picture row of the foot (FOOT) or of the reach (CLEAR); 0 for the others (packed)
+  repeated sint32 band_range_mm = 19;    // range of that row on the floor; -1: past what the camera places (above the horizon); 0: none
+  repeated sint32 band_lateral_mm = 20;  // its place to the left of the heading's line through the lens
+  bytes band_flags = 21;          // per band: bit 0 inside the body's corridor, bit 1 a foot in the nearest row (a bound, not a place),
+                                  // bit 2 the foot was decided by the reference's drift limit rather than the model (not set yet)
+  // The body's corridor: |lateral| <= corridor_half_mm along the heading, as picture points at the ranges listed.
+  sint32 corridor_half_mm = 22;
+  repeated sint32 corridor_range_mm = 23;
+  repeated sint32 corridor_left = 24;    // u, v pairs, one per range (may lie below the picture: the blind strip)
+  repeated sint32 corridor_right = 25;
+  sint32 lens_ahead_of_front_mm = 26;
+  CameraStopView stop = 27;
+  // The floor model, in one line ("6 prototypes, exposure gain x1.00") and as numbers.
+  string floor_model = 28;
+  uint32 model_protos = 29;
+  float exposure_gain = 30;       // 1.0 = none
+}

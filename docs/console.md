@@ -182,6 +182,26 @@ nothing to the robot.
   the compass mark in the top-left corner points to north on that assumption (and says so in its tooltip). One pair of
   functions, `MapCanvas.to_screen` and `to_map`, carries every drawing and pick; the choice is kept per robot in the
   settings (`map_orientation`).
+- **The rover's view** (docs/interfaces.md §14, robo-control#125). Over the robot's video, wherever it is shown (the Current
+  state tab's large and inset views, the mirrored view, the Map tab's camera inset), the console draws what the robot believes it
+  sees, from its `CameraView` messages and nothing else (no camera model in the console; `robo/console/camera_overlay.py`):
+  the **floor-end line** across the column bands (green where the floor was followed to the reach, red at a foot, grey bars where
+  the band is unknown) with light shading of the floor it certifies; the **body's corridor** as two amber lines converging up
+  the picture; the **stop line** across it at the stop distance (`stop 0.72 m`, or the rest gap of the near rule; none when the
+  stop is inside the blind strip); the **blind strip's** edge, labelled in the bottom-left corner; **range ticks** (0.6, 1.0, 1.5,
+  2.0 m) along the corridor; the **nearest foot** in the corridor with its range ("0.56 m", a ring at its place);
+  **remembered feet** of the near rule as dashed lines; and, while the rule is stopping the rover, the **verdict** as the robot's
+  log has it in a red box under the camera's name. The floor model's line ("6 prototypes, exposure gain x1.00") and, when
+  the frame was not followed, why, are at the bottom right. Everything scales with the widget.
+  **Matching.** The video carries each frame's exposure time (`X-Timestamp-Ns`); a message is drawn over the frame whose exposure
+  is within 70 ms of its `frame_ns`. While the head sweeps, a message is never drawn over a frame of another pan; with the head
+  still, the newest message is drawn over later frames, labelled "N ms from this frame", fading after 0.15 s and gone after 0.5 s
+  (stale means nothing is drawn). A frame with no exposure time gets nothing. **Toggle.** *Rover's view* (the check box beside
+  the camera boxes on the Current state tab and the Map tab's View panel; one switch for all of them; on by default) is
+  remembered in the console's settings (`camera_overlay`). Tests: `tests/test_camera_overlay.py` (geometry from the message,
+  matching, offscreen paints at three sizes over a real frame of the lab floor).
+
+  ![The overlay on the rover's video: the far rule stopping on a foot at 0.56 m](img/camera-view-overlay.png)
 - **Command line.** Shown, before History, while the robot's Info offers a command line (`limits` `cli`, the
   biped's `bipedd`; docs/interfaces.md §12; never for the rover): the robot's own lines (`cli/out`) scroll in a
   monospace transcript of the newest 2000 lines, whoever holds control, with each relayed line as `> line`. A line

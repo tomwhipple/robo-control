@@ -1167,6 +1167,12 @@ class MapTab(QWidget):
         self.camera_combo.currentTextChanged.connect(self._inset_changed)
         cl.addWidget(self.camera_box)
         cl.addWidget(self.camera_combo, 1)
+        self.overlay_box = QCheckBox("Rover's view")     # the same switch as the Current state tab's (camera_overlay.py)
+        self.overlay_box.setChecked(True)
+        self.overlay_box.setToolTip("draw over the inset where the robot thinks the floor ends and the line it will stop at")
+        self.overlay_state = None
+        self.overlay_box.toggled.connect(lambda on: self.overlay_state is not None and self.overlay_state.set_enabled(on))
+        cl.addWidget(self.overlay_box)
         vv.addLayout(cl)
         wl = QHBoxLayout()
         self.view_box = QCheckBox("Field of view")
@@ -1456,6 +1462,21 @@ class MapTab(QWidget):
         self._apply_inset()
         if self._update_cone():
             self.canvas.update()
+
+    def set_overlay_state(self, state) -> None:
+        """Share the rover's-view switch and store (camera_overlay.OverlayState) with the inset."""
+        self.overlay_state = state
+        self.canvas.inset.overlay_state = state
+        self.overlay_box.blockSignals(True)
+        self.overlay_box.setChecked(state.enabled)
+        self.overlay_box.blockSignals(False)
+
+        def changed(on: bool) -> None:
+            self.overlay_box.blockSignals(True)
+            self.overlay_box.setChecked(on)
+            self.overlay_box.blockSignals(False)
+            self.canvas.inset.update()
+        state.on_change(changed)
 
     def _inset_changed(self, *_args) -> None:
         self._inset_saved = True
