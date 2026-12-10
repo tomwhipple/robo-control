@@ -153,7 +153,12 @@ class ConsoleWindow(QMainWindow):
         # The Map tab joins the others once the robot publishes a pose or a map (and leaves with a new robot's window).
         self.map_tab = MapTab(description, camera_inset=self.settings.get("map_camera_inset"),
                               orientation=self.settings.get("map_orientation"),
-                              view_wedge=self.settings.get("map_view_wedge"))
+                              view_wedge=self.settings.get("map_view_wedge"),
+                              frontiers_shown=self.settings.get("map_frontiers"), home_shown=self.settings.get("map_home"),
+                              objects_mode=self.settings.get("map_objects"))
+        self.map_tab.objects_mode_changed.connect(lambda v: self.settings.set("map_objects", str(v)))
+        self.map_tab.home_shown_changed.connect(lambda v: self.settings.set("map_home", bool(v)))
+        self.map_tab.frontiers_shown_changed.connect(lambda v: self.settings.set("map_frontiers", bool(v)))
         self.map_tab.view_wedge_changed.connect(lambda v: self.settings.set("map_view_wedge", v))
         self.map_tab.orientation_changed.connect(lambda v: self.settings.set("map_orientation", v))
         self.map_tab.first_data.connect(lambda: self.show_map_tab(True))
@@ -213,6 +218,8 @@ class ConsoleWindow(QMainWindow):
         self.bridge.map_camera_view.connect(self.rover_view.add)
         self.map_tab.command_requested.connect(self.bridge.send_map_command)
         self.bridge.director_state.connect(self.map_tab.show_director)
+        self.bridge.map_candidates.connect(self.map_tab.show_candidates)
+        self.bridge.map_choice.connect(self.map_tab.show_choice)
         self.map_tab.instruction_requested.connect(self.bridge.send_instruction)
         self.map_tab.director.sender = self.controller.label     # who the director logs an instruction against
 

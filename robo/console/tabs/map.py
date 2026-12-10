@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (QToolTip, QCheckBox, QComboBox, QCompleter, QDouble
 
 import robo_v1_pb2 as pb
 from robo import directorcontrol, mapcontrol
+from robo.frontiers import Frontier, FrontierBoard
 from robo.console import theme
 from robo.console.camera import CameraView
 from robo.console.keyframe_images import KeyframeImages, mirror_address
@@ -50,7 +51,23 @@ SIDE_W = 244                # the side panel, with room for its scroll bar
 INSET_W, INSET_H = 0.32, 0.45   # the camera inset's largest share of the picture's width and height
 INSET_MIN_W, INSET_MARGIN = 160, 10
 PEEK_MAX_W, PEEK_MAX_H, PEEK_MIN_W = 280, 200, 180   # the hovered object's picture, at most (pixels)
-MAX_LABELS = 30            # object names written at once; the rest are dots
+MAX_LABELS = 30            # object names written at once at most; fewer when zoomed out; the rest are dots
+ESTABLISHED_KEYFRAMES = 2  # an object is established when seen in this many keyframes ...
+ESTABLISHED_CONFIDENCE = 0.9   # ... or at least this sure
+OBJECTS_MODES = ("established", "all", "none")
+FRONTIER_COLOUR = "#22d3ee"        # a frontier the mapper offers (robo-control#124): diamond, its number beside it
+FRONTIER_FAINT = "#1c6b78"         # the legend's swatch for one offered earlier and not now
+HOME_MARKER_COLOUR = "#facc15"     # the home marker's yellow tape
+HOME_SIDE_M = 0.30                 # its outer edge (the owner's tape measure, rover-bot docs/2026-12-09-home-marker.md)
+HOME_MIN_R_PX = 5.0
+FRONTIER_HALF = 7.0                # px: the diamond's half-diagonal (5 for an earlier one)
+FRONTIER_HIT_PX = 11.0             # a hover or click this close to a frontier is on it
+HOME_TIP_MAP = "The home marker (the yellow tape triangle): this map's origin, where the mapper says its map begins."
+HOME_TIP_NONE = ("The home marker is drawn only for a map whose mapper says its origin is the home marker (MapStatus.home_map). "
+                 "None says so now: this map has no home, or this mapper does not publish it yet.")
+FRONTIER_TIP_OFFLINE = ("Frontiers: the edges of the known floor still to look at, with the numbers the director's reasons use. "
+                        "Heard at each decision of a run: always with an external director; in an on-board run only when the "
+                        "rover's mapper offers them for information (rover-bot#148).")
 LABELLER_SILENT_S = 100.0  # the labeller publishes every 30 s: this long without MapObjects is a labeller that is down
 ECHO_RECENT_S = 20.0      # the range sensor's cone is drawn while it has had a real echo this lately
 PEEK_PAD = 0.35           # the crop around an object's box, as a share of the box's size on each side
@@ -336,10 +353,20 @@ class MapCanvas(QWidget):
     station_clicked = pyqtSignal(int)         # a station's id, 0 for a click that is not on one
     object_hovered = pyqtSignal(int, QPointF)   # the MapObject id under the mouse (0: none) and where the mouse is
     rect_marked = pyqtSignal(object)          # (x0, y0, x1, y1) in the map frame: a rectangle dragged in marking mode
+    frontier_clicked = pyqtSignal(int)        # a frontier's number (0: a click that is not on one)
 
     def __init__(self, model: MapModel, body_radius_m: float, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.model = model
+        self.board = FrontierBoard()               # the frontiers the mapper offered (robo/frontiers.py)
+        self.frontiers_on = True
+        self.home_on = True                        # the Home layer
+        self.home_info: pb.MapStatus | None = None  # the newest status: home_map and the last home fix
+        self.hovered_frontier = 0
+        self.selected_frontier = 0
+        self.objects_mode = "established"
+        self._trail_key: tuple | None = None
+        self._trail_cache: list[tuple[bool, QPolygonF]] = []
         self.body_radius_m = body_radius_m
         self.atlas = TileAtlas()
         self.layers = frozenset(DEFAULT_LAYERS)
@@ -517,7 +544,11 @@ class MapCanvas(QWidget):
 
     def hover_at(self, p: QPointF | None) -> None:
         """The mouse is at p (None: off the map): says which object it is over, as `object_hovered`."""
-        o = None if p is None or self.marking else self.model.object_at(*self.to_map(p), 4.0 / self.scale)
+        fid = 0 if p is None or self.marking else self.frontier_at(p)
+        if fid != self.hovered_frontier:
+            self.hovered_frontier = fid
+            self.update()
+        o = None if p is None or self.marking or fid else self.model.object_at(*self.to_map(p), 4.0 / self.scale)
         oid = o.id if o else 0
         if oid != self.hovered:
             self.hovered = oid
@@ -531,12 +562,15 @@ class MapCanvas(QWidget):
     def click_at(self, p: QPointF) -> None:
         """An object under the click is selected; else a station within a few pixels; else nothing."""
         x, y = self.to_map(p)
-        o = self.model.object_at(x, y, 8.0 / self.scale)
-        s = None if o else self.model.station_at(x, y, 9.0 / self.scale)
+        fid = self.frontier_at(p)
+        o = None if fid else self.model.object_at(x, y, 8.0 / self.scale)
+        s = None if o or fid else self.model.station_at(x, y, 9.0 / self.scale)
         self.selected = o.id if o else 0
         self.selected_station = s.id if s else 0
+        self.selected_frontier = fid
         self.object_clicked.emit(self.selected)
         self.station_clicked.emit(self.selected_station)
+        self.frontier_clicked.emit(fid)
         self.update()
 
     def _user_moved(self, pan: bool = False) -> None:
@@ -555,7 +589,9 @@ class MapCanvas(QWidget):
         self._off_limits(p)
         self._explore_boxes(p)
         self._paths(p)
+        self._home(p)
         self._objects(p)
+        self._frontiers(p)
         self._lab(p)
         self._robot(p)
         self._scale_bar(p)
@@ -630,16 +666,31 @@ class MapCanvas(QWidget):
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRect(self._rect_on_screen(r))
 
+    def _trail_polys(self) -> list[tuple[bool, QPolygonF]]:
+        """The path driven as screen polylines, rebuilt only when the view or the trail changed (thousands of points are not
+        turned into objects at every repaint)."""
+        t = self.model.trail
+        key = (self.scale, self.centre, self.orientation, self.width(), self.height(), id(t), len(t),
+               len(t[-1].points) if t else 0, t[0].points[0] if t and t[0].points else None)
+        if self._trail_key != key:
+            self._trail_key = key
+            self._trail_cache = [(s.hand, QPolygonF([self.to_screen(*q) for q in s.points])) for s in t]
+        return self._trail_cache
+
     def _paths(self, p: QPainter) -> None:
         m = self.model
         for a, b in m.match_edges():
             p.setPen(QPen(theme.qc(LAB_COLOUR, 200), 1.5, Qt.PenStyle.DashLine))
             p.drawLine(self.to_screen(*a), self.to_screen(*b))
-        pts = [self.to_screen(*s) for s in m.path()]
-        if len(pts) > 1:
-            p.setPen(QPen(theme.qc(PATH_COLOUR, 220), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
-                          Qt.PenJoinStyle.RoundJoin))
-            p.drawPolyline(QPolygonF(pts))
+        for hand, poly in self._trail_polys():     # the path driven: an unbroken stretch each; a jump of the pose is a gap
+            if poly.size() > 1:
+                if hand:                   # driven by hand (no run): dashed and paler
+                    p.setPen(QPen(theme.qc(PATH_COLOUR, 170), 2.0, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap,
+                                  Qt.PenJoinStyle.RoundJoin))
+                else:
+                    p.setPen(QPen(theme.qc(PATH_COLOUR, 220), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                                  Qt.PenJoinStyle.RoundJoin))
+                p.drawPolyline(poly)
         f = p.font()
         f.setPixelSize(10)
         p.setFont(f)
@@ -661,6 +712,31 @@ class MapCanvas(QWidget):
         f.setBold(True)
         return f
 
+    def established(self, o: pb.MapObject) -> bool:
+        """Seen in at least two keyframes, or surely enough: the objects worth a box and a name by default."""
+        return len(o.keyframe_ids) >= ESTABLISHED_KEYFRAMES or o.confidence >= ESTABLISHED_CONFIDENCE
+
+    def object_drawn(self, o: pb.MapObject) -> bool:
+        """Whether the Objects choice gives this object its marker/box (the rest are faint dots; none: nothing)."""
+        if self.objects_mode == "none":
+            return o.id in (self.selected, self.hovered)
+        return self.objects_mode == "all" or self.established(o) or o.id in (self.selected, self.hovered)
+
+    def object_counts(self) -> tuple[int, int]:
+        """(drawn with a marker or box, all): what the count line says."""
+        objs = self.model.objects.values()
+        return sum(1 for o in objs if self.object_drawn(o)), len(self.model.objects)
+
+    @staticmethod
+    def footprint_measured(o: pb.MapObject) -> bool:
+        """The labeller gives most objects a square footprint of a guessed size: only a footprint that is not square
+        is taken as an estimate worth drawing as a box; the others get a marker."""
+        return abs(o.size_x_m - o.size_y_m) > 0.01
+
+    def label_budget(self) -> int:
+        """Names written at once: few when zoomed out, more as the view zooms in."""
+        return max(3, min(MAX_LABELS, 3 + int(self.scale / 10)))
+
     def object_labels(self) -> dict[int, tuple[QPointF, str]]:
         """Which objects have their name written, and where its baseline starts: the one selected or under the mouse
         always; then those seen in most keyframes, then the surest, then the nearest to the robot (or the middle of the
@@ -674,9 +750,9 @@ class MapCanvas(QWidget):
         whole = QRectF(0, 0, self.width(), self.height())
         view = whole.adjusted(-20, -20, 20, 20)
         order = sorted(self.model.objects.values(),
-                       key=lambda o: (o.id not in (self.selected, self.hovered), -len(o.keyframe_ids), -o.confidence,
-                                      math.hypot(o.x_m - ax, o.y_m - ay), o.id))
-        placed: list[QRectF] = [self._compass_rect(), self._legend_rect()]      # no name under what lies over the map
+                       key=lambda o: (o.id not in (self.selected, self.hovered), -len(o.keyframe_ids),
+                                      -o.size_x_m * o.size_y_m, -o.confidence, math.hypot(o.x_m - ax, o.y_m - ay), o.id))
+        placed: list[QRectF] = [self._compass_rect(), self._legend_rect(), *self.home_rects()]   # no name under what lies over the map
         if self.inset.isVisible():
             placed.append(QRectF(self.inset.geometry()))
         out: dict[int, tuple[QPointF, str]] = {}
@@ -685,9 +761,9 @@ class MapCanvas(QWidget):
             if not view.contains(c):
                 continue
             always = o.id in (self.selected, self.hovered)
-            if len(out) >= MAX_LABELS and not always:
-                break
-            text = f"{o.label} {o.confidence * 100:.0f}%"
+            if not always and (len(out) >= self.label_budget() or not self.object_drawn(o) or not self.established(o)):
+                continue
+            text = o.label or "?"
             tw = fm.horizontalAdvance(text)
             reach = max(o.size_x_m, o.size_y_m, 6.0 / self.scale) * self.scale / 2
             tx = min(max(c.x() - tw / 2, 4), max(self.width() - tw - 4, 4))
@@ -706,20 +782,27 @@ class MapCanvas(QWidget):
         labels = self.object_labels()
         for o in self.model.objects.values():
             c = self.to_screen(o.x_m, o.y_m)
-            w, h = max(o.size_x_m * self.scale, 6.0), max(o.size_y_m * self.scale, 6.0)
             sel = o.id in (self.selected, self.hovered)
-            p.save()
-            p.translate(c)
-            p.rotate(self.screen_deg(o.yaw_rad))
-            p.setPen(QPen(theme.qc(OBJECT_COLOUR), 3 if sel else 1.5, Qt.PenStyle.SolidLine if o.height_m else
-                          Qt.PenStyle.DotLine))
-            p.setBrush(theme.qc(OBJECT_COLOUR, 55 if sel else 25))
-            p.drawRect(QRectF(-w / 2, -h / 2, w, h))
-            p.restore()
-            if o.id not in labels:                              # no room for its name: a dot at its centre
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(theme.qc(OBJECT_COLOUR))
-                p.drawEllipse(c, 2.5, 2.5)
+            if not self.object_drawn(o):                        # seen once and not sure: a small faint dot, no name
+                if self.objects_mode == "established":
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(theme.qc(OBJECT_COLOUR, 90))
+                    p.drawEllipse(c, 1.8, 1.8)
+                continue
+            if self.footprint_measured(o) or sel:               # a footprint worth drawing: thin outline, no fill
+                w, h = max(o.size_x_m * self.scale, 6.0), max(o.size_y_m * self.scale, 6.0)
+                p.save()
+                p.translate(c)
+                p.rotate(self.screen_deg(o.yaw_rad))
+                p.setPen(QPen(theme.qc(OBJECT_COLOUR), 2.5 if sel else 1.0, Qt.PenStyle.SolidLine if o.height_m else
+                              Qt.PenStyle.DotLine))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(-w / 2, -h / 2, w, h))
+                p.restore()
+            else:                                               # a guessed size: a marker, not a box
+                p.setPen(QPen(theme.qc(OBJECT_COLOUR), 1.0))
+                p.setBrush(theme.qc(OBJECT_COLOUR, 160))
+                p.drawEllipse(c, 3.0, 3.0)
         for oid, (at, text) in labels.items():
             p.setPen(theme.qc("#0f1115"))
             for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
@@ -822,6 +905,243 @@ class MapCanvas(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(arc)
 
+    # -- the home marker (robo-control#124) ---------------------------------------------------------------
+    def home_shown(self) -> bool:
+        """The marker is drawn: the layer is on and the mapper says this map's origin is the home marker."""
+        return self.home_on and self.home_info is not None and self.home_info.home_map
+
+    def _home_geometry(self) -> tuple[QPointF, float, QPolygonF]:
+        """The centre on the screen, its circumradius in pixels and the triangle (screen offsets from the centre): the tape's
+        outer edge is HOME_SIDE_M on a side, its centre at the map's origin, its point toward +x (turned with the view);
+        never smaller than a few pixels, so a small map still shows where home is."""
+        c = self.to_screen(0.0, 0.0)
+        r = max(HOME_SIDE_M / math.sqrt(3.0) * self.scale, HOME_MIN_R_PX)
+        k = r * math.sqrt(3.0) / 2
+        a = math.radians(self.screen_deg(0.0))
+        pts = []
+        for vx, vy in ((r, 0.0), (-r / 2, k), (-r / 2, -k)):          # the map's +x is the point
+            pts.append(QPointF(vx * math.cos(a) - vy * math.sin(a), vx * math.sin(a) + vy * math.cos(a)))
+        return c, r, QPolygonF(pts)
+
+    def home_rects(self) -> list[QRectF]:
+        """What the marker covers on the screen (the triangle and its name), for names to keep clear of."""
+        if not self.home_shown():
+            return []
+        c, r, _ = self._home_geometry()
+        fm = QFontMetrics(self._label_font())
+        return [QRectF(c.x() - r - 3, c.y() - r - 3, 2 * r + 6, 2 * r + 6),
+                QRectF(c.x() + r + 2, c.y() - fm.ascent() / 2 - 2, fm.horizontalAdvance("home") + 6, fm.height() + 2)]
+
+    def home_tip(self, p: QPointF) -> str:
+        if not self.home_shown():
+            return ""
+        c, r, _ = self._home_geometry()
+        if math.hypot(p.x() - c.x(), p.y() - c.y()) > r + 6:
+            return ""
+        h = self.home_info
+        text = ("Home: the yellow tape triangle (30 cm, the point toward +x). This map's origin: (0, 0), heading 0.\n")
+        if h.home_fixes > 0:
+            text += (f"Last home fix: {h.home_fix_age_s:.0f} s ago, moved the pose {h.home_fix_shift_m * 100:.0f} cm "
+                     f"({h.home_fixes} applied on this map).")
+        else:
+            text += "No home fix applied on this map (or this mapper does not say)."
+        return text
+
+    def _home(self, p: QPainter) -> None:
+        if not self.home_shown():
+            return
+        c, r, tri = self._home_geometry()
+        p.save()
+        p.translate(c)
+        p.setPen(QPen(theme.qc(HOME_MARKER_COLOUR), max(2.0, 0.02 * self.scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.MiterJoin))
+        p.setBrush(theme.qc(HOME_MARKER_COLOUR, 45))
+        p.drawPolygon(tri)
+        p.restore()
+        f = self._label_font()
+        p.setFont(f)
+        at = QPointF(c.x() + r + 4, c.y() + QFontMetrics(f).ascent() / 2 - 1)
+        p.setPen(theme.qc("#0f1115"))
+        for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+            p.drawText(QPointF(at.x() + dx, at.y() + dy), "home")
+        p.setPen(theme.qc(HOME_MARKER_COLOUR))
+        p.drawText(at, "home")
+
+    # -- the frontiers the mapper offered (robo-control#124) ---------------------------------------------
+    def _frontier_items(self) -> list[tuple[Frontier, bool]]:
+        """(frontier, offered now) for each one drawn: the newest offer's by number, then those of earlier decisions."""
+        if not self.frontiers_on:
+            return []
+        return [(f, True) for f in self.board.current()] + [(f, False) for f in self.board.earlier()]
+
+    def frontier_at(self, p: QPointF) -> int:
+        """The number of the frontier whose marker is within a few pixels of p (the nearest; one offered now before an
+        earlier one); 0 for none."""
+        best, bd = 0, FRONTIER_HIT_PX
+        for f, now in self._frontier_items():
+            c = self.to_screen(f.cand.x_m, f.cand.y_m)
+            d = math.hypot(c.x() - p.x(), c.y() - p.y()) + (0.0 if now else 2.0)
+            if d <= bd:
+                best, bd = f.id, d
+        return best
+
+    def frontier_tip(self, p: QPointF) -> str:
+        fid = self.frontier_at(p)
+        return self.board.describe(fid) if fid else ""
+
+    def _frontier_fade(self, now: bool) -> float:
+        """How much of its colour a frontier is drawn with: full when offered now in a run that goes on; fainter when it
+        was offered earlier, and again when the run has ended."""
+        k = 1.0 if now else 0.42
+        return k * (0.5 if self.board.run_over else 1.0)
+
+    def _frontier_font(self, now: bool) -> QFont:
+        f = self._label_font()
+        f.setBold(now)
+        return f
+
+    def frontier_labels(self) -> dict[int, tuple[QPointF, str]]:
+        """Where each frontier's number is written (the baseline's start). The one taken, then the others offered now,
+        then those of earlier decisions; each at the first of five places around its marker where its text overlaps no
+        object name, frontier number, marker, the robot, the compass, the legend or the camera inset. A number offered now
+        always gets a place (the first one, over an object name if need be); an earlier one is left out (still hoverable)
+        when there is none."""
+        items = self._frontier_items()
+        if not items:
+            return {}
+        fm = QFontMetrics(self._label_font())
+        whole = QRectF(0, 0, self.width(), self.height())
+        view = whole.adjusted(-20, -20, 20, 20)
+        fixed = [self._compass_rect(), self._legend_rect(), *self.home_rects()]
+        if self.inset.isVisible():
+            fixed.append(QRectF(self.inset.geometry()))
+        if self.model.pose is not None:
+            mp = self.model.pose.map_pose
+            c = self.to_screen(mp.x_m, mp.y_m)
+            r = max(self.body_radius_m * self.scale, 9.0) * 1.5
+            fixed.append(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r))
+        objs = []
+        for at, text in self.object_labels().values():
+            objs.append(QRectF(at.x() - 2, at.y() - fm.ascent() - 1, fm.horizontalAdvance(text) + 4, fm.height() + 2))
+        taken = self.board.chosen_id()
+        order = sorted(items, key=lambda it: (it[0].id != taken, not it[1]))
+        pos = {f.id: self.to_screen(f.cand.x_m, f.cand.y_m) for f, _ in order}
+        marks = {i: QRectF(c.x() - 9, c.y() - 9, 18, 18) for i, c in pos.items() if view.contains(c)}
+        placed: list[QRectF] = []
+        out: dict[int, tuple[QPointF, str]] = {}
+        for f, now in order:
+            if f.id not in marks:
+                continue
+            c = pos[f.id]
+            text = f"#{f.id}"
+            tw, th = fm.horizontalAdvance(text), fm.height()
+            spots = [(c.x() + 9, c.y() - 5), (c.x() + 9, c.y() + th - 2), (c.x() - 9 - tw, c.y() - 5),
+                     (c.x() - tw / 2, c.y() - 12), (c.x() - tw / 2, c.y() + 10 + fm.ascent())]
+            others = [m for i, m in marks.items() if i != f.id]
+            found = None
+            for level in (2, 1):             # 2: clear of the object names too; 1: over them
+                for tx, ty in spots:
+                    box = QRectF(tx - 2, ty - fm.ascent() - 1, tw + 4, th + 2)
+                    if not whole.contains(box):
+                        continue
+                    if any(box.intersects(q) for q in fixed + placed + others + (objs if level == 2 else [])):
+                        continue
+                    found = (tx, ty, box)
+                    break
+                if found:
+                    break
+            if found is None and now:
+                tx, ty = spots[0]
+                found = (tx, ty, QRectF(tx - 2, ty - fm.ascent() - 1, tw + 4, th + 2))
+            if found is None:
+                continue
+            placed.append(found[2])
+            out[f.id] = (QPointF(found[0], found[1]), text)
+        return out
+
+    def _frontiers(self, p: QPainter) -> None:
+        """Each frontier as a diamond at its middle with its number; see the legend for what the look says."""
+        items = self._frontier_items()
+        if not items:
+            return
+        board = self.board
+        taken, own = board.chosen_id(), board.own_id()
+        labels = self.frontier_labels()
+        ids_now = {f.id for f, now in items if now}
+        if taken in ids_now and not board.run_over and self.model.pose is not None:
+            f = board.get(taken)
+            mp = self.model.pose.map_pose
+            p.setPen(QPen(theme.qc(FRONTIER_COLOUR, 200), 2.0, Qt.PenStyle.DashLine))
+            p.drawLine(self.to_screen(mp.x_m, mp.y_m), self.to_screen(f.cand.x_m, f.cand.y_m))
+        for f, now in reversed(items):              # earlier ones under, the ones offered now over, by number
+            cd = f.cand
+            c = self.to_screen(cd.x_m, cd.y_m)
+            k = self._frontier_fade(now)
+            half = FRONTIER_HALF if now else 5.0
+            colour = FRONTIER_COLOUR if cd.reachable else theme.MUTED
+            edge = theme.BAD if cd.stops > 0 else colour
+            hot = f.id in (self.hovered_frontier, self.selected_frontier)
+            reach = cd.size_m * self.scale / 2             # the edge's length, as a ring: its direction is not in the message
+            if now and reach >= half + 5:
+                p.setPen(QPen(theme.qc(colour, int(110 * k)), 1.2, Qt.PenStyle.DotLine))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(c, reach, reach)
+            if now and f.id == taken:
+                p.setPen(QPen(theme.qc(theme.TEXT, int(255 * k)), 2.2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(c, half + 5, half + 5)
+            elif now and own and f.id == own and taken:
+                p.setPen(QPen(theme.qc(theme.WARN, int(255 * k)), 2.0, Qt.PenStyle.DashLine))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(c, half + 5, half + 5)
+            if hot:
+                p.setPen(QPen(theme.qc(theme.TEXT, 200), 1.5, Qt.PenStyle.DotLine))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(c, half + 9, half + 9)
+            dia = QPolygonF([QPointF(c.x(), c.y() - half), QPointF(c.x() + half, c.y()), QPointF(c.x(), c.y() + half),
+                             QPointF(c.x() - half, c.y())])
+            solid = cd.reachable and cd.tries == 0
+            p.setPen(QPen(theme.qc(edge, int(255 * k)), 2.0 if cd.stops else 1.6,
+                          Qt.PenStyle.SolidLine if cd.reachable else Qt.PenStyle.DotLine))
+            p.setBrush(theme.qc(colour, int(235 * k)) if solid else theme.qc("#0f1115", int(200 * k)))
+            p.drawPolygon(dia)
+            if cd.tries > 0 and cd.reachable:                   # tried: hollow with a dot
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(theme.qc(edge, int(255 * k)))
+                p.drawEllipse(c, 1.8, 1.8)
+        for f, now in reversed(items):
+            if f.id not in labels:
+                continue
+            at, text = labels[f.id]
+            k = self._frontier_fade(now)
+            p.setFont(self._frontier_font(now))
+            colour = theme.TEXT if f.id == taken and now else (FRONTIER_COLOUR if f.cand.reachable else theme.MUTED)
+            p.setPen(theme.qc("#0f1115", int(255 * min(1.0, k + 0.3))))
+            for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+                p.drawText(QPointF(at.x() + dx, at.y() + dy), text)
+            p.setPen(theme.qc(colour, int(255 * k)))
+            p.drawText(at, text)
+
+    def frontier_legend_rows(self) -> list[tuple[str, str]]:
+        """What the frontier markers' looks say, only for the looks on the picture now."""
+        items = self._frontier_items()
+        if not items:
+            return []
+        board = self.board
+        cur = [f.cand for f, now in items if now]
+        rows = [(FRONTIER_COLOUR, "frontier #n (hollow: tried)")] if cur else []
+        if cur and board.chosen_id() and not board.run_over:
+            rows.append((theme.TEXT, "frontier taken, line to it"))
+        if cur and board.own_id() and board.chosen_id() not in (0, board.own_id()):
+            rows.append((theme.WARN, "robot's own pick, not taken"))
+        if any(f.cand.stops for f, _ in items):
+            rows.append((theme.BAD, "a leg stopped short of it"))
+        if any(not f.cand.reachable for f, _ in items):
+            rows.append((theme.MUTED, "no way found to it"))
+        if any(not now for _, now in items):
+            rows.append((FRONTIER_FAINT, "offered earlier, not now"))
+        return rows
+
     def legend_rows(self) -> list[tuple[str, str]]:
         """(colour, words) of what the legend lists: only what the picture can show now (no range sensor, no sonar row)."""
         rows = [(theme.OK, "robot"), (theme.WARN, "position, 2 sigma")]
@@ -829,11 +1149,16 @@ class MapCanvas(QWidget):
             rows.append((WEDGE_COLOUR, f"camera view, {self.wedge.fov_deg:.0f} deg, {self.wedge.reach_m:g} m"))
         if self.cone is not None:
             rows.append((theme.COMMANDED, "sonar cone"))
-        rows += [(PATH_COLOUR, "path through stations"), (OBJECT_COLOUR, "labelled object"),
+        rows += [(PATH_COLOUR, "path driven"), (PATH_COLOUR, "station")]
+        if any(s.hand for s in self.model.trail):
+            rows.append((PATH_COLOUR, "path driven by hand (dashed)"))
+        rows += [(OBJECT_COLOUR, "labelled object"),
                  (theme.BAD, "found by getting stuck"), (OFF_LIMITS_COLOUR, "off limits")]
         if self.show_explore_box and (self.explore_box is not None or self.explore_box_draft is not None):
             rows.append((EXPLORE_BOX_COLOUR, "explore box"))
-        return rows
+        if self.home_shown():
+            rows.append((HOME_MARKER_COLOUR, "home marker (tape triangle)"))
+        return rows + self.frontier_legend_rows()
 
     def _legend_rect(self) -> QRectF:
         f = QFont()
@@ -868,7 +1193,9 @@ class MapCanvas(QWidget):
 
     def event(self, ev) -> bool:
         if ev.type() == QEvent.Type.ToolTip:
-            QToolTip.showText(ev.globalPos(), SOUTH_NOTE if self._compass_rect().contains(QPointF(ev.pos())) else "", self)
+            at = QPointF(ev.pos())
+            tip = SOUTH_NOTE if self._compass_rect().contains(at) else (self.frontier_tip(at) or self.home_tip(at))
+            QToolTip.showText(ev.globalPos(), tip, self)
             return True
         return super().event(ev)
 
@@ -924,10 +1251,15 @@ class MapTab(QWidget):
     orientation_changed = pyqtSignal(str)      # where map +x points on the screen: the window keeps it in the settings
     camera_inset_changed = pyqtSignal(object)  # {"shown": bool, "camera": name}: the window keeps it in the settings
     view_wedge_changed = pyqtSignal(object)    # {"shown": bool, "range_m": float}: the same, for the field of view
+    frontiers_shown_changed = pyqtSignal(bool)  # the Frontiers layer's box: the window keeps it in the settings
+    home_shown_changed = pyqtSignal(bool)       # the Home layer's box: the same
+    objects_mode_changed = pyqtSignal(str)      # the Objects choice, to be remembered
 
     def __init__(self, description: RobotDescription, parent: QWidget | None = None,
                  clock=time.monotonic, camera_inset: dict | None = None, orientation: str | None = None,
-                 view_wedge: dict | None = None, keyframe_mirror: str | None = None) -> None:
+                 view_wedge: dict | None = None, keyframe_mirror: str | None = None,
+                 frontiers_shown: bool | None = None, home_shown: bool | None = None,
+                 objects_mode: str | None = None) -> None:
         """`keyframe_mirror`: where the lab server keeps the rover's keyframe pictures, for when the rover is off ("" for
         none); None reads $ROBO_KEYFRAME_MIRROR, the console setting `keyframe_mirror`, else http://mira:7453."""
         super().__init__(parent)
@@ -961,6 +1293,12 @@ class MapTab(QWidget):
         g = description.geometry
         self.canvas = MapCanvas(self.model, float(g.get("body_radius_m", 0.1)))
         self.canvas.view_moved_by_user.connect(self._sync_follow)
+        self.board = self.canvas.board
+        self.canvas.frontiers_on = frontiers_shown is not False
+        self.canvas.home_on = home_shown is not False
+        if objects_mode in OBJECTS_MODES:
+            self.canvas.objects_mode = objects_mode
+        self.canvas.frontier_clicked.connect(self._show_frontier)
         self.canvas.object_clicked.connect(self._show_object)
         self.images = KeyframeImages(self, mirror=(mirror_address(Settings.machine()) if keyframe_mirror is None
                                                    else keyframe_mirror))
@@ -1137,7 +1475,8 @@ class MapTab(QWidget):
             w.setFocusPolicy(Qt.FocusPolicy.ClickFocus)       # keys drive the robot unless a field was clicked
         self.instruction_edit.textChanged.connect(lambda _t: self._refresh_director())
         self.instruction_edit.returnPressed.connect(self._enter_instruction)
-        self.director_combo.currentIndexChanged.connect(lambda _i: self._refresh_director())
+        self._director_choice = pb.DIRECTOR_ONBOARD               # the free choice for the next Explore
+        self.director_combo.currentIndexChanged.connect(self._director_picked)
         self.box_edit.textChanged.connect(lambda _t: self._refresh_mapper())
         self.map_name.textChanged.connect(lambda _t: self._refresh_mapper())
         self.time_limit.valueChanged.connect(lambda _v: self._refresh_mapper())
@@ -1221,13 +1560,32 @@ class MapTab(QWidget):
         self.layers_note = QLabel("")           # which layers the mapper does not publish, and which are empty so far
         self.layers_note.setStyleSheet(f"color:{theme.MUTED};")
         self.layers_note.hide()
-        ll.addWidget(self.layers_note, (len(LAYERS) + 1) // 2, 0, 1, 2)
+        frow = (len(LAYERS) + 1) // 2
+        self.frontier_box = QCheckBox("Frontiers")     # not a tile layer: the mapper's offers, drawn over the map
+        self.frontier_box.setChecked(self.canvas.frontiers_on)
+        self.frontier_box.setToolTip(FRONTIER_TIP_OFFLINE)
+        self.frontier_box.toggled.connect(self._frontiers_toggled)
+        ll.addWidget(self.frontier_box, frow, 0)
+        self.home_box = QCheckBox("Home")              # the home marker, where the mapper says this map has one
+        self.home_box.setChecked(self.canvas.home_on)
+        self.home_box.setToolTip(HOME_TIP_NONE)
+        self.home_box.toggled.connect(self._home_toggled)
+        ll.addWidget(self.home_box, frow, 1)
+        self.objects_combo = QComboBox()               # which objects get a marker and a name: remembered
+        for mode in OBJECTS_MODES:
+            self.objects_combo.addItem(f"Objects: {mode}", mode)
+        self.objects_combo.setCurrentIndex(OBJECTS_MODES.index(self.canvas.objects_mode))
+        self.objects_combo.setToolTip("established: objects seen in at least 2 keyframes or at least 90% sure get a marker "
+                                      "and a name; the rest are faint dots. all: every object. none: no objects.")
+        self.objects_combo.currentIndexChanged.connect(self._objects_mode_changed)
+        ll.addWidget(self.objects_combo, frow + 1, 0, 1, 2)
         self.explore_box_check = QCheckBox("Explore box")       # not a map layer: the box in force, or the one typed
         self.explore_box_check.setChecked(True)
         self.explore_box_check.setToolTip("draw the explore box: the one the run works inside (while it is on), or the one "
                                           "typed in the area field (dashed outline)")
         self.explore_box_check.toggled.connect(self._explore_box_toggled)
-        ll.addWidget(self.explore_box_check, (len(LAYERS) + 1) // 2 + 1, 0, 1, 2)
+        ll.addWidget(self.explore_box_check, frow + 2, 0, 1, 2)
+        ll.addWidget(self.layers_note, frow + 3, 0, 1, 2)
         side.addWidget(layers)
 
         off = QGroupBox("Off limits")
@@ -1518,8 +1876,59 @@ class MapTab(QWidget):
             inset.raise_()
 
     # -- the mapper: explore, stop, new map, save (docs/interfaces.md section 10) ----------------------------
+    # -- the frontiers the mapper offers (robo-control#124) ---------------------------------------------
+    def show_candidates(self, msg: pb.ExploreCandidates) -> None:
+        """The offer of a decision: its frontiers replace the last offer's; those not offered now stay, faint, by number."""
+        self.board.apply_candidates(msg)
+        self._frontiers_changed()
+
+    def show_choice(self, msg: pb.ExploreChoice) -> None:
+        self.board.apply_choice(msg)
+        self._frontiers_changed()
+
+    def _frontiers_changed(self) -> None:
+        n, old = len(self.board.current()), len(self.board.earlier())
+        tip = FRONTIER_TIP_OFFLINE
+        if self.board.decision:
+            tip = (f"Decision {self.board.decision}: {n} frontier(s) offered" + (f", {old} remembered from earlier" if old else "")
+                   + (", for information" if self.board.informational else "") + ". Hover or click a marker for its numbers.")
+        self.frontier_box.setToolTip(tip)
+        self.canvas.update()
+
+    def _frontiers_toggled(self, on: bool) -> None:
+        self.canvas.frontiers_on = on
+        self.canvas.hovered_frontier = self.canvas.selected_frontier = 0
+        self.frontiers_shown_changed.emit(on)
+        self.canvas.update()
+
+    def _objects_mode_changed(self, _i: int) -> None:
+        self.canvas.objects_mode = self.objects_combo.currentData()
+        self.objects_mode_changed.emit(self.canvas.objects_mode)
+        self.canvas.update()
+        self._header()
+
+    def _home_toggled(self, on: bool) -> None:
+        self.canvas.home_on = on
+        self.home_shown_changed.emit(on)
+        self.canvas.update()
+
+    def _refresh_home(self, msg: pb.MapStatus) -> None:
+        self.canvas.home_info = msg
+        self.home_box.setToolTip(HOME_TIP_MAP if msg.home_map else HOME_TIP_NONE)
+        self.canvas.update()
+
+    def _show_frontier(self, fid: int) -> None:
+        if not fid:
+            return
+        self.selected_text.setText(self._wrapped(self.board.describe(fid)))
+        self.selected_text.setStyleSheet(f"color:{theme.TEXT};")
+        self._set_frames([], None)
+
     def show_status(self, msg: pb.MapStatus) -> None:
         """The robot's mapper says what it is doing; its answer to a command is in it too."""
+        self.board.apply_status(msg)
+        self.model.set_hand_driven("driven by hand" in msg.end_text)    # (the rover's own words: docs/slam.md, rover-bot)
+        self._refresh_home(msg)
         self.control.apply_status(msg)
         self._refresh_mapper()
         self._header()                  # a restart is in the header too
@@ -1613,7 +2022,34 @@ class MapTab(QWidget):
         running = s is not None and self.control.exploring and (s.director or s.limits.director) == pb.DIRECTOR_EXTERNAL
         return self.director_combo.currentData() == pb.DIRECTOR_EXTERNAL or running
 
+    def _director_picked(self, _i: int) -> None:
+        if self.director_combo.isEnabled():          # a person's choice for the next Explore (not the run's, shown below)
+            self._director_choice = self.director_combo.currentData()
+        self._refresh_director()
+
+    def _sync_director_combo(self) -> None:
+        """While a run is active the selector shows the RUN's director (MapStatus) and is disabled: changing it would send
+        nothing. Idle, it is the free choice for the next Explore."""
+        s = self.control.status
+        running = s is not None and self.control.exploring
+        if running:
+            want = pb.DIRECTOR_EXTERNAL if (s.director or s.limits.director) == pb.DIRECTOR_EXTERNAL else pb.DIRECTOR_ONBOARD
+            tip = (f"the run in progress uses the {'external' if want == pb.DIRECTOR_EXTERNAL else 'on-board'} director; "
+                   "this choice applies to the next Explore")
+        else:
+            want = self._director_choice
+            tip = ("Who chooses the frontier the robot drives to next: its own rule, or the explore director (a local model "
+                   "on the lab server) that the robot waits a bounded time for. Applies to the next Explore.")
+        i = self.director_combo.findData(want)
+        if i >= 0 and i != self.director_combo.currentIndex():
+            self.director_combo.blockSignals(True)
+            self.director_combo.setCurrentIndex(i)
+            self.director_combo.blockSignals(False)
+        self.director_combo.setEnabled(not running)
+        self.director_combo.setToolTip(tip)
+
     def _refresh_director(self) -> None:
+        self._sync_director_combo()
         heard = self.director.heard()
         external = self._director_external()
         why = "" if external and heard else ("select External in the director selector" if not external else
@@ -1837,6 +2273,9 @@ class MapTab(QWidget):
         self.canvas.atlas.reset()
         self._undo.clear()                      # the rectangles of the old map were in its frame
         self.canvas.selected = self.canvas.hovered = self.canvas.selected_station = 0
+        self.canvas.selected_frontier = self.canvas.hovered_frontier = 0
+        if self.model.map_id and self.board.map_id != self.model.map_id:     # the frontiers were of the last map
+            self.board.reset(self.model.map_id)
         self.peek.hide()
         self._set_frames([], None)
         self.selected_text.setText("click an object or a station")
@@ -1880,8 +2319,9 @@ class MapTab(QWidget):
             self.pose_text.setText(text)
         else:
             self.pose_text.setText("")
+        shown, total = self.canvas.object_counts()
         bits = [f"map {m.map_id or '?'}", f"revision {m.revision}", f"{len(m.stations)} stations",
-                f"{len(m.objects)} objects"]
+                f"{shown} shown of {total} objects" if shown != total else f"{total} objects"]
         if restart == "restarting":
             bits.append(f"mapper restarting ({restart_s:.0f} s): the pose and map come back with it")
         elif restart == "overdue":

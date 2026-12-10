@@ -32,6 +32,19 @@ NO_ECHO_CM = 999.0           # what the firmware reports for no echo (and for a 
 
 TileKey = tuple[int, int]
 
+# The path actually driven (robo-control#124): the pose messages, decimated, in runs that break where the pose jumps.
+TRAIL_STEP_M = 0.05                    # a point when the robot is this far from the last kept one ...
+TRAIL_STEP_RAD = math.radians(5.0)     # ... or has turned this much
+TRAIL_JUMP_M = 0.4                     # two pose messages this far apart (they come ~30 times a second): a jump, not a drive
+TRAIL_MAX_POINTS = 30000               # all segments together; the oldest points go first
+
+
+@dataclass
+class TrailSegment:
+    """One unbroken stretch of the path driven, map frame; `hand` was driven by hand (no run), not on a run's legs."""
+    points: list[tuple[float, float]] = field(default_factory=list)
+    hand: bool = False
+
 
 def project(kf: pb.Keyframe, x: float, y: float, z: float = 0.0) -> tuple[float, float] | None:
     """The pixel (u, v), at the size of the keyframe's CameraModel, where the map point (x, y) at height z above the
@@ -158,6 +171,10 @@ class MapModel:
         self.objects_revision = -1
         self.keyframes: dict[int, pb.Keyframe] = {}
         self.pose: pb.PoseEstimate | None = None
+        self.trail: list[TrailSegment] = []           # the path driven, from the pose messages heard (a late joiner has none before)
+        self._trail_kept: tuple[float, float, float] | None = None     # the last point kept: x, y, yaw
+        self._trail_prev: tuple[float, float] | None = None            # the last pose message's place
+        self.hand_driven = False
         self.align = None
         self.stations_asm = slam.SnapshotAssembler("stations", "edges")
         self.objects_asm = slam.SnapshotAssembler("objects")
@@ -174,7 +191,53 @@ class MapModel:
         """True when the pose belongs to a new map (the whole picture is to be redrawn)."""
         switched = bool(msg.map_id) and self._enter(msg.map_id)
         self.pose = msg
+        self._extend_trail(msg.map_pose.x_m, msg.map_pose.y_m, msg.map_pose.yaw_rad)
         return switched
+
+    # -- the path driven ----------------------------------------------------------------------------------
+    def set_hand_driven(self, hand: bool) -> None:
+        """The mapper says the rover is being driven by hand (MapStatus.end_text "mapping (driven by hand): ...") or not: the
+        next points go in a segment of the matching kind, which continues from the last point so the line stays whole."""
+        if hand != self.hand_driven:
+            self.hand_driven = hand
+            if self.trail and self.trail[-1].points:
+                self.trail.append(TrailSegment([self.trail[-1].points[-1]], hand))
+
+    def _extend_trail(self, x: float, y: float, yaw: float) -> None:
+        prev, self._trail_prev = self._trail_prev, (x, y)
+        if prev is not None and math.hypot(x - prev[0], y - prev[1]) > TRAIL_JUMP_M:
+            self._trail_kept = None                          # a home fix, a loaded map: the line breaks, it does not cross
+        if self._trail_kept is None or not self.trail:      # the first point, or the first after a jump: a new stretch
+            self.trail.append(TrailSegment([], self.hand_driven))
+            self._trail_kept = None
+        seg = self.trail[-1]
+        k = self._trail_kept
+        if k is None or math.hypot(x - k[0], y - k[1]) >= TRAIL_STEP_M or abs(_wrap(yaw - k[2])) >= TRAIL_STEP_RAD:
+            if k is None or (x, y) != (k[0], k[1]):
+                seg.points.append((x, y))
+            self._trail_kept = (x, y, yaw)
+            self._trim_trail()
+
+    def _trim_trail(self) -> None:
+        total = sum(len(s.points) for s in self.trail)
+        while total > TRAIL_MAX_POINTS and self.trail:
+            drop = min(total - TRAIL_MAX_POINTS, len(self.trail[0].points))
+            del self.trail[0].points[:drop]
+            total -= drop
+            if not self.trail[0].points and len(self.trail) > 1:
+                self.trail.pop(0)
+
+    def set_trail(self, segments: list[tuple[bool, list[tuple[float, float]]]]) -> None:
+        """A trajectory the mapper published with the map (`(hand, points)` for each unbroken stretch): it replaces what this
+        console heard itself, and live poses go on from its end. For a console that joined mid-run, or reopens a saved map
+        (no such message exists yet: the follow-up docs/console.md describes)."""
+        self.trail = [TrailSegment(list(p), bool(h)) for h, p in segments if p]
+        last = self.trail[-1].points[-1] if self.trail else None
+        self._trail_kept = None if last is None else (last[0], last[1], self.pose.map_pose.yaw_rad if self.pose else 0.0)
+        self._trim_trail()
+
+    def trail_points(self) -> int:
+        return sum(len(s.points) for s in self.trail)
 
     def apply_tiles(self, msg: pb.MapTiles) -> set[TileKey] | None:
         """The tiles whose pixels changed, as (tx, ty); None when the message switched to another map (all tiles are

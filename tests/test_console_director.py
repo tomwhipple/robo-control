@@ -73,6 +73,28 @@ def row() -> tuple[str, ...]:
 
 
 # -- when the row works ------------------------------------------------------------------------------------
+def test_the_selector_shows_the_runs_director_while_a_run_is_active_and_the_free_choice_when_idle(tab):
+    idle = pb.MapStatus(map_id="m1", explore_state=pb.EXPLORE_IDLE)
+    tab.show_status(idle)
+    select_external(tab)                                    # idle: a free choice for the next Explore, remembered
+    assert tab.director_combo.isEnabled() and tab.director_combo.currentData() == EXTERNAL
+    tab.show_status(pb.MapStatus(map_id="m1", explore_state=pb.EXPLORE_EXPLORING, director=pb.DIRECTOR_ONBOARD))
+    assert tab.director_combo.currentData() == pb.DIRECTOR_ONBOARD, "the run's director, not the free choice"
+    assert not tab.director_combo.isEnabled()
+    assert "the run in progress uses the on-board director" in tab.director_combo.toolTip()
+    tab.show_status(pb.MapStatus(map_id="m1", explore_state=pb.EXPLORE_EXPLORING, director=EXTERNAL))
+    assert tab.director_combo.currentData() == EXTERNAL and not tab.director_combo.isEnabled()
+    assert tab.director_combo.toolTip() == ("the run in progress uses the external director; "
+                                            "this choice applies to the next Explore")
+    tab.show_status(pb.MapStatus(map_id="m1", explore_state=pb.EXPLORE_ENDED, director=EXTERNAL))
+    assert tab.director_combo.isEnabled() and tab.director_combo.currentData() == EXTERNAL     # the remembered choice
+    tab.director_combo.setCurrentIndex(tab.director_combo.findData(pb.DIRECTOR_ONBOARD))
+    tab.show_status(pb.MapStatus(map_id="m1", explore_state=pb.EXPLORE_EXPLORING, director=EXTERNAL))
+    assert tab.director_combo.currentData() == EXTERNAL
+    tab.show_status(idle)
+    assert tab.director_combo.currentData() == pb.DIRECTOR_ONBOARD, "the choice made while idle is kept after the run"
+
+
 def test_the_row_is_off_with_on_board_selected_and_says_why(tab):
     tab.show_director(state())
     tab.instruction_edit.setText("find the bedroom")
@@ -121,7 +143,8 @@ def test_a_run_with_an_external_director_enables_the_row_whatever_the_selector_s
     assert not tab.set_goal_button.isEnabled()
     tab.show_status(pb.MapStatus(map_id="m1", explore_state=pb.EXPLORE_EXPLORING, director=EXTERNAL,
                                  limits=pb.ExploreLimits(director=EXTERNAL, time_limit_s=300)))
-    assert tab.director_combo.currentData() == pb.DIRECTOR_ONBOARD and tab.set_goal_button.isEnabled()
+    assert tab.director_combo.currentData() == EXTERNAL and not tab.director_combo.isEnabled(), "the selector shows the run's"
+    assert tab.set_goal_button.isEnabled()
 
 
 def test_the_selector_goes_out_in_the_explore_command(tab):
