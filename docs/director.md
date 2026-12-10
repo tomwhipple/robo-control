@@ -1,0 +1,231 @@
+# Explore director
+
+*A rover that maps a room by itself picks, again and again, the next edge of the known floor to drive to. With an external
+director a local language model makes that choice, from the map, the labelled objects and the run so far (robo-control#122; Tom,
+2026-12-09: "exploration should be driven by Qwen4 on the mac ... or at least we should be able to specify and see how that goes").
+The rover still plans the way, drives it and keeps every safety rule; the director only chooses among the places the rover
+offers. It runs on the lab server, asks a **local** Ollama (the Mac's, by default), and sends nothing beyond that endpoint: a model
+whose name ends in `:cloud` or `-cloud` and an endpoint on ollama.com are refused before a request is made.*
+
+This is the first part of #122: the contract, the service, `maprun --director`, the tests and the measurements. The rover's side
+(offering candidates, taking a choice, the fallbacks) is rover-bot#148; the console's display of who chose is another change.
+Nothing here is installed or started by this change.
+
+`python -m robo.director` (`make director`; the unit `robo-director@robo`, [lab-server.md](lab-server.md)) follows
+`<ns>/robot/<id>/map/candidates` of every robot (`--robot ID` limits it), and for each `ExploreCandidates`
+([interfaces.md §11](interfaces.md#11-the-explore-director-who-chooses-the-next-frontier)):
+
+1. keeps what it needs of the robot: the map tiles (`MapMirror`, with one query for the whole map if an offer comes before the first
+   full one), the pose and the path driven since the run began, the labelled objects (`MapObjects`, from the labeller), the status;
+2. builds the brief and the picture (below) and asks the model, one request at a time, with a deadline;
+3. checks the answer against the offered ids;
+4. publishes an `ExploreChoice` on `<ns>/robot/<id>/map/choice` if, and only if, it is valid and the offer's `wait_s` (less a margin) has
+   not run out. Otherwise it publishes **nothing** and counts why: the robot then takes its own choice (and says so in `MapStatus`).
+   Never a late answer, never a made-up one. Only the newest offer of a robot is worked on.
+
+## Settings
+
+| | default | |
+|---|---|---|
+| `--host`, `$ROBO_DIRECTOR_HOST` | `http://100.122.143.78:11434` | the Ollama endpoint: the Mac's over Tailscale (`mira`, `host:port` and URLs are read; mira's own is `http://127.0.0.1:11434`) |
+| `--model`, `$ROBO_DIRECTOR_MODEL` | `qwen4:35b-a3b-nvfp4` | any Ollama model that answers JSON; one that is not a vision model needs `--no-picture` |
+| `--num-ctx`, `$ROBO_DIRECTOR_NUM_CTX` | 8192 | the brief is 500 tokens, the picture 230 more |
+| `--think` | `off` | `off`, `on`, `low`, `medium`, `high`; see "Thinking" |
+| `--num-predict` | 160 | the most tokens of an answer (a one-sentence reason is 40 to 60) |
+| `--keep-alive` | `10m` | how long Ollama keeps the model loaded after the last decision; SIGTERM unloads it |
+| `--no-picture` | picture on | send the brief as text only |
+| `--allow-end` | off | let the model end the run; off, it only chooses a candidate |
+| `--show-own` | off | tell the model which candidate the robot's own rule would take |
+| `--margin` | 0.6 s | kept back from `wait_s` for the transport and the publish |
+| `--robot` | every robot | |
+
+The service is one process with one worker: one request at a time, so the Mac (shared) is never asked two things at once.
+`robo-director@.service` is the labeller's unit with its own port (7452) and `~/.config/robo-control/director-<ns>.env`.
+
+## The time budget
+
+A decision has until `wait_s` less `--margin` after the offer arrives. The model call gets exactly what is left of that: 2 s at most
+to connect (a switched-off Mac must not eat the robot's wait), then the whole request is over by the deadline, or it fails and nothing
+is sent. With less than 1 s left the model is not asked at all. The aim is a typical answer in under 5 s; the hard stop is
+`wait_s - margin`. A `wait_s` of 8 s is comfortable (measured below: 0.3 to 0.9 s warm, 4.7 s with the model not loaded); under about 6 s a
+cold model misses the first decision, which costs one fallback, not a run.
+
+## What the model is given
+
+`robo/director/brief.py` (text and schema, pure functions) and `render.py` (the picture). The system message and the user message,
+for the staged decision "map-20261209-233059 revision 28, #4 stopped three times" (the made-up history in it is marked as such below):
+
+```
+SYSTEM:
+You direct a small rover that maps a room by driving to the edges of what it knows. The rover plans every leg and keeps itself safe:
+it will not drive anywhere unsafe whatever you say. You only choose which of the offered frontiers it drives to next.
+
+USER:
+Frame: the map began at the rover's home, (x 0, y 0), where the rover faced SOUTH. Map +x is SOUTH, +y is EAST (north is -x, west is
+-y). All compass points below follow that frame. The picture is north-up: up is north, right is east, 1 grid line = 1 m.
+
+Rover: x 2.37, y -0.65, facing N; 2.5 m from home. Run so far: 299 s of 600 s (301 s left), 9.0 m driven.
+
+Frontiers you may choose (an edge between floor the rover has seen and floor it has not). Direction and distance are straight-line
+from the rover; way = the length of the path the planner found; tried = legs already driven at it; stopped = how many of those ended
+on a stop short of it:
+#1: NE 1.7 m, edge 0.2 m long, way 1.8 m, tried 0, stopped 0
+#2: N 1.1 m, edge 0.2 m long, way 1.2 m, tried 0, stopped 0
+#4: NE 0.7 m, edge 4.1 m long, way 0.7 m, tried 3, stopped 3
+Cannot be chosen, no way was found to: #3.
+
+What you and the rover did in the last decisions (oldest first):
+- 140 s ago chose #4 (on-board because late): tried 1 -> 2, stopped 1 -> 2: stopped short
+- 95 s ago chose #4 (director): tried 2 -> 3, stopped 2 -> 3: stopped short
+- 40 s ago chose #4 (director): tried 3, stopped 3: stopped short
+
+Choose the frontier that adds the most new floor to the map soonest. Prefer nearby ones that open onto unknown space, avoid
+zig-zagging across the room, and avoid a frontier that has already stopped the rover short of it (it will probably stop it again).
+A frontier right beside a labelled object (a chair, a box) is often only that object's side, not open floor; a doorway or opening is
+promising.
+Answer with JSON only: {"candidate": <id from the list>, "reason": "<one short sentence>"}.
+
+FORMAT (Ollama structured output):
+{"type": "object", "properties": {"candidate": {"type": "integer", "enum": [1, 2, 4]}, "reason": {"type": "string", "maxLength": 200}},
+ "required": ["candidate", "reason"], "additionalProperties": false}
+```
+
+- A candidate is one line: its id, the compass point and straight-line distance from the rover, the edge's length, the planner's way, tries
+  and stops, and "near: crate 0.3 m" for each labelled object within 1 m of it (at most three). Only reachable candidates are listed
+  as choosable (in id order, not by distance, so the order does not hint at the nearest rule; at most 24, the shortest ways if there
+  are more); the others are named once as not choosable. The robot's own choice is not hinted unless `--show-own`.
+- The history lines are the last five decisions of the run, each with who chose (the director, or the robot's words for its fallback,
+  from `MapStatus`) and what became of the leg as far as the next offer shows it: the candidate's tries and stops rising ("stopped the
+  rover short (tried 0 -> 1, stopped 0 -> 1)"), driven without a stop but still a frontier, not driven at all, or gone (reached, or seen over).
+- `end` is in the schema and the prompt only with `--allow-end`; without it an answer that sets `end` is read as the choice of its candidate.
+- The answer is validated, never repaired: JSON, an object, `candidate` an integer (not a boolean, not a string) that was offered,
+  `end` a boolean, `reason` a string (made one line, cut at 200 characters). Anything else is `invalid`.
+
+**The picture** (`--no-picture` leaves it out): 512 px at most, 7 KB, one PNG. North is up and east is right (x grows down the picture,
+y to the right, a compass arrow in the corner, a 1 m grid), unknown cells dark slate, free cells off-white, occupied cells black, cells
+seen but not decided (between the rover's free and occupied thresholds, -8 and +24) light grey; the path driven is a blue line, the
+rover a blue arrow with a white line the way it faces, home an "H", each labelled object a green box with its name, each candidate an
+orange disc with its id (grey when it cannot be chosen). Without a known map (an offer that comes before the first tiles) the
+brief goes without the picture and says nothing about one.
+
+## Failure and status
+
+A failure of the model or its endpoint (refused, timed out, an error status, no message) is not a crash: it is counted, the status is
+`failing` with the error, a `session/note` from `director` says so on the bus when it starts and when the model answers again, and the next
+offer is tried afresh (the Mac is not always on, and a refused connection costs nothing). No choice is sent for it. `status()` is
+JSON, logged every 60 s:
+
+```
+{"state": "idle|deciding|failing", "model": ..., "host": ..., "director": "qwen4:35b-a3b-nvfp4@100.122.143.78", "think": false,
+ "picture": true, "allow_end": false, "last_error": "", "counts": {"offers", "asked", "sent", "failed", "invalid", "late", "outdated",
+ "no_time", "no_candidates", "superseded", "text_only_no_map", "model_failures", "errors"}, "seconds_median", "seconds_p95",
+ "robots": {"rover": {"decisions": 12, "map_id": ...}}, "recent": [the last 20 decisions: id, outcome, candidate, reason, seconds]}
+```
+
+## Tests
+
+In the gate (`tests/test_director_*.py`, a stub Ollama, `FakeMapper`, a private bus): a choice arrives in time and names an offered
+candidate (the mapper's status shows `CHOICE_DIRECTOR` and the reason); a slow model, an invalid answer (an id not offered, the
+unreachable one, not JSON, no id) and a refusing connection each send nothing, the run goes on at the robot's own choices, and the
+status says `failing` with "refused"; a late reply is counted and not sent; the model coming back is noted; the history is kept and
+reaches the next brief; `end` only when allowed; the status JSON; no cloud model or endpoint; the unit; `maprun explore --director` and
+`status`; the brief, the schema, the validation, the picture's orientation. `tests/test_director_live.py` (`ROBO_DIRECTOR_LIVE=1`,
+never in the gate) runs the staged decisions against the real model.
+
+## Evidence: qwen4 on the Mac, 2026-12-09
+
+**What was staged.** The rover does not publish candidates yet, so `robo/testing/director_stage.py` stands in for its explorer: it reads the
+saved maps `map-20261209-204438` (revisions 34 to 38), `map-20261209-233059` (28 to 32) and `map-20261210-001119` (23 to 27) from
+`~/rover-data/maps` (tiles, stations and the rover's last pose of each revision are the rover's), finds the frontiers over the tiles
+(free floor next to a cell that is unknown or not certified either way, at least 0.3 m long) and plans a way to each over the floor kept
+0.15 m from every occupied cell. That is a stand-in: **the frontiers and the ways are mine, not the rover's planner's**, the "nearest"
+rule is the nearest by that way, and the run's time is estimated from the path. **15 decisions are from real data alone.** Seven more are
+variants of three of them with something **made up**: three where the nearest candidate has tries 3, stops 3 and three earlier decisions that
+stopped short at it; three with three invented labelled objects (an office chair and a rolled-up rug beside the nearest candidate, an open
+doorway beside the farthest; the saved maps hold no labelled objects); one late in the run (560 of 600 s). 22 staged decisions in all,
+with 1 to 4 candidates to choose from (the maps are small rooms, mapped nearly to the end, so few frontiers are left).
+`tools/director_stage_run.py` asks them, `tools/director_stage_report.py` makes the tables, `tools/director_show.py` prints a brief,
+`tools/director_look.py` a picture.
+
+**Latency and validity** (`think` off, `num_predict` 160, `num_ctx` 8192, temperature 0, seed 42, `keep_alive` 10 m, the 22 decisions
+three times each, with and without the picture, as the caller waited, including building the brief and the picture; 132 requests):
+
+| | requests | valid JSON naming an offered candidate | min | median | p90 | max | out tokens | prompt tokens |
+|---|---|---|---|---|---|---|---|---|
+| with the picture | 66 | **66** | 0.26 s | 0.59 s | 0.73 s | 0.84 s | 45 | 727 |
+| text only | 66 | **66** | 0.38 s | 0.59 s | 0.72 s | 0.92 s | 51 | 493 |
+
+- Every one of the 132 answers was valid. The model was loaded (a decision within 10 minutes of the last). **With the model not loaded**
+  the first request took **4.7 s with the picture** (2.4 s of it loading) and 0.6 s without (the text request after it; the model was
+  already in memory). So the aim of a typical answer under 5 s holds, with the first decision after an idle spell the only one near it.
+- The picture costs nothing measurable once the model is loaded: about 18 ms of drawing and encoding around the request (against 4 ms
+  for the text), 235 more prompt tokens, the same median. **Whether it helps is not established**: with and without it the model chose the same candidate in 21 of the 22
+  decisions (the exception is one of the made-up object ones). It stays on by default because it costs nothing warm and the model
+  has no other way to see the shape of the floor; `--no-picture` is there, and the cold start is the argument for it (4.7 s against 0.6 s).
+- The answers are repeatable: each decision, asked three times (temperature 0, fixed seed), got the same candidate every time, 44 of 44.
+
+**Thinking.** The model reports `thinking` as a capability. With `think` off (Ollama's `think: false`) it answers in the numbers above.
+Bounded by the token cap, on (`num_predict` 160) it ran out of tokens inside its thinking before it wrote the JSON: 1 of 8 valid. With
+`num_predict` 1200 and thinking on, 6 of 8 were valid, in 2.0 to 5.7 s as text and 4.8 to 12.8 s with the picture (two of four picture
+answers hit the 1200 tokens: invalid). With `think` `"low"` and 400 tokens, 7 of 8 were valid in 1.5 to 4.4 s. Where the answer was valid,
+the choice was the same as with thinking off in 9 of 13 (thinking on or low, with and without the picture): with the
+stopped-3-times history it took #2 three times where thinking off took #1 (both untried), and with the invented doorway and the
+picture it took #4 once where thinking off took #1, beside the doorway. Nothing shows that thinking chooses better, and it costs 2 to 20 times the
+time and gives invalid answers; it is **off**, and the budget is `num_predict` 160. (Thinking was tried on the four decisions
+of map `...233059` revision 28 only.)
+
+**What it chose, against the nearest-candidate rule** (the staged "nearest by way" is the robot's own rule's stand-in; `#n` are
+candidate ids of that decision; the reason is the model's, shortened; picture / text chose differently in the two decisions marked *):
+
+| decision | choosable | nearest | model chose | the model's reason |
+|---|---|---|---|---|
+| 204438 rev34 | 1 | #1 | #1 | the only frontier |
+| 204438 rev35 | 1, 3 | #3 | #1 | #1 is a 3.7 m edge, #3 a tiny 0.4 m edge |
+| 204438 rev36 | 1, 3 | #3 | #1 | the same |
+| 204438 rev37 | 2, 3 | #3 | #2 | #2 a 3.8 m edge a short drive away, #3 "likely just a small alcove" |
+| 204438 rev38 | 2 | #2 | #2 | the only frontier |
+| 233059 rev28 | 1, 2, 4 | #4 | #4 | closest (0.7 m) and the longest edge (4.1 m) |
+| 233059 rev29 | 1, 2, 4 | #4 | #4 | the same |
+| 233059 rev30 | 1, 2, 4 | #4 | #4 | the same |
+| 233059 rev31 | 1, 3, 4 | #4 | #3 | #3 has the longest edge (4.1 m) and is close (the nearest is #4, 0.7 m way, edge 0.2 m) |
+| 233059 rev32 | 1, 4, 5 | #5 | #4 | #4 has the longest edge, 1.4 m way |
+| 001119 rev23 | 1, 2, 3, 4 | #2 | #3 | #3 nearby with the longest edge (3.0 m) |
+| 001119 rev24 | 1, 2, 3 | #1 | #2 | #2 a 3.0 m edge |
+| 001119 rev25 | 1, 2, 3 | #1 | #2 | the longest edge, "leads to the large unexplored area on the west side" |
+| 001119 rev26 | 1, 2, 3 | #1 | #2 | the longest edge |
+| 001119 rev27 | 1, 2, 3 | #1 | #2 | the longest edge, "likely a doorway or opening" (nothing says so) |
+| *made up* 233059 rev28, #4 stopped 3x | 1, 2, 4 | #4 | **#1** | "#4 has repeatedly stopped the rover short"; #1 is untried |
+| *made up* 204438 rev35, #3 stopped 3x | 1, 3 | #3 | **#1** | "#3 has stopped the rover short three times and is only 0.4 m long" |
+| *made up* 001119 rev23, #2 stopped 3x | 1, 2, 3, 4 | #2 | #3 | "nearby, untried, a long 3.0 m edge" (#3 was its choice with no history too) |
+| *made up* 233059 rev28, objects* | 1, 2, 4 | #4 | #1 picture, #4 text | picture: "#1 is near the open doorway"; text: the closest, longest edge |
+| *made up* 001119 rev23, objects | 1, 2, 3, 4 | #2 | #4 | "#4 is near an open doorway, promising" |
+| *made up* 204438 rev35, objects | 1, 3 | #3 | #1 | "#1 is near the open doorway" (#3 was beside the invented chair and rug) |
+| *made up* 233059 rev28, 40 s left | 1, 2, 4 | #4 | #4 | closest, longest edge, "within the remaining time" |
+
+**My reading.**
+
+- It does not take the nearest. Of the 44 answers (22 decisions, with and without the picture) 13 were the nearest by way, 9 of the 40
+  where there was a choice. Its working rule, which every reason shows, is "the longest edge that is reasonably near and has not failed":
+  it takes a 3 to 4 m edge over a 0.2 to 0.4 m one even when the short one is nearer, and says why. For the staged data that is a sensible rule, and it
+  is the rule the prompt asks for ("adds the most new floor soonest"), but whether a long edge is worth more floor than a short one
+  **cannot be established from staged decisions**: the stand-in finder's `size_m` is the length of a fringe of uncertain cells, which is not the area
+  behind it. That is for the comparison on the simulated lab and the floor (#122, step 3).
+- It **does not take a candidate that has stopped the rover three times**: in all three such decisions (with and without the picture),
+  and in two of the three it names the stops as the reason. In the third the candidate it took was already its choice without any
+  history, so that decision shows nothing about the stops. It also passes over the tiny edges (0.2 to 0.4 m) that the nearest rule goes to.
+- It **uses the objects, because the prompt tells it how**: with the invented objects its choice moved, against the same decision
+  without them, to the candidate beside the doorway in 3 of the 6 answers (the picture's in 2 of 3 decisions, the text's in 1 of 3);
+  in the third decision it already took that candidate without objects. It called the candidate beside the chair and rug "just the side
+  of an office chair". My invented objects and my prompt (a doorway is promising, a chair is an object's side) agree, so this shows it
+  follows the brief, not that it can judge a real object; three decisions cannot settle picture against text.
+- The reasons are mostly **true to the brief**: the numbers (distances, edge lengths, tries and stops) match the lines. A few claims go
+  beyond it and are guesses: "likely a doorway or opening" for a long edge where no object was labelled (twice), "leads to the large unexplored
+  area on the west side of the room", "avoids backtracking". Treat a reason as the model's account of its choice, not as a fact about the room.
+- It names only ids it was offered, in 132 of 132 answers; the schema's enum of ids does that, the validation would catch the rest.
+
+**Not established.** (1) Whether its choices explore better than the on-board rule: that needs the simulated lab and the floor (#122,
+steps 3 and 4), with the rover's own frontiers and planner. (2) How it behaves with many candidates (the staged decisions have 1 to 4) and in
+a bigger room. (3) Any use of real labelled objects (the saved maps hold none; run the labeller on the keyframes to get some). (4) Another model:
+mira's own Ollama did not answer in the time of this run (`qwen2.5vl:latest` timed out at 60 s twice while another model held the GPU), so no
+numbers for a model other than the Mac's qwen4; the host and the model are settings (`--host`, `--model`) and the service and the tests
+exercise them against a stub. (5) The effect of the `wait_s` the rover will use and of Tailscale latency on a Mac that has been asleep.

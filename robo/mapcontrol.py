@@ -50,6 +50,25 @@ REFUSAL_TEXT = {pb.REFUSAL_NONE: "", pb.REFUSAL_CONTROL_HELD: "someone holds con
                 pb.REFUSAL_NO_SUCH_MAP: "no saved map has that name"}
 
 
+DIRECTOR_TEXT = {pb.DIRECTOR_UNSPECIFIED: "on-board", pb.DIRECTOR_ONBOARD: "on-board", pb.DIRECTOR_EXTERNAL: "external"}
+CHOICE_TEXT = {pb.CHOICE_SOURCE_UNSPECIFIED: "no choice yet", pb.CHOICE_ONBOARD: "on-board",
+               pb.CHOICE_DIRECTOR: "director", pb.CHOICE_ONBOARD_LATE: "on-board because late",
+               pb.CHOICE_ONBOARD_INVALID: "on-board because invalid",
+               pb.CHOICE_ONBOARD_NONE_HEARD: "on-board because none heard"}
+
+
+def director_text(status: pb.MapStatus) -> str:
+    """The director of a status in words, with who chose last and why: "external, last choice: director: <reason>"."""
+    who = DIRECTOR_TEXT.get(status.director or status.limits.director, "on-board")
+    if status.last_choice_source == pb.CHOICE_SOURCE_UNSPECIFIED:
+        return f"{who}, no choice yet"
+    text = f"{who}, last choice: {CHOICE_TEXT.get(status.last_choice_source, '?')}"
+    if status.last_choice_decision_id:
+        text += f" (decision {status.last_choice_decision_id}"
+        text += f", candidate {status.last_choice_candidate_id})" if status.last_choice_candidate_id else ", end)"
+    return text + (f": {status.last_choice_reason}" if status.last_choice_reason else "")
+
+
 def limits_problem(limits: pb.ExploreLimits) -> str:
     """Why a command's limits cannot be used, or "" (the rules a robot applies too: a field at 0 is its default)."""
     if limits.has_box:
@@ -111,7 +130,8 @@ def describe_rect(r: Rect) -> str:
 def describe_limits(limits: pb.ExploreLimits) -> str:
     box = (f"box x {limits.box_min_x_m:g}..{limits.box_max_x_m:g}, y {limits.box_min_y_m:g}..{limits.box_max_y_m:g} m"
            if limits.has_box else "default area")
-    return f"{box}; {limits.time_limit_s:g} s; {limits.speed_cap_mps:g} m/s"
+    out = f"{box}; {limits.time_limit_s:g} s; {limits.speed_cap_mps:g} m/s"
+    return out + ("; external director" if limits.director == pb.DIRECTOR_EXTERNAL else "")
 
 
 @dataclass(frozen=True)

@@ -286,6 +286,13 @@ class FakeMapper:
       otherwise the saved map's id and off-limits list come back, the room unknown again, and the map is unverified
       (as on the rover, a continued map is not explored from until the robot's place on it has been checked).
 
+    * the explore director (docs/interfaces.md section 11): a run whose limits ask for `DIRECTOR_EXTERNAL` stops before each
+      leg of the route and offers an `ExploreCandidates` (one candidate for each leg of the route still to drive, the
+      nearest marked `own_choice`), standing still for up to `wait_s`. A valid `ExploreChoice` in time is "taken"
+      (`CHOICE_DIRECTOR`); otherwise the nearest is (`CHOICE_ONBOARD_LATE`, `_INVALID` or `_NONE_HEARD`), and the status says
+      which and why. The route itself does not change (it is a script): what is faked is the exchange. `offers`,
+      `choices` and `resolved` record it for the tests; `stop_ids` are candidate ids whose legs "stop short".
+
     `speed` runs the room's clock faster than real time. One thread does everything but the bus callbacks, which only
     queue commands."""
 
@@ -293,7 +300,8 @@ class FakeMapper:
     T0_NS = 10_000_000_000       # the script's first moment (stamps inside it look back a few ms: they stay positive)
 
     def __init__(self, bus: robo_bus.Bus, description: Any, *, speed: float = 1.0, pose_lost: bool = False,
-                 map_unverified: bool = False, has_map_store: bool = True, image_base: str = "") -> None:
+                 map_unverified: bool = False, has_map_store: bool = True, image_base: str = "",
+                 wait_s: float = 2.0, stop_ids: tuple[int, ...] = ()) -> None:
         import queue
         import threading
 
@@ -341,7 +349,21 @@ class FakeMapper:
         self._last_status_t = 0.0
         self._next_pose_t = 0.0
         self.published_pose = 0
+        # the explore director's exchange
+        self.wait_s = wait_s
+        self.stop_ids = set(stop_ids)
+        self.offers: list[pb.ExploreCandidates] = []
+        self.choices: list[pb.ExploreChoice] = []           # every ExploreChoice heard, in arrival order
+        self.resolved: list[tuple[int, int, int, str]] = []    # decision id, candidate taken, ChoiceSource, reason
+        self._inbox_choices: "queue.Queue[tuple[pb.ExploreChoice, float]]" = queue.Queue()
+        self._offer: tuple[pb.ExploreCandidates, float] | None = None     # the offer being waited on, its deadline
+        self._offered_legs: set[int] = set()
+        self._director_heard = False
+        self._cand_tries: dict[int, list[int]] = {}
+        self._choice_status: tuple[int, str, int, int] = (pb.CHOICE_SOURCE_UNSPECIFIED, "", 0, 0)
         bus.subscribe(robo_bus.map_command_key(self.robot), self._on_command, pb.MapCommand)
+        bus.subscribe(robo_bus.map_choice_key(self.robot), lambda _k, m: self._inbox_choices.put((m, time.monotonic())),
+                      pb.ExploreChoice)
 
     # -- the world -----------------------------------------------------------------------------------
     def _reset_world(self, map_id: str) -> None:
@@ -486,7 +508,13 @@ class FakeMapper:
             lim.time_limit_s = cmd.limits.time_limit_s
         if cmd.limits.speed_cap_mps:
             lim.speed_cap_mps = min(cmd.limits.speed_cap_mps, DEFAULT_LIMITS["speed_cap_mps"])
+        lim.director = pb.DIRECTOR_EXTERNAL if cmd.limits.director == pb.DIRECTOR_EXTERNAL else pb.DIRECTOR_ONBOARD
         self.limits = lim
+        self._offer, self._offered_legs, self._director_heard, self._cand_tries = None, set(), False, {}
+        self.offers, self.choices, self.resolved = [], [], []
+        self._choice_status = (pb.CHOICE_SOURCE_UNSPECIFIED, "", 0, 0)
+        while not self._inbox_choices.empty():
+            self._inbox_choices.get_nowait()
         self.state, self.activity, self.end, self.end_text, self.refusal = (
             pb.EXPLORE_EXPLORING, pb.ACTIVITY_STARTING, pb.END_NONE, "", pb.REFUSAL_NONE)
         self.phase, self._phase_t0, self.run_t0, self.explore_s = "taking", now, now, 0.0
@@ -528,9 +556,17 @@ class FakeMapper:
                     who = cs.holder_label or cs.holder_id if cs is not None and cs.holder_id else "a Stop"
                     return self._person(f"control lost: {who}" if cs is not None and cs.holder_id else "a Stop was latched",
                                         now)
-                self.vt += dt * self.speed
                 if self.explore_s >= self.limits.time_limit_s:
                     return self._finish(pb.END_TIME_LIMIT, "time limit", now)
+                if self._deciding(now):                  # standing still, waiting for the director's choice
+                    self.activity = pb.ACTIVITY_PLANNING
+                    c.set_motion("linear", 0.0)
+                    c.set_motion("angular", 0.0)
+                    c.tick(now)
+                    return self._publish_world(now)
+                if self.phase != "driving":              # the director ended the run just now
+                    return
+                self.vt += dt * self.speed
                 if self.vt >= self.route_end_s:
                     return self._finish(pb.END_DONE, "explored: no frontier left", now)
                 self._drive(now)
@@ -560,6 +596,71 @@ class FakeMapper:
         if not c.armed:
             c.set_motion_engaged(False)
         c.tick(now)
+
+    # -- the explore director (docs/interfaces.md section 11) ---------------------------------------
+    def _deciding(self, now: float) -> bool:
+        """True while an offer is waiting for a choice (the robot stands still). At the start of each leg of the route it
+        makes a decision: on-board at once, or (director external) an offer and a wait of up to `wait_s`."""
+        if self._offer is None:
+            k = next((i for i, leg in enumerate(self.legs) if i not in self._offered_legs and self.vt >= leg.t0), None)
+            if k is None:
+                return False
+            self._offered_legs.add(k)
+            cands = []
+            path = 0.0
+            for i in range(k, len(self.legs)):
+                path += math.dist(self.legs[i].a, self.legs[i].b)
+                tries, stops = self._cand_tries.get(i + 1, [0, 0])
+                cands.append(pb.ExploreCandidate(id=i + 1, x_m=self.legs[i].b[0], y_m=self.legs[i].b[1], size_m=0.5,
+                                                 path_m=round(path, 2), reachable=True, tries=tries, stops=stops,
+                                                 own_choice=i == k))
+            cands.append(pb.ExploreCandidate(id=99, x_m=5.0, y_m=5.0, size_m=0.3, reachable=False))   # no way found
+            pose = self._last_pose.map_pose
+            msg = pb.ExploreCandidates(map_id=self.map_id, decision_id=len(self.offers) + 1, wait_s=self.wait_s,
+                                       pose=pb.Pose2D(x_m=pose.x_m, y_m=pose.y_m, yaw_rad=pose.yaw_rad),
+                                       explore_time_s=self.explore_s, path_m=round(self.vt * SPEED_MPS * 0.5, 2),
+                                       limits=self.limits, candidates=cands)
+            self.offers.append(msg)
+            if self.limits.director != pb.DIRECTOR_EXTERNAL:
+                self._resolve(msg, k + 1, pb.CHOICE_ONBOARD, "")
+                return False
+            self.bus.publish(robo_bus.map_candidates_key(self.robot), msg)
+            self._offer = (msg, now + self.wait_s)
+        msg, deadline = self._offer
+        own = next(c.id for c in msg.candidates if c.own_choice)
+        while not self._inbox_choices.empty():
+            m, arrived = self._inbox_choices.get_nowait()
+            self.choices.append(m)
+            self._director_heard = True
+            if m.decision_id != msg.decision_id or m.map_id not in ("", msg.map_id):
+                continue
+            if arrived > deadline:
+                continue
+            if m.end:
+                self._resolve(msg, 0, pb.CHOICE_DIRECTOR, m.reason)
+                self._finish(pb.END_DONE, "the director ended the run: " + m.reason, now)
+                return False
+            if m.candidate_id == 0:
+                continue                                       # no opinion: keep waiting, then its own
+            if any(c.id == m.candidate_id and c.reachable for c in msg.candidates):
+                return self._resolve(msg, m.candidate_id, pb.CHOICE_DIRECTOR, m.reason)
+            return self._resolve(msg, own, pb.CHOICE_ONBOARD_INVALID,
+                                 f"the director named #{m.candidate_id}, which was not offered and reachable")
+        if now >= deadline:
+            return self._resolve(msg, own, pb.CHOICE_ONBOARD_LATE if self._director_heard else pb.CHOICE_ONBOARD_NONE_HEARD,
+                                 "no choice came within wait_s")
+        return True
+
+    def _resolve(self, msg: pb.ExploreCandidates, taken: int, source: int, reason: str) -> bool:
+        """The decision is made: remember it, count the try (and the stop, for the ids in `stop_ids`); returns False."""
+        self.resolved.append((msg.decision_id, taken, source, reason))
+        self._offer = None
+        if taken:
+            t = self._cand_tries.setdefault(taken, [0, 0])
+            t[0] += 1
+            t[1] += 1 if taken in self.stop_ids else 0
+        self._choice_status = (source, reason, msg.decision_id, taken)
+        return False
 
     def _frontiers(self) -> tuple[bool, int]:
         """(known, left): one frontier for each stop of the room's route not yet reached; known after the first plan."""
@@ -628,9 +729,12 @@ class FakeMapper:
             reply_to=self.reply[0], reply_kind=self.reply[1], reply_accepted=self.reply[2],
             reply_refusal=self.reply[3], reply_text=self.reply[4],
             off_limits=[pb.MapRect(min_x_m=a, min_y_m=b, max_x_m=c, max_y_m=d) for a, b, c, d in self.off_limits],
-            saved_maps=list(reversed(self.saved))[:16])
+            saved_maps=list(reversed(self.saved))[:16],
+            director=self.limits.director or pb.DIRECTOR_ONBOARD, last_choice_source=self._choice_status[0],
+            last_choice_reason=self._choice_status[1], last_choice_decision_id=self._choice_status[2],
+            last_choice_candidate_id=self._choice_status[3])
         key = (st.map_id, st.map_name, st.saved_revision, st.explore_state, st.activity, st.end_reason, st.end_text,
-               st.frontiers_left, st.reply_to, tuple(self.off_limits), tuple(st.saved_maps))
+               st.frontiers_left, st.reply_to, tuple(self.off_limits), tuple(st.saved_maps), self._choice_status)
         period = 1.0 if self.state == pb.EXPLORE_EXPLORING else 2.0
         if not force and key == self._last_status_key and now - self._last_status_t < period:
             return

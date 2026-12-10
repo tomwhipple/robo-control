@@ -22,7 +22,7 @@ def _full_command() -> pb.MapCommand:
     return pb.MapCommand(
         requester="tom@mac console", request_id=1_700_000_000_123, kind=pb.MAP_COMMAND_EXPLORE, name="kitchen",
         limits=pb.ExploreLimits(has_box=True, box_min_x_m=-2.5, box_min_y_m=-1.0, box_max_x_m=3.0, box_max_y_m=4.5,
-                                time_limit_s=300.0, speed_cap_mps=0.1))
+                                time_limit_s=300.0, speed_cap_mps=0.1, director=pb.DIRECTOR_EXTERNAL))
 
 
 def _full_status() -> pb.MapStatus:
@@ -31,7 +31,9 @@ def _full_status() -> pb.MapStatus:
         activity=pb.ACTIVITY_BACKING_OFF, end_reason=pb.END_REFUSED, end_text="control is held by tom", refusal=pb.REFUSAL_CONTROL_HELD,
         frontiers_known=True, frontiers_left=7, explore_time_s=41.5, path_m=3.25,
         limits=_full_command().limits, reply_to=1_700_000_000_123, reply_kind=pb.MAP_COMMAND_EXPLORE,
-        reply_accepted=True, reply_refusal=pb.REFUSAL_CONTROL_HELD, reply_text="control is held by tom")
+        reply_accepted=True, reply_refusal=pb.REFUSAL_CONTROL_HELD, reply_text="control is held by tom",
+        director=pb.DIRECTOR_EXTERNAL, last_choice_source=pb.CHOICE_ONBOARD_LATE, last_choice_reason="no choice came within wait_s",
+        last_choice_decision_id=7, last_choice_candidate_id=3)
 
 
 def test_keys_types_and_delivery(monkeypatch):
@@ -64,10 +66,12 @@ def test_nothing_that_existed_changed():
     for name, fields in old.items():
         d = getattr(pb, name).DESCRIPTOR.fields_by_name
         assert {k: d[k].number for k in fields} == fields
-    for enum in ("MapCommandKind", "ExploreState", "ExploreActivity", "ExploreEnd", "MapRefusal"):
+    for enum in ("MapCommandKind", "ExploreState", "ExploreActivity", "ExploreEnd", "MapRefusal", "ExploreDirector",
+                 "ChoiceSource"):
         assert pb.DESCRIPTOR.enum_types_by_name[enum].values[0].number == 0
     numbers = [f.number for f in pb.MapStatus.DESCRIPTOR.fields]
-    assert numbers == sorted(numbers) == list(range(1, 22))
+    assert numbers == sorted(numbers) == list(range(1, 27))          # 22 to 26: the explore director (#122)
+    assert [f.number for f in pb.ExploreLimits.DESCRIPTOR.fields] == list(range(1, 9))   # 8: director
     # Off limits and loading (#98) only added: the earlier commands, refusals and fields are where they were.
     assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 8))
     kinds = pb.DESCRIPTOR.enum_types_by_name["MapCommandKind"].values_by_name

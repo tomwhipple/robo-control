@@ -7,7 +7,7 @@
 ##@ Variables
 ## ROBOT=name   the robot console opens (a name in robots.json); none: the New Connection chooser
 ## SIM=0|1      console ROBOT=...: 1 (default) starts the robot's local simulation, 0 the real robot
-## ARGS="..."   more arguments for the program behind the target (console, cameras, console-fake, logger, labeller)
+## ARGS="..."   more arguments for the program behind the target (console, cameras, console-fake, logger, labeller, director)
 ## DEMO=1       console-fake: add the demo agent
 ## SESSIONS=dir where logger writes and history reads session directories (default ~/robo-sessions)
 ## PYTEST_WORKERS=n  pytest-xdist workers for pytest, console-test, launch-test (default 8, a capped count; 0 = one process)

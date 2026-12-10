@@ -49,7 +49,7 @@ inline bool best_effort(const std::string& topic) {
 // dropped on congestion; each repairs itself, docs/interfaces.md section 9). Everything else is reliable/BLOCK.
 inline bool drop_on_congestion(const std::string& topic) {
     return best_effort(topic) || topic == "map/tiles" || topic == "map/stations" ||
-           topic == "map/keyframe" || topic == "map/objects" || topic == "map/status";
+           topic == "map/keyframe" || topic == "map/objects" || topic == "map/status" || topic == "map/candidates";
 }
 
 // Topics of a robot's own pose and map (docs/interfaces.md section 9); a key is robot_key(id, topic).
@@ -62,6 +62,11 @@ inline constexpr const char* TOPIC_MAP_OBJECTS = "map/objects";
 // the status out (reliable, dropped on congestion).
 inline constexpr const char* TOPIC_MAP_COMMAND = "map/command";
 inline constexpr const char* TOPIC_MAP_STATUS = "map/status";
+// The explore director (docs/interfaces.md section 11): the mapper offers its candidates (reliable, dropped on
+// congestion: a lost offer costs a fallback to its own choice, never a stalled mapper) and the director's choice comes
+// back (reliable, never dropped).
+inline constexpr const char* TOPIC_MAP_CANDIDATES = "map/candidates";
+inline constexpr const char* TOPIC_MAP_CHOICE = "map/choice";
 
 // True only when this host's clock is known to be synchronised. Linux: the kernel's NTP flag, which
 // chrony and systemd-timesyncd both keep (adjtimex with no modes only reads it; cheap enough to call per

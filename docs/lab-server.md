@@ -14,6 +14,7 @@ worktree.*
 | `robo-sessions@robo.service` | serves `~/lab-sessions/robo` to consoles on other machines, read-only, over the bus | [below](#session-service) |
 | `robo-lab-tags@robo.service` | each robot's pose relative to the lab's reference tags, from the bench cameras, on `robo/lab/pose/<robot>` while the logger records | [lab-tags.md](lab-tags.md) |
 | `robo-labeller@robo.service` | names what a robot's keyframes show with the lab server's own Ollama (`qwen3.5:ctx96k`) and publishes the objects on `robo/robot/<id>/map/objects`; listens on 7451 | [labeller.md](labeller.md) |
+| `robo-director@robo.service` | the explore director: for a run with an external director, asks a local model (`qwen4:35b-a3b-nvfp4` on the Mac's Ollama by default) which frontier the rover drives to next and publishes `robo/robot/<id>/map/choice`; listens on 7452 | [director.md](director.md) |
 
 **Install, or reinstall after a change to the code or the units**, as `claw` on the lab server:
 
