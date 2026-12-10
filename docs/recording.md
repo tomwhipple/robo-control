@@ -204,6 +204,123 @@ they say. Bus settings other than the namespace (`ROBO_ZENOH_*`) go in `~/.confi
 in `cameras.json` is re-read at each new session; after a change to the code or the units, run `make lab-services`
 again.
 
+## Map archive
+
+The lab server keeps every map a robot builds, automatically, so maps can be compared across sessions
+(robo-control#137; the service is `robo-maps@robo`, [lab-server.md](lab-server.md#map-archive)). It follows the robot's own
+messages ([interfaces.md §9 to §11](interfaces.md#9-a-robots-own-pose-and-map)) and asks the robot for nothing. The
+session itself, with the video and the telemetry, stays in `~/lab-sessions/<ns>/`; the archive points into it.
+
+```
+~/rover-data/map-archive/                 (ROBO_MAPS_DIR)
+  <robot>/sessions.jsonl                  the session index: one JSON line per run, appended
+  <robot>/_state.json                     the run open when the service stopped (so a restart can resume it)
+  <robot>/<map_id>/map.json               the map as a whole: name, began at home, first seen, imported
+  <robot>/<map_id>/snap-0007.json         a snapshot: revision, time, kind, stats, stations, edges, objects, off-limits, home
+  <robot>/<map_id>/snap-0007.npz          its cells: one numpy array per layer (occupancy, surface_gain, stuck, seen, off_limits)
+  <robot>/<map_id>/snap-0007.png          its picture (not for interval snapshots; drawn on request)
+```
+
+**Snapshots.** The grid is assembled from `map/tiles` exactly as a console does (`robo.slam.MapMirror`), at the revision
+the archive holds, cropped to the cells that are known (`x0`, `y0` and `shape` per layer in the `.json`; the array's `arr[j, i]` is cell
+(x0+i, y0+j), which covers x in [x0+i, x0+i+1) * `cell_m`). Every file is written to a temporary name and renamed; a snapshot exists once its `.json` does. Kinds:
+
+| kind | when | kept |
+|---|---|---|
+| `run_end` | 1.5 s after a run's end is announced (so the run's last tiles are in) | always |
+| `new_map`, `load` | the robot moved to another map (a new map, or `MAP_COMMAND_LOAD_MAP`): the map it left | always |
+| `shutdown` | the service stops: every map it holds | always |
+| `interval` | every 3 minutes while the map changes (new revision, station, object or off-limits), the first 30 s after a map is seen | the newest 8 per map, of the older ones the first of each hour |
+| `imported` | `python -m robo.maps import` | always |
+
+A snapshot is written only when something changed since the last one of the map (except `run_end`). A map that never had a
+station, a run or 2 m2 of known floor (a restarted mapper's empty map) is not archived.
+
+**The session index** (`<robot>/sessions.jsonl`), one line per run (a run is `MapStatus` going to `EXPLORE_EXPLORING` and
+leaving it; a refused start is not a run):
+
+| field | |
+|---|---|
+| `robot`, `namespace`, `map_id`, `map_name` | which robot, on which bus namespace; the name is the one the map had at the end |
+| `run`, `kind` | the run's number within the map (1, 2, ...); `explore`, or `go_home` for a run that began as one |
+| `start_ns`, `end_ns` (+ `_utc`), `duration_s` | the run, UTC; `start` is the time the archive heard it begin, or, when it joined late, taken back by the run's own `explore_time_s` |
+| `end_reason`, `end_text`, `complete` | the mapper's `ExploreEnd` without `END_` (`DONE`, `TIME_LIMIT`, `BLOCKED`, `STOPPED_BY_REQUEST`, ...), or the archive's own: `MAPPER_RESTARTED` (the status went idle during a run), `MAP_CHANGED`, `SILENT` (no status for 5 minutes), `ARCHIVE_DOWN` (the run ended while the archive was down), `OPEN` (a replay ended in the run), `IMPORTED`; `complete` is false for `SILENT`, `ARCHIVE_DOWN`, `OPEN` and `IMPORTED` |
+| `path_m`, `explore_time_s` | the run's own, from the mapper's final status |
+| `stations`, `objects` | in the map at the end |
+| `area` | `free_m2`, `occupied_m2`, `known_m2`, `unknown_border_m2` (free cells with an unknown 4-neighbour) of the run-end snapshot: occupancy below 0 is free, above 0 occupied, as the console draws it; null when the archive had no whole grid |
+| `frontiers_left`, `frontier_cells` | the mapper's count at the end (null if it had not planned yet); the cells counted from the grid |
+| `director` | `mode` (`onboard` or `external`), the director's name and model, the `goal` and its source, the `hints` in force at the start, and `changes` (goal or hints changed during the run, with times) |
+| `limits`, `pose_end` | the limits in force; the last `PoseEstimate` (x, y, yaw, state, map revision) |
+| `build` | the adapter's `Info`: `adapter_version`, `description_commit`, `firmware_version`, `simulated` |
+| `lab_session` | `id` (the session the logger service was recording when the run began; `ids` when it rolled over during the run), its `path` on the lab server, and `from_ns`, `to_ns`: the span in it that holds the run's telemetry and video |
+| `snapshot`, `revision` | the run-end snapshot's number in `<robot>/<map_id>/` and the map revision it holds |
+| `began_at_home`, `home` | whether the map began on the home marker, and, for a go-home run, `home_seen` and `park_error_m` |
+| `joined_late`, `archive_restarts` | the archive started in the middle of the run; how many times it restarted during it and resumed |
+
+**Joining late, restarting, gaps.** The archive uses only what the mapper republishes: a full `MapTiles` every 60 s, the
+stations and objects every 30 s, the status every second. A service that starts in the middle of a build therefore has no
+grid until the next full map (at most 60 s): it writes nothing for that map meanwhile, and a run that ends in that time has
+its line without `area`, `snapshot` or `revision`. It loses the snapshots it was not there for, the run's start (estimated
+from `explore_time_s`, to within the status period) and the goal and hints at the start (it takes those in force when it
+joined; `director.changes` is empty). A restart of the service in a run is resumed from `_state.json` when the mapper's
+clock agrees (start within 20 s), keeping the original start, goal and session; otherwise the old run is closed as
+`ARCHIVE_DOWN` at the last time it was seen. A restart of the mapper that keeps the map id continues the same map (same
+directory, the next run number); one that makes a new id is a new map, and the map it left gets a `new_map` snapshot. A
+Wi-Fi gap shorter than 5 minutes is the same run (the missing tiles are repaired by the next full map, and a snapshot taken
+before it has repaired is marked `stale`). Two robots in a namespace are two directories.
+
+**Commands** (`python -m robo.maps`, `--archive DIR` or `$ROBO_MAPS_DIR`; a map is its id, a unique prefix of it, or
+`robot/id`, and `ID@N` is snapshot N):
+
+| | |
+|---|---|
+| `list [--robot R] [--json]` | the index as a table: date (UTC), time, map, whether it came from the bus or an import, runs, path driven, area, objects, end reasons |
+| `show MAP` | the map's snapshots (kind, time, revision, area, stations, objects) and runs (start, length, end, path, area, frontiers, director, goal, lab session) |
+| `render MAP [--snapshot N] [--out F]` | a snapshot as a PNG (default the newest) |
+| `compare A B [--align auto\|home\|search\|none] [--out F] [--json]` | a side-by-side PNG (A, B, and B's walls over A's after alignment) and a table |
+| `import DIR [--robot R] [--force]` | the maps the rover saved, read only (below) |
+| `replay SESSION... [--robot R]` | feed recorded lab sessions through the same code, in the order given; a run still going at the end is closed as `OPEN` |
+| `annotate MAP --began-at-home\|--not-at-home` | say whether the map began on the home marker, which the bus does not say |
+| `serve` | the service |
+
+**The picture** follows the Map tab's default: +x down, +y right ("north up from home" for a map begun at the home marker
+facing south), never mirrored; unknown cells grey, free white, occupied dark (weak cells paler), `stuck` cells red,
+off-limits cells pink; the path through the stations in order (thin teal lines between stations the robot matched),
+objects as their footprints with the label and confidence of the 40 most confident, the origin (a triangle when the
+map began at home, else a cross), a scale bar and the axes.
+
+**`compare`.** *Alignment* maps A's frame onto B's by a rigid turn and shift. When both maps began on the home marker
+(`began_at_home`) their origins are the marker and nothing is searched (`home`). Otherwise it searches: A's wall cells
+(occupancy of 1.0 log-odds or more) are turned in 2 degree steps and correlated against B's walls at 10 cm over every
+overlap, the five best poses are refined at the cell size by minimising the mean distance from A's wall cells to B's
+nearest wall cell, and the best is taken. Reported: the fit (mean distance in cells, capped at 6), an ambiguity (the best
+fit over the best *different* pose; near 1 means a second pose is almost as good) and `confidence`, `low` when the fit is
+poor or ambiguous. Limits: walls only, rigid only (no scale, no bending: a map that drifted agrees in part), a symmetric
+room fits several ways, and maps of different places give a poor fit that `low` is there to say. The bus does not say
+whether a map began at home: it is known for imported maps (the rover's manifest), for a map a go-home run parked on with
+the marker in sight, and by `annotate`; for any other bus map, `compare` searches. *Agreement*: for each wall cell of
+A the distance in cells to the nearest wall cell of B after alignment, and the share within 1, 2 and 5 cells, among the
+cells where B knows the floor (those where it does not are counted apart, not as disagreement), and the same for B against
+A. *Also*: the known area, free, occupied and free-next-to-unknown area of each and the known area in both; objects in
+both (the same label, case apart, within 0.6 m after alignment), only in A, only in B; the runs and path driven (the
+station-to-station length where there are no runs, as imported maps); stations; objects.
+
+**Import.** `python -m robo.maps import ~/rover-data/maps` reads each map the rover saved (rover-bot
+`docs/2026-12-06-stations-keyframes-saving.md`, `pi/slam/map_store.hpp`, `map_dir.hpp`), read only: the newest revision
+whose manifest and tile CRCs check out. It takes the three layers (`occupancy`, `surface_gain`, `stuck`), the stations
+(edges: `odometry` between consecutive stations, `match` from the manifest's accepted match lines), the home flag, the
+off-limits rectangles, the save time and last pose, and writes a snapshot of kind `imported` with its picture and one
+index line (`imported: true`, `end_reason: IMPORTED`, `station_path_m` the station-to-station length, `path_m` null).
+It does not take what the saved map does not hold: the labelled objects, when it drove and why it stopped, the director,
+the lab session (and none of the keyframe features and sweeps, which no comparison uses). A map imported twice is not
+imported again without `--force`. Imported and live maps of the same id share a directory.
+
+**Things the mapper could publish that it does not** (follow-ups for rover-bot; the archive works without them):
+`MapStatus` fields for whether the map began on the home marker (the manifest's `home` flag), for the mapper's own build
+(the `roverslam` commit; `Info` has only roverd's), for a run id and its UTC start time (a late joiner then knows the run
+exactly and a restart is no estimate) and for the map revision the status stands at (the archive waits 1.5 s for the last
+tiles instead of for a revision).
+
 ## Opening a session
 
 - `make history` opens the newest session; `python -m robo.logger.to_rerun --session DIR`
