@@ -26,7 +26,7 @@ from typing import Any
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import slam
-from robo.director import ask, brief, history, ollama
+from robo.director import ask, brief, goal, history, ollama
 
 NOTE_AUTHOR = "director"
 STATUS_LOG_S = 60.0
@@ -52,6 +52,8 @@ class Settings:
     map_query_s: float = 1.5        # asking the robot for its whole map when an offer arrives and none is held
     robots: frozenset[str] | None = None     # None: every robot that offers candidates
     unload_on_stop: bool = True
+    goal: str = ""                  # the operator's goal text (--goal); the goal file, if it has text, wins
+    goal_file: str | None = None    # re-read when it changes (goal.py)
 
 
 class _Robot:
@@ -76,6 +78,7 @@ class Director:
                                             keep_alive=self.s.keep_alive)
         host = urllib.parse.urlsplit(self.model.host).hostname or self.model.host
         self.who = f"{self.model.model}@{host}"
+        self.goals = goal.GoalSource(self.s.goal_file, self.s.goal, log=self.log)
         self._lock = threading.Condition()
         self._robots: dict[str, _Robot] = {}
         self._stop = threading.Event()
@@ -237,8 +240,10 @@ class Director:
             trail = list(rb.trail)
             if not trail and rb.pose is not None:
                 trail = [(rb.pose.map_pose.x_m, rb.pose.map_pose.y_m)]
+        now_goal = self.goals.current()   # the file is re-read here if it changed
         settings = ask.Settings(picture=self.s.picture and occ is not None, allow_end=self.s.allow_end,
-                                show_own=self.s.show_own, history_lines=self.s.history_lines, margin_s=self.s.margin_s)
+                                show_own=self.s.show_own, history_lines=self.s.history_lines, margin_s=self.s.margin_s,
+                                goal=now_goal.text)
         if self.s.picture and occ is None:
             with self._lock:
                 self._counts["text_only_no_map"] += 1
@@ -304,11 +309,13 @@ class Director:
             self.log(f"note not published: {e}")
 
     def status(self) -> dict[str, Any]:
+        g = self.goals.current()
         with self._lock:
             secs = sorted(self._seconds)
             return {"state": "failing" if self._failing else ("deciding" if self._busy else "idle"),
                     "model": self.model.model, "host": self.model.host, "director": self.who,
                     "think": self.model.think, "picture": self.s.picture, "allow_end": self.s.allow_end,
+                    "goal": g.text, "goal_source": g.source,
                     "last_error": self._last_error, "counts": dict(self._counts),
                     "seconds_median": round(secs[len(secs) // 2], 2) if secs else None,
                     "seconds_p95": round(secs[min(len(secs) - 1, int(len(secs) * 0.95))], 2) if secs else None,
