@@ -91,7 +91,8 @@ FORMAT (Ollama structured output):
 ```
 
 - A candidate is one line: its id, the compass point and straight-line distance from the rover, the edge's length, the planner's way, tries
-  and stops, and "near: crate 0.3 m" for each labelled object within 1 m of it (at most three). Only reachable candidates are listed
+  and stops, and "near: crate 0.3 m" for each labelled object within 1 m of it (at most three). When the robot sends its estimate, the line also says "would show about 0.8 m2 of
+  unseen floor". Only reachable candidates are listed
   as choosable (in id order, not by distance, so the order does not hint at the nearest rule; at most 24, the shortest ways if there
   are more); the others are named once as not choosable. The robot's own choice is not hinted unless `--show-own`.
 - The history lines are the last five decisions of the run, each with who chose (the director, or the robot's words for its fallback,

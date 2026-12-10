@@ -737,6 +737,9 @@ message ExploreCandidate {
   uint32 tries = 7;               // legs already driven at it in this run
   uint32 stops = 8;               // of those, how many ended on a stop (bump, stuck, blocked) short of it
   bool own_choice = 9;            // the one the robot's own rule would take
+  // how much unseen floor (m2) a look from the place the robot would stand to look at this frontier would show (the
+  // robot's view-gain estimate); 0 when the robot does not estimate it
+  float unknown_m2 = 10;
 }
 
 // robot/<id>/map/candidates: from the mapper each time it is about to choose, in a run whose director is external.
