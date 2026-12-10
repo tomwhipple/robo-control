@@ -7,7 +7,7 @@ import sys
 import threading
 
 from robo import bus as robo_bus
-from robo.director import goal, ollama
+from robo.director import goal, instructions, ollama
 from robo.director.service import Director, Settings
 
 
@@ -27,10 +27,13 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--show-own", action="store_true", help="tell the model which candidate the robot's own rule would take")
     ap.add_argument("--goal", default=os.environ.get("ROBO_DIRECTOR_GOAL", ""), metavar="TEXT",
                     help="what the operator wants from this exploration, at most 400 characters (default $ROBO_DIRECTOR_GOAL); "
-                    "the goal file wins when it has text")
+                    "the goal file wins when it has text, and a goal sent from a console wins over both")
     ap.add_argument("--goal-file", default=os.environ.get("ROBO_DIRECTOR_GOAL_FILE") or goal.default_file(), metavar="PATH",
                     help="a file with the goal, re-read when it changes (default $ROBO_DIRECTOR_GOAL_FILE or %(default)s); "
                     "empty or missing: no goal from the file")
+    ap.add_argument("--state-file", default=os.environ.get("ROBO_DIRECTOR_STATE_FILE", instructions.default_file()), metavar="PATH",
+                    help="where the goal and hints an operator sent from a console are kept, so a restart loses nothing "
+                    "(default $ROBO_DIRECTOR_STATE_FILE or %(default)s); empty: not kept")
     ap.add_argument("--margin", type=float, default=0.6, metavar="S", help="seconds kept back from the offer's wait_s")
     ap.add_argument("--robot", action="append", default=[], metavar="ID",
                     help="direct only this robot (repeatable; default: every robot that offers candidates)")
@@ -50,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings(host=args.host, model=args.model, num_ctx=args.num_ctx, num_predict=args.num_predict,
                         think={"off": False, "on": True}.get(args.think, args.think), keep_alive=args.keep_alive,
                         picture=not args.no_picture, allow_end=args.allow_end, show_own=args.show_own,
-                        goal=args.goal, goal_file=args.goal_file, margin_s=args.margin, robots=frozenset(args.robot) or None)
+                        goal=args.goal, goal_file=args.goal_file, state_file=args.state_file or None, margin_s=args.margin, robots=frozenset(args.robot) or None)
     bus = robo_bus.Bus()
     director = Director(bus, settings).start()
     stop.wait()

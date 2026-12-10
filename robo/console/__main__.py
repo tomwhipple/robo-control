@@ -75,7 +75,11 @@ def _timers(widget, args, close) -> None:
         path, _, text = left.partition("=")
 
         def fill(path: str = path, text: str = text) -> None:
-            resolve(widget, path).setText(text)
+            target = resolve(widget, path)
+            if hasattr(target, "findText"):      # a drop-down: choose the entry with this text
+                target.setCurrentIndex(max(0, target.findText(text)))
+            else:
+                target.setText(text)
 
         QTimer.singleShot(int(float(after) * 1000), fill)
     for spec in args.mark or []:         # "0.9 -0.9 1.6 -0.3:6": as if that rectangle were dragged on the Map tab

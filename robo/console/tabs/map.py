@@ -20,14 +20,14 @@ from PyQt6.QtWidgets import (QToolTip, QCheckBox, QComboBox, QCompleter, QDouble
                              QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
-from robo import mapcontrol
+from robo import directorcontrol, mapcontrol
 from robo.console import theme
 from robo.console.camera import CameraView
 from robo.console.keyframe_images import KeyframeImages, mirror_address
 from robo.console.settings import Settings
 from robo.console.mapmodel import (DEFAULT_LAYERS, DEFAULT_VIEW_RANGE_M, FLAG_ORDER, LAYER_LABELS, LAYERS, OFF_LIMITS_RGB,
                                    MapModel, ObjectView, TileKey, Wedge)
-from robo.console.widgets import Pill
+from robo.console.widgets import ElidedLabel, Pill
 from robo.controller import RobotDescription
 
 STALE_S = 2.0              # a pose older than this is shown as stale
@@ -916,7 +916,8 @@ class MapTab(QWidget):
     first_data = pyqtSignal()           # the robot published a pose or a map: the window shows the tab
     full_requested = pyqtSignal()       # the tiles show a gap: ask the robot for the whole map
     command_requested = pyqtSignal(object)   # a MapCommand for the robot's mapper (the window sends it on the bus)
-    orientation_changed = pyqtSignal(str)       # where map +x points on the screen: the window keeps it in the settings
+    instruction_requested = pyqtSignal(object)  # a DirectorInstruction for the explore director (the window sends it)
+    orientation_changed = pyqtSignal(str)      # where map +x points on the screen: the window keeps it in the settings
     camera_inset_changed = pyqtSignal(object)  # {"shown": bool, "camera": name}: the window keeps it in the settings
     view_wedge_changed = pyqtSignal(object)    # {"shown": bool, "range_m": float}: the same, for the field of view
 
@@ -943,6 +944,7 @@ class MapTab(QWidget):
         self.model = MapModel()
         self.clock = clock
         self.control = mapcontrol.MapControl(self.command_requested.emit, clock=clock)
+        self.director = directorcontrol.DirectorControl(self.instruction_requested.emit, clock=clock)
         # What the window tells the tab about the robot, for which buttons can work: online, ControlState, whether
         # this console holds control (set_control_context).
         self._ctx: tuple[bool, pb.ControlState | None, bool] = (False, None, False)
@@ -1063,6 +1065,45 @@ class MapTab(QWidget):
         limits.addWidget(self.load_button)
         limits.addWidget(self.new_map_button)
         ml.addLayout(limits)
+        # Who chooses the next frontier, and the operator's words for the director (robo-control#122, docs/director.md).
+        drow = QHBoxLayout()
+        drow.setSpacing(4)
+        self.director_combo = QComboBox()
+        self.director_combo.addItem("On-board", pb.DIRECTOR_ONBOARD)
+        self.director_combo.addItem("External", pb.DIRECTOR_EXTERNAL)
+        self.director_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.director_combo.setToolTip("Who chooses the frontier the robot drives to next: its own rule, or the explore "
+                                       "director (a local model on the lab server) that the robot waits a bounded time for.")
+        self.instruction_edit = QLineEdit()
+        self.instruction_edit.setPlaceholderText("Instruction to the director: a goal, or a hint to it")
+        self.instruction_edit.setMinimumWidth(120)
+        self.instruction_edit.setClearButtonEnabled(True)
+        self.set_goal_button = QPushButton("Set goal")
+        self.set_goal_button.clicked.connect(lambda _c=False: self._send_instruction(pb.INSTRUCTION_GOAL))
+        self.add_hint_button = QPushButton("Add hint")
+        self.add_hint_button.clicked.connect(lambda _c=False: self._send_instruction(pb.INSTRUCTION_HINT))
+        self.clear_goal_button = QPushButton("Clear")
+        self.clear_goal_button.setToolTip("Drop the goal and the hints sent from a console (a goal from the director's file "
+                                          "or argument applies again)")
+        self.clear_goal_button.clicked.connect(lambda _c=False: self._send_instruction(pb.INSTRUCTION_CLEAR))
+        drow.addWidget(QLabel("director"))
+        drow.addWidget(self.director_combo)
+        drow.addSpacing(8)
+        drow.addWidget(self.instruction_edit, 1)
+        for b in (self.set_goal_button, self.add_hint_button, self.clear_goal_button):
+            drow.addWidget(b)
+        ml.addLayout(drow)
+        self.director_goal = ElidedLabel("", min_chars=8)        # the goal in force and where it comes from
+        self.director_hints = ElidedLabel("", min_chars=8)       # the hints in force
+        self.director_choice = ElidedLabel("", min_chars=8)      # the newest choice and its reason (MapStatus)
+        self.instruction_note = ElidedLabel("", min_chars=8)     # a text that will be cut, or what was just sent
+        for lab in (self.director_goal, self.director_hints, self.director_choice, self.instruction_note):
+            lab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            lab.setStyleSheet(f"color:{theme.MUTED};")
+            ml.addWidget(lab)
+        self.instruction_note.setStyleSheet(f"color:{theme.WARN};")
+        self._instruction_sent = ""                              # what was sent and not yet seen in the director's state
+        self._sent_marker = ""                                   # the director's last_instruction when it was sent
         self.box_note = QLabel("")             # what is wrong with the area typed above, in words
         self.box_note.setStyleSheet(f"color:{theme.WARN};")
         self.box_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -1077,8 +1118,11 @@ class MapTab(QWidget):
         self.mapper_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.mapper_note.setStyleSheet(f"color:{theme.MUTED};")
         buttons.addWidget(self.mapper_note, 1)
-        for w in (self.time_limit, self.speed_cap, self.box_edit, self.map_name):
+        for w in (self.time_limit, self.speed_cap, self.box_edit, self.map_name, self.instruction_edit):
             w.setFocusPolicy(Qt.FocusPolicy.ClickFocus)       # keys drive the robot unless a field was clicked
+        self.instruction_edit.textChanged.connect(lambda _t: self._refresh_director())
+        self.instruction_edit.returnPressed.connect(self._enter_instruction)
+        self.director_combo.currentIndexChanged.connect(lambda _i: self._refresh_director())
         self.box_edit.textChanged.connect(lambda _t: self._refresh_mapper())
         self.map_name.textChanged.connect(lambda _t: self._refresh_mapper())
         self.time_limit.valueChanged.connect(lambda _v: self._refresh_mapper())
@@ -1449,7 +1493,8 @@ class MapTab(QWidget):
 
     def _limits(self) -> tuple[pb.ExploreLimits, str]:
         """The limits the fields say, and what is wrong with them ('' when nothing)."""
-        lim = pb.ExploreLimits(time_limit_s=self.time_limit.value(), speed_cap_mps=self.speed_cap.value())
+        lim = pb.ExploreLimits(time_limit_s=self.time_limit.value(), speed_cap_mps=self.speed_cap.value(),
+                               director=self.director_combo.currentData())
         box, why = mapcontrol.parse_box(self.box_edit.text())
         if why:
             return lim, why
@@ -1501,6 +1546,88 @@ class MapTab(QWidget):
         self.mapper_note.setStyleSheet(f"color:{theme.MUTED if reply is None or reply[0] else theme.WARN};")
         if s is not None and s.map_name and not self.map_name.hasFocus() and not self.map_name.text():
             self.map_name.setPlaceholderText(f"saved as {s.map_name}")
+        self._refresh_director()
+
+    # -- the explore director: instructions to it and what it holds ---------------------------------------
+    def show_director(self, msg: pb.DirectorState) -> None:
+        """The director says what it holds (docs/interfaces.md section 11)."""
+        self.director.apply_state(msg)
+        if msg.last_instruction != self._sent_marker:          # it has taken something since this console sent
+            self._instruction_sent = ""
+        self._refresh_director()
+
+    def _director_external(self) -> bool:
+        """The director is in use: External is selected, or the run on has an external director."""
+        s = self.control.status
+        running = s is not None and self.control.exploring and (s.director or s.limits.director) == pb.DIRECTOR_EXTERNAL
+        return self.director_combo.currentData() == pb.DIRECTOR_EXTERNAL or running
+
+    def _refresh_director(self) -> None:
+        heard = self.director.heard()
+        external = self._director_external()
+        why = "" if external and heard else ("select External in the director selector" if not external else
+                                              "no director heard: python -m robo.director is not running, or not on this bus")
+        text = directorcontrol.normalised(self.instruction_edit.text())
+        for button, needs_text, tip in (
+                (self.set_goal_button, True, "Make this text the goal (replaces the goal sent from a console)"),
+                (self.add_hint_button, True, "Add this text as a hint to the goal (at most 6 are kept)"),
+                (self.clear_goal_button, False, "Drop the goal and the hints sent from a console (a goal from the "
+                                                "director's file or argument applies again)")):
+            button.setEnabled(not why and (bool(text) or not needs_text))
+            button.setToolTip(f"Not now: {why}" if why else tip)
+        self.instruction_edit.setEnabled(not why)
+        self.instruction_edit.setToolTip(f"Not now: {why}" if why else
+                                         "Enter sets the goal when the director holds none, else adds a hint")
+        s = self.director.state
+        goal, hints = self.director.goal_text(), self.director.hints_text()
+        self.director_goal.setText(goal)
+        self.director_goal.setToolTip(goal)
+        self.director_goal.setStyleSheet(f"color:{theme.MUTED if heard else theme.DIM};")
+        self.director_hints.setText(hints)
+        self.director_hints.setVisible(bool(hints))
+        self.director_hints.setToolTip(hints)
+        stat = self.control.status
+        choice = ""
+        if stat is not None and self.control.present() and ((stat.director or stat.limits.director) == pb.DIRECTOR_EXTERNAL
+                                                            or stat.last_choice_source not in (pb.CHOICE_SOURCE_UNSPECIFIED,
+                                                                                               pb.CHOICE_ONBOARD)):
+            choice = "director: " + mapcontrol.director_text(stat)       # the one place the robot's reason is shown
+        self.director_choice.setText(choice)
+        self.director_choice.setVisible(bool(choice))
+        self.director_choice.setToolTip(choice)
+        note = ""
+        if text and heard and s is not None:
+            # a text that is too long is cut by the director: say which part it will use, for each of the two buttons
+            note = directorcontrol.cut_note(text)
+        note = note or self._instruction_sent
+        self.instruction_note.setText(note)
+        self.instruction_note.setVisible(bool(note))
+
+    def _send_instruction(self, kind: int) -> bool:
+        """The field's text as a goal or a hint, or a clear. The text is kept until it is sent: a button that cannot work
+        sends nothing."""
+        button = {pb.INSTRUCTION_GOAL: self.set_goal_button, pb.INSTRUCTION_HINT: self.add_hint_button,
+                  pb.INSTRUCTION_CLEAR: self.clear_goal_button}[kind]
+        if not button.isEnabled():
+            return False
+        if kind == pb.INSTRUCTION_CLEAR:
+            self.director.clear()
+            self._instruction_sent = "sent clear, waiting for the director to say it holds it"
+        else:
+            text = self.instruction_edit.text()
+            sent = self.director.set_goal(text) if kind == pb.INSTRUCTION_GOAL else self.director.add_hint(text)
+            if sent is None:
+                return False
+            self.instruction_edit.clear()
+            self._instruction_sent = f"sent {'goal' if kind == pb.INSTRUCTION_GOAL else 'hint'}, waiting for the director to say it holds it"
+        st = self.director.state
+        self._sent_marker = st.last_instruction if st is not None else ""
+        self._refresh_director()
+        return True
+
+    def _enter_instruction(self) -> None:
+        """Enter in the field: the goal when the director holds none, else a hint."""
+        self._send_instruction(self.director.enter_kind())
 
     def _explore(self) -> None:
         limits, problem = self._limits()

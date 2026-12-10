@@ -1,5 +1,5 @@
 # Console helpers (still the Run section).
-.PHONY: console-fake console-shots tick-probe
+.PHONY: console-fake console-shots console-shots-director tick-probe
 CONSOLE_SHOTS := $(BUILD)/console-shots
 
 console-fake: proto ## the console against a fake rover, no robot repo (DEMO=1: with the demo agent)
@@ -100,6 +100,22 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	  $(PY) -m robo.testing.fake_session --description robo/testing/fake_biped.json --biped-fall 5 -- --tab state \
 	    --size $$size --press bar.take:2 --press bar.arm:3 \
 	    --screenshot $(CONSOLE_SHOTS)/biped-fallen-$$size.png --screenshot-after 8 --exit-after 9 || exit 1; \
+	done
+	$(MAKE) --no-print-directory console-shots-director
+
+# The instruction row of the Map tab (robo-control#122): External chosen, a goal and two hints sent to a real director
+# (stand-in model), then a run; the row shows what the director holds and its last choice. Both sizes.
+console-shots-director: proto ## screenshots of the Map tab's instruction to the director into build/console-shots/
+	mkdir -p $(CONSOLE_SHOTS)
+	for size in 1220x760 2560x1440; do \
+	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	  $(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 --director -- --tab map --size $$size \
+	    --fill map_tab.director_combo=External:3 --fill map_tab.map_name=kitchen:3 \
+	    --fill 'map_tab.instruction_edit=Find the bedroom. Try exploring through the door.:7' --press map_tab.set_goal_button:8 \
+	    --fill 'map_tab.instruction_edit=the hallway has different carpet:9' --press map_tab.add_hint_button:10 \
+	    --fill 'map_tab.instruction_edit=the doorway, not the door: the door stands open at 90 degrees:11' --press map_tab.add_hint_button:12 \
+	    --press map_tab.explore_button:14 --fill 'map_tab.instruction_edit=a half-typed hint:15' \
+	    --screenshot $(CONSOLE_SHOTS)/director-instruction-$$size.png --screenshot-after 21 --exit-after 22 || exit 1; \
 	done
 
 tick-probe: proto ## measure the console's 20 Hz tick with its window active, in the background, minimised and hidden (ARGS="--phases ...")

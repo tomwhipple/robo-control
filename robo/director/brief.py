@@ -65,6 +65,7 @@ class Settings:
     picture: bool = True         # the brief says a picture is attached (the service sets it by whether it sent one)
     history_lines: int = HISTORY_LINES
     goal: str = ""               # the operator's goal (goal.py, already cleaned); "" leaves the brief as it was
+    hints: Sequence[str] = ()    # the operator's hints (instructions.py, already cleaned), oldest first
     extras: list[str] = field(default_factory=list)
 
 
@@ -134,10 +135,16 @@ def brief_text(msg: pb.ExploreCandidates, objects: Sequence[Obj], past: Sequence
         for p in recent:
             what = f"chose #{p.chosen}" if p.chosen else "ended or no choice"
             lines.append(f"- {p.ago_s:.0f} s ago {what} ({p.by})" + (f": {p.outcome}" if p.outcome else ""))
-    if s.goal:
-        lines += ["", f"The operator's goal for this run: {s.goal}",
-                  "The goal is a preference among the frontiers listed above: use it to weigh them, but answer only with an id "
-                  "from that list. Never invent a frontier; the rover still plans every leg and refuses anything unsafe."]
+    if s.goal or s.hints:
+        lines.append("")
+        if s.goal:
+            lines.append(f"The operator's goal for this run: {s.goal}")
+        if s.hints:
+            lines.append("Operator hints, newest last: " + "; ".join(f"({i}) {h}" for i, h in enumerate(s.hints, 1)))
+        what, use = (("goal is a preference", "it") if not s.hints else
+                     ("goal and hints are preferences", "them") if s.goal else ("hints are preferences", "them"))
+        lines.append(f"The {what} among the frontiers listed above: use {use} to weigh the frontiers, but answer only with an id "
+                     "from that list. Never invent a frontier; the rover still plans every leg and refuses anything unsafe.")
     lines += [
         "",
         "Choose the frontier that adds the most new floor to the map soonest. Prefer nearby ones that open onto unknown "

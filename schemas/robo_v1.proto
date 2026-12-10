@@ -817,3 +817,65 @@ message FlightRecord {
   bytes data = 2;                 // the datagram, every byte, unparsed: the robot's format, not the bus's
   string sender = 3;              // where it came from, "<ipv4>:<port>"; "" when the adapter does not say
 }
+
+// ---- Instructions to the explore director (robo-control#122, docs/interfaces.md section 11) ----
+// An operator's words for the director that is choosing a robot's frontiers: a goal, hints. Not for the robot (it does not
+// subscribe): the director is a lab service, and its model only ever chooses among the candidates the robot offers.
+// Added after FlightRecord; additive, nothing above changed.
+
+enum InstructionKind {
+  INSTRUCTION_UNSPECIFIED = 0;    // refused
+  INSTRUCTION_GOAL = 1;           // the text is the goal now; it replaces the goal (and keeps the hints)
+  INSTRUCTION_HINT = 2;           // the text is one more hint to the goal in force
+  INSTRUCTION_CLEAR = 3;          // drop the console's goal and every hint (the file's or the argument's goal, if any, applies again)
+}
+
+// robot/<id>/map/instruction: from a console or the command line to the director. Reliable, never dropped; the director acts
+// on each (sender, instruction_id) once.
+message DirectorInstruction {
+  Header header = 1;
+  string sender = 2;              // who sends, for the log: "console tw@mac" or "<user>@<host> maprun"
+  uint64 instruction_id = 3;      // the sender's own, rising (the time in microseconds): a repeat of it is ignored
+  InstructionKind kind = 4;
+  string text = 5;                // GOAL and HINT: at most 400 and 200 characters (longer is cut); CLEAR: ignored
+}
+
+// Where the goal in force comes from (DirectorState.goal_source).
+enum GoalSource {
+  GOAL_SOURCE_NONE = 0;           // no goal: the brief is the plain one
+  GOAL_SOURCE_CONSOLE = 1;        // a DirectorInstruction
+  GOAL_SOURCE_FILE = 2;           // the director's goal file
+  GOAL_SOURCE_ARGUMENT = 3;       // the director's --goal argument ($ROBO_DIRECTOR_GOAL)
+}
+
+message DirectorHint {
+  string text = 1;
+  string sender = 2;              // who sent it
+  uint64 time_ns = 3;             // when the director took it, UTC
+}
+
+// robot/<id>/map/director: what the director holds for this robot, from the director, whenever it changes and every 5 s, so a
+// console that opens later sees it. Reliable, dropped on congestion (each message stands alone). One per robot the director
+// has heard a mapper of (its MapStatus), so it is there before a run starts.
+message DirectorState {
+  Header header = 1;
+  string director = 2;            // who, as ExploreChoice.director: "qwen4:35b-a3b-nvfp4@100.122.143.78"
+  string model = 3;
+  string goal = 4;                // the goal in force ("" = none)
+  GoalSource goal_source = 5;
+  string goal_sender = 6;         // GOAL_SOURCE_CONSOLE: who set it
+  string fallback_goal = 7;       // the file's or argument's goal the director returns to on CLEAR ("" = none)
+  GoalSource fallback_source = 8; // FILE, ARGUMENT or NONE
+  repeated DirectorHint hints = 9;   // in force, oldest first (at most 6)
+  string map_id = 10;             // the map the hints belong to (a new map drops the hints, keeps the console's goal)
+  uint64 last_decision_id = 11;   // the newest decision this director answered (0 = none), for this robot
+  uint32 last_candidate_id = 12;  // what it chose (0 = ended)
+  bool last_end = 13;
+  string last_reason = 14;
+  string last_instruction = 15;   // the newest instruction taken, in words: "hint from console tw@mac, 12:01:07"
+  uint32 offers = 16;             // all counted for this director since it started, not for this robot alone
+  uint32 sent = 17;               // choices published
+  uint32 not_sent = 18;           // offers that got no choice from it (failed, invalid, late, outdated, no time)
+  string last_error = 19;         // the model's newest failure or invalid answer ("" = none)
+  uint64 started_ns = 20;         // when this director process started, UTC
+}

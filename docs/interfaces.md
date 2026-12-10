@@ -30,6 +30,8 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/status` | `MapStatus` | the robot's mapper | on change, 1 Hz while exploring, every 2 s otherwise; reliable, dropped on congestion (§10) |
 | `<ns>/robot/<id>/map/candidates` | `ExploreCandidates` | the robot's mapper, in a run whose director is external | before each choice of the run; reliable, dropped on congestion (§11) |
 | `<ns>/robot/<id>/map/choice` | `ExploreChoice` | the explore director (lab server) | one per `ExploreCandidates`, in time; reliable, never dropped (§11) |
+| `<ns>/robot/<id>/map/instruction` | `DirectorInstruction` | a console or `maprun` | on demand, reliable, never dropped; for the explore director, not the robot (§11) |
+| `<ns>/robot/<id>/map/director` | `DirectorState` | the explore director (lab server) | on change and every 5 s, for each robot whose mapper it has heard; reliable, dropped on congestion (§11) |
 | `<ns>/robot/<id>/cli/in` | `CliLine` | the human holding control | on demand, reliable, never dropped (§12) |
 | `<ns>/robot/<id>/cli/out` | `CliOutput` | adapter | every line of the robot's command line and each line relayed to it; reliable, dropped on congestion (§12) |
 | `<ns>/robot/<id>/flight` | `FlightRecord` | adapter (the biped's `bipedd`) | each flight-recorder datagram the robot sends, as it arrives (the biped: 50 Hz armed); reliable, dropped on congestion (§13) |
@@ -832,6 +834,29 @@ or there is no choice yet) and `last_choice_reason`:
 For the four fallbacks `last_choice_reason` is the robot's words for it. A report of a run can therefore say, for every leg, who
 chose and why. `robo.mapcontrol.director_text` and `robo.maprun status` print it ("director: external, last choice: director
 (decision 7, candidate 7): ...").
+
+**Instructions to the director** (`robot/<id>/map/instruction` and `robot/<id>/map/director`; added for robo-control#122 after
+`FlightRecord`, additive; keys `bus.map_instruction_key`, `bus.map_director_key`; neither is a robot topic and neither is activity for
+the recorder, which records both like any topic). An operator at a console (or `maprun`) tells the director what the run is for
+without anything being written to the robot, and the director says what it holds.
+
+**`DirectorInstruction`** (`robot/<id>/map/instruction`, from a console or `maprun`, reliable, never dropped): `kind`,
+`INSTRUCTION_GOAL` (`text` replaces the goal), `INSTRUCTION_HINT` (`text` is one more hint to the goal in force) or `INSTRUCTION_CLEAR`
+(drop the goal and hints sent this way); `text`, the goal at most 400 characters and a hint at most 200 (the director cuts more and
+logs it), newlines and control characters collapsed; `sender`, who sends, for the director's log (`console tw@mac`,
+`<user>@<host> maprun`); `instruction_id`, the sender's own and rising (the time in microseconds): the director acts on each
+`(sender, instruction_id)` once. The robot does not subscribe. The director's model can only choose among the candidates the robot
+offers, so an instruction needs no authority beyond what anyone on the bus has; the director logs each with its sender.
+
+**`DirectorState`** (`robot/<id>/map/director`, from the director, reliable, dropped on congestion): sent when anything in it changes
+and at least every 5 s, for every robot whose `MapStatus` (or offer, or instruction) the director has heard, so it is on the bus
+before a run starts and a console that opens later has it within 5 s; a console takes a director not heard for 15 s as gone.
+`director` (as `ExploreChoice.director`) and `model`; `goal` in force with `goal_source` (`GOAL_SOURCE_CONSOLE`, `_FILE`,
+`_ARGUMENT`, `_NONE`) and, for the console's, `goal_sender`; `fallback_goal` and `fallback_source`, the file's or argument's goal a Clear
+returns to; `hints`, each with its text, sender and time (oldest first, at most 6), and `map_id`, the map they belong to (a new map
+drops the hints and keeps the goal); the newest decision's id, `last_candidate_id`, `last_end` and `last_reason`; `last_instruction` in
+words; `offers`, `sent`, `not_sent` (for the whole director) and `last_error`. The precedence, the bounds, the persistence and an
+example session are in [director.md](director.md).
 
 **The director's side.** One request to the model at a time, only the newest offer is worked on, an answer is sent only if it is
 valid and in time (`wait_s` less a margin for the transport), and otherwise nothing is sent: never a late answer, never a

@@ -32,6 +32,7 @@ class BusBridge(QObject):
     map_keyframe = pyqtSignal(object)
     map_objects = pyqtSignal(object)
     map_status = pyqtSignal(object)
+    director_state = pyqtSignal(object)
     lab_pose = pyqtSignal(object)
 
     def __init__(self, bus: busmod.Bus, robot_id: str, parent: QObject | None = None) -> None:
@@ -49,7 +50,13 @@ class BusBridge(QObject):
                                            self.map_objects)):
             bus.subscribe(busmod.robot_key(robot_id, topic), self._forward(sig))
         bus.subscribe(busmod.map_status_key(robot_id), self._forward(self.map_status))
+        bus.subscribe(busmod.map_director_key(robot_id), self._forward(self.director_state))   # the explore director's view
         bus.subscribe(busmod.lab_pose_key(robot_id), self._forward(self.lab_pose))
+
+    def send_instruction(self, msg: pb.DirectorInstruction) -> None:
+        """An operator's goal, hint or clear for the explore director (docs/director.md). Not for the robot."""
+        if not self._closed:
+            self._bus.publish(busmod.map_instruction_key(self._robot_id), msg)
 
     def send_map_command(self, cmd: pb.MapCommand) -> None:
         """A command to the robot's mapper (explore, stop exploring, new map, save). Publishing is quick and the

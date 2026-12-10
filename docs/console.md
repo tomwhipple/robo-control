@@ -99,6 +99,13 @@ nothing to the robot.
   command waits for the robot's answer (the refusal and its reason show beside the status). The ordinary Stop and
   Take control end a run with no help from the tab. A loaded map is one the robot goes on with unverified: it will not
   explore it until its place on it has been checked.
+  **The explore director** (a row of the strip, [director.md](director.md)): a selector, *On-board* (the robot's own rule) or *External*
+  (the explore director on the lab server, which the robot waits a bounded time for), goes out with *Explore*. With External selected
+  and a director heard, a text field with *Set goal*, *Add hint* and *Clear* sends the director what the run is for ("Find the
+  bedroom"), a hint to it ("the hallway has different carpet"), or drops both, without writing anything to the robot; Enter sets the goal
+  when the director holds none, else adds a hint. Under the row: the goal in force and where it comes from, the hints, and the
+  director's last choice with its reason (from `MapStatus`). A console goal wins over the director's goal file until *Clear*; a new map
+  keeps the goal and drops the hints. The same without a window: `maprun goal "..."`, `hint "..."`, `clear-goal`, `status`, `explore --goal "..."`.
   **Off limits** (side panel): *Mark* turns a drag on the map into a rectangle the robot keeps out of (grown out to
   whole cells; a right click drops a drag; a click selects as before), *Undo* sends the list as it was before this
   console's last change, *Clear* sends none (Undo brings them back). The tab sends the whole list each time
@@ -109,8 +116,10 @@ nothing to the robot.
   `python -m robo.maprun --connect rover.local explore --wait`) sends the same `MapCommand`s through the same
   `MapControl` (`robo/maprun.py`; `CMD` is `explore [--box X0 Y0 X1 Y1] [--time-limit S] [--speed MPS] [--director onboard|external] [--wait]`
   (`--director external` asks for the explore director, [director.md](director.md); `status` and the followed lines then say who chose last and why),
-  `stop`, `new-map`, `save NAME`, `load NAME`, `off-limits [X0 Y0 X1 Y1 ...]` (the whole list; none clears it) or
-  `status`). With `--wait` it follows `MapStatus` and prints one line for each
+  `stop`, `new-map`, `save NAME`, `load NAME`, `off-limits [X0 Y0 X1 Y1 ...]` (the whole list; none clears it),
+  `goal "TEXT"`, `hint "TEXT"`, `clear-goal` (to the explore director; each waits for the director's state to say it holds the
+  instruction, exit 3 when no director is heard) or `status`, which also says the director's goal and hints when one is heard;
+  `explore --goal "TEXT"` sends the goal first, uses the external director and does not start if none takes the goal). With `--wait` it follows `MapStatus` and prints one line for each
   change (state and activity, the pose, the path so far, the stations, how the run ended, a refusal's words) until
   the run ends. Exit status: 0 for a run that finished, was stopped or reached a limit it was given; 1 for any other
   end (blocked, pose lost, a person took over); 2 when the robot refused; 3 when the mapper is not heard from or goes
@@ -208,6 +217,10 @@ None of it has been driven against the real rover: it was powered off for this a
 | time box, speed box | `default` is 0 and the robot uses its own; a typed value goes in the command | `test_default_and_typed_limits_both_reach_the_robot_and_the_tab_says_what_is_in_force` (window, fake mapper), `test_idle_then_explore_drives_the_room_and_ends_done` (bus) | ok |
 | limits in force (line under the strip while a run is on) | the limits the robot says it works to (`MapStatus.limits`: time, speed cap, box or its own area), not what the fields say | the test above; `test_the_status_line_says_state_activity_frontiers_and_time` | added: nothing showed the speed cap or the box in force |
 | area box `x0 y0 x1 y1` | the run's box in the map frame; empty is the robot's own area | `test_a_malformed_box_is_refused_with_words_next_to_the_field` (9 kinds of bad input), `test_the_parser_gives_the_numbers_back_for_commas_and_spaces`, `test_the_typed_box_and_the_box_in_force_are_drawn_where_they_are` (4 orientations), render `mapper-exploring-*` | fixed: `nan`, `inf` and a box beyond 1000 m were accepted, the reason sat only in the Explore tooltip, and no box was drawn; now a message under the field and the field outlined, the typed box dashed on the map and the box in force solid |
+| director selector | *On-board* or *External*: who chooses the next frontier of the next run (`ExploreLimits.director` in the Explore command); the row below works with *External* selected or while the run on has an external director | `test_the_selector_goes_out_in_the_explore_command`, `test_a_run_with_an_external_director_enables_the_row_whatever_the_selector_says` | new (#122): the Map tab had no selector, only `maprun --director` |
+| instruction field | the text for the director; kept when the tab is switched and while the row is off; Enter sets the goal when the director holds none (from any source), else adds a hint; a text over 200 characters says what a hint and a goal will keep of it | `test_enter_sets_the_goal_when_there_is_none_else_adds_a_hint`, `test_a_long_text_is_sent_whole_and_the_note_says_what_the_director_will_use`, `test_the_text_survives_switching_tabs`, `test_the_long_text_and_the_long_state_do_not_widen_the_tab`, `test_a_disabled_row_sends_nothing_even_on_enter` | new (#122) |
+| Set goal, Add hint, Clear | send `DirectorInstruction` GOAL, HINT, CLEAR (docs/interfaces.md §11); the first two need text; all three work only with the director external and a `DirectorState` heard in the last 15 s (the tooltip says which is missing); the field empties when its text was sent | `test_each_kind_is_sent_with_its_text_the_sender_and_a_rising_id`, `test_the_buttons_need_text_but_clear_does_not`, `test_the_row_is_off_with_on_board_selected_and_says_why`, `test_the_row_is_off_with_no_director_heard_and_the_line_is_greyed`, `test_the_window_sends_instructions_to_a_director_and_shows_what_it_holds` (a real director), render `director-instruction-*` | new (#122) |
+| director lines (goal, hints, last choice, a note) | what the director holds, from `DirectorState`: the goal and its source (console with who, file, argument), what a Clear returns to, the hints newest last with who; greyed *no director heard* when none publishes; a line saying what was sent until the director says it holds it; the last choice and its reason from `MapStatus` (shown once, here, while the run's director is external or the robot fell back from one) | `test_the_goal_its_source_and_the_hints_are_shown`, `test_the_last_choice_and_its_reason_come_from_the_map_status_in_one_place`, `test_sent_says_so_until_the_director_says_it_holds_it` | new (#122) |
 | status line | state, activity, frontiers left, time of limit; why a run ended; a refusal's reason | `test_the_status_line_says_state_activity_frontiers_and_time`, `test_a_refused_new_map_is_not_a_restart`, `test_the_buttons_send_the_commands_with_the_fields_limits` | ok |
 | map name field | the name for Save and Load; offers `saved_maps` | `test_load_sends_the_name_and_the_field_offers_the_saved_maps` | ok |
 | Save | `SAVE_MAP` under the name | `test_new_map_and_save`, `test_the_buttons_send_the_commands_with_the_fields_limits` | ok |
