@@ -23,7 +23,8 @@ import robo_v1_pb2 as pb
 from robo import mapcontrol
 from robo.console import theme
 from robo.console.camera import CameraView
-from robo.console.keyframe_images import KeyframeImages
+from robo.console.keyframe_images import KeyframeImages, mirror_address
+from robo.console.settings import Settings
 from robo.console.mapmodel import (DEFAULT_LAYERS, DEFAULT_VIEW_RANGE_M, FLAG_ORDER, LAYER_LABELS, LAYERS, OFF_LIMITS_RGB,
                                    MapModel, ObjectView, TileKey, Wedge)
 from robo.console.widgets import Pill
@@ -921,7 +922,9 @@ class MapTab(QWidget):
 
     def __init__(self, description: RobotDescription, parent: QWidget | None = None,
                  clock=time.monotonic, camera_inset: dict | None = None, orientation: str | None = None,
-                 view_wedge: dict | None = None) -> None:
+                 view_wedge: dict | None = None, keyframe_mirror: str | None = None) -> None:
+        """`keyframe_mirror`: where the lab server keeps the rover's keyframe pictures, for when the rover is off ("" for
+        none); None reads $ROBO_KEYFRAME_MIRROR, the console setting `keyframe_mirror`, else http://mira:7453."""
         super().__init__(parent)
         self.d = description
         self._orientation = orientation if orientation in ORIENTATIONS else DEFAULT_ORIENTATION
@@ -953,7 +956,8 @@ class MapTab(QWidget):
         self.canvas = MapCanvas(self.model, float(g.get("body_radius_m", 0.1)))
         self.canvas.view_moved_by_user.connect(self._sync_follow)
         self.canvas.object_clicked.connect(self._show_object)
-        self.images = KeyframeImages(self)
+        self.images = KeyframeImages(self, mirror=(mirror_address(Settings.machine()) if keyframe_mirror is None
+                                                   else keyframe_mirror))
         self.images.loaded.connect(self._image_loaded)
         self.peek = ObjectPeek(self.canvas)
         self._hover_at = QPointF()
@@ -1357,13 +1361,19 @@ class MapTab(QWidget):
             note = "no picture: no keyframe of it received" if o.keyframe_ids else "no picture: seen in no keyframe"
         else:
             url = view.keyframe.image_url
-            image = self.images.get(url)
+            image = self.images.get(url, self._ref(view.keyframe))
             if image is None:
                 note = "loading the picture" if self.images.pending(url) else f"no picture: {self.images.problem(url)}"
+            else:
+                note = self.images.note(url)
         self.peek.set(o, view, image, note)
         self.peek.place(self._hover_at)
         self.peek.show()
         self.peek.raise_()
+
+    def _ref(self, kf: pb.Keyframe) -> tuple[str, str, int]:
+        """Which keyframe this is, for the lab server's copy: this robot, the map the keyframe belongs to, its id."""
+        return (self.d.id, kf.map_id, kf.id)
 
     def _image_loaded(self, url: str) -> None:
         if self.peek.isVisible() and url == self.peek.url:
@@ -1829,14 +1839,18 @@ class MapTab(QWidget):
         view = self._frames[self._frame_i]
         kf = view.keyframe
         self.frame_url = kf.image_url
-        image = self.images.get(kf.image_url)
+        image = self.images.get(kf.image_url, self._ref(kf))
         self.frame_panel.show()
         self.frame_panel.set(image, view, True)
         self.frame_caption.setText(f"{self._frame_i + 1}/{n}  kf {kf.id}")
         if image is not None:
-            self.frame_note.hide()
+            held = self.images.note(kf.image_url)         # where it came from, when that is the lab server's copy
+            self.frame_note.setStyleSheet(f"color:{theme.MUTED};")
+            self.frame_note.setText(held)
+            self.frame_note.setVisible(bool(held))
         else:
             note = ("loading the picture" if self.images.pending(kf.image_url)
                     else f"no picture: {self.images.problem(kf.image_url)}")
+            self.frame_note.setStyleSheet(f"color:{theme.WARN};")
             self.frame_note.setText("\n".join(textwrap.wrap(note, 26)))
             self.frame_note.show()

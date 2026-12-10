@@ -156,7 +156,18 @@ nothing to the robot.
   picture, a caption (`2/3  kf 17`) and *Prev* / *Next* to step through the other keyframes of it (an object's, newest
   first, those that show it before those that do not; a station's pictures). When the rover is off or the picture is
   missing the panel says why in words ("the rover did not answer, it may be off", "HTTP 404") and the object's text
-  stays. The side panel scrolls when the window is too short for all of it. **Orientation.** The map is drawn with its +x axis pointing down the screen and +y to the right
+  stays. **Pictures while the rover is off.** The rover is on only during floor sessions, but the map, its objects and
+  labels outlive it, so the pictures must too: the lab server's keyframe mirror ([lab-server.md](lab-server.md#keyframe-mirror))
+  keeps a copy of every keyframe picture and the console asks it when the rover does not give one. The console asks the
+  rover's `image_url` first; if that fails (no answer, or an HTTP error) it asks
+  `<mirror>/keyframes/<robot>/<map_id>/<keyframe_id>.jpg`, the robot being this window's, the map and the keyframe
+  those of the `Keyframe` message. A rover that did not answer is remembered as off for a minute and its pictures
+  are asked of the mirror at once, so a dead rover costs one 3 s timeout a minute, not one a picture. A picture from
+  the mirror says *from the lab server's copy* under it (the hover's second line, the side panel's note); when neither
+  has it the note says both: "the rover is off and the lab server has no copy of keyframe 12 of map
+  map-20261210-001119". The mirror's address is `http://mira:7453` unless `$ROBO_KEYFRAME_MIRROR` (which wins; empty
+  turns the fallback off) or the `keyframe_mirror` key of this machine's `~/.config/robo-control/console.json` says
+  otherwise (empty: off). Tests: `tests/test_console_keyframe_mirror.py`. The side panel scrolls when the window is too short for all of it. **Orientation.** The map is drawn with its +x axis pointing down the screen and +y to the right
   (*Map +x points* in the View panel: down, right, up or left, a quarter turn and never a mirror). A map begun at the
   lab's home triangle with the rover facing south has +x south and +y east, so the default puts north up and east right;
   the compass mark in the top-left corner points to north on that assumption (and says so in its tooltip). One pair of

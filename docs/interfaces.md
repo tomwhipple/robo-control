@@ -639,7 +639,12 @@ too big for one message is sent in `parts`, as above (`SnapshotAssembler`).
 **`Keyframe`** (`robot/<id>/map/keyframe`): a keyframe exists, once: `id`, `station_id`, `pose` (the robot when it was
 taken, before later corrections), `pan_rad`, `capture_ns` (the exposure start; `capture_clock`), the `CameraModel`
 (intrinsics, distortion and the mount: forward offset, height, pitch, which with the pose and pan turn a pixel into a
-bearing and a floor point) and `image_url`, the JPEG on HTTP. Images do not travel on the bus. What the labeller
+bearing and a floor point) and `image_url`, the JPEG on HTTP. Images do not travel on the bus. The rover serves a
+keyframe's JPEG when it announces it, at `http://<host>:<port>/keyframes/<id>.jpg` (the shape the lab server's mirror
+accepts, and fetches without following a redirect); the mirror keeps it and serves it as
+`GET http://<lab server>:7453/keyframes/<robot id>/<map_id>/<id>.jpg` after the rover is off
+([lab-server.md](lab-server.md#keyframe-mirror)). A consumer that wants the picture of an old keyframe takes `map_id`
+and `id` from this message and asks the rover first, the mirror second. What the labeller
 needs of each field is in [labeller.md](labeller.md#what-the-labeller-needs-from-a-keyframe-message). A keyframe lost to
 congestion is not resent; the station that took it lists its ids, so a consumer can tell.
 

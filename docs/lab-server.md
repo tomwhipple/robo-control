@@ -15,6 +15,7 @@ worktree.*
 | `robo-lab-tags@robo.service` | each robot's pose relative to the lab's reference tags, from the bench cameras, on `robo/lab/pose/<robot>` while the logger records | [lab-tags.md](lab-tags.md) |
 | `robo-labeller@robo.service` | names what a robot's keyframes show with the lab server's own Ollama (`qwen3.5:ctx96k`) and publishes the objects on `robo/robot/<id>/map/objects`; listens on 7451 | [labeller.md](labeller.md) |
 | `robo-director@robo.service` | the explore director: for a run with an external director, asks a local model (`qwen4:35b-a3b-nvfp4` on the Mac's Ollama by default) which frontier the rover drives to next and publishes `robo/robot/<id>/map/choice`; listens on 7452 | [director.md](director.md) |
+| `robo-keyframes@robo.service` | keeps a copy of each keyframe picture the rover announces and serves them, with the pulled maps' pictures, read-only on HTTP port 7453, for a console while the rover is off | [below](#keyframe-mirror) |
 
 **Install, or reinstall after a change to the code or the units**, as `claw` on the lab server:
 
@@ -27,6 +28,29 @@ cd ~/code/robo-control && git pull --ff-only && make lab-services
 `uninstall` stops, disables and removes them (recorded sessions stay). Each unit rebuilds the message classes
 before it starts (`make proto`), so after a pull `systemctl --user restart <unit>` is enough unless
 `requirements.txt` changed (`make venv`). Logs: `journalctl --user -u <unit>`.
+
+## Keyframe mirror
+
+The rover serves a keyframe's JPEG from its own HTTP server, and the rover is on only during floor sessions. The
+mirror keeps the pictures so the console's Map tab can show them when it is off ([console.md](console.md)).
+
+| | |
+|---|---|
+| command | `.venv/bin/python -m robo.keyframes` (unit `lab/systemd/robo-keyframes@.service`, instance = the bus namespace) |
+| follows | `<ns>/robot/*/map/keyframe`; each keyframe's `image_url` (only `http(s)://host/keyframes/<digits>.jpg`, no redirects) is fetched as it is announced, 4 tries 1, 2, 4 s apart, then given up and logged. Only a whole JPEG (markers and Pillow's read) is kept; a keyframe already held, here or in a pulled map, is not fetched again |
+| store | `~/rover-data/keyframe-mirror/<robot>/<map_id>/<keyframe_id>.jpg` (`ROBO_KEYFRAME_STORE`), written to a temporary file and renamed, a good file never overwritten. Capped at 5 GB (`ROBO_KEYFRAME_CAP_GB`): over it, whole maps are dropped, the one whose newest picture is oldest first, never the one being written, each with a line in the log |
+| also serves | the maps pulled by `make pull-maps` in rover-bot, `~/rover-data/maps/<map_id>/objects/kf-<id, 6 digits>.jpg` (`ROBO_KEYFRAME_MAPS`), read-only, as the second place to look: every map pulled so far works with no import |
+| HTTP | `0.0.0.0:7453` (`ROBO_KEYFRAME_PORT`): `GET`/`HEAD /keyframes/<robot>/<map_id>/<id>.jpg`, `/keyframes/<robot>/<map_id>/index.json` (`{robot, map_id, count, keyframes: [ids]}`), `/health` |
+| bus | peer, multicast scouting like the other units; it only subscribes and publishes nothing |
+
+The HTTP side is on the LAN and answers only those URL shapes. The path is matched whole as received: robot and map id
+are 1 to 64 of letters, digits, `-` and `_` (a letter or digit first, so no `.`), the keyframe id 1 to 9 ASCII digits;
+no query, no `%` escape (so no encoded slash), no directory listing. A file is opened without following a symlink at
+any step below its root and only if it is a regular file of at most 8 MiB, so nothing outside the store and the maps
+can be reached. Other methods get 405, a path over 200 characters 414, a client that stalls 10 s is cut off, and past 32
+connections at once new ones are dropped. `tests/test_keyframes_mirror.py` has a test for each refusal. Not covered: a
+keyframe announced while the mirror was not running and whose map was never pulled has no copy; a picture is kept only
+as the rover gave it (nothing is re-encoded).
 
 ## Logger service
 

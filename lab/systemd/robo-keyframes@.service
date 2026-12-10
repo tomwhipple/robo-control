@@ -1,0 +1,33 @@
+# The keyframe mirror: follows <ns>/robot/*/map/keyframe (instance = the bus namespace, robo-keyframes@robo for the lab
+# bus), fetches each keyframe's JPEG from the rover as it is announced into ~/rover-data/keyframe-mirror, and serves
+# those (then the pulled maps in ~/rover-data/maps) read-only over HTTP on 0.0.0.0:7453 for consoles that cannot reach
+# a powered-off rover. Publishes nothing on the bus. Installed by `make lab-services` (tools/lab_services.py), which
+# fills in the paths; docs/lab-server.md.
+[Unit]
+Description=robo-control: keyframe mirror, keeps the rover's keyframe pictures and serves them (namespace %i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@MAIN@
+Environment=ROBO_NS=%i
+Environment=PYTHONPATH=@MAIN@:@MAIN@/build/gen/py
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Settings (all optional): ROBO_KEYFRAME_PORT (7453), ROBO_KEYFRAME_STORE (~/rover-data/keyframe-mirror),
+# ROBO_KEYFRAME_MAPS (~/rover-data/maps), ROBO_KEYFRAME_CAP_GB (5). Bus settings (ROBO_ZENOH_*) shared by the lab
+# units, then this instance's own. It only subscribes, so it opens no bus port of its own.
+EnvironmentFile=-%h/.config/robo-control/lab.env
+EnvironmentFile=-%h/.config/robo-control/keyframes-%i.env
+ExecStartPre=/usr/bin/make -C @MAIN@ --no-print-directory proto
+ExecStart=@PY@ -m robo.keyframes
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Nice=10
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target
