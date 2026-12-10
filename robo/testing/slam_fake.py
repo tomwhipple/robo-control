@@ -276,6 +276,10 @@ class FakeMapper:
       them), or it already explores; otherwise it asks for control as an agent (a `Controller`), drives while it holds
       it, and ends at once, without resuming, when a person takes control or stops the robot.
     * stop exploring: zero, HOME, RELEASE, then ENDED (stopped by request).
+    * go home (rover-bot#149): the explore rules for a start; then, from where the robot stands, a straight drive to the
+      origin in the phases `approach`, `search` and `final` (`MapStatus.home_phase`), parked at pose (0, 0, 0), ENDED
+      `END_DONE` with `home_phase` "parked", `home_seen` (`home_seen=` of the constructor) and a park error of 5 cm (35 cm
+      when the marker is not seen). `home_blocked=True`: ENDED `END_BLOCKED`, "no known way home".
     * new map: a new map id, the room unknown again, the pose back at the start.
     * save: the map is kept under the name; `saved_revision` rises, and the name is listed in `saved_maps`.
     * set off limits: the whole list of rectangles is replaced (all or nothing, by `mapcontrol.off_limits_problem`),
@@ -301,7 +305,8 @@ class FakeMapper:
 
     def __init__(self, bus: robo_bus.Bus, description: Any, *, speed: float = 1.0, pose_lost: bool = False,
                  map_unverified: bool = False, has_map_store: bool = True, image_base: str = "",
-                 wait_s: float = 2.0, stop_ids: tuple[int, ...] = (), restart_s: float = 0.0) -> None:
+                 wait_s: float = 2.0, stop_ids: tuple[int, ...] = (), restart_s: float = 0.0,
+                 home_seen: bool = True, home_blocked: bool = False) -> None:
         import queue
         import threading
 
@@ -337,6 +342,14 @@ class FakeMapper:
         self.refusal = pb.REFUSAL_NONE
         self.limits = pb.ExploreLimits(has_box=True, box_min_x_m=DEFAULT_BOX[0], box_min_y_m=DEFAULT_BOX[1],
                                        box_max_x_m=DEFAULT_BOX[2], box_max_y_m=DEFAULT_BOX[3], **DEFAULT_LIMITS)
+        # going home (rover-bot#149): what the fake's marker does, and the run's state
+        self.home_seen = home_seen
+        self.home_blocked = home_blocked
+        self._mode = "explore"
+        self.home_phase = ""
+        self.home_park_error_m = 0.0
+        self.home_seen_now = False
+        self._home: dict | None = None
         self.reply = (0, pb.MAP_COMMAND_UNSPECIFIED, False, pb.REFUSAL_NONE, "")
         self.map_name = ""
         self.saved_revision = 0
@@ -430,6 +443,8 @@ class FakeMapper:
         exploring = self.state == pb.EXPLORE_EXPLORING
         if cmd.kind == pb.MAP_COMMAND_EXPLORE:
             self._explore(cmd, now)
+        elif cmd.kind == pb.MAP_COMMAND_GO_HOME:
+            self._go_home(cmd, now)
         elif cmd.kind == pb.MAP_COMMAND_STOP_EXPLORING:
             if not exploring:
                 self._answer(cmd, False, pb.REFUSAL_NONE, "not exploring")
@@ -502,6 +517,64 @@ class FakeMapper:
         else:
             self._after_restart, self._silent_until = begin, now + self.restart_s
 
+    def _go_home(self, cmd: pb.MapCommand, now: float) -> None:
+        """MAP_COMMAND_GO_HOME: the same start rules as an explore (control, Stop, pose, map), the time limit and the speed cap
+        of the command apply, its box does not. The fake "drives" a straight line from where it stands to the map's origin
+        in three phases (approach, search, final) and parks: `home_seen` says whether its marker was seen, `home_blocked`
+        that there is no known way (the run ends BLOCKED, "no known way home")."""
+        from robo import mapcontrol
+        if self.state == pb.EXPLORE_EXPLORING:
+            return self._answer(cmd, False, pb.REFUSAL_ALREADY_EXPLORING, "already on a run")
+        limits = pb.ExploreLimits(time_limit_s=cmd.limits.time_limit_s, speed_cap_mps=cmd.limits.speed_cap_mps)
+        refusal, text = self._start_refusal(mapcontrol.limits_problem(limits))
+        if refusal:
+            self._answer(cmd, False, refusal, text)
+            self.state, self.activity, self.end, self.end_text = pb.EXPLORE_ENDED, pb.ACTIVITY_NONE, pb.END_REFUSED, text
+            self.refusal = refusal
+            return
+        lim = pb.ExploreLimits(has_box=True, box_min_x_m=DEFAULT_BOX[0], box_min_y_m=DEFAULT_BOX[1],
+                               box_max_x_m=DEFAULT_BOX[2], box_max_y_m=DEFAULT_BOX[3], **DEFAULT_LIMITS)
+        if cmd.limits.time_limit_s:
+            lim.time_limit_s = cmd.limits.time_limit_s
+        if cmd.limits.speed_cap_mps:
+            lim.speed_cap_mps = min(cmd.limits.speed_cap_mps, DEFAULT_LIMITS["speed_cap_mps"])
+        lim.director = pb.DIRECTOR_ONBOARD
+        self.limits = lim
+        self._begin_run(now, "home")
+        self._answer(cmd, True, text="going home")
+
+    def _start_refusal(self, limits_problem: str) -> tuple[int, str]:
+        """Why a run (explore or go home) cannot start now, as (refusal, words), or (REFUSAL_NONE, "")."""
+        cs = self.controller.control_state
+        refusal, text = pb.REFUSAL_NONE, ""
+        if limits_problem:
+            refusal, text = pb.REFUSAL_BAD_LIMITS, limits_problem
+        elif cs is None:
+            refusal, text = pb.REFUSAL_ROBOT_UNFIT, "no control state from the robot"
+        elif cs.holder_id:
+            refusal, text = pb.REFUSAL_CONTROL_HELD, f"control is held by {cs.holder_label or cs.holder_id}"
+        elif cs.stopped:
+            refusal, text = pb.REFUSAL_STOP_LATCHED, "a Stop is latched"
+        elif self.pose_lost:
+            refusal, text = pb.REFUSAL_POSE_LOST, "the pose is lost"
+        elif self.map_unverified:
+            refusal, text = pb.REFUSAL_MAP_UNVERIFIED, "the map was continued without a check of where the robot is"
+        return refusal, text
+
+    def _begin_run(self, now: float, mode: str) -> None:
+        self._mode = mode
+        self._offer, self._offered_legs, self._director_heard, self._cand_tries = None, set(), False, {}
+        self.offers, self.choices, self.resolved = [], [], []
+        self._choice_status = (pb.CHOICE_SOURCE_UNSPECIFIED, "", 0, 0)
+        self.home_phase, self.home_park_error_m, self.home_seen_now = "", 0.0, False
+        self._home = None
+        while not self._inbox_choices.empty():
+            self._inbox_choices.get_nowait()
+        self.state, self.activity, self.end, self.end_text, self.refusal = (
+            pb.EXPLORE_EXPLORING, pb.ACTIVITY_STARTING, pb.END_NONE, "", pb.REFUSAL_NONE)
+        self.phase, self._phase_t0, self.run_t0, self.explore_s = "taking", now, now, 0.0
+        self.controller.take()
+
     def _explore(self, cmd: pb.MapCommand, now: float) -> None:
         from robo import mapcontrol
         cs = self.controller.control_state
@@ -537,15 +610,7 @@ class FakeMapper:
             lim.speed_cap_mps = min(cmd.limits.speed_cap_mps, DEFAULT_LIMITS["speed_cap_mps"])
         lim.director = pb.DIRECTOR_EXTERNAL if cmd.limits.director == pb.DIRECTOR_EXTERNAL else pb.DIRECTOR_ONBOARD
         self.limits = lim
-        self._offer, self._offered_legs, self._director_heard, self._cand_tries = None, set(), False, {}
-        self.offers, self.choices, self.resolved = [], [], []
-        self._choice_status = (pb.CHOICE_SOURCE_UNSPECIFIED, "", 0, 0)
-        while not self._inbox_choices.empty():
-            self._inbox_choices.get_nowait()
-        self.state, self.activity, self.end, self.end_text, self.refusal = (
-            pb.EXPLORE_EXPLORING, pb.ACTIVITY_STARTING, pb.END_NONE, "", pb.REFUSAL_NONE)
-        self.phase, self._phase_t0, self.run_t0, self.explore_s = "taking", now, now, 0.0
-        self.controller.take()
+        self._begin_run(now, "explore")
         self._answer(cmd, True, text="exploring")
 
     # -- the run -------------------------------------------------------------------------------------
@@ -555,6 +620,7 @@ class FakeMapper:
             self.controller.release(notify=False)
             self.state, self.activity, self.end, self.end_text, self.phase = (
                 pb.EXPLORE_ENDED, pb.ACTIVITY_NONE, end, text, "")
+            self.home_phase = ""
             return
         self.phase, self._phase_t0, self._finish_reason = "finishing", now, (end, text)
         self.activity = pb.ACTIVITY_FINISHING
@@ -567,7 +633,9 @@ class FakeMapper:
             self.explore_s = (now - self.run_t0) * self.speed
             cs = c.control_state
             if self.phase == "taking":
-                if c.holds_control:
+                if c.holds_control and self._mode == "home":
+                    self._start_homing(now)
+                elif c.holds_control:
                     self.phase, self._phase_t0, self.activity = "driving", now, pb.ACTIVITY_PLANNING
                 elif cs is not None and cs.holder_id and cs.holder_id != c.id:
                     return self._person(f"control is held by {cs.holder_label or cs.holder_id}", now, taking=True)
@@ -597,6 +665,14 @@ class FakeMapper:
                 if self.vt >= self.route_end_s:
                     return self._finish(pb.END_DONE, "explored: no frontier left", now)
                 self._drive(now)
+            elif self.phase == "homing":
+                if cs is not None and (cs.holder_id != c.id or cs.stopped) or not c.holds_control:
+                    who = cs.holder_label or cs.holder_id if cs is not None and cs.holder_id else "a Stop"
+                    return self._person(f"control lost: {who}" if cs is not None and cs.holder_id else "a Stop was latched",
+                                        now)
+                if self.explore_s >= self.limits.time_limit_s:
+                    return self._finish(pb.END_TIME_LIMIT, "time limit", now)
+                return self._go_home_step(now, dt)
             elif self.phase == "finishing":
                 if now - self._phase_t0 >= FINISH_S / max(self.speed, 1.0):
                     c.home()
@@ -604,6 +680,10 @@ class FakeMapper:
                     end, text = self._finish_reason or (pb.END_OTHER, "")
                     self.state, self.activity, self.end, self.end_text, self.phase = (
                         pb.EXPLORE_ENDED, pb.ACTIVITY_NONE, end, text, "")
+                    if self._home is not None and self._home.get("parked"):
+                        self.home_phase = "parked"
+                    elif self._mode == "home":
+                        self.home_phase = ""
                 else:
                     c.tick(now)
                 return
@@ -611,6 +691,77 @@ class FakeMapper:
 
     def _person(self, text: str, now: float, taking: bool = False) -> None:
         self._finish(pb.END_STOPPED_BY_PERSON, text, now, orderly=False)
+
+    # -- going home (rover-bot#149) -----------------------------------------------------------------
+    HOME_SEARCH_S = 1.2                  # the room's seconds standing to look for the marker
+    HOME_FINAL_S = 1.0                   # ... and driving the last leg onto it
+
+    def _start_homing(self, now: float) -> None:
+        """Control is ours: the way from where the robot stands to the map's origin (a straight line: the fake's room has none in
+        the way). No way known: the run ends at once, BLOCKED."""
+        p = self._last_pose.map_pose
+        self.phase, self._phase_t0 = "homing", now
+        self._home = {"from": (p.x_m, p.y_m, p.yaw_rad), "t": 0.0, "parked": False,
+                      "dist": math.hypot(p.x_m, p.y_m), "pose_t": 0.0}
+        self.home_phase = "approach"
+        self.activity = pb.ACTIVITY_PLANNING
+        if self.home_blocked:
+            self.home_phase = ""
+            self._finish(pb.END_BLOCKED, "no known way home", now)
+
+    def _go_home_step(self, now: float, dt: float) -> None:
+        h = self._home
+        assert h is not None
+        h["t"] += dt * self.speed
+        approach_s = max(0.5, h["dist"] / SPEED_MPS)
+        t = h["t"]
+        x0, y0, yaw0 = h["from"]
+        if t < approach_s:
+            f = t / approach_s
+            self.home_phase, self.activity = "approach", pb.ACTIVITY_DRIVING
+            pose = (x0 * (1 - f), y0 * (1 - f), yaw0 * (1 - f))
+        elif t < approach_s + self.HOME_SEARCH_S:
+            self.home_phase, self.activity = "search", pb.ACTIVITY_SWEEPING
+            pose = (0.0, 0.0, 0.0)
+        elif t < approach_s + self.HOME_SEARCH_S + self.HOME_FINAL_S:
+            self.home_phase, self.activity = "final", pb.ACTIVITY_DRIVING
+            pose = (0.0, 0.0, 0.0)
+        else:
+            self.home_seen_now = self.home_seen
+            self.home_park_error_m = 0.05 if self.home_seen else 0.35
+            h["parked"] = True
+            text = ("parked at home: the marker was seen, about %.0f cm from its centre" % (self.home_park_error_m * 100)
+                    if self.home_seen else
+                    "parked at the map's origin by the pose estimate: the home marker was NOT seen (about %.0f cm uncertain)"
+                    % (self.home_park_error_m * 100))
+            self._set_home_pose((0.0, 0.0, 0.0), 0.0)
+            return self._finish(pb.END_DONE, text, now)
+        moving = self.home_phase in ("approach", "final")
+        self._set_home_pose(pose, SPEED_MPS if moving else 0.0)
+        c = self.controller
+        c.set_motion("linear", min(0.55, self.limits.speed_cap_mps * 3.0) if moving else 0.0)
+        c.set_motion("angular", 0.0)
+        c.set_motion_engaged(True)
+        if not c.armed:
+            c.set_motion_engaged(False)
+        c.tick(now)
+        self._publish_home_pose(now)
+
+    def _set_home_pose(self, pose: tuple[float, float, float], speed: float) -> None:
+        msg = pb.PoseEstimate()
+        msg.CopyFrom(self._last_pose)
+        msg.header.Clear()
+        msg.map_pose.x_m, msg.map_pose.y_m, msg.map_pose.yaw_rad = pose
+        msg.forward_mps = speed
+        self._last_pose = msg
+
+    def _publish_home_pose(self, now: float) -> None:
+        if now >= self._next_pose_t:
+            self._next_pose_t = now + 1 / slam.POSE_HZ
+            msg = pb.PoseEstimate()
+            msg.CopyFrom(self._last_pose)
+            self.bus.publish(robo_bus.pose_key(self.robot), msg)
+            self.published_pose += 1
 
     def _drive(self, now: float) -> None:
         c = self.controller
@@ -759,9 +910,12 @@ class FakeMapper:
             saved_maps=list(reversed(self.saved))[:16],
             director=self.limits.director or pb.DIRECTOR_ONBOARD, last_choice_source=self._choice_status[0],
             last_choice_reason=self._choice_status[1], last_choice_decision_id=self._choice_status[2],
-            last_choice_candidate_id=self._choice_status[3])
+            last_choice_candidate_id=self._choice_status[3], home_phase=self.home_phase,
+            home_park_error_m=self.home_park_error_m if self.home_phase == "parked" else 0.0,
+            home_seen=self.home_seen_now and self.home_phase == "parked")
         key = (st.map_id, st.map_name, st.saved_revision, st.explore_state, st.activity, st.end_reason, st.end_text,
-               st.frontiers_left, st.reply_to, tuple(self.off_limits), tuple(st.saved_maps), self._choice_status)
+               st.frontiers_left, st.reply_to, tuple(self.off_limits), tuple(st.saved_maps), self._choice_status,
+               st.home_phase)
         period = 1.0 if self.state == pb.EXPLORE_EXPLORING else 2.0
         if not force and key == self._last_status_key and now - self._last_status_t < period:
             return

@@ -53,6 +53,26 @@ REFUSAL_TEXT = {pb.REFUSAL_NONE: "", pb.REFUSAL_CONTROL_HELD: "someone holds con
                 pb.REFUSAL_NO_SUCH_MAP: "no saved map has that name"}
 
 
+HOME_PHASE_TEXT = {"approach": "driving to where the home marker can be seen", "search": "looking for the home marker",
+                   "final": "driving onto the marker"}
+
+
+def home_going(status: pb.MapStatus) -> str:
+    """"going home: <what it is doing>" while a run is in one of the go-home phases, else ""."""
+    if status.explore_state != pb.EXPLORE_EXPLORING or status.home_phase not in HOME_PHASE_TEXT:
+        return ""
+    return f"going home: {status.home_phase} ({HOME_PHASE_TEXT[status.home_phase]})"
+
+
+def home_result(status: pb.MapStatus) -> str:
+    """What a go-home run that parked says of it: "parked at home, marker seen, about 6 cm from its centre"; "" when the
+    last run did not park."""
+    if status.explore_state != pb.EXPLORE_ENDED or status.home_phase != "parked":
+        return ""
+    seen = "marker seen" if status.home_seen else "marker NOT seen: by the robot's estimate"
+    return f"parked at home, {seen}, about {status.home_park_error_m * 100:.0f} cm from its centre (its own estimate)"
+
+
 DIRECTOR_TEXT = {pb.DIRECTOR_UNSPECIFIED: "on-board", pb.DIRECTOR_ONBOARD: "on-board", pb.DIRECTOR_EXTERNAL: "external"}
 CHOICE_TEXT = {pb.CHOICE_SOURCE_UNSPECIFIED: "no choice yet", pb.CHOICE_ONBOARD: "on-board",
                pb.CHOICE_DIRECTOR: "director", pb.CHOICE_ONBOARD_LATE: "on-board because late",
@@ -178,6 +198,7 @@ class Availability:
     save: Can
     mark: Can = field(default_factory=lambda: Can(False))   # set the off-limits rectangles (mark, undo)
     load: Can = field(default_factory=lambda: Can(False))   # go on with a saved map
+    go_home: Can = field(default_factory=lambda: Can(False))   # drive to the map's origin and park on it (rover-bot#149)
 
 
 class MapControl:
@@ -291,6 +312,15 @@ class MapControl:
         self._publish(cmd)
         return cmd
 
+    def go_home(self, limits: pb.ExploreLimits | None = None) -> pb.MapCommand:
+        """Drive to the map's origin and park on it. Only the limits' time limit and speed cap are used (the box is not)."""
+        cmd = self._command(pb.MAP_COMMAND_GO_HOME)
+        if limits is not None:
+            cmd.limits.time_limit_s = limits.time_limit_s
+            cmd.limits.speed_cap_mps = limits.speed_cap_mps
+        self._publish(cmd)
+        return cmd
+
     def set_off_limits(self, rects: Sequence[Rect]) -> pb.MapCommand:
         """The whole list of rectangles the robot is to keep out of (an empty list: none)."""
         cmd = self._command(pb.MAP_COMMAND_SET_OFF_LIMITS)
@@ -312,19 +342,21 @@ class MapControl:
 
     # -- what can be done now -------------------------------------------------------------------------
     def availability(self, *, online: bool, control: pb.ControlState | None, holds_control: bool,
-                     name: str = "", limits: pb.ExploreLimits | None = None) -> Availability:
+                     name: str = "", limits: pb.ExploreLimits | None = None, map_loaded: bool = True) -> Availability:
         """Which commands work. `control` is the robot's ControlState and `holds_control` whether this console holds
         it. Exploring is done by the robot as an agent, which takes control only when it is free: so this console
-        must not hold it, and nobody else may. Stopping the run needs no control (the robot ends it and releases)."""
+        must not hold it, and nobody else may. Stopping the run needs no control (the robot ends it and releases).
+        Going home is a run like exploring, so it needs the same, and a map (`map_loaded`: the console has the robot's
+        map or its pose) with no run on."""
         if not online:
             gone = Can(False, "the robot is not online")
-            return Availability(gone, gone, gone, gone, gone, gone)
+            return Availability(gone, gone, gone, gone, gone, gone, gone)
         if self.restarting:
             gone = Can(False, "the mapper is restarting for the new or loaded map: a few seconds")
-            return Availability(gone, gone, gone, gone, gone, gone)
+            return Availability(gone, gone, gone, gone, gone, gone, gone)
         if not self.present():
             gone = Can(False, "the robot's mapper has not been heard from")
-            return Availability(gone, gone, gone, gone, gone, gone)
+            return Availability(gone, gone, gone, gone, gone, gone, gone)
         exploring = self.exploring
         if exploring:
             explore = Can(False, "already exploring")
@@ -359,7 +391,23 @@ class MapControl:
             load = Can(True, "keep this map and go on with the saved map of this name (the robot must be where that "
                              "map says it is: the pose is unverified until it is checked)")
         mark = Can(True, "drag on the map to keep the robot out of a rectangle; Undo takes back the last change")
-        return Availability(explore, stop, new_map, save, mark, load)
+        if exploring:
+            go_home = Can(False, "already on a run: stop it first")
+        elif not map_loaded:
+            go_home = Can(False, "no map is loaded: nothing says where home is")
+        elif control is None:                  # the control rules of a start: nobody holds control, no Stop is latched
+            go_home = Can(False, "the robot's control state is not known yet")
+        elif holds_control:
+            go_home = Can(False, "this console holds control: release it first, the robot never takes control from a person")
+        elif control.holder_id:
+            go_home = Can(False, f"{control.holder_label or control.holder_id} holds control: the robot never takes it")
+        elif control.stopped:
+            go_home = Can(False, "a stop is latched: take control, then release it, to clear it")
+        elif limits is not None and (limits.time_limit_s < 0 or limits.time_limit_s > MAX_TIME_LIMIT_S):
+            go_home = Can(False, f"the time limit must be between 0 (the default) and {MAX_TIME_LIMIT_S:g} s")
+        else:
+            go_home = Can(True, "plan a way over the map to its origin, find the home marker and park on it")
+        return Availability(explore, stop, new_map, save, mark, load, go_home)
 
     def limits_in_force(self) -> str:
         """The limits of the run on, as the robot states them (not as the fields say): "" when no run is on."""
@@ -385,12 +433,21 @@ class MapControl:
         if s is None or not self.present():
             return "mapper: not heard from"
         bits = [STATE_TEXT.get(s.explore_state, "?")]
-        if s.explore_state == pb.EXPLORE_EXPLORING:
+        going = home_going(s)
+        if going:
+            bits = [going]
+            if ACTIVITY_TEXT.get(s.activity) and s.activity not in (pb.ACTIVITY_DRIVING,):
+                bits.append(ACTIVITY_TEXT[s.activity])
+            bits.append(f"{s.explore_time_s:.0f} s of {s.limits.time_limit_s:g}")
+        elif s.explore_state == pb.EXPLORE_EXPLORING:
             if ACTIVITY_TEXT.get(s.activity):
                 bits.append(ACTIVITY_TEXT[s.activity])
             if s.frontiers_known:
                 bits.append(f"{s.frontiers_left} frontiers left")
             bits.append(f"{s.explore_time_s:.0f} s of {s.limits.time_limit_s:g}")
+        elif s.explore_state == pb.EXPLORE_ENDED and home_result(s):
+            bits.append(home_result(s))
+            bits.append(f"after {s.explore_time_s:.0f} s")
         elif s.explore_state == pb.EXPLORE_ENDED:
             why = END_TEXT.get(s.end_reason, "ended")
             if s.end_reason == pb.END_REFUSED and s.refusal:

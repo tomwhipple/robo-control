@@ -730,6 +730,25 @@ after a restart: its `map_id` and off-limits list come back and the pose is unve
 start) until the robot's place on it has been checked. Refused while a run is on (`BUSY`), without a map store
 (`NO_MAP_STORE`), for a name that is not usable (`BAD_NAME`) or that no saved map has (`REFUSAL_NO_SUCH_MAP`).
 
+**Going home.** `MAP_COMMAND_GO_HOME` (added for rover-bot#149) asks the robot to drive to the origin of the map it is on and
+park on it: for a map begun on the home marker (a yellow tape triangle on the floor, the map's origin at its centre, map +x
+along its centre line toward its point), centred on the triangle and facing the point. `limits.time_limit_s` and
+`limits.speed_cap_mps` apply as for an explore start (0 = the robot's default); the box is ignored. It is started, refused and
+ended like an exploring run (the same control rules, the same refusals, `EXPLORE_EXPLORING` and `activity` while it goes, `END_*`
+at the end), so a console treats it as a run: the Stop button and `MAP_COMMAND_STOP_EXPLORING` end it the orderly way. Beyond
+the explore run's own words the status says (additive fields of `MapStatus`): `home_phase`, the phase it is in, `"approach"`
+(driving to a place where the marker is in view), `"search"` (standing and looking for it) or `"final"` (the last leg onto it),
+and `"parked"` after the run has parked; `home_seen`, whether the marker was seen and agreed upon (with `"parked"`: false is
+a park by the robot's estimate alone, which can be a metre off after a long run); and `home_park_error_m`, how far from the
+triangle's centre the robot believes it stopped (the finds' spread and the blind part of the drive, or with no marker seen the
+position filter's own uncertainty). The end is `END_DONE` with `end_text` "parked at home ..." (also when the marker was not
+seen: `home_seen` says so), `END_BLOCKED` with "no known way home" when no floor the map holds as free leads there (the robot
+does not explore to find one), or the explore run's other ends (`TIME_LIMIT`, `STOPPED_BY_PERSON`, `POSE_LOST`, ...). It is
+refused while a run is on (`REFUSAL_ALREADY_EXPLORING`). A robot may also return home at the end of an explore run it
+was set up to (rover-bot `slam_explore_return_home`): then `home_phase` is set during that part of the run and the end
+is the explore run's. `python -m robo.maprun home [--wait] [--time-limit S]` sends it; the Map tab's Mapper group has a
+"Go home" button beside Explore and Stop (the top bar's HOME button homes the servos and is another thing).
+
 ## 11. The explore director: who chooses the next frontier
 
 An exploring run picks, again and again, a frontier (floor the robot has seen, next to floor it has not) to drive to.
