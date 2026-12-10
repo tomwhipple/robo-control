@@ -28,7 +28,7 @@ def test_every_placeholder_is_filled(tmp_path):
     assert set(units) == {"robo-cam-relay.service", "robo-bench-video@.service", "robo-logger@.service",
                           "robo-labsim@.service", "robo-lab-tags@.service", "robo-sessions@.service",
                           "robo-robot-video@.service", "robo-labeller@.service", "robo-director@.service",
-                          "robo-keyframes@.service"}
+                          "robo-keyframes@.service", "robo-maps@.service"}
     for text in units.values():
         assert "@MAIN@" not in text and "@BIPED@" not in text and "@PY@" not in text
         assert "[Install]" in text and "WantedBy=default.target" in text and "Restart=always" in text
@@ -149,12 +149,28 @@ def test_the_keyframes_unit(tmp_path):
     assert "MemoryMax=" in unit and "KillSignal=SIGTERM" in unit
 
 
+def test_the_maps_unit(tmp_path):
+    unit = rendered(tmp_path)["robo-maps@.service"]
+    argv = exec_start(unit)
+    assert argv == ["/srv/robo-control/.venv/bin/python", "-m", "robo.maps", "serve"]
+    from robo.maps import __main__ as maps_main
+    args = maps_main.parser().parse_args(argv[3:])
+    assert args.port == 7454 and args.host == "0.0.0.0" and args.interval_s == 180 and not args.robot and not args.no_follow
+    assert args.archive.name == "map-archive"
+    assert "Environment=ROBO_NS=%i" in unit and "PYTHONPATH=/srv/robo-control:/srv/robo-control/build/gen/py" in unit
+    assert "ROBO_ZENOH_LISTEN" not in "".join(ln for ln in unit.splitlines() if ln.startswith("Environment"))
+    env_files = [ln for ln in unit.splitlines() if ln.startswith("EnvironmentFile=")]
+    assert env_files[-1] == "EnvironmentFile=-%h/.config/robo-control/maps-%i.env"
+    assert "MemoryMax=" in unit and "KillSignal=SIGTERM" in unit
+
+
 def test_namespaced_units_are_enabled_per_namespace():
     names = [lab.instance(t, "robo") for t in lab.templates()]
     assert sorted(names) == ["robo-bench-video@robo.service", "robo-cam-relay.service", "robo-director@robo.service",
                              "robo-keyframes@robo.service", "robo-lab-tags@robo.service",
                              "robo-labeller@robo.service", "robo-labsim@robo.service",
-                             "robo-logger@robo.service", "robo-robot-video@robo.service", "robo-sessions@robo.service"]
+                             "robo-logger@robo.service", "robo-maps@robo.service", "robo-robot-video@robo.service",
+                             "robo-sessions@robo.service"]
 
 
 @pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="no systemd here")

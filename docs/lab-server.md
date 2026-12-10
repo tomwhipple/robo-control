@@ -16,6 +16,7 @@ worktree.*
 | `robo-labeller@robo.service` | names what a robot's keyframes show with the lab server's own Ollama (`qwen3.5:ctx96k`) and publishes the objects on `robo/robot/<id>/map/objects`; listens on 7451 | [labeller.md](labeller.md) |
 | `robo-director@robo.service` | the explore director: for a run with an external director, asks a local model (`qwen4:35b-a3b-nvfp4` on the Mac's Ollama by default) which frontier the rover drives to next and publishes `robo/robot/<id>/map/choice`; takes an operator's goal and hints from a console (`map/instruction`), publishes what it holds (`map/director`) and keeps them in `~/.local/state/robo-control/director-<ns>.json`; listens on 7452 | [director.md](director.md) |
 | `robo-keyframes@robo.service` | keeps a copy of each keyframe picture the rover announces and serves them, with the pulled maps' pictures, read-only on HTTP port 7453, for a console while the rover is off | [below](#keyframe-mirror) |
+| `robo-maps@robo.service` | the map archive: keeps every map a robot builds (snapshots, stations, objects, a session-index line per run, a picture of each run's end) in `~/rover-data/map-archive` and serves it read-only on HTTP port 7454 | [below](#map-archive) |
 
 **Install, or reinstall after a change to the code or the units**, as `claw` on the lab server:
 
@@ -51,6 +52,32 @@ can be reached. Other methods get 405, a path over 200 characters 414, a client 
 connections at once new ones are dropped. `tests/test_keyframes_mirror.py` has a test for each refusal. Not covered: a
 keyframe announced while the mirror was not running and whose map was never pulled has no copy; a picture is kept only
 as the rover gave it (nothing is re-encoded).
+
+## Map archive
+
+Every map a robot builds is kept on the lab server, with what is needed to compare maps across sessions (robo-control#137:
+the lab keeps the record, nothing is copied off a robot). What it holds, the files and the commands are in
+[recording.md](recording.md#map-archive).
+
+| | |
+|---|---|
+| command | `.venv/bin/python -m robo.maps serve` (unit `lab/systemd/robo-maps@.service`, instance = the bus namespace) |
+| follows | `<ns>/robot/*/{map/tiles, map/stations, map/objects, map/status, map/director, pose, info}` and `<ns>/session/state`, for every robot (`--robot ID`, repeatable, limits it). It publishes nothing and asks nothing of a robot: no query goes to the rover |
+| archive | `~/rover-data/map-archive/<robot>/<map_id>/` and `<robot>/sessions.jsonl` (`ROBO_MAPS_DIR`); written to a temporary file and renamed. Nothing is deleted but thinned interval snapshots; the data is a few hundred KB per snapshot of a house-sized map |
+| settings | `ROBO_MAPS_PORT` (7454), `ROBO_MAPS_INTERVAL_S` (180, an interval snapshot at most this often, and only if the map changed), `ROBO_MAPS_HOST` (0.0.0.0); `~/.config/robo-control/maps-<ns>.env` |
+| HTTP | `0.0.0.0:7454`, `GET`/`HEAD` only: `/health`, `/maps.json` (one summary per map), `/sessions.json` and `/sessions.jsonl` (every index line), `/maps/<robot>/<map_id>/index.json`, `/maps/<robot>/<map_id>/<n>.json`, `.png`, `.npz` (`<n>` = a snapshot's number or `latest`) |
+| bus | peer, multicast scouting like the other units; subscribes only |
+
+Why a service of its own and not part of the keyframe mirror: the mirror is a store of pictures with a size cap that drops
+the oldest maps; the archive is the record and is never capped or dropped. They fail and restart separately, and the
+archive needs the session, director and adapter state the mirror has no use for. A map's keyframe pictures stay in the
+mirror, by the same robot and map id (`http://mira:7453/keyframes/<robot>/<map_id>/<id>.jpg`); a snapshot's stations list
+the keyframe ids each took.
+
+The HTTP side has the keyframe mirror's discipline: the path is matched whole against the shapes above (names 1 to 64 of
+letters, digits, `-`, `_`, a letter or digit first; no query, no `%`, no directory listing), other methods get 405,
+a path over 200 characters 414, a client that stalls 10 s is cut off, and past 16 connections at once new ones are
+dropped. `tests/test_maps_archive.py` has a test for the refusals.
 
 ## Logger service
 

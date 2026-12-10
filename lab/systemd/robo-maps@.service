@@ -1,0 +1,33 @@
+# The map archive: follows <ns>/robot/*/map/* and pose (instance = the bus namespace, robo-maps@robo for the lab bus) and
+# keeps every map a robot builds in ~/rover-data/map-archive (snapshots, the station graph, objects, a session index line
+# per run, a picture of each run's end), and serves that read-only over HTTP on 0.0.0.0:7454. Publishes nothing on the
+# bus. Installed by `make lab-services` (tools/lab_services.py), which fills in the paths; docs/lab-server.md,
+# docs/recording.md#map-archive.
+[Unit]
+Description=robo-control: map archive, keeps each map a robot builds for comparing across sessions (namespace %i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=@MAIN@
+Environment=ROBO_NS=%i
+Environment=PYTHONPATH=@MAIN@:@MAIN@/build/gen/py
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Settings (all optional): ROBO_MAPS_PORT (7454), ROBO_MAPS_DIR (~/rover-data/map-archive), ROBO_MAPS_INTERVAL_S (180).
+# Bus settings (ROBO_ZENOH_*) shared by the lab units, then this instance's own. It only subscribes, so it opens no bus
+# port of its own.
+EnvironmentFile=-%h/.config/robo-control/lab.env
+EnvironmentFile=-%h/.config/robo-control/maps-%i.env
+ExecStartPre=/usr/bin/make -C @MAIN@ --no-print-directory proto
+ExecStart=@PY@ -m robo.maps serve
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Nice=10
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target
