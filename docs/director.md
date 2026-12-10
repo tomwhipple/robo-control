@@ -24,6 +24,9 @@ Nothing here is installed or started by this change.
    not run out. Otherwise it publishes **nothing** and counts why: the robot then takes its own choice (and says so in `MapStatus`).
    Never a late answer, never a made-up one. Only the newest offer of a robot is worked on.
 
+The frontier numbers in a reason ("Frontier #30 ...") are the mapper's ids: the Map tab's Frontiers layer draws them at their
+places, and `python -m robo.maprun status --frontiers` lists them (docs/console.md).
+
 ## Settings
 
 | | default | |

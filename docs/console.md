@@ -105,7 +105,9 @@ nothing to the robot.
   Take control end a run with no help from the tab. A loaded map is one the robot goes on with unverified: it will not
   explore it until its place on it has been checked.
   **The explore director** (a row of the strip, [director.md](director.md)): a selector, *On-board* (the robot's own rule) or *External*
-  (the explore director on the lab server, which the robot waits a bounded time for), goes out with *Explore*. With External selected
+  (the explore director on the lab server, which the robot waits a bounded time for), goes out with *Explore*. While a run is active the
+  selector shows the run's own director (from `MapStatus`, whoever started the run) and is disabled ("the run in progress uses the
+  external director; this choice applies to the next Explore"); idle, it is the free choice for the next *Explore*, kept across runs. With External selected
   and a director heard, a text field with *Set goal*, *Add hint* and *Clear* sends the director what the run is for ("Find the
   bedroom"), a hint to it ("the hallway has different carpet"), or drops both, without writing anything to the robot; Enter sets the goal
   when the director holds none, else adds a hint. Under the row: the goal in force and where it comes from, the hints, and the
@@ -137,20 +139,57 @@ nothing to the robot.
   *Follow robot*, *Fit map*), the robot with its heading, its position uncertainty (2 sigma, from the covariance) and
   the range sensor's cone at the head's pan (from the State and the description's geometry; drawn only while the
   sensor gives real echoes: the firmware's 999 is no echo, and a robot without a sensor draws no cone and no legend
-  row for one), the path through the
-  stations (redrawn when a correction moves them, the places recognised again dashed), the labelled objects (a click
+  row for one), the **path driven** (the blue track: the pose messages, decimated to a point every 5 cm or 5 degrees,
+  a stretch each, so a jump of the pose, a home fix, a loaded map or a new map id breaks the line instead of drawing the jump;
+  a stretch driven by hand, when `MapStatus.end_text` says "mapping (driven by hand)", is dashed and paler) with the
+  stations as numbered dots on it (redrawn when a correction moves them, the places recognised again dashed; nothing is
+  drawn straight from station to station: stations exist only where the rover stopped to sweep, so that line cut corners and,
+  after a stretch driven by hand, crossed walls). **A console that opens mid-run has no pose history**, and the bus offers
+  none (`MapStatus` and `MapStations` carry no trajectory; tiles show where it drove, not the order): it sees the stations
+  as dots and the track from the moment it joined. The follow-up is for the mapper to publish a decimated trajectory with
+  the map (it would also be saved with it and survive restarts), proposed as `MapTrail` (`map_id`, `revision`, and per
+  unbroken stretch `hand_driven` and packed x, y floats at the same decimation; reliable, dropped on congestion, repeated
+  every 10 s and on a query like the tiles); the model takes one with `MapModel.set_trail` once a topic exists. The labelled objects (a click
   shows label, confidence and the keyframes it was seen in; the mouse over one shows its picture beside it: the
   newest keyframe it was seen in that frames its whole box, else the newest that shows its centre, cropped to the
   box and outlined, its place in the picture found by projecting the box through the keyframe's `CameraModel` (a
   pinhole, `mapmodel.project`); the JPEG at `image_url` is fetched off the GUI thread and kept,
   `robo/console/keyframe_images.py`), and switchable layers: surface gain, obstacles found
-  by getting stuck, how often a cell was seen, cells marked off limits. The pose's state and flags (`STUCK`, `SLIP`, `VISION_LOST`, `LOST`)
+  by getting stuck, how often a cell was seen, cells marked off limits, and two overlays with a box each in the same group
+  (on by default, remembered in the robot's settings): **Frontiers** and **Home** (below). The pose's state and flags (`STUCK`, `SLIP`, `VISION_LOST`, `LOST`)
   are in the header. The lab cameras' pose of the robot (`LabPose`; in simulation the twin's true pose) is listed
   in the side panel; the lab frame and the map frame are not related on the bus, so *Draw on the map* takes the
   two poses as the same place now and draws it with that offset. A tile is used when its revision is not older
   than the one that last wrote it, so tiles in any order give the same map; a gap in the revisions asks the robot for
   the whole map. The grid is cached as one image of a pixel a cell and only changed tiles are painted again
-  (`robo/console/mapmodel.py` holds the state without Qt; `tabs/map.py` paints). **The robot's viewpoint.** *Camera*
+  (`robo/console/mapmodel.py` holds the state without Qt; `tabs/map.py` paints).
+  **Frontiers layer** (robo-control#124). The numbers in the director's reasons ("Frontier #30 is untried ...") are the
+  mapper's frontier ids; the layer draws the frontiers of the newest `ExploreCandidates` (`map/candidates`; the director's
+  `ExploreChoice` and the status say which was taken) at their places, each a diamond with its number, in the map's
+  orientation and clear of the object names, the legend, the compass and the robot. A ring of the frontier's length (`size_m`)
+  is drawn round it when large enough: the message has the middle and the length only, so no direction is invented
+  (two fields for one would be the proposal). Looks: **filled** = untried and reachable; **hollow with a dot** = tried;
+  **red outline** = a leg at it stopped short; **dotted grey** = no way found; **white ring and a dashed line from the robot** = taken
+  for this leg; **amber dashed ring** = the robot's own pick, when the director took another; **faint, smaller** = offered
+  at an earlier decision and not now (kept by number for the run: "#30" mentioned five decisions ago can still be found;
+  at most 80, the longest unseen dropped first). A new run (ids restart: a lower decision id, the run's clock running
+  back, or the status turning to EXPLORING again), a new map or a status of another map clears them all; when the run ends
+  everything stays but is drawn half as strong and the line goes. Hover a marker for its numbers (way length, unseen floor,
+  tries, stops, edge, where) and, for the one taken, who took it and the director's reason; a click puts the same in the side
+  panel. `python -m robo.maprun status --frontiers` prints the list as text (waits up to `--frontiers-wait` s for the next
+  decision: offers are not kept on the bus). The mapper offers them in every run with an external director; in an on-board
+  run only once the rover's mapper publishes them for information (`ExploreCandidates.for_information`, `wait_s` 0, rover-bot
+  `feat/148-candidates-info`): until then the layer's tooltip says so and the layer is empty.
+  ![Frontiers over the fake room, 1220x760](img/frontiers-1220x760.png)
+  A recorded real session (the rover's run of 2026-12-10, 1220x760):
+  ![Frontiers over a recorded real run](img/frontiers-recorded-1220x760.png)
+  **Home layer.** The home marker, the 30 cm tape triangle (outline, its centre at the map's origin, its point toward +x), drawn
+  in true size (never under a few pixels) and orientation under the view's rotation, named "home", in the legend. Only
+  for a map whose mapper says its origin is the home marker: `MapStatus.home_map` (additive, field 30, with `home_fixes`,
+  `home_fix_age_s`, `home_fix_shift_m` for the tooltip: when the last home fix was applied and how far it moved the pose).
+  Nothing is assumed: a mapper that does not publish `home_map` shows no marker, and the box's tooltip says why (the rover's
+  mapper keeps the fact in the map's manifest line `home 1` and in `run.txt`; publishing it is the field to add in rover-bot).
+  **The robot's viewpoint.** *Camera*
   in the View panel puts one of the robot's cameras (the mast first) over a corner of the map, with its frame age, so
   the map and the camera are seen at once. It is on by default for a robot that announces a camera; once the operator
   has toggled it, the choice saved in the robot's settings (`map_camera_inset`) wins. The inset shows the frames the
@@ -164,7 +203,14 @@ nothing to the robot.
   description's `mast_fov_deg`, else 54 degrees, which is this rover's 648 x 486 px camera at f = 632 px (2 atan(324 /
   632) = 54.3 degrees, from the rover-bot calibration); the legend names the angle and the reach. It is what the map
   can learn from at the moment, and it takes the sonar cone's place now that the rover has no range sensor that
-  hears. **The frame behind a station or a label.** A click on a labelled object or on a station selects it and
+  hears. **Objects choice** (Layers, `established` / `all` / `none`, remembered as `map_objects`). By default an object
+  gets a marker and a name only when it is established: seen in at least 2 keyframes, or at least 90% sure; the others
+  are small faint dots with no name (all: a marker each; none: no objects). The count line says "129 shown of 175
+  objects". Names are written without the confidence (it is in the tooltip), never over one another, and few when
+  zoomed out (3 + scale / 10, at most 30), chosen by sightings, then footprint size, then confidence; more appear as
+  the view zooms in. A footprint is drawn as a thin unfilled box only when it is not square: the labeller gives most
+  objects a square footprint of a guessed size, and those get a round marker instead. Grouping identical labels is
+  left to the labeller. **The frame behind a station or a label.** A click on a labelled object or on a station selects it and
   opens the keyframe picture it came from in the side panel (the JPEG at `image_url`, fetched like the hover
   picture, off the GUI thread, kept in the same cache), with the object's box outlined where it projects into that
   picture, a caption (`2/3  kf 17`) and *Prev* / *Next* to step through the other keyframes of it (an object's, newest
@@ -264,7 +310,7 @@ None of it has been driven against the real rover: it was powered off for this a
 | lab pose, Draw on the map | lists the lab cameras' pose; relates the lab frame to the map once | `test_the_lab_pose_draws_once_related_to_the_map`, `test_the_lab_pose_without_and_with_cameras_and_across_a_new_map` | fixed: after a new map the alignment was gone but the note and the button text still said it was on |
 | robot and heading | the pose, a heading arrow, red when LOST | `test_the_robot_is_drawn_where_the_pose_says`, orientation tests (heading) | ok |
 | position ellipse | the covariance, 2 sigma | `test_the_robot_is_drawn_where_the_pose_says` (it sets a covariance), render | ok |
-| path, stations, loop closures | stations in order; redrawn when a correction moves them | `test_a_correction_that_moves_the_stations_redraws_the_path`, render `map-recorded-*` | ok |
+| path, stations, loop closures | the path driven (pose trail), stations as dots; stations redrawn when a correction moves them (the old line through the stations is gone: `tests/test_console_path.py`) | `test_a_correction_that_moves_the_stations_redraws_the_path`, render `map-recorded-*` | ok |
 | labelled objects | boxes and names; a click selects, the mouse over one shows its picture | `test_a_click_on_an_object_shows_label_confidence_and_keyframe`, `test_the_mouse_over_an_object_shows_its_picture`, `test_an_object_without_a_picture_says_why` | ok |
 | many objects | 100 and more stay readable | `test_a_long_run_of_labels_stays_readable`, `test_the_object_under_the_mouse_or_selected_is_always_named`, render with 120 synthesised objects on a pulled map (the pulled maps hold no objects: the labeller keeps them on the lab server) | fixed: every name was written, overlapping; now the most seen, the surest, the nearest, at most 30, none under the legend, compass or inset, the rest dots until zoomed or hovered |
 | range cone | the range sensor's cone at the pan, its hit as an arc | `test_the_sonar_cone_follows_the_pan`, `test_a_range_sensor_without_an_echo_draws_no_cone_and_no_legend_row`, `test_the_echo_helper_reads_a_real_reading_only` | fixed: a sensor reporting 999 (no echo, or gone) still drew a cone; now drawn only while a real echo came in the last 20 s |

@@ -728,9 +728,17 @@ message MapStatus {
                                       // stopped (the last agreeing finds' spread plus the blind drive), or, when the marker
                                       // was not seen, the position filter's own uncertainty; 0 otherwise
   bool home_seen = 29;                // with home_phase "parked": the home marker was seen and agreed upon during the approach
+<<<<<<< HEAD
   // A continued map whose pose nobody has checked yet (rover-bot#46): a start is refused (REFUSAL_MAP_UNVERIFIED) until the robot's first
   // frame at rest agrees with the saved one, a home-marker fix measures the pose, or the operator confirms it (MAP_COMMAND_CONFIRM_POSE).
   bool map_unverified = 30;
+  // Added for the console's Home layer (robo-control#124); additive, nothing above changed. A mapper that does not publish
+  // them leaves them 0/false, and the console then draws no home marker: it never assumes a map began at home.
+  bool home_map = 31;                 // this map's origin is the home marker: the triangle's centre is map (0, 0), its point
+                                      // toward +x (the map's manifest line `home 1`, rover-bot docs/2026-12-09-home-fix.md)
+  uint32 home_fixes = 32;            // home fixes applied to this map's frame since it began (or was loaded)
+  float home_fix_age_s = 33;         // how long ago the last of them was applied; 0 with home_fixes 0
+  float home_fix_shift_m = 34;       // how far that fix moved the robot's pose (the map frame's shift); 0 with home_fixes 0
 }
 
 // Who made a choice (MapStatus.last_choice_source).
@@ -776,6 +784,10 @@ message ExploreCandidates {
   float path_m = 7;               // the run's path so far
   ExploreLimits limits = 8;       // the limits in force (time_limit_s less explore_time_s is the time left)
   repeated ExploreCandidate candidates = 9;
+  // Added for the console's frontier layer (robo-control#124, rover-bot#148); additive. true: the mapper offers these for
+  // information, in a run whose director is on-board: it does not wait (wait_s is 0), no ExploreChoice is wanted or looked
+  // at, and the candidate with own_choice is the one it takes. decision_id still rises within the run from 1.
+  bool for_information = 10;
 }
 
 // robot/<id>/map/choice: from the director, in answer to an ExploreCandidates. Reliable, never dropped. The mapper acts

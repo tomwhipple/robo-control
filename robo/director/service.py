@@ -197,6 +197,8 @@ class Director:
         rid = self._robot_of(key)
         if not rid:
             return
+        if msg.for_information or msg.wait_s <= 0:
+            return        # shown to people (the console's frontier layer), not asked of the director: nothing waits for a choice
         self.book.note_map(rid, msg.map_id)
         now = time.monotonic()
         with self._lock:

@@ -35,6 +35,7 @@ from typing import Callable, TextIO
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import directorcontrol, mapcontrol
+from robo.frontiers import FrontierBoard
 from robo.endpoints import robot_endpoint
 
 OK, ENDED_BADLY, REFUSED, LOST, STOP_UNCONFIRMED, USAGE = 0, 1, 2, 3, 4, 64
@@ -44,6 +45,7 @@ ANSWER_S = 8.0             # how long to wait for the answer to a command
 STOP_CONFIRM_S = 30.0      # how long after an interrupt to wait for the robot to say the run is over
 STOP_RESEND_S = 3.0        # a Stop that has no answer is sent again this often
 START_WAIT_S = 15.0        # an accepted start that never shows EXPLORING: how long until the status is believed
+FRONTIERS_WAIT_S = 30.0    # `status --frontiers` listens this long for an offer (the mapper makes one at each decision)
 DIRECTOR_STATE_S = 5.5     # `status` of a run with an external director waits this long for the director's state (it sends every 5 s)
 DIRECTORS = {"onboard": pb.DIRECTOR_ONBOARD, "external": pb.DIRECTOR_EXTERNAL}
 
@@ -68,6 +70,7 @@ class MapRun:
         self.director = directorcontrol.DirectorControl(lambda m: bus.publish(robo_bus.map_instruction_key(robot), m),
                                                         sender=requester)
         self.pose: pb.PoseEstimate | None = None
+        self.board = FrontierBoard()               # the frontiers the mapper offers (`status --frontiers`)
         self.stations = 0
         self._parts: dict[tuple[str, int], dict[int, int]] = {}
         self._inbox: "queue.Queue[tuple[str, object]]" = queue.Queue()
@@ -76,6 +79,8 @@ class MapRun:
         self._stopping = False
         bus.subscribe(robo_bus.map_status_key(robot), lambda _k, m: self._inbox.put(("status", m)), pb.MapStatus)
         bus.subscribe(robo_bus.map_director_key(robot), lambda _k, m: self._inbox.put(("director", m)), pb.DirectorState)
+        bus.subscribe(robo_bus.map_candidates_key(robot), lambda _k, m: self._inbox.put(("candidates", m)), pb.ExploreCandidates)
+        bus.subscribe(robo_bus.map_choice_key(robot), lambda _k, m: self._inbox.put(("choice", m)), pb.ExploreChoice)
         bus.subscribe(robo_bus.pose_key(robot), lambda _k, m: self._inbox.put(("pose", m)), pb.PoseEstimate)
         bus.subscribe(robo_bus.map_stations_key(robot), lambda _k, m: self._inbox.put(("stations", m)), pb.MapStations)
 
@@ -94,7 +99,12 @@ class MapRun:
             return False
         if kind == "status":
             self.control.apply_status(msg)            # type: ignore[arg-type]
+            self.board.apply_status(msg)              # type: ignore[arg-type]
             self._last_rx = time.monotonic()
+        elif kind == "candidates":
+            self.board.apply_candidates(msg)          # type: ignore[arg-type]
+        elif kind == "choice":
+            self.board.apply_choice(msg)              # type: ignore[arg-type]
         elif kind == "director":
             self.director.apply_state(msg)            # type: ignore[arg-type]
         elif kind == "pose":
@@ -184,8 +194,22 @@ class MapRun:
         self.say(f"no answer from the robot's mapper within {self.answer_s:g} s")
         return LOST
 
-    def status(self) -> int:
+    def frontiers(self, wait_s: float) -> None:
+        """Says the frontiers the mapper offers (robo/frontiers.py). They are published at each decision, not kept, so this
+        listens up to `wait_s` for the next offer (and, for an offer that waits on a director, a moment more for its choice)."""
+        if self._until(lambda: bool(self.board.decision), wait_s) and not self.board.informational and not self.board.choice():
+            self._until(lambda: bool(self.board.choice()), min(self.board.wait_s, 10.0))
+        if not self.board.decision:
+            self.say(f"frontiers: none offered within {wait_s:g} s (they come at each decision of a run: with an external "
+                     "director, or in an on-board run when the rover's mapper offers them for information; try --frontiers-wait)")
+            return
+        for text in self.board.lines():
+            self.say(text)
+
+    def status(self, frontiers: bool = False, frontiers_wait_s: float = FRONTIERS_WAIT_S) -> int:
         self.say(self.line())
+        if frontiers:
+            self.frontiers(frontiers_wait_s)
         s = self.control.status
         if self.control.box_text():
             self.say(self.control.box_text())
@@ -379,7 +403,12 @@ def _parser() -> argparse.ArgumentParser:
     ol = sub.add_parser("off-limits", help="the rectangles the robot keeps out of, the whole list (none: clear it)")
     ol.add_argument("coords", nargs="*", type=float, metavar="X0 Y0 X1 Y1",
                     help="four numbers a rectangle, map frame, metres (corners in either order)")
-    sub.add_parser("status", help="print the mapper's state once, and the director's goal and hints when one is heard")
+    st = sub.add_parser("status", help="print the mapper's state once, and the director's goal and hints when one is heard")
+    st.add_argument("--frontiers", action="store_true",
+                    help="also list the frontiers the mapper offered at its newest decision (number, place, way, edge, unseen "
+                         "floor, tries, stops, which was taken and why), waiting for the next decision if none has come yet")
+    st.add_argument("--frontiers-wait", type=float, default=FRONTIERS_WAIT_S, metavar="S",
+                    help="how long --frontiers listens for an offer (default %(default)s)")
     return ap
 
 
@@ -446,7 +475,7 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
                 emit(f"no mapper heard from on robot {args.robot} (namespace {robo_bus.namespace()}) within {args.hear_s:g} s")
                 return LOST
             if args.cmd == "status":
-                return run.status()
+                return run.status(args.frontiers, args.frontiers_wait)
             if args.cmd == "explore":
                 return run.explore(limits, args.wait, args.goal or "")
             if args.cmd == "home":

@@ -28,7 +28,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/objects` | `MapObjects` | the labeller (lab server) | on change and every 30 s; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/command` | `MapCommand` | the console (or any controller of the map) | on demand, reliable, never dropped (§10) |
 | `<ns>/robot/<id>/map/status` | `MapStatus` | the robot's mapper | on change, 1 Hz while exploring, every 2 s otherwise; reliable, dropped on congestion (§10) |
-| `<ns>/robot/<id>/map/candidates` | `ExploreCandidates` | the robot's mapper, in a run whose director is external | before each choice of the run; reliable, dropped on congestion (§11) |
+| `<ns>/robot/<id>/map/candidates` | `ExploreCandidates` | the robot's mapper, in a run whose director is external (and, `for_information`, in an on-board run of a mapper that offers them) | before each choice of the run; reliable, dropped on congestion (§11) |
 | `<ns>/robot/<id>/map/choice` | `ExploreChoice` | the explore director (lab server) | one per `ExploreCandidates`, in time; reliable, never dropped (§11) |
 | `<ns>/robot/<id>/map/instruction` | `DirectorInstruction` | a console or `maprun` | on demand, reliable, never dropped; for the explore director, not the robot (§11) |
 | `<ns>/robot/<id>/map/director` | `DirectorState` | the explore director (lab server) | on change and every 5 s, for each robot whose mapper it has heard; reliable, dropped on congestion (§11) |
@@ -783,7 +783,10 @@ seen: `home_seen` says so), `END_BLOCKED` with "no known way home" when no floor
 does not explore to find one), or the explore run's other ends (`TIME_LIMIT`, `STOPPED_BY_PERSON`, `POSE_LOST`, ...). It is
 refused while a run is on (`REFUSAL_ALREADY_EXPLORING`). A robot may also return home at the end of an explore run it
 was set up to (rover-bot `slam_explore_return_home`): then `home_phase` is set during that part of the run and the end
-is the explore run's. `python -m robo.maprun home [--wait] [--time-limit S]` sends it; the Map tab's Mapper group has a
+is the explore run's. Also for the console's Home layer (robo-control#124; additive): `home_map` (field 30), this map's origin is
+the home marker (the tape triangle's centre is map (0, 0), its point toward +x); `home_fixes`, `home_fix_age_s` and
+`home_fix_shift_m`, the home fixes applied to this map's frame, how long ago the last one was and how far it moved the pose. A
+mapper that does not publish them leaves them 0/false and the console draws no marker. `python -m robo.maprun home [--wait] [--time-limit S]` sends it; the Map tab's Mapper group has a
 "Go home" button beside Explore and Stop (the top bar's HOME button homes the servos and is another thing).
 
 ## 11. The explore director: who chooses the next frontier
@@ -799,7 +802,8 @@ is activity for the recorder. `robo.maprun explore --director onboard|external` 
 `FakeMapper` is a fake robot that makes the offers and takes the choices.
 
 **`ExploreCandidates`** (`robot/<id>/map/candidates`, from the mapper, reliable but dropped on congestion, so it never blocks
-the mapper): sent each time the mapper is about to choose in a run whose director is external, and only then.
+the mapper): sent each time the mapper is about to choose in a run whose director is external (and, `for_information` below, by a
+mapper that offers them in an on-board run).
 `map_id`; `decision_id`, rising within the run from 1; `wait_s`, how long the mapper will wait for a choice, counted from
 this message; `pose` (x, y, yaw in the map frame of §9); `explore_time_s` and `path_m`, the run's time and path so far;
 `limits`, the limits in force (`time_limit_s - explore_time_s` is the time left); and `candidates`, each an
@@ -816,6 +820,11 @@ this message; `pose` (x, y, yaw in the map frame of §9); `explore_time_s` and `
 | `stops` | of those, how many ended on a stop short of it (a bump, stuck, blocked, a safety stop) |
 | `own_choice` | the one the robot's own rule would take (exactly one candidate has it) |
 | `unknown_m2` | how much unseen floor (m2) a look from the place the robot would stand to look at this frontier would show (the robot's view-gain estimate); 0 when the robot does not estimate it |
+
+`for_information` (field 10, added for robo-control#124): the mapper offers the candidates in a run whose director is on-board,
+only to be shown (the console's Frontiers layer): `wait_s` is 0, it waits for nothing, no `ExploreChoice` is wanted or acted on
+(the explore director ignores such an offer), `decision_id` counts the run's decisions from 1 and the candidate with `own_choice`
+is the one it takes. A mapper that never sets it publishes offers only in external runs, as before.
 
 **`ExploreChoice`** (`robot/<id>/map/choice`, from the director, reliable, never dropped): `decision_id` and `map_id` of the
 `ExploreCandidates` answered; `candidate_id`, the `ExploreCandidate.id` chosen (0 = no opinion: the robot takes its own);

@@ -33,6 +33,8 @@ class BusBridge(QObject):
     map_objects = pyqtSignal(object)
     map_status = pyqtSignal(object)
     director_state = pyqtSignal(object)
+    map_candidates = pyqtSignal(object)      # the frontiers the mapper offers before a choice (the Map tab draws them)
+    map_choice = pyqtSignal(object)          # the director's answer to one
     map_camera_view = pyqtSignal(object)
     lab_pose = pyqtSignal(object)
 
@@ -52,6 +54,8 @@ class BusBridge(QObject):
             bus.subscribe(busmod.robot_key(robot_id, topic), self._forward(sig))
         bus.subscribe(busmod.map_status_key(robot_id), self._forward(self.map_status))
         bus.subscribe(busmod.map_director_key(robot_id), self._forward(self.director_state))   # the explore director's view
+        bus.subscribe(busmod.map_candidates_key(robot_id), self._forward(self.map_candidates))
+        bus.subscribe(busmod.map_choice_key(robot_id), self._forward(self.map_choice))
         bus.subscribe(busmod.map_camera_view_key(robot_id), self._forward(self.map_camera_view))
         bus.subscribe(busmod.lab_pose_key(robot_id), self._forward(self.lab_pose))
 
