@@ -243,6 +243,34 @@ def test_mcap_is_self_describing_protobuf(net, tmp_path):
     assert summary.statistics.message_count >= 2
 
 
+def test_flight_records_are_recorded_whole_and_are_not_activity(net, tmp_path):
+    """A robot's flight records (docs/interfaces.md §13) are recorded as FlightRecord, every byte of each datagram and
+    the adapter's receive time as they were published; alone they never start a session (a benched robot's recorder
+    sends idle samples for hours)."""
+    rec = make_recorder(net, tmp_path, preroll_s=5.0)
+    key = net.key("biped", "flight")
+    datagrams = [bytes([i]) * (i + 1) + bytes(range(256))[: 3 * i] for i in range(12)]
+    for i, d in enumerate(datagrams[:6]):
+        net.send(key, pb.FlightRecord(header=pb.Header(source_time_ns=1_765_000_000_000_000_000 + i * 20_000_000,
+                                                       seq=i + 1), data=d, sender="127.0.0.1:4242"))
+        time.sleep(0.05)
+    time.sleep(0.4)
+    assert not any(s.recording for s in net.states)
+    net.send(f"{net.ns}/session/note", pb.Note(author="tw", text="go"))     # activity: the pre-roll is written
+    for i, d in enumerate(datagrams[6:], start=6):
+        net.send(key, pb.FlightRecord(header=pb.Header(source_time_ns=1_765_000_000_000_000_000 + i * 20_000_000,
+                                                       seq=i + 1), data=d, sender="127.0.0.1:4242"))
+        time.sleep(0.05)
+    time.sleep(0.5)
+    rec.stop()
+    (d,) = session_dirs(tmp_path)
+    got = [r for r in recorded(d) if r.key == key]
+    assert [r.schema for r in got] == ["robo.v1.FlightRecord"] * 12
+    assert [r.message.data for r in got] == datagrams
+    assert [r.publish_time for r in got] == [1_765_000_000_000_000_000 + i * 20_000_000 for i in range(12)]
+    assert {r.message.sender for r in got} == {"127.0.0.1:4242"}
+
+
 def test_manifest(net, tmp_path):
     rec = make_recorder(net, tmp_path, label="unit")
     net.send(net.key("r1", "info"), pb.Info(robot_id="r1", kind="diff_drive", firmware_version="9.9",

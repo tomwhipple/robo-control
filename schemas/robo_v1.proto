@@ -805,3 +805,15 @@ message CliOutput {
   uint64 line_seq = 5;            // that line's CliLine.line_seq: a loose correlation, the robot says nothing
                                   // about which line a reply belongs to
 }
+
+// A robot's flight records on the bus (docs/interfaces.md section 13): the biped's per-tick records, which its board
+// sends over UDP, relayed by its adapter unparsed. Added for robo-control#134; additive, nothing above changed.
+
+// robot/<id>/flight: one datagram of the robot's flight recorder, exactly as it reached the adapter. From the
+// adapter; reliable, dropped on congestion (a record never stalls the adapter; the records' own sequence numbers
+// show every loss).
+message FlightRecord {
+  Header header = 1;              // source_time_ns: the adapter's UTC clock when the datagram arrived (not the robot's)
+  bytes data = 2;                 // the datagram, every byte, unparsed: the robot's format, not the bus's
+  string sender = 3;              // where it came from, "<ipv4>:<port>"; "" when the adapter does not say
+}

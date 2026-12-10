@@ -32,6 +32,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/choice` | `ExploreChoice` | the explore director (lab server) | one per `ExploreCandidates`, in time; reliable, never dropped (§11) |
 | `<ns>/robot/<id>/cli/in` | `CliLine` | the human holding control | on demand, reliable, never dropped (§12) |
 | `<ns>/robot/<id>/cli/out` | `CliOutput` | adapter | every line of the robot's command line and each line relayed to it; reliable, dropped on congestion (§12) |
+| `<ns>/robot/<id>/flight` | `FlightRecord` | adapter (the biped's `bipedd`) | each flight-recorder datagram the robot sends, as it arrives (the biped: 50 Hz armed); reliable, dropped on congestion (§13) |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 | `<ns>/lab/simulators` | `LabSimulators` | the lab simulator service | every 1 s and on each change; reliable (§7) |
@@ -414,6 +415,8 @@ bus-level facts a controller needs:
   `BOARD_RESTART`, `CLI_DENIED` (§12).
 - **Its command line** (the ESP32's CLI: `stat`, `cal`, `tether`, `track`, ...) is on the bus as §12's
   `cli/in` and `cli/out`; `Info.limits` says `cli_max_line`.
+- **Its flight records** (the board's per-tick records on UDP 4220) are on the bus as §13's `flight`, raw;
+  `Info.limits` says where they are taken from and counts them (`flight`, `flight_*`).
 
 ## 6. Cameras
 
@@ -875,3 +878,37 @@ the robot's lines as they come and `! ...` for a refusal; at the end of its inpu
 `Stop` and releases control, as every controller does (§2). `--listen` only prints `cli/out`. The console's
 Command line tab ([console.md](console.md)) is the same client in a window; `cli_relay.cli_path`, `no_path` and
 `parse_denial` read the Info's `cli` and a `CLI_DENIED` text for it.
+
+## 13. A robot's flight records
+
+A robot whose firmware sends records of its own puts them on the bus through its adapter, raw, so they are recorded
+with the session instead of by a collector of their own. The biped's board sends one UDP datagram per control tick
+(50 Hz armed), its events and a hello every second (its repo's `firmware/main/flight_rec.h` and
+`docs/flight-recorder.md`); its adapter (`bipedd`, §5a) relays each one. Added for robo-control#134
+(`schemas/robo_v1.proto`, after `CliOutput`; additive, nothing above changed). Key: `bus.flight_key` (C++:
+`TOPIC_FLIGHT`).
+
+**`FlightRecord`** (`robot/<id>/flight`, from the adapter, reliable but dropped on congestion, so a record never stalls
+its adapter): one datagram per message. `data` is every byte of it, unparsed: the robot's format, which only the
+robot's own tools decode. `header.source_time_ns` is the adapter's UTC clock when the datagram arrived
+(`header.synced` says whether that clock was synchronised), the receive time the robot's own collector would have
+written; the robot's own time is inside `data`. `sender` is the address it came from, `<ipv4>:<port>`. The adapter
+never decodes, reorders, merges or repeats a record. The records carry their own sequence numbers, so every loss (on
+the robot's Wi-Fi, a drop on congestion) shows as a hole.
+
+**Who may send.** An adapter never takes records silently from anyone on its network: it says in `Info.limits`
+where it takes them from, and every message names its sender. The biped's adapter takes them only from its board's
+address when the board is on UDP; when the board is on the Pi's UART (and talks over Wi-Fi only for these records) it
+takes them from any address that reaches its socket, and announces each new sender with an `Event` `FLIGHT_SENDER`.
+Its README has the rule and its settings (the port, an off switch, the address to bind, a sender to pin).
+
+| Code | Severity | When |
+|---|---|---|
+| `FLIGHT_SENDER` | info for the first sender, warning for a different one | records come from an address not heard from before |
+
+**Recording.** The logger records them as any message ([recording.md](recording.md)); they are not activity. Only
+the records in a recorded segment (with its pre-roll) are in the session.
+
+**The robot's own file.** The biped's `tools/flight_export.py` (its repo) writes, from a session's `bus.mcap`, the
+`.frec` files its standalone collector (`tools/flight_collector.py`) would have written for the same datagrams and
+receive times, byte for byte; `tools/flight_reader.py` reads them unchanged.

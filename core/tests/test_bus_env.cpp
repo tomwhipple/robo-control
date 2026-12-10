@@ -56,6 +56,9 @@ int main() {
     CHECK(drop_on_congestion(TOPIC_CLI_OUT));   // the robot's text never stalls its adapter
     CHECK(!best_effort(TOPIC_CLI_IN));
     CHECK(!best_effort(TOPIC_CLI_OUT));
+    CHECK(robot_key("biped", TOPIC_FLIGHT) == "robo/robot/biped/flight");
+    CHECK(drop_on_congestion(TOPIC_FLIGHT));    // a flight record never stalls its adapter
+    CHECK(!best_effort(TOPIC_FLIGHT));          // but is reliable: each one lost is a hole in the record
     CHECK(!drop_on_congestion("event"));
     CHECK(!drop_on_congestion("cmd/stop"));
     CHECK(!best_effort("event"));

@@ -38,14 +38,16 @@ MESSAGE_TYPES: dict[str, type] = {
     "map/choice": pb.ExploreChoice,
     "cli/in": pb.CliLine,
     "cli/out": pb.CliOutput,
+    "flight": pb.FlightRecord,
 }
 # Published best effort (a lost message is replaced by the next) and dropped on congestion.
 BEST_EFFORT = {"state", "cmd/intent", "pose"}
 # Reliable, but dropped rather than blocking the publisher when the link is congested: a robot's map messages
 # must never stall its control loop. Each repairs itself (a revision gap, a periodic full message, a query).
-# A robot's text command line out (docs/interfaces.md §12) is the same: its text must never stall its adapter.
+# A robot's text command line out (docs/interfaces.md §12) and its flight records (§13) are the same: neither may
+# stall its adapter.
 DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects", "map/status",
-                                    "map/candidates", "cli/out"}
+                                    "map/candidates", "cli/out", "flight"}
 
 
 def namespace() -> str:
@@ -129,6 +131,11 @@ def cli_in_key(robot_id: str) -> str:
 def cli_out_key(robot_id: str) -> str:
     """`<ns>/robot/<id>/cli/out`: `CliOutput`, the robot's command line's text and the lines relayed to it."""
     return robot_key(robot_id, "cli/out")
+
+
+def flight_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/flight`: `FlightRecord`, one raw flight-recorder datagram as the adapter received it (§13)."""
+    return robot_key(robot_id, "flight")
 
 
 def lab_pose_key(robot_id: str) -> str:
