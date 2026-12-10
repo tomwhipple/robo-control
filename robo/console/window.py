@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo import cli_relay
-from robo.console import cameras, theme
+from robo.console import camera_overlay, cameras, theme
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
 from robo.console.inputs import ChannelRoles, InputMixer, KeyboardState
@@ -197,6 +197,12 @@ class ConsoleWindow(QMainWindow):
         self.bridge.lab_pose.connect(self.map_tab.show_lab_pose)
         self.map_tab.full_requested.connect(self.bridge.fetch_map)
         self.bridge.map_status.connect(self.map_tab.show_status)
+        # What the robot believes it sees, over its video wherever it is shown; one switch, remembered
+        self.rover_view = camera_overlay.OverlayState(bool(self.settings.get("camera_overlay", True)))
+        self.rover_view.on_change(lambda on: self.settings.set("camera_overlay", on))
+        self.state_tab.perception.set_overlay_state(self.rover_view)
+        self.map_tab.set_overlay_state(self.rover_view)
+        self.bridge.map_camera_view.connect(self.rover_view.add)
         self.map_tab.command_requested.connect(self.bridge.send_map_command)
         self.bridge.director_state.connect(self.map_tab.show_director)
         self.map_tab.instruction_requested.connect(self.bridge.send_instruction)

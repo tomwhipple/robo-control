@@ -41,6 +41,7 @@ MESSAGE_TYPES: dict[str, type] = {
     "cli/in": pb.CliLine,
     "cli/out": pb.CliOutput,
     "flight": pb.FlightRecord,
+    "map/camera_view": pb.CameraView,
 }
 # Published best effort (a lost message is replaced by the next) and dropped on congestion.
 BEST_EFFORT = {"state", "cmd/intent", "pose"}
@@ -49,7 +50,7 @@ BEST_EFFORT = {"state", "cmd/intent", "pose"}
 # A robot's text command line out (docs/interfaces.md §12) and its flight records (§13) are the same: neither may
 # stall its adapter.
 DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects", "map/status",
-                                    "map/candidates", "map/director", "cli/out", "flight"}
+                                    "map/candidates", "map/director", "cli/out", "flight", "map/camera_view"}
 
 
 def namespace() -> str:
@@ -143,6 +144,11 @@ def cli_in_key(robot_id: str) -> str:
 def cli_out_key(robot_id: str) -> str:
     """`<ns>/robot/<id>/cli/out`: `CliOutput`, the robot's command line's text and the lines relayed to it."""
     return robot_key(robot_id, "cli/out")
+
+
+def map_camera_view_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/camera_view`: `CameraView`, what the robot believes it sees in one camera frame (§14)."""
+    return robot_key(robot_id, "map/camera_view")
 
 
 def flight_key(robot_id: str) -> str:

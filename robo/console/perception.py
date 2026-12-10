@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QRect, Qt, pyqtSignal
-from PyQt6.QtWidgets import (QButtonGroup, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+                             QWidget)
 
 from robo.console import theme
 from robo.console.camera import CameraView
@@ -83,6 +84,15 @@ class PerceptionPane(QWidget):
         title.setObjectName("caption")
         head.addWidget(title)
         head.addStretch(1)
+        # What the robot believes it sees, over its video (camera_overlay.py); one switch for every place it is shown
+        self.overlay_state = None
+        self.overlay_box = QCheckBox("Rover's view")
+        self.overlay_box.setChecked(True)
+        self.overlay_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.overlay_box.setToolTip("draw over the video where the robot thinks the floor ends, what it treats as obstacles, "
+                                    "the distances it estimates and the line it will stop at")
+        self.overlay_box.toggled.connect(self._overlay_toggled)
+        head.addWidget(self.overlay_box)
         head.addWidget(QLabel("Main"))
         self.main_combo = QComboBox()
         self.main_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -110,6 +120,27 @@ class PerceptionPane(QWidget):
         self.stage.set_mode(mode)
         self.layout_changed.emit(mode)
 
+    def set_overlay_state(self, state) -> None:
+        """Share `state` (camera_overlay.OverlayState) with every view here; the box follows it and sets it."""
+        self.overlay_state = state
+        self.overlay_box.blockSignals(True)
+        self.overlay_box.setChecked(state.enabled)
+        self.overlay_box.blockSignals(False)
+        state.on_change(self._overlay_changed)
+        for view in self.views.values():
+            view.overlay_state = state
+
+    def _overlay_toggled(self, on: bool) -> None:
+        if self.overlay_state is not None:
+            self.overlay_state.set_enabled(on)
+
+    def _overlay_changed(self, on: bool) -> None:
+        self.overlay_box.blockSignals(True)
+        self.overlay_box.setChecked(on)
+        self.overlay_box.blockSignals(False)
+        for view in self.views.values():
+            view.update()
+
     def set_cameras(self, cameras: dict[str, str]) -> None:
         if cameras == self.urls:
             return
@@ -118,6 +149,7 @@ class PerceptionPane(QWidget):
             view = self.views.get(name)
             if view is None:
                 view = self.views[name] = CameraView(name, self.stage)
+                view.overlay_state = self.overlay_state
             view.set_url(url)
         names = sorted(cameras, key=lambda n: (n != "mast", n))
         current = self.main_combo.currentText()

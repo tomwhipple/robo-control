@@ -23,6 +23,9 @@ class MjpegReader(QObject):
     """
 
     frame = pyqtSignal(QImage, float, float)
+    # The next `frame`'s exposure start (UTC seconds, the part's X-Timestamp-Ns), 0 when the camera does not say; emitted just
+    # before that frame, from the same thread, so a queued receiver gets them in that order.
+    exposure = pyqtSignal(float)
     status = pyqtSignal(str)
 
     def __init__(self, url: str, parent: QObject | None = None) -> None:
@@ -108,6 +111,11 @@ class MjpegReader(QObject):
                 continue
             self.frames += 1
             try:
+                exposure = int(headers["x-timestamp-ns"]) / 1e9
+            except (KeyError, ValueError):
+                exposure = 0.0
+            try:
+                self.exposure.emit(exposure)
                 self.frame.emit(img, cap, rx)
             except RuntimeError:
                 return
@@ -147,6 +155,10 @@ class CameraView(QWidget):
         self.reader: MjpegReader | None = None
         self.url = ""
         self.source: CameraView | None = None
+        # What the robot believes it sees, drawn over this video (camera_overlay.py); None: nothing to draw
+        self.overlay_state = None
+        self.exposure_t: float | None = None      # the shown frame's exposure start (UTC s), when the stream says
+        self._next_exposure = 0.0
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(160, 120)
 
@@ -159,6 +171,7 @@ class CameraView(QWidget):
         self.url = url
         self.image = None
         self.reader = MjpegReader(url, self)
+        self.reader.exposure.connect(self._on_exposure)
         self.reader.frame.connect(self._on_frame)
         self.reader.status.connect(self._on_status)
         self.reader.start()
@@ -184,7 +197,11 @@ class CameraView(QWidget):
             source.status_changed.connect(self._on_status)
         self.update()
 
+    def _on_exposure(self, t: float) -> None:
+        self._next_exposure = t
+
     def _on_frame(self, img: QImage, cap: float, _rx: float) -> None:
+        self.exposure_t, self._next_exposure = (self._next_exposure or None), 0.0
         self._on_shown(img, cap)
         self.frame_shown.emit(img, cap)
 
@@ -221,6 +238,7 @@ class CameraView(QWidget):
             box = QRectF(r.x() + (r.width() - iw * s) / 2, y, iw * s, ih * s)
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self.compact)
             p.drawImage(box, self.image)
+            self._paint_rover_view(p, box)
         else:
             f.setPixelSize(13)
             p.setFont(f)
@@ -241,6 +259,21 @@ class CameraView(QWidget):
             p.setFont(f)
             h = p.fontMetrics().height() + 6
             self._tag(p, box.x() + 8, box.bottom() - 8 - h, self.overlay, self.overlay_colour, left=True)
+
+    def _paint_rover_view(self, p: QPainter, box: QRectF) -> None:
+        """What the robot believes it sees, over the frame it describes (camera_overlay.py): only over this camera, only when
+        switched on, and only a message that matches the frame on the screen."""
+        state = self.overlay_state
+        if state is None or not state.applies_to(self.name):
+            return
+        src = self.source if self.source is not None else self
+        t, approx = src.exposure_t, False
+        if t is None and src.capture_t:
+            t, approx = src.capture_t, True       # no exposure time in the stream: the arrival time, never an exact match
+        pick = state.store.pick(t, approx)
+        if pick is not None:
+            from robo.console import camera_overlay
+            camera_overlay.paint_camera_view(p, box, pick.msg, pick.alpha, self.compact, pick.exact, pick.age_s)
 
     @staticmethod
     def _tag(p: QPainter, x: float, y: float, text: str, colour: str, left: bool) -> None:

@@ -50,7 +50,7 @@ inline bool best_effort(const std::string& topic) {
 inline bool drop_on_congestion(const std::string& topic) {
     return best_effort(topic) || topic == "map/tiles" || topic == "map/stations" ||
            topic == "map/keyframe" || topic == "map/objects" || topic == "map/status" || topic == "map/candidates" ||
-           topic == "cli/out" || topic == "flight";
+           topic == "cli/out" || topic == "flight" || topic == "map/camera_view";
 }
 
 // Topics of a robot's own pose and map (docs/interfaces.md section 9); a key is robot_key(id, topic).
@@ -75,6 +75,9 @@ inline constexpr const char* TOPIC_CLI_OUT = "cli/out";
 // A robot's flight records (docs/interfaces.md section 13): each raw datagram as its adapter received it (reliable,
 // dropped on congestion: a record never stalls the adapter).
 inline constexpr const char* TOPIC_FLIGHT = "flight";
+// What a robot believes it sees in a camera frame (docs/interfaces.md section 14): about 4 a second (reliable, dropped on
+// congestion: the next one replaces it).
+inline constexpr const char* TOPIC_MAP_CAMERA_VIEW = "map/camera_view";
 
 // True only when this host's clock is known to be synchronised. Linux: the kernel's NTP flag, which
 // chrony and systemd-timesyncd both keep (adjtimex with no modes only reads it; cheap enough to call per

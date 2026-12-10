@@ -32,6 +32,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/choice` | `ExploreChoice` | the explore director (lab server) | one per `ExploreCandidates`, in time; reliable, never dropped (§11) |
 | `<ns>/robot/<id>/map/instruction` | `DirectorInstruction` | a console or `maprun` | on demand, reliable, never dropped; for the explore director, not the robot (§11) |
 | `<ns>/robot/<id>/map/director` | `DirectorState` | the explore director (lab server) | on change and every 5 s, for each robot whose mapper it has heard; reliable, dropped on congestion (§11) |
+| `<ns>/robot/<id>/map/camera_view` | `CameraView` | the robot's mapper | about 4 Hz while the camera runs and at every stop decision; reliable, dropped on congestion (§14) |
 | `<ns>/robot/<id>/cli/in` | `CliLine` | the human holding control | on demand, reliable, never dropped (§12) |
 | `<ns>/robot/<id>/cli/out` | `CliOutput` | adapter | every line of the robot's command line and each line relayed to it; reliable, dropped on congestion (§12) |
 | `<ns>/robot/<id>/flight` | `FlightRecord` | adapter (the biped's `bipedd`) | each flight-recorder datagram the robot sends, as it arrives (the biped: 50 Hz armed); reliable, dropped on congestion (§13) |
@@ -942,3 +943,47 @@ the records in a recorded segment (with its pre-roll) are in the session.
 **The robot's own file.** The biped's `tools/flight_export.py` (its repo) writes, from a session's `bus.mcap`, the
 `.frec` files its standalone collector (`tools/flight_collector.py`) would have written for the same datagrams and
 receive times, byte for byte; `tools/flight_reader.py` reads them unchanged.
+
+## 14. What a robot believes it sees: the camera view
+
+A robot whose only range sensor is its camera stops in front of things it does not name, and nobody watching the video can tell
+which pixels it means. The robot's mapper publishes, about four times a second and at every stop decision, one small message about
+ONE camera frame: where its floor model says the floor ends in each column band of the picture, what it treats as a foot (an
+obstacle's base), the ranges it estimates, the body's corridor and the line it stops at. The console draws it over the video
+(console.md, "The rover's view"). Added for robo-control#125 (rover-bot#123): `schemas/robo_v1.proto`, at the end; additive,
+nothing above changed. Key: `bus.map_camera_view_key` (C++: `TOPIC_MAP_CAMERA_VIEW`); reliable, dropped on congestion (the next one
+replaces it).
+
+**`CameraView`** (`robot/<id>/map/camera_view`, from the robot's mapper). `frame_ns` (clock `frame_clock`, UTC) and `frame_seq`
+name the frame it describes; `frame_ns` is the video's `X-Timestamp-Ns` for that frame, so a viewer matches by time. `pan_rad` is the
+head's pan at the exposure. Everything is in pixels of the full-size picture (`image_width` x `image_height`) and in
+millimetres along the floor from the lens along the robot's heading, so **a viewer needs no camera model**: every row it draws and
+the range it labels it with are in the message.
+
+- **Bands.** `bands` equal column bands from `band_x0`, `band_width` wide (the rover: 40 of 16 px). `band_state` is a byte each
+  (`CameraBandState`: `NOT_DECIDED` the frame was not followed, `UNKNOWN` no model or no floor in this band, `CLEAR` the floor was
+  followed to the reach, `FOOT` the floor ended). `band_row` is the picture row of the foot or of the reach, `band_range_mm` its range
+  on the floor (-1 above the horizon: the camera does not place it; 0 none), `band_lateral_mm` its place to the left of the
+  heading, `band_flags` bit 0 inside the body's corridor, bit 1 a foot in the nearest row (a bound, not a place). `status` and
+  `used` say whether the frame was followed and why not ("blur (turning)").
+- **Frame geometry.** `horizon_row`, `blind_row` and `blind_range_mm` (the strip below the nearest floor the camera shows).
+- **Corridor.** `corridor_half_mm` and, for each of `corridor_range_mm` (ten, 0.4 to 2.4 m), the left and right edge as (u, v)
+  pairs in `corridor_left` and `corridor_right`; a viewer joins them. `lens_ahead_of_front_mm` is the lens's distance ahead of the
+  body's front.
+- **`CameraStopView stop`.** The rule in force (`FAR`: stop when the nearest foot in the corridor is nearer than `stop_range_mm`;
+  `NEAR`: remember feet, drive on certified floor, come to rest `rest_gap_mm` from the nearest); `stop_line` (u0, v0, u1, v1; empty
+  when the distance is inside the blind strip); the nearest foot (`foot`, `foot_range_mm`, `foot_bearing_mrad`, `foot_band`,
+  `foot_trusted`, `foot_frames` held in a row); `remembered` feet (each with a `line` when it is inside the picture); and
+  `stopping` with `verdict` (the robot's own words, "camera stop: nearest floor end 56 cm at bearing -15 deg, stop distance 72 cm")
+  and `verdict_age_ms`.
+- **Floor model.** `floor_model` in one line ("6 prototypes, exposure gain x1.00"), `model_protos`, `exposure_gain`. (Whether a
+  foot was decided by the model or by the reference's drift limit is `band_flags` bit 2, not set yet.)
+
+**Size and rate.** Rows, ranges and flags are packed (`bytes`, packed `sint32`): a typical message of 40 bands with a verdict is
+668 bytes, the largest the encoder allows (48 bands, a 199-character verdict, widest numbers) 1048 bytes; about 4 a second, plus one
+at each stop decision. The rover's publisher is hand-written and byte-identical to the library's serialisation
+(rover-bot `sim/tests/test_camera_view_wire.py`).
+
+**Matching.** The head sweeps, so a message is drawn only over the frame it describes (`frame_ns` within 70 ms of the frame's
+exposure), or over frames taken while the pan has not moved (the same picture of the same floor), fading after 0.15 s and hidden after
+0.5 s. A viewer with no exposure time for its frame draws nothing.
