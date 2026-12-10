@@ -106,9 +106,11 @@ class FakeAdapter:
         range_cm: float = 250.0,
         pack_v: float = 11.8,
         hostname: str | None = None,
+        no_echo: bool = False,
     ) -> None:
         if not isinstance(description, RobotDescription):
             description = RobotDescription.load(description)
+        self.no_echo = no_echo           # a range sensor that never hears an echo (the rover's, since its sonar burned)
         self.d = description
         self.robot_id = robot_id or description.id
         self.bus = bus or busmod.Bus()
@@ -395,6 +397,8 @@ class FakeAdapter:
             self.range_cm = self.world.range_cm(self.sensor_x_m)
             if self.range_cm > 400:
                 self.range_cm = None
+        if self.no_echo:
+            self.range_cm = None
         if target[0] + target[1] > 0 and self.range_cm is not None and self.range_cm < self.slow_cm:
             cap = (self.creep_pwm if self.range_cm < self.creep_cm else
                    self.creep_pwm + (self.pwm_max - self.creep_pwm) * (self.range_cm - self.creep_cm)

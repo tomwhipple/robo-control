@@ -29,6 +29,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--demo-agent", action="store_true", help="an agent drives the rover until you take control")
     ap.add_argument("--no-cameras", action="store_true")
+    ap.add_argument("--no-sonar", action="store_true", help="the range sensor never hears an echo (reports 999, as the "
+                    "rover's does since its sonar burned)")
     ap.add_argument("--slam", action="store_true", help="the robot also publishes a fake pose and map (robo/testing/slam_fake.py)")
     ap.add_argument("--slam-speed", type=float, default=2.0, help="how much faster than real time the fake room is driven")
     ap.add_argument("--slam-recording", metavar="FILE", help="instead of the fake room, play the pose and map a real roverslam published "
@@ -72,7 +74,7 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
             import threading
             threading.Thread(target=fall, name="fake-fall", daemon=True).start()
     else:
-        adapter = FakeAdapter(args.description, bus, world=World())
+        adapter = FakeAdapter(args.description, bus, world=World(), no_echo=args.no_sonar)
     sources = []
     if not args.no_cameras:
         from robo.testing.mjpeg_source import MjpegSource

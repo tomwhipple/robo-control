@@ -7,6 +7,7 @@ fetch ends either way.
 from __future__ import annotations
 
 import time
+import urllib.error
 import urllib.request
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -70,6 +71,10 @@ class KeyframeImages(QObject):
                 img = QImage.fromData(data)
                 if img.isNull():
                     img, problem = None, "not a picture"
+        except urllib.error.HTTPError as err:
+            problem = f"could not fetch: the rover has no such picture (HTTP {err.code})"
+        except OSError as err:           # URLError, a timeout, a refused or reset connection
+            problem = f"could not fetch: the rover did not answer, it may be off ({type(err).__name__})"
         except Exception as err:
             problem = f"could not fetch ({type(err).__name__})"
         try:

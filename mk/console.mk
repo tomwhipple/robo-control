@@ -47,13 +47,20 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	    --press map_tab.explore_button:5 --mark '0.9 -0.95 1.6 -0.3:7' --mark '-0.9 1.2 -0.2 1.8:9' \
 	    --screenshot $(CONSOLE_SHOTS)/mapper-off-limits-$$size.png --screenshot-after 15 --exit-after 16 || exit 1; \
 	done
-	# The camera inset over the map (the fake mast camera) while the mapper explores, at both sizes; a settings
-	# directory of its own, so the inset it turns on stays out of the other Map tab shots.
+	# The robot's viewpoint: the camera inset (the fake mast camera, on by default) and the field-of-view wedge while
+	# the mapper explores, on a rover whose range sensor hears no echo (no sonar cone), at both sizes.
 	for size in 1220x760 2560x1440; do \
 	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-camera ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
-	  $(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 -- --tab map --size $$size \
-	    --press map_tab.explore_button:5 --tick map_tab.camera_box:3 \
+	  $(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 --no-sonar -- --tab map --size $$size \
+	    --press map_tab.explore_button:5 \
 	    --screenshot $(CONSOLE_SHOTS)/map-camera-$$size.png --screenshot-after 13 --exit-after 14 || exit 1; \
+	done
+	# A clicked label: the frame the crate was seen in, its box outlined, in the side panel.
+	for size in 1220x760 2560x1440; do \
+	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg-camera ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	  $(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 --no-sonar -- --tab map --size $$size \
+	    --press map_tab.explore_button:5 --click '1.9 0.9:11' \
+	    --screenshot $(CONSOLE_SHOTS)/map-object-frame-$$size.png --screenshot-after 14 --exit-after 15 || exit 1; \
 	done
 	# The mouse over the crate: its keyframe picture (robo/testing/keyframe_server.py), at both sizes.
 	for size in 1220x760 2560x1440; do \
