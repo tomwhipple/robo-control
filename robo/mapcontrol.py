@@ -24,6 +24,9 @@ MAX_OFF_LIMITS = 64            # off-limits rectangles a robot keeps at most
 MIN_OFF_LIMITS_SIDE_M = 0.02   # an off-limits rectangle's shorter side is at least this
 MAX_OFF_LIMITS_COORD_M = 1000.0
 MAX_SAVED_MAPS = 16            # names in MapStatus.saved_maps at most
+RESTART_KINDS = (pb.MAP_COMMAND_NEW_MAP, pb.MAP_COMMAND_LOAD_MAP)   # the commands roverslam answers by restarting
+RESTART_GAP_S = 2.5            # a status after a silence this long is the restarted mapper (it speaks every 0.5 to 2 s)
+RESTART_MAX_S = 60.0           # a restart takes some seconds; one longer than this is a mapper that did not come back
 
 Rect = tuple[float, float, float, float]       # x0, y0, x1, y1 in the map frame, metres, x0 <= x1 and y0 <= y1
 
@@ -69,9 +72,35 @@ def director_text(status: pb.MapStatus) -> str:
     return text + (f": {status.last_choice_reason}" if status.last_choice_reason else "")
 
 
+def parse_box(text: str) -> tuple[Rect | None, str]:
+    """The explore box typed as `x0 y0 x1 y1` (commas or spaces, metres, the map's frame): (the box, "") or (None, why
+    not, in words a person can act on). Empty text is no box: (None, "")."""
+    toks = text.replace(",", " ").split()
+    if not toks:
+        return None, ""
+    if len(toks) != 4:
+        return None, f"the area is four numbers, x0 y0 x1 y1 (found {len(toks)})"
+    vals = []
+    for t in toks:
+        try:
+            v = float(t)
+        except ValueError:
+            return None, f"'{t[:12]}' is not a number: the area is x0 y0 x1 y1 in metres"
+        if not math.isfinite(v) or abs(v) > MAX_OFF_LIMITS_COORD_M:
+            return None, f"'{t[:12]}' is not within {MAX_OFF_LIMITS_COORD_M:g} m of where the map began"
+        vals.append(v)
+    x0, y0, x1, y1 = vals
+    if x1 <= x0 or y1 <= y0:
+        return None, "the corners are the wrong way round: x0 < x1 and y0 < y1 (min corner first)"
+    return (x0, y0, x1, y1), ""
+
+
 def limits_problem(limits: pb.ExploreLimits) -> str:
     """Why a command's limits cannot be used, or "" (the rules a robot applies too: a field at 0 is its default)."""
     if limits.has_box:
+        vals = (limits.box_min_x_m, limits.box_min_y_m, limits.box_max_x_m, limits.box_max_y_m)
+        if not all(math.isfinite(v) and abs(v) <= MAX_OFF_LIMITS_COORD_M for v in vals):
+            return f"a corner of the box is not a number within {MAX_OFF_LIMITS_COORD_M:g} m"
         w = limits.box_max_x_m - limits.box_min_x_m
         h = limits.box_max_y_m - limits.box_min_y_m
         if not (w >= MIN_BOX_SIDE_M and h >= MIN_BOX_SIDE_M):
@@ -170,11 +199,17 @@ class MapControl:
         self._sent_t: dict[int, float] = {}
         self.last_reply_kind = pb.MAP_COMMAND_UNSPECIFIED
         self.last_reply: tuple[bool, str] | None = None   # (accepted, words) of the newest answer to a command
+        # A new map or a loaded one is made by roverslam ending and being started again: for some seconds it publishes
+        # nothing. (When the accepted answer came, the map's id then, what was asked for.)
+        self._restart: tuple[float, str, int] | None = None
 
     # -- what the robot says --------------------------------------------------------------------------
     def apply_status(self, msg: pb.MapStatus) -> None:
+        now = self._clock()
+        before = self._rx
         self.status = msg
-        self._rx = self._clock()
+        self._rx = now
+        answered_restart = False
         if msg.reply_to in self.sent:
             sent = self.sent.pop(msg.reply_to)
             words = msg.reply_text or ("done" if msg.reply_accepted else REFUSAL_TEXT.get(msg.reply_refusal, "refused"))
@@ -182,10 +217,31 @@ class MapControl:
             self.last_reply_kind = sent.kind
             self.sent = {k: v for k, v in self.sent.items() if k > sent.request_id}
             self._sent_t = {k: t for k, t in self._sent_t.items() if k in self.sent}
+            if msg.reply_accepted and sent.kind in RESTART_KINDS:
+                self._restart = (now, msg.map_id, sent.kind)
+                answered_restart = True
+        if self._restart is not None and not answered_restart:
+            # The mapper is back when a status names another map, or comes after a silence longer than it keeps
+            # between statuses: the old process says a little more before it ends.
+            if msg.map_id != self._restart[1] or (before is not None and now - before >= RESTART_GAP_S):
+                self._restart = None
 
     def present(self) -> bool:
         """The robot's mapper has been heard from lately."""
         return self._rx is not None and self._clock() - self._rx <= STATUS_STALE_S
+
+    def restart(self) -> tuple[str, float, int]:
+        """After an accepted NEW_MAP or LOAD_MAP: ("restarting", seconds since it was accepted, which command) while
+        the mapper is expected back, ("overdue", ...) when it has been silent longer than RESTART_MAX_S, else
+        ("", 0, 0)."""
+        if self._restart is None:
+            return "", 0.0, 0
+        age = self._clock() - self._restart[0]
+        return ("restarting" if age <= RESTART_MAX_S else "overdue"), age, self._restart[2]
+
+    @property
+    def restarting(self) -> bool:
+        return self.restart()[0] == "restarting"
 
     @property
     def exploring(self) -> bool:
@@ -263,6 +319,9 @@ class MapControl:
         if not online:
             gone = Can(False, "the robot is not online")
             return Availability(gone, gone, gone, gone, gone, gone)
+        if self.restarting:
+            gone = Can(False, "the mapper is restarting for the new or loaded map: a few seconds")
+            return Availability(gone, gone, gone, gone, gone, gone)
         if not self.present():
             gone = Can(False, "the robot's mapper has not been heard from")
             return Availability(gone, gone, gone, gone, gone, gone)
@@ -302,10 +361,27 @@ class MapControl:
         mark = Can(True, "drag on the map to keep the robot out of a rectangle; Undo takes back the last change")
         return Availability(explore, stop, new_map, save, mark, load)
 
+    def limits_in_force(self) -> str:
+        """The limits of the run on, as the robot states them (not as the fields say): "" when no run is on."""
+        s = self.status
+        if s is None or not self.exploring or not self.present():
+            return ""
+        lim = s.limits
+        box = describe_rect((lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m)) if lim.has_box \
+            else "the robot's own area"
+        return (f"in force: {lim.time_limit_s:g} s, " + (f"at most {lim.speed_cap_mps:g} m/s, " if lim.speed_cap_mps
+                                                          else "its own speed, ") + box)
+
     # -- words for the status line --------------------------------------------------------------------
     def status_line(self) -> str:
         """The status as one line: state, activity, frontiers left, time exploring."""
         s = self.status
+        what, age, kind = self.restart()
+        if what:
+            word = "the new map" if kind == pb.MAP_COMMAND_NEW_MAP else "the loaded map"
+            if what == "restarting":
+                return f"mapper: restarting for {word} ({age:.0f} s), back in a few seconds"
+            return f"mapper: did not come back after {age:.0f} s (restart for {word})"
         if s is None or not self.present():
             return "mapper: not heard from"
         bits = [STATE_TEXT.get(s.explore_state, "?")]

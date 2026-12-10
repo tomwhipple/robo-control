@@ -121,7 +121,11 @@ QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 6px; color
                    font-weight: 700; font-size: 11px; }}
 QGroupBox QWidget {{ background: transparent; }}
 QGroupBox QLineEdit, QGroupBox QComboBox {{ background: {PANEL_2}; }}
-QCheckBox::indicator {{ width: 16px; height: 16px; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {MUTED}; border-radius: 4px; background: {PANEL_2}; }}
+QCheckBox::indicator:checked {{ background: {INFO}; border-color: {INFO}; }}
+QCheckBox::indicator:disabled {{ border-color: {BORDER}; background: {PANEL}; }}
+QCheckBox::indicator:checked:disabled {{ background: {DIM}; border-color: {DIM}; }}
+QCheckBox:disabled {{ color: {DIM}; }}
 QSlider::groove:horizontal {{ height: 6px; background: {PANEL_2}; border-radius: 3px; }}
 QSlider::sub-page:horizontal {{ background: {INFO}; border-radius: 3px; }}
 QSlider::handle:horizontal {{ background: {TEXT}; width: 14px; margin: -5px 0; border-radius: 7px; }}

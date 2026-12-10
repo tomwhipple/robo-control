@@ -10,10 +10,12 @@ A 15 Hz pose therefore costs a blit and some vector drawing, never a pass over t
 from __future__ import annotations
 
 import math
+import textwrap
 import time
 
 from PyQt6.QtCore import QEvent, QPointF, QRect, QRectF, QStringListModel, Qt, pyqtSignal
-from PyQt6.QtGui import QBrush, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF, QTransform
+from PyQt6.QtGui import (QBrush, QFont, QFontMetrics, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF,
+                         QTransform)
 from PyQt6.QtWidgets import (QToolTip, QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
                              QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
@@ -36,6 +38,7 @@ STATE_PILLS = {pb.POSE_TRACKING: ("TRACKING", theme.OK), pb.POSE_SLIPPING: ("SLI
 PATH_COLOUR = theme.INFO
 OBJECT_COLOUR = "#f59e0b"
 LAB_COLOUR = theme.HOME
+EXPLORE_BOX_COLOUR = "#38bdf8"
 OFF_LIMITS_COLOUR = "#%02x%02x%02x" % OFF_LIMITS_RGB
 BAND_STEPS_M = (0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50)
 BOX_EDIT_MAX_W = 240        # pixels: the area field holds four numbers
@@ -43,7 +46,10 @@ SIDE_W = 244                # the side panel, with room for its scroll bar
 INSET_W, INSET_H = 0.32, 0.45   # the camera inset's largest share of the picture's width and height
 INSET_MIN_W, INSET_MARGIN = 160, 10
 PEEK_MAX_W, PEEK_MAX_H, PEEK_MIN_W = 280, 200, 180   # the hovered object's picture, at most (pixels)
-PEEK_PAD = 0.35            # the crop around an object's box, as a share of the box's size on each side
+MAX_LABELS = 30            # object names written at once; the rest are dots
+LABELLER_SILENT_S = 100.0  # the labeller publishes every 30 s: this long without MapObjects is a labeller that is down
+ECHO_RECENT_S = 20.0      # the range sensor's cone is drawn while it has had a real echo this lately
+PEEK_PAD = 0.35           # the crop around an object's box, as a share of the box's size on each side
 
 
 class TileAtlas:
@@ -283,6 +289,8 @@ class MapCanvas(QWidget):
         self.off_limits_pending: list[mapcontrol.Rect] | None = None   # a list sent and not answered yet
         self._mark_from: tuple[float, float] | None = None
         self.mark_preview: mapcontrol.Rect | None = None
+        self.explore_box: mapcontrol.Rect | None = None          # the box the run on is limited to (its status)
+        self.explore_box_draft: mapcontrol.Rect | None = None    # the box typed in the field, a valid one, not yet in force
         self.setMinimumSize(360, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys keep driving the robot
@@ -441,6 +449,7 @@ class MapCanvas(QWidget):
         self._grid(p)
         self._atlas(p)
         self._off_limits(p)
+        self._explore_boxes(p)
         self._paths(p)
         self._objects(p)
         self._lab(p)
@@ -506,6 +515,14 @@ class MapCanvas(QWidget):
             p.setBrush(theme.qc(OFF_LIMITS_COLOUR, 70))
             p.drawRect(self._rect_on_screen(self.mark_preview))
 
+    def _explore_boxes(self, p: QPainter) -> None:
+        """The box the run is limited to (solid) and the one typed in the field for the next run (dashed)."""
+        for r, style in ((self.explore_box_draft, Qt.PenStyle.DashLine), (self.explore_box, Qt.PenStyle.SolidLine)):
+            if r is not None:
+                p.setPen(QPen(theme.qc(EXPLORE_BOX_COLOUR), 2, style))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(self._rect_on_screen(r))
+
     def _paths(self, p: QPainter) -> None:
         m = self.model
         for a, b in m.match_edges():
@@ -527,11 +544,55 @@ class MapCanvas(QWidget):
             p.setPen(theme.qc(theme.MUTED))
             p.drawText(QPointF(c.x() + 6, c.y() - 5), str(sid))
 
-    def _objects(self, p: QPainter) -> None:
-        f = p.font()
+    def _label_font(self) -> QFont:
+        f = QFont()
         f.setPixelSize(11)
         f.setBold(True)
-        p.setFont(f)
+        return f
+
+    def object_labels(self) -> dict[int, tuple[QPointF, str]]:
+        """Which objects have their name written, and where its baseline starts: the one selected or under the mouse
+        always; then those seen in most keyframes, then the surest, then the nearest to the robot (or the middle of the
+        view), each only if its text overlaps no name already placed and is on the picture, at most MAX_LABELS. The
+        rest are dots (and their box) until the view is zoomed in enough to give them room, or the mouse is over one."""
+        fm = QFontMetrics(self._label_font())
+        if self.model.pose is not None:
+            ax, ay = self.model.pose.map_pose.x_m, self.model.pose.map_pose.y_m
+        else:
+            ax, ay = self.centre
+        whole = QRectF(0, 0, self.width(), self.height())
+        view = whole.adjusted(-20, -20, 20, 20)
+        order = sorted(self.model.objects.values(),
+                       key=lambda o: (o.id not in (self.selected, self.hovered), -len(o.keyframe_ids), -o.confidence,
+                                      math.hypot(o.x_m - ax, o.y_m - ay), o.id))
+        placed: list[QRectF] = [self._compass_rect(), self._legend_rect()]      # no name under what lies over the map
+        if self.inset.isVisible():
+            placed.append(QRectF(self.inset.geometry()))
+        out: dict[int, tuple[QPointF, str]] = {}
+        for o in order:
+            c = self.to_screen(o.x_m, o.y_m)
+            if not view.contains(c):
+                continue
+            always = o.id in (self.selected, self.hovered)
+            if len(out) >= MAX_LABELS and not always:
+                break
+            text = f"{o.label} {o.confidence * 100:.0f}%"
+            tw = fm.horizontalAdvance(text)
+            reach = max(o.size_x_m, o.size_y_m, 6.0 / self.scale) * self.scale / 2
+            tx = min(max(c.x() - tw / 2, 4), max(self.width() - tw - 4, 4))
+            ty = c.y() - reach - 6
+            if ty < fm.height():
+                ty = c.y() + reach + fm.ascent() + 2
+            box = QRectF(tx - 2, ty - fm.ascent() - 1, tw + 4, fm.height() + 2)
+            if not always and (not whole.contains(box) or any(box.intersects(q) for q in placed)):
+                continue
+            placed.append(box)
+            out[o.id] = (QPointF(tx, ty), text)
+        return out
+
+    def _objects(self, p: QPainter) -> None:
+        p.setFont(self._label_font())
+        labels = self.object_labels()
         for o in self.model.objects.values():
             c = self.to_screen(o.x_m, o.y_m)
             w, h = max(o.size_x_m * self.scale, 6.0), max(o.size_y_m * self.scale, 6.0)
@@ -544,18 +605,16 @@ class MapCanvas(QWidget):
             p.setBrush(theme.qc(OBJECT_COLOUR, 55 if sel else 25))
             p.drawRect(QRectF(-w / 2, -h / 2, w, h))
             p.restore()
-            text = f"{o.label} {o.confidence * 100:.0f}%"
-            fm = p.fontMetrics()
-            tw = fm.horizontalAdvance(text)
-            tx = min(max(c.x() - tw / 2, 4), max(self.width() - tw - 4, 4))
-            ty = c.y() - max(w, h) / 2 - 6
-            if ty < fm.height():
-                ty = c.y() + max(w, h) / 2 + fm.ascent() + 2
+            if o.id not in labels:                              # no room for its name: a dot at its centre
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(theme.qc(OBJECT_COLOUR))
+                p.drawEllipse(c, 2.5, 2.5)
+        for oid, (at, text) in labels.items():
             p.setPen(theme.qc("#0f1115"))
             for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
-                p.drawText(QPointF(tx + dx, ty + dy), text)
+                p.drawText(QPointF(at.x() + dx, at.y() + dy), text)
             p.setPen(theme.qc(OBJECT_COLOUR))
-            p.drawText(QPointF(tx, ty), text)
+            p.drawText(at, text)
 
     def _lab(self, p: QPainter) -> None:
         got = self.model.lab_in_map()
@@ -632,18 +691,34 @@ class MapCanvas(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(arc)
 
+    def legend_rows(self) -> list[tuple[str, str]]:
+        """(colour, words) of what the legend lists: only what the picture can show now (no range sensor, no sonar row)."""
+        rows = [(theme.OK, "robot"), (theme.WARN, "position, 2 sigma")]
+        if self.cone is not None:
+            rows.append((theme.COMMANDED, "sonar cone"))
+        rows += [(PATH_COLOUR, "path through stations"), (OBJECT_COLOUR, "labelled object"),
+                 (theme.BAD, "found by getting stuck"), (OFF_LIMITS_COLOUR, "off limits")]
+        if self.explore_box is not None or self.explore_box_draft is not None:
+            rows.append((EXPLORE_BOX_COLOUR, "explore box"))
+        return rows
+
+    def _legend_rect(self) -> QRectF:
+        f = QFont()
+        f.setPixelSize(11)
+        fm = QFontMetrics(f)
+        rows = self.legend_rows()
+        w = max(fm.horizontalAdvance(t) for _, t in rows) + 30
+        h = len(rows) * 16 + 10
+        return QRectF(self.width() - w - 10, self.height() - h - 10, w, h)
+
     def _legend(self, p: QPainter) -> None:
-        rows = [(theme.OK, "robot"), (theme.WARN, "position, 2 sigma"), (theme.COMMANDED, "sonar cone"),
-                (PATH_COLOUR, "path through stations"), (OBJECT_COLOUR, "labelled object"),
-                (theme.BAD, "found by getting stuck"), (OFF_LIMITS_COLOUR, "off limits")]
+        rows = self.legend_rows()
         f = p.font()
         f.setPixelSize(11)
         f.setBold(False)
         p.setFont(f)
-        fm = p.fontMetrics()
-        w = max(fm.horizontalAdvance(t) for _, t in rows) + 30
-        h = len(rows) * 16 + 10
-        x, y = self.width() - w - 10, self.height() - h - 10
+        r = self._legend_rect()
+        x, y, w, h = r.x(), r.y(), r.width(), r.height()
         p.setPen(QPen(theme.qc(theme.BORDER), 1))
         p.setBrush(theme.qc(theme.PANEL, 215))
         p.drawRoundedRect(QRectF(x, y, w, h), 5, 5)
@@ -730,6 +805,8 @@ class MapTab(QWidget):
         # this console holds control (set_control_context).
         self._ctx: tuple[bool, pb.ControlState | None, bool] = (False, None, False)
         self._pose_rx: float | None = None
+        self._objects_rx: float | None = None      # when the labeller last published this map's objects
+        self._echo_t: float | None = None          # when the range sensor last gave a real echo
         self._state: pb.State | None = None
         self._announced = False
         self._last_full_request = -FULL_REQUEST_EVERY_S
@@ -839,6 +916,16 @@ class MapTab(QWidget):
         limits.addWidget(self.load_button)
         limits.addWidget(self.new_map_button)
         ml.addLayout(limits)
+        self.box_note = QLabel("")             # what is wrong with the area typed above, in words
+        self.box_note.setStyleSheet(f"color:{theme.WARN};")
+        self.box_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.box_note.hide()
+        ml.addWidget(self.box_note)
+        self.force_note = QLabel("")           # the limits the robot is working to, as it says them (while a run is on)
+        self.force_note.setStyleSheet(f"color:{theme.MUTED};")
+        self.force_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.force_note.hide()
+        ml.addWidget(self.force_note)
         self.mapper_note = QLabel("")
         self.mapper_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.mapper_note.setStyleSheet(f"color:{theme.MUTED};")
@@ -902,6 +989,10 @@ class MapTab(QWidget):
             box.toggled.connect(self._layers_changed)
             self.layer_boxes[name] = box
             ll.addWidget(box, i // 2, i % 2)
+        self.layers_note = QLabel("")           # which layers the mapper does not publish, and which are empty so far
+        self.layers_note.setStyleSheet(f"color:{theme.MUTED};")
+        self.layers_note.hide()
+        ll.addWidget(self.layers_note, (len(LAYERS) + 1) // 2, 0, 1, 2)
         side.addWidget(layers)
 
         off = QGroupBox("Off limits")
@@ -966,6 +1057,7 @@ class MapTab(QWidget):
         body.addWidget(self.side_scroll)
         root.addLayout(body, 1)
         self._refresh_mapper()
+        self._refresh_layers()
         self.set_cameras({})
 
     # -- messages ---------------------------------------------------------------------------------------
@@ -995,6 +1087,7 @@ class MapTab(QWidget):
         if self.canvas.auto_fit and not self.canvas.follow:
             self.canvas.fit()
         self.canvas.update()
+        self._refresh_layers()
         self._header()
         if self.model.needs_full and self.clock() - self._last_full_request >= FULL_REQUEST_EVERY_S:
             self._last_full_request = self.clock()
@@ -1025,6 +1118,7 @@ class MapTab(QWidget):
         if self.model.apply_objects(msg):
             if self.model.map_id != before:
                 self._new_map()
+            self._objects_rx = self.clock()
             self.canvas.update()
             self._header()
             if self.canvas.selected:
@@ -1045,6 +1139,8 @@ class MapTab(QWidget):
 
     def show_state(self, st: pb.State) -> None:
         self._state = st
+        if MapModel.echo_cm(st, self.d.geometry) is not None:
+            self._echo_t = self.clock()
         if self._update_cone():
             self.canvas.update()
 
@@ -1125,6 +1221,7 @@ class MapTab(QWidget):
         """The robot's mapper says what it is doing; its answer to a command is in it too."""
         self.control.apply_status(msg)
         self._refresh_mapper()
+        self._header()                  # a restart is in the header too
         self._available()
 
     def set_control_context(self, online: bool, control: pb.ControlState | None, holds_control: bool) -> None:
@@ -1138,14 +1235,12 @@ class MapTab(QWidget):
     def _limits(self) -> tuple[pb.ExploreLimits, str]:
         """The limits the fields say, and what is wrong with them ('' when nothing)."""
         lim = pb.ExploreLimits(time_limit_s=self.time_limit.value(), speed_cap_mps=self.speed_cap.value())
-        text = self.box_edit.text().replace(",", " ").split()
-        if text:
-            try:
-                x0, y0, x1, y1 = (float(t) for t in text)
-            except ValueError:
-                return lim, "the area is four numbers: x0 y0 x1 y1"
+        box, why = mapcontrol.parse_box(self.box_edit.text())
+        if why:
+            return lim, why
+        if box is not None:
             lim.has_box = True
-            lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m = x0, y0, x1, y1
+            lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m = box
         return lim, mapcontrol.limits_problem(lim)
 
     def _refresh_mapper(self) -> None:
@@ -1162,7 +1257,26 @@ class MapTab(QWidget):
             button.setEnabled(c.ok and not self.control.pending)
             button.setToolTip(c.why if c.ok or not c.why else f"Not now: {c.why}")
         self._refresh_off_limits(can.mark)
-        self.mapper_status.setText(self.control.status_line())
+        line = self.control.status_line()
+        self.mapper_status.setText(line)
+        self.mapper_status.setToolTip(line)           # the line can be longer than the room it has
+        self.box_note.setText(problem)
+        self.box_note.setVisible(bool(problem))
+        force = self.control.limits_in_force() if not self.control.restart()[0] else ""
+        self.force_note.setText(force)
+        self.force_note.setVisible(bool(force) and not problem)
+        self.box_edit.setStyleSheet(f"border: 1px solid {theme.WARN};" if problem else "")
+        s = self.control.status
+        in_force = None
+        if s is not None and self.control.exploring and s.limits.has_box and not self.control.restart()[0]:
+            in_force = (round(s.limits.box_min_x_m, 4), round(s.limits.box_min_y_m, 4),
+                        round(s.limits.box_max_x_m, 4), round(s.limits.box_max_y_m, 4))
+        draft = None
+        if limits.has_box and not problem and not self.control.exploring:
+            draft = mapcontrol.parse_box(self.box_edit.text())[0]
+        if (in_force, draft) != (self.canvas.explore_box, self.canvas.explore_box_draft):
+            self.canvas.explore_box, self.canvas.explore_box_draft = in_force, draft
+            self.canvas.update()
         reply = self.control.last_reply
         quiet = reply is None or (reply[0] and self.control.last_reply_kind in (
             pb.MAP_COMMAND_EXPLORE, pb.MAP_COMMAND_STOP_EXPLORING)) or \
@@ -1170,7 +1284,6 @@ class MapTab(QWidget):
         # did, and the Off limits panel what became of a change to the rectangles
         self.mapper_note.setText("" if quiet or reply is None else (reply[1] if reply[0] else f"refused: {reply[1]}"))
         self.mapper_note.setStyleSheet(f"color:{theme.MUTED if reply is None or reply[0] else theme.WARN};")
-        s = self.control.status
         if s is not None and s.map_name and not self.map_name.hasFocus() and not self.map_name.text():
             self.map_name.setPlaceholderText(f"saved as {s.map_name}")
 
@@ -1281,6 +1394,8 @@ class MapTab(QWidget):
         camera inset so its frame age keeps counting (a live one repaints per frame)."""
         self._header()
         self._refresh_mapper()
+        if self._update_cone():
+            self.canvas.update()
         inset = self.canvas.inset
         age = inset.age_s()
         if inset.isVisible() and (age is None or age > 0.2):
@@ -1289,8 +1404,11 @@ class MapTab(QWidget):
     # -- the view ---------------------------------------------------------------------------------------
     def _update_cone(self) -> bool:
         g = self.d.geometry
+        # The sonar is drawn only while it works: the firmware reports no echo (999) for a sensor that is gone as well,
+        # and a cone for a sensor that sees nothing says nothing true.
+        echoing = self._echo_t is not None and self.clock() - self._echo_t <= ECHO_RECENT_S
         new = self.model.sonar_cone(g, self._state, self.d.actuator("pan") is not None,
-                                    self.d.sensor("range") is not None)
+                                    self.d.sensor("range") is not None and echoing)
         changed = new != self.canvas.cone
         self.canvas.cone = new
         return changed
@@ -1303,12 +1421,24 @@ class MapTab(QWidget):
         self.peek.hide()
         self.selected_text.setText("click an object")
         self.canvas.auto_fit = not self.canvas.follow
+        self._objects_rx = None
+        self._refresh_layers()
+        if self.model.lab is not None:          # the lab pose does not belong to the new map's frame: not aligned now
+            self.show_lab_pose(self.model.lab)
+            self.align_button.setText("Draw on the map")
 
     def _header(self) -> None:
         m = self.model
         pose = m.pose
         stale = pose is not None and self._pose_rx is not None and self.clock() - self._pose_rx > STALE_S
-        if pose is None:
+        restart, restart_s, _kind = self.control.restart()
+        if restart == "restarting":          # the mapper is being started again for a new or loaded map: not a lost robot
+            self.state_pill.set("RESTARTING", theme.INFO)
+            stale = True
+        elif restart == "overdue":
+            self.state_pill.set("NO MAPPER", theme.BAD)
+            stale = True
+        elif pose is None:
             self.state_pill.set("NO POSE", theme.DIM, filled=False)
         elif stale:
             self.state_pill.set("STALE", theme.WARN)
@@ -1332,10 +1462,16 @@ class MapTab(QWidget):
             self.pose_text.setText("")
         bits = [f"map {m.map_id or '?'}", f"revision {m.revision}", f"{len(m.stations)} stations",
                 f"{len(m.objects)} objects"]
-        if pose is not None and pose.sources:
-            bits.append("from " + "+".join(pose.sources))
+        if restart == "restarting":
+            bits.append(f"mapper restarting ({restart_s:.0f} s): the pose and map come back with it")
+        elif restart == "overdue":
+            bits.append(f"mapper silent for {restart_s:.0f} s after its restart")
+        elif pose is not None:
+            bits.append("from " + ("+".join(pose.sources) if pose.sources else "nothing this frame"))   # what it says
         if m.needs_full:
             bits.append("waiting for the whole map")
+        if self._objects_rx is not None and self.clock() - self._objects_rx > LABELLER_SILENT_S:
+            bits.append(f"labels last updated {self.clock() - self._objects_rx:.0f} s ago (labeller silent?)")
         self.info_text.setText("   ·   ".join(bits))
 
     def _set_follow(self, on: bool) -> None:
@@ -1358,6 +1494,29 @@ class MapTab(QWidget):
         self.follow_box.setChecked(False)
         self.canvas.auto_fit = True
         self.canvas.fit()
+
+    def _refresh_layers(self) -> None:
+        """A layer the mapper does not publish is greyed, with the reason beside the boxes and in the box's tooltip,
+        never left to draw nothing silently; one it publishes with no cell yet says so."""
+        absent, empty = [], []
+        for name, box in self.layer_boxes.items():
+            state = self.model.layer_state(name)
+            box.setEnabled(state != "absent")
+            tip = {"absent": "this robot's mapper does not publish this layer",
+                   "empty": "published, but no cell of it is set yet",
+                   "unknown": "the mapper has not described its layers yet"}.get(state, "")
+            box.setToolTip(tip)
+            if state == "absent":
+                absent.append(LAYER_LABELS[name])
+            elif state == "empty":
+                empty.append(LAYER_LABELS[name])
+        text = []                  # wrapped here, not by the label: a wrapping label is clipped in a scrolling panel
+        if absent:
+            text += textwrap.wrap("not published by this mapper (so far): " + ", ".join(absent), 30)
+        if empty:
+            text += textwrap.wrap("nothing in it yet: " + ", ".join(empty), 30)
+        self.layers_note.setText("\n".join(text))
+        self.layers_note.setVisible(bool(text))
 
     def _layers_changed(self) -> None:
         on = frozenset(n for n, b in self.layer_boxes.items() if b.isChecked())
