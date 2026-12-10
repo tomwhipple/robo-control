@@ -20,7 +20,7 @@ pytestmark = pytest.mark.timeout(60)
 # -- the messages ---------------------------------------------------------------------------------------
 def _full_command() -> pb.MapCommand:
     return pb.MapCommand(
-        requester="tom@mac console", request_id=1_700_000_000_123, kind=pb.MAP_COMMAND_EXPLORE, name="kitchen",
+        requester="tom@mac console", request_id=1_700_000_000_123, kind=pb.MAP_COMMAND_EXPLORE, name="kitchen", at_home=True,
         limits=pb.ExploreLimits(has_box=True, box_min_x_m=-2.5, box_min_y_m=-1.0, box_max_x_m=3.0, box_max_y_m=4.5,
                                 time_limit_s=300.0, speed_cap_mps=0.1, director=pb.DIRECTOR_EXTERNAL))
 
@@ -33,7 +33,8 @@ def _full_status() -> pb.MapStatus:
         limits=_full_command().limits, reply_to=1_700_000_000_123, reply_kind=pb.MAP_COMMAND_EXPLORE,
         reply_accepted=True, reply_refusal=pb.REFUSAL_CONTROL_HELD, reply_text="control is held by tom",
         director=pb.DIRECTOR_EXTERNAL, last_choice_source=pb.CHOICE_ONBOARD_LATE, last_choice_reason="no choice came within wait_s",
-        last_choice_decision_id=7, last_choice_candidate_id=3, home_phase="parked", home_park_error_m=0.07, home_seen=True)
+        last_choice_decision_id=7, last_choice_candidate_id=3, home_phase="parked", home_park_error_m=0.07, home_seen=True,
+        map_unverified=True)
 
 
 def test_keys_types_and_delivery(monkeypatch):
@@ -70,10 +71,10 @@ def test_nothing_that_existed_changed():
                  "ChoiceSource"):
         assert pb.DESCRIPTOR.enum_types_by_name[enum].values[0].number == 0
     numbers = [f.number for f in pb.MapStatus.DESCRIPTOR.fields]
-    assert numbers == sorted(numbers) == list(range(1, 30))          # 22 to 26: the explore director (#122); 27 to 29: go home (#149)
+    assert numbers == sorted(numbers) == list(range(1, 31))          # 22 to 26: the explore director (#122); 27 to 29: go home (#149); 30: unverified (#46)
     assert [f.number for f in pb.ExploreLimits.DESCRIPTOR.fields] == list(range(1, 9))   # 8: director
     # Off limits and loading (#98) only added: the earlier commands, refusals and fields are where they were.
-    assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 8))
+    assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 9))     # 8: at_home (rover-bot#46)
     kinds = pb.DESCRIPTOR.enum_types_by_name["MapCommandKind"].values_by_name
     assert {k: kinds[k].number for k in ("MAP_COMMAND_SAVE_MAP", "MAP_COMMAND_SET_OFF_LIMITS", "MAP_COMMAND_LOAD_MAP")} == \
         {"MAP_COMMAND_SAVE_MAP": 4, "MAP_COMMAND_SET_OFF_LIMITS": 5, "MAP_COMMAND_LOAD_MAP": 6}
@@ -370,6 +371,35 @@ def test_confirm_pose_lifts_the_unverified_refusal_and_not_during_a_run(mapper):
     st = _answered(c, c.control.confirm_pose())
     assert not st.reply_accepted and st.reply_refusal == pb.REFUSAL_BUSY and m.map_unverified
     _answered(c, c.control.stop_exploring())
+
+
+def test_the_status_says_unverified_and_the_confirm_button_follows_it(mapper):
+    """MapStatus.map_unverified (rover-bot#46): the Map tab's "Confirm position" is shown only while it is set."""
+    c, m, _ = mapper
+    m.map_unverified = True
+    c.control.explore()                                   # any answer makes the fake publish its status again
+    c.wait(lambda: c.status.map_unverified, what="the status says unverified")
+    assert c.control.unverified and "NOT verified" in c.control.status_line()
+    can = c.control.availability(online=True, control=FREE, holds_control=False, name="hall")
+    assert can.confirm_pose.ok and "where the map says" in can.confirm_pose.why
+    st = _answered(c, c.control.confirm_pose())
+    assert st.reply_accepted and not st.map_unverified and not c.control.unverified
+    can = c.control.availability(online=True, control=FREE, holds_control=False, name="hall")
+    assert not can.confirm_pose.ok and "verified already" in can.confirm_pose.why
+
+
+def test_load_at_home_says_so_and_the_map_is_verified(mapper):
+    """MapCommand.at_home (8) on LOAD_MAP (rover-bot#46): the robot was set on the home marker; the loaded map needs no check."""
+    c, m, _ = mapper
+    assert _answered(c, c.control.save_map("kitchen")).reply_accepted
+    cmd = c.control.load_map(" kitchen ", at_home=True)
+    assert cmd.kind == pb.MAP_COMMAND_LOAD_MAP and cmd.name == "kitchen" and cmd.at_home
+    assert not c.control.load_map("kitchen").at_home                                  # a plain load carries no such word
+    loaded = _answered(c, cmd)
+    assert loaded.reply_accepted and "home marker" in loaded.reply_text and not loaded.map_unverified
+    assert not m.map_unverified
+    plain = _answered(c, c.control.load_map("kitchen"))
+    assert plain.reply_accepted and plain.map_unverified and "unverified" in plain.reply_text
 
 
 def test_a_persons_take_ends_the_run_at_once_and_it_does_not_resume(mapper):

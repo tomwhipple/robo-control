@@ -501,10 +501,15 @@ class FakeMapper:
 
                 def begin(map_id=map_id, rects=rects, name=name) -> None:
                     self._reset_world(map_id)
-                    self.map_name, self.off_limits, self.map_unverified = name, list(rects), True
+                    self.map_name, self.off_limits, self.map_unverified = name, list(rects), not at_home
                     self._publish_off_limits()
 
-                self._answer(cmd, True, text=f"going on with {name!r} ({map_id}): its place on the map is unverified")
+                at_home = cmd.at_home
+                if at_home:
+                    self._answer(cmd, True, text=f"going on with {name!r} ({map_id}) with the robot on the home marker: "
+                                                 f"its place on the map is the operator's word")
+                else:
+                    self._answer(cmd, True, text=f"going on with {name!r} ({map_id}): its place on the map is unverified")
                 self._restart(begin, now)
         elif cmd.kind == pb.MAP_COMMAND_CONFIRM_POSE:
             if exploring:
@@ -920,10 +925,10 @@ class FakeMapper:
             last_choice_reason=self._choice_status[1], last_choice_decision_id=self._choice_status[2],
             last_choice_candidate_id=self._choice_status[3], home_phase=self.home_phase,
             home_park_error_m=self.home_park_error_m if self.home_phase == "parked" else 0.0,
-            home_seen=self.home_seen_now and self.home_phase == "parked")
+            home_seen=self.home_seen_now and self.home_phase == "parked", map_unverified=self.map_unverified)
         key = (st.map_id, st.map_name, st.saved_revision, st.explore_state, st.activity, st.end_reason, st.end_text,
                st.frontiers_left, st.reply_to, tuple(self.off_limits), tuple(st.saved_maps), self._choice_status,
-               st.home_phase)
+               st.home_phase, st.map_unverified)
         period = 1.0 if self.state == pb.EXPLORE_EXPLORING else 2.0
         if not force and key == self._last_status_key and now - self._last_status_t < period:
             return
