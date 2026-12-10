@@ -27,6 +27,8 @@ OFF_LIMITS_RGB = (217, 70, 239)    # the cells a person marked off limits (the r
 FLAG_ORDER = ("LOST", "STUCK", "SLIP", "VISION_LOST")
 GAIN_RANGE = (0.0, 0.6)      # m/s per volt, the ends of the surface-gain colour ramp
 OCC_FULL = 3.0               # log-odds at which a cell is drawn as sure
+OCC_EDGE_RGB = (238, 243, 250)   # the outline of an occupied region
+NO_ECHO_CM = 999.0           # what the firmware reports for no echo (and for a range sensor that is not there)
 
 TileKey = tuple[int, int]
 
@@ -263,6 +265,15 @@ class MapModel:
     def tile_keys(self) -> set[TileKey]:
         return {(k[1], k[2]) for k in self.tiles}
 
+    def layer_state(self, layer: str) -> str:
+        """"unknown" until the mapper has described any layer of this map (nothing can be said yet), then "absent" for a
+        layer it has not described (it does not publish it), "empty" for one it has but with no cell yet, else "cells"."""
+        if not self.specs:
+            return "unknown"
+        if layer not in self.specs:
+            return "absent"
+        return "cells" if any(k[0] == layer for k in self._extent) else "empty"
+
     def bounds_m(self) -> tuple[float, float, float, float] | None:
         """(x0, y0, x1, y1) in metres of the cells that hold something, the stations and the pose together; None
         when there is nothing."""
@@ -388,6 +399,16 @@ class MapModel:
         return "\n".join(lines)
 
     # -- the sonar --------------------------------------------------------------------------------------
+    @staticmethod
+    def echo_cm(state: pb.State | None, geometry: dict) -> float | None:
+        """The range sensor's reading in cm when it is a real echo: valid, above 0 and within the sensor's reach. The
+        firmware reports 999 for no echo (and does so for a sensor that is gone), which is not a reading."""
+        reading = next((s for s in state.sensors if s.name == "range"), None) if state is not None else None
+        if reading is None or not reading.valid or reading.value <= 0 or reading.value >= NO_ECHO_CM:
+            return None
+        reach = float(geometry.get("range_max_cm") or 400.0)
+        return float(reading.value) if reading.value <= reach else None
+
     def sonar_cone(self, geometry: dict, state: pb.State | None, has_pan: bool, has_range: bool) -> Cone | None:
         """The range sensor's cone in the map frame from the pose and the State (the pan actuator's applied angle, the
         range sensor's reading in cm) and the description's geometry keys; None when the robot has no pose, no range
@@ -402,9 +423,9 @@ class MapModel:
                 return None
             sign = -1.0 if geometry.get("pan_positive", "left") == "right" else 1.0
             pan_rad = math.radians((act.applied - float(geometry.get("pan_zero_deg", 90))) * sign)
-        reading = next((s for s in state.sensors if s.name == "range"), None)
         reach = float(geometry.get("range_max_cm") or 400.0) / 100.0
-        hit = reading.value / 100.0 if reading is not None and reading.valid and reading.value > 0 else None
+        echo = self.echo_cm(state, geometry)
+        hit = echo / 100.0 if echo is not None else None
         mp = self.pose.map_pose
         yaw = mp.yaw_rad + pan_rad
         face = float(geometry.get("range_sensor_x_m", geometry.get("body_radius_m", 0.1)))
@@ -448,6 +469,12 @@ class MapModel:
             occ_rgb = np.array([128, 138, 158], np.float32) * (1 - t) + np.array([214, 220, 232], np.float32) * t
             blend(known & (v <= 0), free_rgb, 1.0)
             blend(known & (v > 0), occ_rgb, 1.0)
+            # An outline: an occupied cell with a cell beside it that is not occupied is drawn bright, so a wall is a
+            # crisp line a cell thick whatever the zoom (a tile's own edge is not an edge: the cell beside it is
+            # in another tile, taken to be as this one's).
+            solid = np.pad(known & (v > 0), 1, mode="edge")
+            inside = solid[1:-1, 1:-1] & solid[:-2, 1:-1] & solid[2:, 1:-1] & solid[1:-1, :-2] & solid[1:-1, 2:]
+            blend(known & (v > 0) & ~inside, OCC_EDGE_RGB, np.clip(t[..., 0] * 1.5, 0.35, 1.0))   # weak cells stay dim
         gain = get("surface_gain")
         if gain is not None:
             any_layer = True

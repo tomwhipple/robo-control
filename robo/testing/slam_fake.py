@@ -175,7 +175,7 @@ class FakeSlam:
                 forward_mps=speed, turn_radps=0.0, surface_gains={"gain_left": 0.42, "gain_right": 0.40,
                                                                  "deadband_v": 0.9},
                 state=pb.POSE_SLIPPING if slipping else pb.POSE_TRACKING, flags=flags,
-                sources=["wheels", "camera", "sonar"]), t_ns)
+                sources=(["wheels"] if speed > 0 else []) + ["camera", "imu"]), t_ns)     # what the rover reports: no sonar
             # A stop: a station with two keyframes, once per leg.
             for k, leg in enumerate(legs):
                 if k > last_station_leg and t >= leg.t1:
@@ -301,12 +301,17 @@ class FakeMapper:
 
     def __init__(self, bus: robo_bus.Bus, description: Any, *, speed: float = 1.0, pose_lost: bool = False,
                  map_unverified: bool = False, has_map_store: bool = True, image_base: str = "",
-                 wait_s: float = 2.0, stop_ids: tuple[int, ...] = ()) -> None:
+                 wait_s: float = 2.0, stop_ids: tuple[int, ...] = (), restart_s: float = 0.0) -> None:
         import queue
         import threading
 
         from robo.controller import Controller
 
+        # New map and Load: the rover's roverslam ends and is started again, and says nothing meanwhile. `restart_s` is
+        # how long (real seconds); 0 makes the change at once.
+        self.restart_s = restart_s
+        self._silent_until = 0.0
+        self._after_restart = None
         self.bus = bus
         self.d = description
         self.robot = description.id
@@ -402,6 +407,12 @@ class FakeMapper:
         while not self._stop_evt.wait(self.TICK_S):
             now = time.monotonic()
             dt, last = now - last, now
+            if self._after_restart is not None:
+                if now < self._silent_until:
+                    continue                          # restarting: nothing is published and no command is read
+                after, self._after_restart = self._after_restart, None
+                after()
+                self._publish_status(now, force=True)
             while not self.commands.empty():
                 self._handle(self.commands.get_nowait(), now)
             self._step(now, dt)
@@ -430,9 +441,14 @@ class FakeMapper:
                 self._answer(cmd, False, pb.REFUSAL_BUSY, "stop exploring first")
             else:
                 self._maps += 1
-                self._reset_world(f"room-{self._maps}")
-                self.map_name, self.saved_revision, self.off_limits = "", 0, []
-                self._answer(cmd, True, text=f"new map {self.map_id}")
+                new_id = f"room-{self._maps}"
+
+                def begin(new_id=new_id) -> None:
+                    self._reset_world(new_id)
+                    self.map_name, self.saved_revision, self.off_limits = "", 0, []
+
+                self._answer(cmd, True, text=f"new map {new_id}")
+                self._restart(begin, now)
         elif cmd.kind == pb.MAP_COMMAND_SAVE_MAP:
             problem = mapcontrol.name_problem(cmd.name)
             if not self.has_map_store:
@@ -467,13 +483,24 @@ class FakeMapper:
                 self._answer(cmd, False, pb.REFUSAL_NO_SUCH_MAP, f"no saved map called {name!r}")
             else:
                 map_id, rects = self.saved[name]
-                self._reset_world(map_id)
-                self.map_name, self.off_limits, self.map_unverified = name, list(rects), True
-                self._publish_off_limits()
+
+                def begin(map_id=map_id, rects=rects, name=name) -> None:
+                    self._reset_world(map_id)
+                    self.map_name, self.off_limits, self.map_unverified = name, list(rects), True
+                    self._publish_off_limits()
+
                 self._answer(cmd, True, text=f"going on with {name!r} ({map_id}): its place on the map is unverified")
+                self._restart(begin, now)
         else:
             self._answer(cmd, False, pb.REFUSAL_NOT_SUPPORTED, "unknown command")
         self._publish_status(now, force=True)
+
+    def _restart(self, begin, now: float) -> None:
+        """Make a new or loaded map: at once, or as roverslam does it, by going silent for `restart_s` first."""
+        if self.restart_s <= 0:
+            begin()
+        else:
+            self._after_restart, self._silent_until = begin, now + self.restart_s
 
     def _explore(self, cmd: pb.MapCommand, now: float) -> None:
         from robo import mapcontrol

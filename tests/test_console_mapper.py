@@ -161,6 +161,13 @@ def test_the_status_line_says_state_activity_frontiers_and_time():
     m.apply_status(_status(state=pb.EXPLORE_EXPLORING, activity=pb.ACTIVITY_SWEEPING, frontiers_known=True,
                            frontiers_left=5, explore_time_s=42, limits=lim))
     assert m.status_line() == "mapper: exploring, sweeping, 5 frontiers left, 42 s of 600"
+    assert m.limits_in_force() == "in force: 600 s, at most 0.15 m/s, the robot's own area"
+    lim.has_box, lim.box_min_x_m, lim.box_max_x_m, lim.box_min_y_m, lim.box_max_y_m = True, -1, 2, 0, 3
+    lim.speed_cap_mps = 0
+    m.apply_status(_status(state=pb.EXPLORE_EXPLORING, limits=lim))
+    assert m.limits_in_force() == "in force: 600 s, its own speed, x -1..2, y 0..3 m"
+    m.apply_status(_status(state=pb.EXPLORE_ENDED))
+    assert m.limits_in_force() == ""                                    # none while no run is on
     m.apply_status(_status(state=pb.EXPLORE_ENDED, end_reason=pb.END_REFUSED, refusal=pb.REFUSAL_POSE_LOST))
     assert "refused: the pose is lost" in m.status_line()
     m.apply_status(_status(state=pb.EXPLORE_ENDED, end_reason=pb.END_STOPPED_BY_PERSON, end_text="control lost: pad",

@@ -36,6 +36,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     ap.add_argument("--mapper", action="store_true", help="the robot has a mapper that answers the Map tab's Explore, Stop, "
                     "New map and Save (robo/testing/slam_fake.py FakeMapper): idle until asked, then it drives the room")
     ap.add_argument("--mapper-speed", type=float, default=3.0, help="how much faster than real time the mapper's room is driven")
+    ap.add_argument("--mapper-restart", type=float, default=0.0, metavar="S", help="New map and Load: the mapper says nothing "
+                    "for S seconds first, as the rover's roverslam does while it is started again")
     ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION),
                     help="the robot description (robo/testing/fake_biped.json: the biped, against robo.testing.fake_biped)")
     ap.add_argument("--biped-fall", type=float, metavar="S", help="the biped only: S seconds in, it tips over, "
@@ -105,7 +107,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     mapper = None
     if args.mapper:
         from robo.testing.slam_fake import FakeMapper
-        mapper = FakeMapper(bus, adapter.d, speed=args.mapper_speed, image_base=image_base).start()
+        mapper = FakeMapper(bus, adapter.d, speed=args.mapper_speed, image_base=image_base,
+                            restart_s=args.mapper_restart).start()
     try:
         code = subprocess.call([sys.executable, "-m", args.console_module, "--robot", adapter.robot_id,
                                 "--description", args.description, *console_args], env=child_env, cwd=ROOT)

@@ -121,7 +121,9 @@ nothing to the robot.
 - **Map.** Shown, after Current state, once the robot publishes a pose or a map (docs/interfaces.md §9; no robot
   is named in it): the occupancy grid drawn from the tiles as they arrive (pan by dragging, zoom with the wheel,
   *Follow robot*, *Fit map*), the robot with its heading, its position uncertainty (2 sigma, from the covariance) and
-  the range sensor's cone at the head's pan (from the State and the description's geometry), the path through the
+  the range sensor's cone at the head's pan (from the State and the description's geometry; drawn only while the
+  sensor gives real echoes: the firmware's 999 is no echo, and a robot without a sensor draws no cone and no legend
+  row for one), the path through the
   stations (redrawn when a correction moves them, the places recognised again dashed), the labelled objects (a click
   shows label, confidence and the keyframes it was seen in; the mouse over one shows its picture beside it: the
   newest keyframe it was seen in that frames its whole box, else the newest that shows its centre, cropped to the
@@ -155,6 +157,69 @@ nothing to the robot.
   while this tab is showing (see Driving). The game-controller box says *No game controller detected.* when
   nothing is attached, and shows an amber notice when a controller is attached that the console cannot
   read (see Game controller).
+
+## Map tab audit
+
+Every control and readout of the Map tab, what it does, and how it was checked (robo-control#124). *Test* is a test
+in `tests/test_console_map*.py` or `tests/test_console_mapper*.py` (the Map tab against the fake mapper,
+`robo/testing/slam_fake.py`, alone and in the window); *render* is the offscreen picture (`make console-shots`, and
+the pulled maps under `~/rover-data/maps/` rendered through the tab); *real rover* is what only the rover can show.
+None of it has been driven against the real rover: it was powered off for this audit.
+
+| control or readout | what it does | checked by | result |
+|---|---|---|---|
+| Explore | sends `EXPLORE` with the three limit fields; works only when the mapper is heard, control is free and the limits are usable (the tooltip says why not) | `test_the_buttons_send_the_commands_with_the_fields_limits`, `test_explore_needs_free_control_and_a_robot_that_is_online`, `test_explore_from_the_window_and_the_consoles_stop_ends_it` | ok |
+| Stop | sends `STOP_EXPLORING` (the orderly end; the red STOP is separate); only while exploring | `test_the_tabs_stop_ends_it_and_releases_control`, `test_taking_control_ends_it_and_a_console_that_holds_control_cannot_start` | ok |
+| time box, speed box | `default` is 0 and the robot uses its own; a typed value goes in the command | `test_default_and_typed_limits_both_reach_the_robot_and_the_tab_says_what_is_in_force` (window, fake mapper), `test_idle_then_explore_drives_the_room_and_ends_done` (bus) | ok |
+| limits in force (line under the strip while a run is on) | the limits the robot says it works to (`MapStatus.limits`: time, speed cap, box or its own area), not what the fields say | the test above; `test_the_status_line_says_state_activity_frontiers_and_time` | added: nothing showed the speed cap or the box in force |
+| area box `x0 y0 x1 y1` | the run's box in the map frame; empty is the robot's own area | `test_a_malformed_box_is_refused_with_words_next_to_the_field` (9 kinds of bad input), `test_the_parser_gives_the_numbers_back_for_commas_and_spaces`, `test_the_typed_box_and_the_box_in_force_are_drawn_where_they_are` (4 orientations), render `mapper-exploring-*` | fixed: `nan`, `inf` and a box beyond 1000 m were accepted, the reason sat only in the Explore tooltip, and no box was drawn; now a message under the field and the field outlined, the typed box dashed on the map and the box in force solid |
+| status line | state, activity, frontiers left, time of limit; why a run ended; a refusal's reason | `test_the_status_line_says_state_activity_frontiers_and_time`, `test_a_refused_new_map_is_not_a_restart`, `test_the_buttons_send_the_commands_with_the_fields_limits` | ok |
+| map name field | the name for Save and Load; offers `saved_maps` | `test_load_sends_the_name_and_the_field_offers_the_saved_maps` | ok |
+| Save | `SAVE_MAP` under the name | `test_new_map_and_save`, `test_the_buttons_send_the_commands_with_the_fields_limits` | ok |
+| Load | `LOAD_MAP` by name, not while exploring | `test_load_sends_the_name_and_the_field_offers_the_saved_maps`, `test_mark_and_load_commands_and_when_they_work`, `test_a_saved_map_can_be_loaded_by_name_with_its_off_limits` | ok |
+| New map | `NEW_MAP`; the rover then restarts its mapper for some seconds | `test_a_new_map_is_shown_as_a_restart_and_the_tab_recovers`, `test_a_load_back_on_the_same_map_id_is_also_recognised_by_the_silence`, `test_a_mapper_that_does_not_come_back_is_said_to_be_gone`, `test_the_window_rides_out_the_fake_mappers_restart`, render `mapper-restarting-1220x760` | fixed: the silence looked like a lost pose (STALE, "not heard from", every button off); now RESTARTING, with its reason, and back when the mapper speaks. How long the real restart takes: real rover |
+| Follow robot, Fit map | centre on the robot; frame everything | `test_pan_zoom_and_follow`, `test_follow_centres_the_robot_and_fit_frames_the_map` (4 orientations) | ok |
+| drag, wheel zoom | pan; zoom about the pointer | `test_pan_zoom_and_follow`, `test_dragging_moves_the_map_with_the_mouse`, `test_zoom_keeps_the_point_under_the_cursor` | ok |
+| orientation selector, north mark | which way map +x points; the mark points north | `tests/test_console_map_orientation.py` (4 orientations) | ok |
+| Camera box and selector | one of the robot's cameras in the corner, with frame age | `test_the_camera_inset_is_off_until_asked_and_then_mirrors_a_camera`, `test_the_inset_shows_a_live_stream_without_a_second_connection`, `test_a_drag_or_click_on_the_inset_leaves_the_map_alone`, render `map-camera-*` | ok on the fake stream; the real stream: real rover |
+| layer boxes (5) | show and hide occupancy, surface gain, stuck here, seen how often, off limits | `test_layer_toggles_change_the_picture`; `test_layers_the_mapper_does_not_publish_are_greyed_with_a_reason`, `test_a_new_map_forgets_which_layers_were_described` | fixed: a layer the mapper never described was an enabled box that drew nothing; now greyed, with the reason beside the boxes and in the tooltip ("published, nothing in it yet" is said too) |
+| Mark | a drag on the map is a rectangle, grown to whole cells, through `to_map` | `test_a_dragged_rectangle_comes_back_drawn_where_it_was_dragged` (4 orientations, from the drag to the painted pixels) | ok |
+| Undo, Clear | send the list as it was / none | `test_a_drag_in_marking_mode_marks_a_rectangle_and_undo_takes_it_back` | ok |
+| off-limits text and rectangles | what the robot holds (hatched), a list not yet answered (dashed) | `test_off_limits_the_robot_holds_are_drawn_at_their_map_place_in_every_orientation`, `test_a_console_that_starts_later_draws_the_rectangles_the_robot_holds_and_a_load_changes_them`, `test_a_rectangle_the_robot_could_not_take_is_not_sent` | ok; they survive a console restart and a Load because the list is the robot's, in every `MapStatus` |
+| lab pose, Draw on the map | lists the lab cameras' pose; relates the lab frame to the map once | `test_the_lab_pose_draws_once_related_to_the_map`, `test_the_lab_pose_without_and_with_cameras_and_across_a_new_map` | fixed: after a new map the alignment was gone but the note and the button text still said it was on |
+| robot and heading | the pose, a heading arrow, red when LOST | `test_the_robot_is_drawn_where_the_pose_says`, orientation tests (heading) | ok |
+| position ellipse | the covariance, 2 sigma | `test_the_robot_is_drawn_where_the_pose_says` (it sets a covariance), render | ok |
+| path, stations, loop closures | stations in order; redrawn when a correction moves them | `test_a_correction_that_moves_the_stations_redraws_the_path`, render `map-recorded-*` | ok |
+| labelled objects | boxes and names; a click selects, the mouse over one shows its picture | `test_a_click_on_an_object_shows_label_confidence_and_keyframe`, `test_the_mouse_over_an_object_shows_its_picture`, `test_an_object_without_a_picture_says_why` | ok |
+| many objects | 100 and more stay readable | `test_a_long_run_of_labels_stays_readable`, `test_the_object_under_the_mouse_or_selected_is_always_named`, render with 120 synthesised objects on a pulled map (the pulled maps hold no objects: the labeller keeps them on the lab server) | fixed: every name was written, overlapping; now the most seen, the surest, the nearest, at most 30, none under the legend, compass or inset, the rest dots until zoomed or hovered |
+| range cone | the range sensor's cone at the pan, its hit as an arc | `test_the_sonar_cone_follows_the_pan`, `test_a_range_sensor_without_an_echo_draws_no_cone_and_no_legend_row`, `test_the_echo_helper_reads_a_real_reading_only` | fixed: a sensor reporting 999 (no echo, or gone) still drew a cone; now drawn only while a real echo came in the last 20 s |
+| legend | what the colours mean | `test_a_range_sensor_without_an_echo_draws_no_cone_and_no_legend_row`, render | fixed: always listed "sonar cone"; lists only what can be drawn, and the explore box when there is one |
+| scale bar, grid, origin cross | scale in metres; grid at a round step | render only (every Map shot) | ok |
+| state pill, flag pills | the pose's state (TRACKING, SLIPPING, STUCK, LOST), STALE after 2 s of nothing, RESTARTING, NO MAPPER | `test_the_header_shows_the_pose_state_and_its_flags`, `test_a_pose_that_stops_arriving_is_marked_stale`, the restart tests | ok |
+| x, y, heading | the pose in the map frame | `test_the_header_shows_the_pose_state_and_its_flags` | ok |
+| map id, revision, stations, objects | counts of what the tab holds | `test_the_fake_room_is_drawn_with_its_path_and_objects` | ok |
+| "from ..." | the pose's `sources`, as the rover reports them | `test_the_sources_are_what_the_pose_says_never_a_constant`, `test_the_fake_rover_reports_no_sonar_either` | the tab was right (it joins `PoseEstimate.sources`); the fake rover said `sonar` and now says what the rover does (`wheels` only while driven, `camera`, `imu`); an empty list reads "nothing this frame" |
+| "labels last updated N s ago" | the labeller (every 30 s) has been silent for 100 s | `test_a_silent_labeller_is_said_in_the_header` | added |
+| a long run | hundreds of stations, 100+ objects | `test_a_busy_map_paints_quickly` (300 stations, 120 objects, a paint under 0.25 s), `test_only_a_changed_tile_is_painted_again_and_a_pose_paints_none` | ok; an hour on the real rover: real rover |
+| the Mac sleeps, the labeller is down | the tab shows STALE / "not heard from" and goes on when messages come | `test_a_pose_that_stops_arriving_is_marked_stale`, `test_a_gap_asks_for_the_whole_map_once_in_a_while`, `test_a_silent_labeller_is_said_in_the_header` | ok as gaps in the messages; a real sleep and wake: real rover |
+| checkboxes | the Follow, Camera and layer boxes | render | fixed: an unchecked box had no visible square in the dark theme; it has a border now and a filled blue square when checked |
+
+**Needs the real rover (not claimed above):** the camera inset on the real MJPEG stream; how long the real
+mapper's restart takes (the tab takes a status after more than 2.5 s of silence, or one on another map, as the
+mapper being back, and gives up waiting after 60 s); `LOAD_MAP` of a real saved map from the tab; the speed cap
+reaching the wheels; an hour of exploring; the Mac's sleep and wake; the real labeller's 30 s period.
+
+**The map's resolution.** A tile cell is the rover's 5 cm cell (`cell_m`), one pixel of the cached grid image,
+scaled to the screen without smoothing while a cell is at least a pixel (crisp squares). A 5 m room fitted to the
+picture is about 4 pixels a cell. Looking at the pulled maps (`map-20261210-001119`, 7 tiles and 79 stations;
+`map-20261209-204438`) at that zoom, and at 3 times it: what looks coarse is mostly the data, not the drawing. The
+occupancy log-odds change from cell to cell along a wall, so a wall is a ragged band, and the tab blurs nothing.
+The cheap improvement made here: an occupied cell beside a cell that is not occupied is drawn bright (an outline,
+dimmer where the evidence is weak), so a wall reads as a line a cell thick at any zoom. What a real improvement
+needs from the rover: a finer grid (the cell is the mapper's constant; 2.5 cm cells mean four times the cells for
+the same floor, and only help if the camera's floor measurements are that precise) or a smoother occupancy (the
+mapper averaging a cell's log-odds with its neighbours before it publishes a tile), or walls published as line
+segments in a layer of their own so the console draws lines instead of cells. None of these is a console change.
 
 ## History
 

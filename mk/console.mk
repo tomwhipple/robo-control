@@ -35,6 +35,11 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	$(PY) -m robo.testing.fake_session --slam --slam-speed 2 -- --tab map --size 1220x760 \
 	  --tick map_tab.layer_boxes.surface_gain:3 --tick map_tab.layer_boxes.occupancy=0:3 \
 	  --screenshot $(CONSOLE_SHOTS)/map-surface-gain-1220x760.png --screenshot-after 24 --exit-after 25 || exit 1
+	# New map while the mapper restarts (silent for 12 s, as roverslam is): the tab says so, in place of a lost robot.
+	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	$(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 --mapper-restart 12 -- --tab map --size 1220x760 \
+	  --press map_tab.explore_button:4 --press map_tab.stop_button:9 --press map_tab.new_map_button:12 \
+	  --screenshot $(CONSOLE_SHOTS)/mapper-restarting-1220x760.png --screenshot-after 18 --exit-after 19 || exit 1
 	# Off limits: two rectangles marked while the mapper explores (as two drags in marking mode), at both sizes.
 	for size in 1220x760 2560x1440; do \
 	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
