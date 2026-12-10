@@ -94,6 +94,23 @@ class Cone:
     hit_m: float | None        # the reading, when there is one
 
 
+DEFAULT_CAMERA_FOV_DEG = 54.0   # horizontal: this rover's camera, 648 x 486 px at f = 632 px: 2 atan(324 / 632)
+DEFAULT_VIEW_RANGE_M = 1.0      # how far out the camera certifies floor (the mapper's floor measurement reach)
+
+
+@dataclass
+class Wedge:
+    """The camera's field of view in the map frame: where the lens is, where it points, how wide and how far it sees
+    the floor; `fov_deg` is the full angle and `source` where that number came from."""
+    x: float
+    y: float
+    yaw: float
+    half_angle: float
+    reach_m: float
+    fov_deg: float
+    source: str
+
+
 @dataclass
 class Aligned:
     """A rigid map <- lab transform found from one pair of poses (Align)."""
@@ -397,6 +414,75 @@ class MapModel:
         if len(o.keyframe_ids) > 4:
             lines.append(f"and {len(o.keyframe_ids) - 4} more")
         return "\n".join(lines)
+
+    # -- the camera's view ------------------------------------------------------------------------------
+    def camera_fov(self, geometry: dict) -> tuple[float, str]:
+        """The camera's horizontal field of view in degrees and where it came from: the newest Keyframe's CameraModel
+        (the mapper's own calibration: 2 atan(width / 2 fx)), else the description's `mast_fov_deg`, else the default
+        of 54 degrees for this rover's camera (DEFAULT_CAMERA_FOV_DEG)."""
+        for kid in sorted(self.keyframes, reverse=True):
+            cam = self.keyframes[kid].camera
+            if cam.fx > 0 and cam.width > 0:
+                return math.degrees(2 * math.atan(cam.width / (2 * cam.fx))), "the keyframe's camera model"
+        if float(geometry.get("mast_fov_deg") or 0) > 0:
+            return float(geometry["mast_fov_deg"]), "the description's mast_fov_deg"
+        return DEFAULT_CAMERA_FOV_DEG, f"the default for this rover's camera ({DEFAULT_CAMERA_FOV_DEG:g} degrees)"
+
+    @staticmethod
+    def pan_rad(geometry: dict, state: pb.State | None, has_pan: bool) -> float:
+        """The head's pan in radians, counter-clockwise from straight ahead, from the State's pan actuator (0 when there
+        is no pan or no State yet)."""
+        act = next((a for a in state.actuators if a.name == "pan"), None) if state is not None and has_pan else None
+        if act is None:
+            return 0.0
+        sign = -1.0 if geometry.get("pan_positive", "left") == "right" else 1.0
+        return math.radians((act.applied - float(geometry.get("pan_zero_deg", 90))) * sign)
+
+    def view_wedge(self, geometry: dict, state: pb.State | None, has_pan: bool, reach_m: float = DEFAULT_VIEW_RANGE_M
+                   ) -> Wedge | None:
+        """The camera's field of view as a wedge on the map: from the camera (on the mast `mast_x_m` ahead of the
+        origin) along the heading plus the pan, `reach_m` out; None without a pose."""
+        if self.pose is None or reach_m <= 0:
+            return None
+        mp = self.pose.map_pose
+        yaw = mp.yaw_rad + self.pan_rad(geometry, state, has_pan)
+        mast = float(geometry.get("mast_x_m", 0.0))
+        fov, source = self.camera_fov(geometry)
+        return Wedge(mp.x_m + math.cos(mp.yaw_rad) * mast, mp.y_m + math.sin(mp.yaw_rad) * mast, yaw,
+                     math.radians(fov) / 2, reach_m, fov, source)
+
+    def station_at(self, x: float, y: float, slack_m: float) -> pb.Station | None:
+        """The station nearest the point, within slack_m."""
+        best, best_d = None, slack_m
+        for s in self.stations.values():
+            d = math.hypot(s.pose.x_m - x, s.pose.y_m - y)
+            if d <= best_d:
+                best, best_d = s, d
+        return best
+
+    def station_keyframes(self, s: pb.Station) -> list[pb.Keyframe]:
+        """The keyframes taken at a station that have been received and have a picture, oldest first."""
+        ids = list(s.keyframe_ids) or [k for k, kf in sorted(self.keyframes.items()) if kf.station_id == s.id]
+        return [self.keyframes[k] for k in ids if k in self.keyframes and self.keyframes[k].image_url]
+
+    def object_views(self, o: pb.MapObject) -> list[ObjectView]:
+        """Every keyframe an object was seen in that has a picture, with the object's box in it where it projects into
+        the picture: the newest ones that show the object first, the ones it does not project into after them."""
+        views = []
+        for kid in reversed(o.keyframe_ids):
+            kf = self.keyframes.get(kid)
+            if kf is None or not kf.image_url:
+                continue
+            pts = [project(kf, *c) for c in footprint_corners(o)]
+            box = None
+            if all(q is not None for q in pts):
+                us, vs = [q[0] for q in pts], [q[1] for q in pts]
+                w, h = kf.camera.width, kf.camera.height
+                b = (max(min(us), 0.0), max(min(vs), 0.0), min(max(us), w), min(max(vs), h))
+                if b[2] - b[0] >= 2 and b[3] - b[1] >= 2:
+                    box = b
+            views.append(ObjectView(kf, box))
+        return sorted(views, key=lambda v: v.box is None)
 
     # -- the sonar --------------------------------------------------------------------------------------
     @staticmethod

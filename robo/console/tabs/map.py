@@ -13,7 +13,7 @@ import math
 import textwrap
 import time
 
-from PyQt6.QtCore import QEvent, QPointF, QRect, QRectF, QStringListModel, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QStringListModel, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QBrush, QFont, QFontMetrics, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF,
                          QTransform)
 from PyQt6.QtWidgets import (QToolTip, QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
@@ -24,8 +24,8 @@ from robo import mapcontrol
 from robo.console import theme
 from robo.console.camera import CameraView
 from robo.console.keyframe_images import KeyframeImages
-from robo.console.mapmodel import (DEFAULT_LAYERS, FLAG_ORDER, LAYER_LABELS, LAYERS, OFF_LIMITS_RGB, MapModel, ObjectView,
-                                   TileKey)
+from robo.console.mapmodel import (DEFAULT_LAYERS, DEFAULT_VIEW_RANGE_M, FLAG_ORDER, LAYER_LABELS, LAYERS, OFF_LIMITS_RGB,
+                                   MapModel, ObjectView, TileKey, Wedge)
 from robo.console.widgets import Pill
 from robo.controller import RobotDescription
 
@@ -39,6 +39,9 @@ PATH_COLOUR = theme.INFO
 OBJECT_COLOUR = "#f59e0b"
 LAB_COLOUR = theme.HOME
 EXPLORE_BOX_COLOUR = "#38bdf8"
+WEDGE_COLOUR = "#a3e635"       # the camera's field of view
+FRAME_H = 150                  # the selected frame's picture in the side panel (pixels high)
+COMPASS_W = 48                # the compass mark's width: the inset keeps clear of it
 OFF_LIMITS_COLOUR = "#%02x%02x%02x" % OFF_LIMITS_RGB
 BAND_STEPS_M = (0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50)
 BOX_EDIT_MAX_W = 240        # pixels: the area field holds four numbers
@@ -132,6 +135,7 @@ class CameraInset(CameraView):
         self.setMinimumSize(0, 0)
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self._aspect = 4 / 3
+        self._spot = 0              # which corner (MapCanvas.inset_spots): 0 top right
 
     def _on_shown(self, img: QImage, cap: float) -> None:
         aspect = img.width() / max(img.height(), 1)
@@ -141,14 +145,30 @@ class CameraInset(CameraView):
         super()._on_shown(img, cap)
 
     def place(self) -> None:
-        """Size and place the inset for its parent's size and the camera's aspect ratio."""
-        pw, ph = self.parentWidget().width(), self.parentWidget().height()
+        """Size the inset for its parent's size and the camera's aspect ratio, and put it in the corner that keeps the
+        robot and the camera's field of view in sight: the top right unless the robot is there, then the top left, the
+        bottom left, the bottom right; the corner it is in stays while it is clear (it does not hop about as the robot
+        moves), and when every corner is in the way, the one farthest from the robot is taken."""
+        canvas = self.parentWidget()
+        pw, ph = canvas.width(), canvas.height()
         w = max(INSET_MIN_W, int(pw * INSET_W))
         h = int(w / self._aspect)
         if h > ph * INSET_H:
             h = int(ph * INSET_H)
             w = int(h * self._aspect)
-        self.setGeometry(QRect(pw - w - INSET_MARGIN, INSET_MARGIN, w, h))
+        spots = canvas.inset_spots(w, h)
+        points = canvas.inset_avoid()
+        free = [i for i, r in enumerate(spots) if not any(r.contains(q) for q in points)]
+        if self._spot in free:
+            spot = self._spot
+        elif free:
+            spot = free[0]
+        else:
+            spot = max(range(len(spots)), key=lambda i: min((math.hypot(spots[i].center().x() - q.x(),
+                                                                         spots[i].center().y() - q.y()) for q in points),
+                                                              default=0.0))
+        self._spot = spot
+        self.setGeometry(spots[spot])
 
     def mousePressEvent(self, ev) -> None:
         ev.accept()
@@ -259,11 +279,60 @@ class ObjectPeek(QWidget):
         p.end()
 
 
+class FramePanel(QWidget):
+    """The picture a selected station or object was seen in, whole, with the object's box outlined: what the camera saw
+    when the map got what it shows. Nothing but the picture here; the words are the tab's."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.image: QImage | None = None
+        self.box = QRectF()                # the object's box in the image's pixels
+        self.setMinimumHeight(FRAME_H)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set(self, image: QImage | None, view: ObjectView | None, with_box: bool) -> None:
+        self.image, self.box = image, QRectF()
+        if image is not None and view is not None and view.box is not None and with_box:
+            cam = view.keyframe.camera
+            sx, sy = image.width() / cam.width, image.height() / cam.height
+            u0, v0, u1, v1 = view.box
+            self.box = QRectF(u0 * sx, v0 * sy, (u1 - u0) * sx, (v1 - v0) * sy)
+        self.update()
+
+    def picture_rect(self) -> QRectF:
+        """Where the image lies in the panel (letterboxed)."""
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if self.image is None:
+            return r
+        k = min(r.width() / self.image.width(), r.height() / self.image.height())
+        w, h = self.image.width() * k, self.image.height() * k
+        return QRectF(r.x() + (r.width() - w) / 2, r.y() + (r.height() - h) / 2, w, h)
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), theme.qc("#0b0c0f"))
+        if self.image is not None:
+            t = self.picture_rect()
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.drawImage(t, self.image)
+            if not self.box.isEmpty():
+                k = t.width() / self.image.width()
+                p.setPen(QPen(theme.qc(OBJECT_COLOUR), 2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(t.x() + self.box.x() * k, t.y() + self.box.y() * k, self.box.width() * k,
+                                  self.box.height() * k))
+        else:
+            p.setPen(QPen(theme.qc(theme.BORDER), 1))
+            p.drawRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
+        p.end()
+
+
 class MapCanvas(QWidget):
     """The picture: grid, path, objects, the robot. Pan by dragging, zoom with the wheel, click an object. In marking
     mode (`marking`) a drag draws a rectangle instead, grown to whole cells, and `rect_marked` gives it on release."""
     view_moved_by_user = pyqtSignal()
-    object_clicked = pyqtSignal(int)          # a MapObject id, 0 for a click on nothing
+    object_clicked = pyqtSignal(int)          # a MapObject id, 0 for a click on nothing (or on a station)
+    station_clicked = pyqtSignal(int)         # a station's id, 0 for a click that is not on one
     object_hovered = pyqtSignal(int, QPointF)   # the MapObject id under the mouse (0: none) and where the mouse is
     rect_marked = pyqtSignal(object)          # (x0, y0, x1, y1) in the map frame: a rectangle dragged in marking mode
 
@@ -279,6 +348,8 @@ class MapCanvas(QWidget):
         self.auto_fit = True
         self.follow = False
         self.cone = None
+        self.wedge: Wedge | None = None        # the camera's field of view
+        self.selected_station = 0
         self.selected = 0
         self.hovered = 0
         self.simulated = False
@@ -297,6 +368,33 @@ class MapCanvas(QWidget):
         self.setMouseTracking(True)                    # hovering an object shows its picture
         self.inset = CameraInset(self)
         self.inset.hide()
+
+    # -- where the camera inset may sit ------------------------------------------------------------------
+    def inset_spots(self, w: int, h: int) -> list[QRect]:
+        """The four places a w x h inset can take, in the order they are preferred: top right, top left (beside the
+        compass), bottom left (above the scale bar), bottom right (above the legend)."""
+        pw, ph, m = self.width(), self.height(), INSET_MARGIN
+        legend_h = int(self._legend_rect().height())
+        return [QRect(pw - w - m, m, w, h), QRect(COMPASS_W + 2 * m, m, w, h), QRect(m, ph - h - 40, w, h),
+                QRect(pw - w - m, ph - h - legend_h - 2 * m, w, h)]
+
+    def inset_avoid(self) -> list[QPoint]:
+        """Points on the picture that the inset must not cover: the robot and the camera's field of view, sampled."""
+        if self.model.pose is None:
+            return []
+        mp = self.model.pose.map_pose
+        c = self.to_screen(mp.x_m, mp.y_m)
+        r = max(self.body_radius_m * self.scale, 9.0) + 8
+        pts = [c] + [QPointF(c.x() + r * math.cos(a * math.pi / 4), c.y() + r * math.sin(a * math.pi / 4)) for a in range(8)]
+        w = self.wedge
+        if w is not None:
+            o = self.to_screen(w.x, w.y)
+            for frac in (0.25, 0.5, 0.75, 1.0):
+                for k in (-1.0, -0.5, 0.0, 0.5, 1.0):
+                    pts.append(self.to_screen(w.x + math.cos(w.yaw + k * w.half_angle) * w.reach_m * frac,
+                                              w.y + math.sin(w.yaw + k * w.half_angle) * w.reach_m * frac))
+            pts.append(o)
+        return [p.toPoint() for p in pts]
 
     # -- the view ---------------------------------------------------------------------------------------
     def set_orientation(self, orientation: str) -> None:
@@ -429,10 +527,14 @@ class MapCanvas(QWidget):
         super().leaveEvent(ev)
 
     def click_at(self, p: QPointF) -> None:
+        """An object under the click is selected; else a station within a few pixels; else nothing."""
         x, y = self.to_map(p)
         o = self.model.object_at(x, y, 8.0 / self.scale)
+        s = None if o else self.model.station_at(x, y, 9.0 / self.scale)
         self.selected = o.id if o else 0
+        self.selected_station = s.id if s else 0
         self.object_clicked.emit(self.selected)
+        self.station_clicked.emit(self.selected_station)
         self.update()
 
     def _user_moved(self, pan: bool = False) -> None:
@@ -541,6 +643,10 @@ class MapCanvas(QWidget):
             p.setPen(QPen(theme.qc("#0d0f12"), 1))
             p.setBrush(theme.qc(PATH_COLOUR))
             p.drawEllipse(c, 4, 4)
+            if sid == self.selected_station:                      # the one whose pictures are shown
+                p.setPen(QPen(theme.qc(OBJECT_COLOUR), 2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(c, 8, 8)
             p.setPen(theme.qc(theme.MUTED))
             p.drawText(QPointF(c.x() + 6, c.y() - 5), str(sid))
 
@@ -639,6 +745,8 @@ class MapCanvas(QWidget):
             return
         mp = m.pose.map_pose
         c = self.to_screen(mp.x_m, mp.y_m)
+        if self.wedge is not None:
+            self._wedge(p, self.wedge)
         if self.cone is not None:
             self._cone(p, self.cone)
         ell = m.uncertainty()
@@ -667,6 +775,24 @@ class MapCanvas(QWidget):
             p.drawEllipse(QPointF(0, 0), max(major, 3.0), max(minor, 3.0))
             p.restore()
 
+    def _wedge(self, p: QPainter, w: Wedge) -> None:
+        """The camera's field of view: a wedge from the lens along heading + pan, out to the range the camera certifies
+        floor, drawn through the orientation like every other heading."""
+        o = self.to_screen(w.x, w.y)
+        reach = w.reach_m * self.scale
+        deg = -self.screen_deg(w.yaw)                  # arcTo counts degrees anticlockwise on the screen
+        half = math.degrees(w.half_angle)
+        rect = QRectF(o.x() - reach, o.y() - reach, 2 * reach, 2 * reach)
+        path = QPainterPath(o)
+        path.arcTo(rect, deg - half, 2 * half)
+        path.closeSubpath()
+        fade = QRadialGradient(o, reach)
+        fade.setColorAt(0.0, theme.qc(WEDGE_COLOUR, 120))
+        fade.setColorAt(1.0, theme.qc(WEDGE_COLOUR, 28))
+        p.setBrush(fade)
+        p.setPen(QPen(theme.qc(WEDGE_COLOUR, 210), 1.5))
+        p.drawPath(path)
+
     def _cone(self, p: QPainter, cone) -> None:
         o = self.to_screen(cone.x, cone.y)
         reach = cone.reach_m * self.scale
@@ -694,6 +820,8 @@ class MapCanvas(QWidget):
     def legend_rows(self) -> list[tuple[str, str]]:
         """(colour, words) of what the legend lists: only what the picture can show now (no range sensor, no sonar row)."""
         rows = [(theme.OK, "robot"), (theme.WARN, "position, 2 sigma")]
+        if self.wedge is not None:
+            rows.append((WEDGE_COLOUR, f"camera view, {self.wedge.fov_deg:.0f} deg, {self.wedge.reach_m:g} m"))
         if self.cone is not None:
             rows.append((theme.COMMANDED, "sonar cone"))
         rows += [(PATH_COLOUR, "path through stations"), (OBJECT_COLOUR, "labelled object"),
@@ -731,7 +859,7 @@ class MapCanvas(QWidget):
             p.drawText(QPointF(x + 24, yy + 9), text)
 
     def _compass_rect(self) -> QRectF:
-        return QRectF(10, 10, 48, 48)
+        return QRectF(10, 10, COMPASS_W, COMPASS_W)
 
     def event(self, ev) -> bool:
         if ev.type() == QEvent.Type.ToolTip:
@@ -789,14 +917,25 @@ class MapTab(QWidget):
     command_requested = pyqtSignal(object)   # a MapCommand for the robot's mapper (the window sends it on the bus)
     orientation_changed = pyqtSignal(str)       # where map +x points on the screen: the window keeps it in the settings
     camera_inset_changed = pyqtSignal(object)  # {"shown": bool, "camera": name}: the window keeps it in the settings
+    view_wedge_changed = pyqtSignal(object)    # {"shown": bool, "range_m": float}: the same, for the field of view
 
     def __init__(self, description: RobotDescription, parent: QWidget | None = None,
-                 clock=time.monotonic, camera_inset: dict | None = None, orientation: str | None = None) -> None:
+                 clock=time.monotonic, camera_inset: dict | None = None, orientation: str | None = None,
+                 view_wedge: dict | None = None) -> None:
         super().__init__(parent)
         self.d = description
         self._orientation = orientation if orientation in ORIENTATIONS else DEFAULT_ORIENTATION
         inset = camera_inset if isinstance(camera_inset, dict) else {}
         self._inset_camera = str(inset.get("camera", ""))
+        # Shown by default for a robot that has a camera; once the operator has toggled it, what was saved wins.
+        self._inset_saved = "shown" in inset
+        self._inset_default_done = False
+        wedge = view_wedge if isinstance(view_wedge, dict) else {}
+        try:
+            self._wedge_range = min(max(float(wedge.get("range_m", DEFAULT_VIEW_RANGE_M)), 0.2), 5.0)
+        except (TypeError, ValueError):
+            self._wedge_range = DEFAULT_VIEW_RANGE_M
+        self._wedge_shown = bool(wedge.get("shown", True))
         self.cameras: dict[str, CameraView] = {}
         self.model = MapModel()
         self.clock = clock
@@ -977,6 +1116,23 @@ class MapTab(QWidget):
         cl.addWidget(self.camera_box)
         cl.addWidget(self.camera_combo, 1)
         vv.addLayout(cl)
+        wl = QHBoxLayout()
+        self.view_box = QCheckBox("Field of view")
+        self.view_box.setChecked(self._wedge_shown)
+        self.view_range = QDoubleSpinBox()
+        self.view_range.setRange(0.2, 5.0)
+        self.view_range.setDecimals(1)
+        self.view_range.setSingleStep(0.1)
+        self.view_range.setSuffix(" m")
+        self.view_range.setValue(self._wedge_range)
+        self.view_range.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.view_range.setToolTip("how far out the wedge reaches: the distance the camera certifies floor (about 1 m)")
+        self.view_box.setToolTip("draw what the camera sees as a wedge from the robot along its heading and pan")
+        self.view_box.toggled.connect(self._wedge_changed)
+        self.view_range.valueChanged.connect(self._wedge_changed)
+        wl.addWidget(self.view_box)
+        wl.addWidget(self.view_range, 1)
+        vv.addLayout(wl)
         side.addWidget(view)
 
         layers = QGroupBox("Layers")
@@ -1040,7 +1196,38 @@ class MapTab(QWidget):
         self.selected_text.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.selected_text.setStyleSheet(f"color:{theme.MUTED};")
         sl.addWidget(self.selected_text)
+        self.frame_panel = FramePanel()
+        self.frame_panel.hide()
+        sl.addWidget(self.frame_panel)
+        nav = QHBoxLayout()
+        nav.setSpacing(4)
+        self.frame_prev = QPushButton("Prev")
+        self.frame_next = QPushButton("Next")
+        for b, d in ((self.frame_prev, -1), (self.frame_next, 1)):
+            b.setFixedWidth(64)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(lambda _c=False, d=d: self._step_frame(d))
+        self.frame_caption = QLabel("")
+        self.frame_caption.setStyleSheet(f"color:{theme.MUTED};")
+        self.frame_caption.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        nav.addWidget(self.frame_prev)
+        nav.addWidget(self.frame_next)
+        nav.addWidget(self.frame_caption, 1)
+        self.frame_nav = QWidget()
+        self.frame_nav.setLayout(nav)
+        nav.setContentsMargins(0, 0, 0, 0)
+        self.frame_nav.hide()
+        sl.addWidget(self.frame_nav)
+        self.frame_note = QLabel("")           # why there is no picture, in words (wrapped here: see layers_note)
+        self.frame_note.setStyleSheet(f"color:{theme.WARN};")
+        self.frame_note.hide()
+        sl.addWidget(self.frame_note)
         side.addWidget(sel, 1)
+        self._frames: list[ObjectView | pb.Keyframe] = []      # the frames of what is selected (an object's views, a station's keyframes)
+        self._frame_i = 0
+        self._frame_object: pb.MapObject | None = None
+        self.frame_url = ""
+        self.canvas.station_clicked.connect(self._show_station)
 
         sidew = QWidget()
         sidew.setLayout(side)
@@ -1073,6 +1260,8 @@ class MapTab(QWidget):
             self._new_map()
         self.canvas.follow_pose()
         self._update_cone()
+        if self.canvas.inset.isVisible():
+            self.canvas.inset.place()            # off the robot, wherever it has moved to
         self._header()
         self.canvas.update()
         self._available()
@@ -1174,6 +1363,8 @@ class MapTab(QWidget):
     def _image_loaded(self, url: str) -> None:
         if self.peek.isVisible() and url == self.peek.url:
             self._refresh_peek()
+        if url == self.frame_url:
+            self._show_frame()
 
     def close_images(self) -> None:
         self.images.close()
@@ -1194,12 +1385,21 @@ class MapTab(QWidget):
         has = bool(names)
         self.camera_box.setEnabled(has)
         self.camera_combo.setEnabled(has)
+        if has and not self._inset_saved and not self._inset_default_done:
+            # no choice saved: a robot with a camera shows it (the operator's own toggle, saved, wins from then on)
+            self._inset_default_done = True
+            self.camera_box.blockSignals(True)
+            self.camera_box.setChecked(True)
+            self.camera_box.blockSignals(False)
         why = "" if has else "the robot announced no cameras"
         self.camera_box.setToolTip(why or "show a camera in the map's corner")
         self.camera_combo.setToolTip(why or "which camera the inset shows")
         self._apply_inset()
+        if self._update_cone():
+            self.canvas.update()
 
     def _inset_changed(self, *_args) -> None:
+        self._inset_saved = True
         if self.camera_combo.currentText():
             self._inset_camera = self.camera_combo.currentText()
         self._apply_inset()
@@ -1411,15 +1611,29 @@ class MapTab(QWidget):
                                     self.d.sensor("range") is not None and echoing)
         changed = new != self.canvas.cone
         self.canvas.cone = new
+        wedge = None
+        if self.view_box.isChecked() and (self.cameras or float(g.get("mast_fov_deg") or 0) > 0):
+            wedge = self.model.view_wedge(g, self._state, self.d.actuator("pan") is not None, self.view_range.value())
+        if wedge != self.canvas.wedge:
+            changed = True
+            self.canvas.wedge = wedge
+            if self.canvas.inset.isVisible():
+                self.canvas.inset.place()          # keep clear of the robot and what it sees
         return changed
+
+    def _wedge_changed(self, *_args) -> None:
+        self._update_cone()
+        self.canvas.update()
+        self.view_wedge_changed.emit({"shown": self.view_box.isChecked(), "range_m": self.view_range.value()})
 
     def _new_map(self) -> None:
         """The robot is on another map: nothing drawn of the last one remains."""
         self.canvas.atlas.reset()
         self._undo.clear()                      # the rectangles of the old map were in its frame
-        self.canvas.selected = self.canvas.hovered = 0
+        self.canvas.selected = self.canvas.hovered = self.canvas.selected_station = 0
         self.peek.hide()
-        self.selected_text.setText("click an object")
+        self._set_frames([], None)
+        self.selected_text.setText("click an object or a station")
         self.canvas.auto_fit = not self.canvas.follow
         self._objects_rx = None
         self._refresh_layers()
@@ -1533,8 +1747,84 @@ class MapTab(QWidget):
     def _show_object(self, oid: int) -> None:
         o = self.model.objects.get(oid)
         if o is None:
-            self.selected_text.setText("click an object")
-            self.selected_text.setStyleSheet(f"color:{theme.MUTED};")
+            if not self.canvas.selected_station:
+                self.selected_text.setText("click an object or a station")
+                self.selected_text.setStyleSheet(f"color:{theme.MUTED};")
+                self._set_frames([], None)
         else:
-            self.selected_text.setText(self.model.describe_object(o))
+            self.selected_text.setText(self._wrapped(self.model.describe_object(o)))
             self.selected_text.setStyleSheet(f"color:{theme.TEXT};")
+            if self._frame_object is None or o.id != self._frame_object.id:
+                self._set_frames(self.model.object_views(o), o)
+            else:                                   # the same object, republished: keep the frame being looked at
+                self._frames, self._frame_object = self.model.object_views(o), o
+                self._frame_i = min(self._frame_i, max(len(self._frames) - 1, 0))
+                self._show_frame()
+
+    @staticmethod
+    def _wrapped(text: str, width: int = 24) -> str:
+        """The text in lines of at most `width` characters, a long address broken where it must be: a label cannot wrap
+        a word, and one long line would widen the whole side panel."""
+        return "\n".join(textwrap.fill(line, width, subsequent_indent="  ", break_long_words=True) or " "
+                         for line in text.splitlines())
+
+    def _show_station(self, sid: int) -> None:
+        s = self.model.stations.get(sid)
+        if s is None:
+            return
+        self.selected_text.setText(f"station {s.id}: {s.pose.x_m:.2f}, {s.pose.y_m:.2f} m, "
+                                   f"{len(self.model.station_keyframes(s))} picture(s)")
+        self.selected_text.setStyleSheet(f"color:{theme.TEXT};")
+        self._set_frames([ObjectView(kf, None) for kf in self.model.station_keyframes(s)], None)
+
+    # -- the frame behind what is selected ---------------------------------------------------------------------
+    def _set_frames(self, frames: list, obj: pb.MapObject | None) -> None:
+        self._frames, self._frame_i, self._frame_object = frames, 0, obj
+        self._show_frame()
+        if frames:       # the side panel scrolls on a short window: bring the new selection's picture into view
+            QTimer.singleShot(0, self._reveal_frame)
+
+    def _reveal_frame(self) -> None:
+        try:          # vertically only: never slide the panel sideways
+            bar = self.side_scroll.verticalScrollBar()
+            top = self.frame_panel.mapTo(self.side_scroll.widget(), QPoint(0, 0)).y()
+            bar.setValue(max(0, top - self.selected_text.sizeHint().height() // 2))
+        except RuntimeError:         # the tab was closed first
+            pass
+
+    def _step_frame(self, d: int) -> None:
+        if self._frames:
+            self._frame_i = (self._frame_i + d) % len(self._frames)
+            self._show_frame()
+
+    def _show_frame(self) -> None:
+        """The current frame of the selection: its picture (fetched once, kept), the object's box, a caption; or why
+        there is no picture."""
+        n = len(self._frames)
+        sel = bool(self.canvas.selected or self.canvas.selected_station)
+        self.frame_nav.setVisible(n > 1)
+        if not n:
+            self.frame_panel.hide()
+            self.frame_caption.setText("")
+            self.frame_panel.set(None, None, False)
+            self.frame_url = ""
+            if sel and (self.canvas.selected or self.canvas.selected_station):
+                self.frame_note.setText("no picture: no keyframe of it received")
+                self.frame_note.show()
+            else:
+                self.frame_note.hide()
+            return
+        view = self._frames[self._frame_i]
+        kf = view.keyframe
+        self.frame_url = kf.image_url
+        image = self.images.get(kf.image_url)
+        self.frame_panel.show()
+        self.frame_panel.set(image, view, True)
+        self.frame_caption.setText(f"{self._frame_i + 1}/{n}  kf {kf.id}")
+        if image is not None:
+            self.frame_note.hide()
+        else:
+            note = ("loading the picture" if self.images.pending(kf.image_url)
+                    else f"no picture: {self.images.problem(kf.image_url)}")
+            self.frame_note.setText("\n".join(textwrap.wrap(note, 26)))
+            self.frame_note.show()

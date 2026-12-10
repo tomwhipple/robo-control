@@ -136,12 +136,27 @@ nothing to the robot.
   two poses as the same place now and draws it with that offset. A tile is used when its revision is not older
   than the one that last wrote it, so tiles in any order give the same map; a gap in the revisions asks the robot for
   the whole map. The grid is cached as one image of a pixel a cell and only changed tiles are painted again
-  (`robo/console/mapmodel.py` holds the state without Qt; `tabs/map.py` paints). *Camera* in the View panel puts one
-  of the robot's cameras (the mast first) in the map's top-right corner, with its frame age, so the map and the
-  camera are seen at once; the inset shows the frames the Current state tab's view of that camera already reads (no
-  second connection to the camera), keeps the mouse (a drag on it never pans the map), and whether it is shown and
-  which camera are kept in the robot's settings (`map_camera_inset`). The side panel scrolls when the window is too
-  short for all of it. **Orientation.** The map is drawn with its +x axis pointing down the screen and +y to the right
+  (`robo/console/mapmodel.py` holds the state without Qt; `tabs/map.py` paints). **The robot's viewpoint.** *Camera*
+  in the View panel puts one of the robot's cameras (the mast first) over a corner of the map, with its frame age, so
+  the map and the camera are seen at once. It is on by default for a robot that announces a camera; once the operator
+  has toggled it, the choice saved in the robot's settings (`map_camera_inset`) wins. The inset shows the frames the
+  Current state tab's view of that camera already reads (no second connection to the camera), keeps the mouse (a drag
+  on it never pans the map), and sits in the first corner (top right, top left, bottom left, bottom right) that is clear
+  of the robot and of the camera's field of view, staying there while it is clear. *Field of view* draws what the
+  camera sees as a wedge from the lens (`mast_x_m` ahead of the robot's origin) along the heading plus the head's pan
+  (from the State), out to *the range the camera certifies floor* (1.0 m; the box beside the checkbox; saved as
+  `map_view_wedge`), through the same orientation as everything else. Its width is the camera's horizontal field of
+  view: from the newest `Keyframe`'s `CameraModel` (2 atan(width / 2 fx), the mapper's own calibration), else the
+  description's `mast_fov_deg`, else 54 degrees, which is this rover's 648 x 486 px camera at f = 632 px (2 atan(324 /
+  632) = 54.3 degrees, from the rover-bot calibration); the legend names the angle and the reach. It is what the map
+  can learn from at the moment, and it takes the sonar cone's place now that the rover has no range sensor that
+  hears. **The frame behind a station or a label.** A click on a labelled object or on a station selects it and
+  opens the keyframe picture it came from in the side panel (the JPEG at `image_url`, fetched like the hover
+  picture, off the GUI thread, kept in the same cache), with the object's box outlined where it projects into that
+  picture, a caption (`2/3  kf 17`) and *Prev* / *Next* to step through the other keyframes of it (an object's, newest
+  first, those that show it before those that do not; a station's pictures). When the rover is off or the picture is
+  missing the panel says why in words ("the rover did not answer, it may be off", "HTTP 404") and the object's text
+  stays. The side panel scrolls when the window is too short for all of it. **Orientation.** The map is drawn with its +x axis pointing down the screen and +y to the right
   (*Map +x points* in the View panel: down, right, up or left, a quarter turn and never a mirror). A map begun at the
   lab's home triangle with the rover facing south has +x south and +y east, so the default puts north up and east right;
   the compass mark in the top-left corner points to north on that assumption (and says so in its tooltip). One pair of
@@ -181,7 +196,9 @@ None of it has been driven against the real rover: it was powered off for this a
 | Follow robot, Fit map | centre on the robot; frame everything | `test_pan_zoom_and_follow`, `test_follow_centres_the_robot_and_fit_frames_the_map` (4 orientations) | ok |
 | drag, wheel zoom | pan; zoom about the pointer | `test_pan_zoom_and_follow`, `test_dragging_moves_the_map_with_the_mouse`, `test_zoom_keeps_the_point_under_the_cursor` | ok |
 | orientation selector, north mark | which way map +x points; the mark points north | `tests/test_console_map_orientation.py` (4 orientations) | ok |
-| Camera box and selector | one of the robot's cameras in the corner, with frame age | `test_the_camera_inset_is_off_until_asked_and_then_mirrors_a_camera`, `test_the_inset_shows_a_live_stream_without_a_second_connection`, `test_a_drag_or_click_on_the_inset_leaves_the_map_alone`, render `map-camera-*` | ok on the fake stream; the real stream: real rover |
+| Camera box and selector | one of the robot's cameras in a corner clear of the robot, with frame age | `test_the_camera_inset_mirrors_a_camera_and_can_be_turned_off_and_on`, `test_the_inset_shows_a_live_stream_without_a_second_connection`, `test_a_drag_or_click_on_the_inset_leaves_the_map_alone`, `tests/test_console_map_viewpoint.py` (default, saved choice, placement in 4 orientations with Follow on and off, mirror, new map, tab switch), render `map-camera-*` | on by default now (#125); the real stream: real rover |
+| Field of view box and range | the camera's wedge from the lens, to the floor-certified reach | `tests/test_console_map_viewpoint.py` (geometry, 4 orientations from the pixels, pan, the setting), render `map-camera-*` | new (#125); the real camera's field of view against the real floor: real rover |
+| click on a station or label | the keyframe picture it came from, the object's box, stepping | `test_a_clicked_label_opens_its_keyframe_with_the_objects_box`, `test_a_clicked_station_opens_its_keyframes`, `test_the_frame_fails_soft_when_the_rover_is_off`, render `map-object-frame-*` | new (#125); real keyframe JPEGs from the rover: real rover |
 | layer boxes (5) | show and hide occupancy, surface gain, stuck here, seen how often, off limits | `test_layer_toggles_change_the_picture`; `test_layers_the_mapper_does_not_publish_are_greyed_with_a_reason`, `test_a_new_map_forgets_which_layers_were_described` | fixed: a layer the mapper never described was an enabled box that drew nothing; now greyed, with the reason beside the boxes and in the tooltip ("published, nothing in it yet" is said too) |
 | Mark | a drag on the map is a rectangle, grown to whole cells, through `to_map` | `test_a_dragged_rectangle_comes_back_drawn_where_it_was_dragged` (4 orientations, from the drag to the painted pixels) | ok |
 | Undo, Clear | send the list as it was / none | `test_a_drag_in_marking_mode_marks_a_rectangle_and_undo_takes_it_back` | ok |
@@ -483,7 +500,8 @@ New Connection → **+ New simulator** starts the robot's simulated twin in a wi
 from `robo/testing/slam_fake.py`, `fake_session --slam`) at the window's smallest and largest size, its surface-gain
 layer alone (`--tick map_tab.layer_boxes.surface_gain:3`: the screenshot options `--press`, `--fill` and `--tick` reach a
 widget through a dict by its key), two off-limits rectangles marked while the fake mapper explores (`--mark`), the
-camera inset over the map, the mouse over the crate showing its keyframe picture (`--hover 'X Y:S'`; with `--slam` or
+camera inset and the field-of-view wedge over the map on a range sensor that hears no echo (`--no-sonar`), the click
+on the crate showing the frame it was seen in (`--click 'X Y:S'`), the mouse over the crate showing its keyframe picture (`--hover 'X Y:S'`; with `--slam` or
 `--mapper` the fake session serves the fake room's keyframe pictures, `robo/testing/keyframe_server.py`), and the
 biped against its fake adapter (`robo/testing/fake_biped.py`, `fake_session --description
 robo/testing/fake_biped.json`): armed at two sizes, its Setup tab, and fallen (`--biped-fall 5`: tipped

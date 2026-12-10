@@ -84,6 +84,7 @@ def test_the_robot_is_drawn_where_the_pose_says(tab, run):
     feed(tab, [m for m in run if isinstance(m[1], pb.MapTiles)][:1])
     tab.canvas.auto_fit = False
     tab.canvas.scale, tab.canvas.centre = 100.0, (0.0, 0.0)
+    tab.view_box.setChecked(False)                  # the field-of-view wedge reaches a metre out: not the robot's own mark
     before = pixels(tab)
     tab.show_pose(pb.PoseEstimate(map_id=MAP_ID, map_pose=pb.Pose2D(x_m=0.5, y_m=0.25, yaw_rad=0.0),
                                   covariance=[0.0025, 0, 0, 0, 0.0025, 0, 0, 0, 0.01]))
@@ -301,14 +302,16 @@ def frame(colour, w=320, h=240) -> QImage:
     return img
 
 
-def test_the_camera_inset_is_off_until_asked_and_then_mirrors_a_camera(qtbot, tab, run):
+def test_the_camera_inset_mirrors_a_camera_and_can_be_turned_off_and_on(qtbot, tab, run):
     feed(tab, run)
     mast, side = CameraView("mast"), CameraView("overview")
     qtbot.addWidget(mast)
     qtbot.addWidget(side)
     tab.set_cameras({"overview": side, "mast": mast})
     inset = tab.canvas.inset
-    assert tab.camera_box.isEnabled() and not tab.camera_box.isChecked() and not inset.isVisible()
+    assert tab.camera_box.isEnabled() and tab.camera_box.isChecked() and inset.isVisible()    # on by default (#125)
+    tab.camera_box.setChecked(False)
+    assert not inset.isVisible()
     assert tab.camera_combo.currentText() == "mast"               # the mast first, as on the State tab
     saved = []
     tab.camera_inset_changed.connect(saved.append)

@@ -143,7 +143,9 @@ class ConsoleWindow(QMainWindow):
         self.tabs.addTab(self.state_tab, "Current state")
         # The Map tab joins the others once the robot publishes a pose or a map (and leaves with a new robot's window).
         self.map_tab = MapTab(description, camera_inset=self.settings.get("map_camera_inset"),
-                              orientation=self.settings.get("map_orientation"))
+                              orientation=self.settings.get("map_orientation"),
+                              view_wedge=self.settings.get("map_view_wedge"))
+        self.map_tab.view_wedge_changed.connect(lambda v: self.settings.set("map_view_wedge", v))
         self.map_tab.orientation_changed.connect(lambda v: self.settings.set("map_orientation", v))
         self.map_tab.first_data.connect(lambda: self.show_map_tab(True))
         self.map_tab.camera_inset_changed.connect(lambda v: self.settings.set("map_camera_inset", v))
