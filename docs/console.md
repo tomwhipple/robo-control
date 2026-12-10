@@ -210,7 +210,8 @@ nothing to the robot.
   zoomed out (3 + scale / 10, at most 30), chosen by sightings, then footprint size, then confidence; more appear as
   the view zooms in. A footprint is drawn as a thin unfilled box only when it is not square: the labeller gives most
   objects a square footprint of a guessed size, and those get a round marker instead. Grouping identical labels is
-  left to the labeller. **The frame behind a station or a label.** A click on a labelled object or on a station selects it and
+  left to the labeller. ![the archived 175-object map, established objects only](img/objects-recorded-1220x760.png)
+  **The frame behind a station or a label.** A click on a labelled object or on a station selects it and
   opens the keyframe picture it came from in the side panel (the JPEG at `image_url`, fetched like the hover
   picture, off the GUI thread, kept in the same cache), with the object's box outlined where it projects into that
   picture, a caption (`2/3  kf 17`) and *Prev* / *Next* to step through the other keyframes of it (an object's, newest
