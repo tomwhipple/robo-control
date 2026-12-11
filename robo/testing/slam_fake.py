@@ -322,6 +322,7 @@ class FakeMapper:
         self.robot = description.id
         self.speed = speed
         self.pose_lost = pose_lost
+        self.confirmed_at_home = False      # the last CONFIRM_POSE said the robot is on the home marker
         self.map_unverified = map_unverified
         self.has_map_store = has_map_store
         self.image_base = image_base
@@ -514,11 +515,15 @@ class FakeMapper:
         elif cmd.kind == pb.MAP_COMMAND_CONFIRM_POSE:
             if exploring:
                 self._answer(cmd, False, pb.REFUSAL_BUSY, "stop exploring first")
-            elif not self.map_unverified:
+            elif not cmd.at_home and not self.map_unverified and not self.pose_lost:
                 self._answer(cmd, True, text="the pose is already verified: nothing changed")
             else:
+                # (rover-bot#46) the word finds a LOST pose again, and at_home also puts the pose on the map's origin
+                self.confirmed_at_home = bool(cmd.at_home)
                 self.map_unverified = False
-                self._answer(cmd, True, text="pose confirmed by the operator: exploring may start")
+                self.pose_lost = False
+                self._answer(cmd, True, text=("pose set to the home marker by the operator: exploring may start" if cmd.at_home
+                                              else "pose confirmed by the operator: exploring may start"))
         else:
             self._answer(cmd, False, pb.REFUSAL_NOT_SUPPORTED, "unknown command")
         self._publish_status(now, force=True)

@@ -388,6 +388,27 @@ def test_the_status_says_unverified_and_the_confirm_button_follows_it(mapper):
     assert not can.confirm_pose.ok and "verified already" in can.confirm_pose.why
 
 
+def test_confirm_pose_finds_a_lost_pose_again_and_at_home_says_so(mapper):
+    """CONFIRM_POSE on a LOST pose (rover-bot#46): the word clears it, with at_home (8) the robot stands on the home marker."""
+    c, m, _ = mapper
+    m.pose_lost = True
+    assert _answered(c, c.control.explore()).reply_refusal == pb.REFUSAL_POSE_LOST
+    can = c.control.availability(online=True, control=FREE, holds_control=False, name="hall", pose_lost=True)
+    assert can.confirm_pose.ok and "LOST" in can.confirm_pose.why
+    can = c.control.availability(online=True, control=FREE, holds_control=False, name="hall", pose_lost=False)
+    assert not can.confirm_pose.ok and "verified already" in can.confirm_pose.why
+    st = _answered(c, c.control.confirm_pose())
+    assert st.reply_accepted and not m.pose_lost and not m.confirmed_at_home
+    m.pose_lost = True
+    st = _answered(c, c.control.confirm_pose(at_home=True))
+    assert st.reply_accepted and "home marker" in st.reply_text and not m.pose_lost and m.confirmed_at_home
+    assert _answered(c, c.control.explore(pb.ExploreLimits(time_limit_s=300, speed_cap_mps=0.1))).reply_accepted
+    c.wait(lambda: c.status.explore_state == pb.EXPLORE_EXPLORING, what="exploring")
+    st = _answered(c, c.control.confirm_pose(at_home=True))                         # (a run is on: refused)
+    assert not st.reply_accepted and st.reply_refusal == pb.REFUSAL_BUSY
+    _answered(c, c.control.stop_exploring())
+
+
 def test_load_at_home_says_so_and_the_map_is_verified(mapper):
     """MapCommand.at_home (8) on LOAD_MAP (rover-bot#46): the robot was set on the home marker; the loaded map needs no check."""
     c, m, _ = mapper

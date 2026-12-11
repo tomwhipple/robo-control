@@ -208,6 +208,9 @@ def test_off_limits_and_load(wire, mapper):
     assert code == 0 and "position NOT verified" in out, out
     code, out = Tool(wire, "confirm-pose").finish()
     assert code == 0 and not mapper.map_unverified, out
+    mapper.pose_lost = True                                                              # a lost pose, the robot on the marker
+    code, out = Tool(wire, "confirm-pose", "--at-home").finish()
+    assert code == 0 and "home marker" in out and mapper.confirmed_at_home and not mapper.pose_lost, out
 
 
 def test_home_goes_in_phases_and_says_where_it_parked(wire, mapper):

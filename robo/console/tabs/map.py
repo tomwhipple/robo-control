@@ -1016,8 +1016,14 @@ class MapTab(QWidget):
         self.confirm_pose_button = QPushButton("Confirm position")
         self.confirm_pose_button.clicked.connect(self._confirm_pose)
         self.confirm_pose_button.setVisible(False)
+        # Ticked: the robot stands ON THE HOME MARKER (facing along its centre line): "Confirm position" then puts its pose on the map's
+        # origin (a map that began on the marker). Shown with the button; never carried over to the next confirmation.
+        self.confirm_at_home = QCheckBox("on the home marker")
+        self.confirm_at_home.setToolTip("The robot stands on the yellow triangle, facing along its centre line: its pose becomes the map's origin")
+        self.confirm_at_home.setVisible(False)
         buttons.addWidget(self.explore_button)
         buttons.addWidget(self.confirm_pose_button)
+        buttons.addWidget(self.confirm_at_home)
         buttons.addWidget(self.go_home_button)
         buttons.addWidget(self.stop_button)
         self.mapper_status = QLabel("mapper: not heard from")
@@ -1548,8 +1554,10 @@ class MapTab(QWidget):
     def _refresh_mapper(self) -> None:
         online, control, holds = self._ctx
         limits, problem = self._limits()
+        pose = self.model.pose
+        lost = pose is not None and ("LOST" in pose.flags or pose.state == pb.POSE_LOST)
         can = self.control.availability(online=online, control=control, holds_control=holds,
-                                        name=self.map_name.text(), limits=limits, map_loaded=self.model.has_data)
+                                        name=self.map_name.text(), limits=limits, map_loaded=self.model.has_data, pose_lost=lost)
         if problem and can.explore.ok:
             can = mapcontrol.Availability(mapcontrol.Can(False, problem), can.stop, can.new_map, can.save, can.mark,
                                           can.load, can.go_home, can.confirm_pose, can.load_at_home)
@@ -1560,7 +1568,11 @@ class MapTab(QWidget):
             button.setEnabled(c.ok and not self.control.pending)
             button.setToolTip(c.why if c.ok or not c.why else f"Not now: {c.why}")
         # Shown only while the mapper says the position was never checked (a continued map), so a verified map has no such button.
-        self.confirm_pose_button.setVisible(self.control.unverified)
+        # (and while the pose is LOST: the same word finds it again, with the robot standing still, rover-bot#46)
+        show_confirm = self.control.unverified or (lost and self.control.present())
+        self.confirm_pose_button.setVisible(show_confirm)
+        self.confirm_at_home.setVisible(show_confirm)
+        self.confirm_at_home.setEnabled(can.confirm_pose.ok and not self.control.pending)
         self.load_at_home.setEnabled(can.load_at_home.ok and not self.control.pending)
         self.load_at_home.setToolTip(can.load_at_home.why if can.load_at_home.ok or not can.load_at_home.why
                                      else f"Not now: {can.load_at_home.why}")
@@ -1714,7 +1726,8 @@ class MapTab(QWidget):
 
     def _confirm_pose(self) -> None:
         """The operator's word that the robot is where the map says (rover-bot#46): ends 'unverified' on the robot."""
-        self.control.confirm_pose()
+        self.control.confirm_pose(at_home=self.confirm_at_home.isChecked())
+        self.confirm_at_home.setChecked(False)   # a tick is for one confirmation
         self._refresh_mapper()
 
     # -- off limits: drag on the map to mark a rectangle, Undo, Clear (docs/interfaces.md section 10) ------------
