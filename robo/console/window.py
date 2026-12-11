@@ -35,6 +35,7 @@ from robo.console.tick_stats import TickLog, TickStats
 from robo.console.usb_scan import UsbScanner
 from robo.console.widgets import Notice
 from robo.controller import INTENT_HZ, Controller, RobotDescription, role_name
+from robo.endpoints import reachable_url
 
 NO_DATA_S = 1.0
 NO_LOGGER_S = 3.0
@@ -566,7 +567,8 @@ class ConsoleWindow(QMainWindow):
         self._info, self._info_rx = info, time.monotonic()
         self.bar.set_simulated(info.simulated)
         self.map_tab.set_simulated(info.simulated)
-        self.state_tab.perception.set_cameras(dict(info.cameras))
+        # (a simulator on the lab server announces its streams on its own loopback: they are on the host this window reached)
+        self.state_tab.perception.set_cameras({n: reachable_url(u, self.bus.connect) for n, u in info.cameras.items()})
         pane = self.state_tab.perception
         self.map_tab.set_cameras({n: v for n, v in pane.views.items() if n in pane.urls})
         self.state_tab.show_info(info)

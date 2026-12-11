@@ -31,6 +31,7 @@ from robo import registry, robot_lock
 from robo.console.camera_why import no_render_env
 
 CHECKOUT = Path(__file__).resolve().parent.parent
+STOP_GRACE_S = 10.0     # after SIGTERM to the stack, before what is left is killed (the lab service's own grace is longer)
 
 
 def main_checkout() -> Path:
@@ -100,6 +101,12 @@ class Run:
             return ""
         return "\n".join(text.splitlines()[-lines:])
 
+    def log_text(self, name: str) -> str:
+        try:
+            return (self.run_dir / f"{name}.log").read_text(errors="replace")
+        except OSError:
+            return ""
+
     def check_alive(self) -> None:
         for name, proc in self.procs:
             if proc.poll() is not None:
@@ -125,7 +132,8 @@ class Run:
         for _, proc in reversed(self.procs):
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
-        deadline = time.monotonic() + 5
+        # The mapper saves its map as it ends (a second or two), so this is longer than the twin and the adapter need.
+        deadline = time.monotonic() + STOP_GRACE_S
         for _, proc in reversed(self.procs):
             try:
                 proc.wait(max(0.0, deadline - time.monotonic()))
@@ -143,11 +151,13 @@ def stack_env(env: dict[str, str]) -> dict[str, str]:
 
 def start_sim(run: Run, description: dict, repo: Path, env: dict[str, str], subst: dict[str, str],
               home: dict[str, float], extra: dict[str, list[str]] | None = None,
-              listen_host: str = "127.0.0.1") -> dict[str, str]:
-    """Start the processes the description's `launch.sim` lists (the twin, then the adapter, which
-    listens on a free port of listen_host: loopback, or `[::]` for every interface so a console on another
-    machine can connect). Returns the environment that reaches that bus from this machine: scouting off,
-    ROBO_ZENOH_CONNECT the adapter's loopback endpoint. `env` carries the bus namespace."""
+              listen_host: str = "127.0.0.1", core: bool = False) -> dict[str, str]:
+    """Start the processes the description's `launch.sim` lists, in order (docs/interfaces.md §3: the twin, the
+    adapter, which listens on a free port of listen_host: loopback, or `[::]` for every interface so a console on
+    another machine can connect, and for a rover the mapper). Each starts when the one before is ready: its
+    `ready_file` (one path or a list) exists, its log matches `ready_log`, its bus endpoint accepts connections. Returns the
+    environment that reaches that bus from this machine: scouting off, ROBO_ZENOH_CONNECT the adapter's loopback
+    endpoint. `env` carries the bus namespace."""
     extra = extra or {}
     bus_port = run.port("bus")
     env = dict(env, ROBO_ZENOH_SCOUTING="0")
@@ -156,16 +166,34 @@ def start_sim(run: Run, description: dict, repo: Path, env: dict[str, str], subs
     endpoint = f"tcp/127.0.0.1:{bus_port}"
     connect = dict(env, ROBO_ZENOH_CONNECT=endpoint, ROBO_ZENOH_LISTEN=f"tcp/{listen_host}:0")
     listen = dict(env, ROBO_ZENOH_LISTEN=f"tcp/{listen_host}:{bus_port}")
-    for spec in description["launch"]["sim"]:
+    for spec in sim_specs(description, core):
         name = spec["name"]
         cmd = [run.expand(c, subst, home) for c in spec["cmd"]] + extra.get(name, [])
-        run.start(name, cmd, listen if spec.get("bus") == "listen" else connect, repo)
-        if "ready_file" in spec:
-            path = Path(run.expand(spec["ready_file"], subst))
+        proc_env = dict(listen if spec.get("bus") == "listen" else connect)
+        for key, value in (spec.get("env") or {}).items():
+            proc_env[key] = run.expand(value, subst, home)
+        for d in spec.get("mkdir") or []:
+            Path(run.expand(d, subst, home)).mkdir(parents=True, exist_ok=True)
+        run.start(name, cmd, proc_env, repo)
+        files = spec.get("ready_file") or []
+        for ready in [files] if isinstance(files, str) else files:
+            path = Path(run.expand(ready, subst))
             run.wait_for(f"{name} ({path.name})", path.exists)
+        if spec.get("ready_log"):
+            pattern = re.compile(run.expand(spec["ready_log"], subst, home))
+            run.wait_for(f"{name} (its log saying {spec['ready_log']!r})", lambda: pattern.search(run.log_text(name)),
+                         timeout=float(spec.get("ready_timeout_s", 30.0)))
         if spec.get("bus") == "listen":
             run.wait_for(f"{name} (bus endpoint)", lambda: port_open(bus_port))
     return connect
+
+
+def sim_specs(description: dict, core: bool = False) -> list[dict]:
+    """The processes of a simulated run, in the order they start: `launch.sim`, the whole robot. `core` asks for
+    `launch.sim_core` instead when the description has one: the twin and the adapter only, in a room of no account, for tests
+    of the bus and the control that must not depend on a mapper (robo-control#153)."""
+    launch_ = description["launch"]
+    return launch_["sim_core"] if core and launch_.get("sim_core") else launch_["sim"]
 
 
 def port_open(port: int) -> bool:
@@ -203,6 +231,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="with --sim: the simulated cameras record into the session (renders both cameras; "
                          "docs/recording.md); a robot on the network's cameras record without it whenever this run "
                          "starts its own logger")
+    ap.add_argument("--core", action="store_true",
+                    help="with --sim: only the robot's `launch.sim_core` (the twin and the adapter: no mapper, the simplest room) "
+                         "when its description has one, for tests of the bus and the control")
     ap.add_argument("--no-console", action="store_true", help="run everything but the window, until interrupted")
     ap.add_argument("--bus-port", type=int, help="TCP port of a simulated run's adapter (default: a free one)")
     ap.add_argument("--listen-all", action="store_true",
@@ -224,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
     python = sys.executable
     if args.listen_all and not args.sim:
         ap.error("--listen-all needs --sim")
+    if args.core and not args.sim:
+        ap.error("--core needs --sim")
     if not args.robot:
         if args.sim or args.no_console:
             ap.error("--sim and --no-console need --robot")
@@ -256,7 +289,10 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, capture_output=True, text=True)
     subst = {"repo": str(repo), "build": str(build), "python": python, "run_dir": str(run.run_dir),
-             "robot_id": description["id"], "commit": commit.stdout.strip() or "unknown"}
+             "robot_id": description["id"], "commit": commit.stdout.strip() or "unknown",
+             # the address a process of the stack that serves something other than the bus (the twin's camera streams)
+             # listens on: every interface when a console on another machine will connect, else loopback
+             "bind": "0.0.0.0" if args.listen_all else "127.0.0.1"}
     env[robot_lock.BUILD_ENV] = str(build)
     code = 1
     record = None
@@ -267,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.sim:
             with lock.shared() if lock else contextlib.nullcontext():
                 env = start_sim(run, description, repo, env, subst, home, extra,
-                                listen_host="[::]" if args.listen_all else "127.0.0.1")
+                                listen_host="[::]" if args.listen_all else "127.0.0.1", core=args.core)
             record = registry.write(registry.SIMS, registry.SimRecord(
                 robot_id=description["id"], name=description.get("name", description["id"]),
                 namespace=env.get("ROBO_NS", "robo"), endpoint=env["ROBO_ZENOH_CONNECT"], pid=os.getpid(),

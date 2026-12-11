@@ -125,9 +125,9 @@ ones it runs; the contract is [interfaces.md §7](interfaces.md#7-lab-simulators
 
 | | |
 |---|---|
-| command | `.venv/bin/python -m robo.labsim.service --max 3 --extra twin=--no-render` |
+| command | `.venv/bin/python -m robo.labsim.service --max 3` |
 | bus | `ROBO_NS=robo`, peer mode, multicast scouting on, listening on `tcp/[::]:7449`; answers `robo/lab/simulators/request`, publishes `robo/lab/simulators` |
-| simulators | each in namespace `robo_labsim<k>`, scouting off, its adapter on a free port of every interface; at most 3; their twins render no cameras |
+| simulators | each in namespace `robo_labsim<k>`, scouting off, its adapter and its twin's camera streams on free ports of every interface; at most 3; the whole robot (the rover's: twin in the lab room with the home triangle, `roverd`, `roverslam`), and the twin renders its cameras (see Cost) |
 | limits | the unit's `MemoryMax=8G`, `TasksMax=1024`, `CPUWeight=50`, `Nice=5` bound the service and all its simulators together |
 | sessions | a simulator's own logger records into `~/lab-sessions/robo_labsim<k>` |
 | check | `python -m robo.labsim list` (from any machine on the bus): exit 0 and the list when it answers, exit 3 when not |
@@ -141,6 +141,27 @@ env $(PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsim env rover-sim1) 
     PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.console --robot rover --description ../rover-cam/robo/robot.json
 PYTHONPATH=.:build/gen/py .venv/bin/python -m robo.labsim stop rover-sim1
 ```
+
+**Cost, and the limit.** A simulator is the robot's whole recipe: for the rover the twin (MuJoCo, rendering on the CPU with Mesa
+llvmpipe: `MUJOCO_GL=egl`, which the twin picks on Linux), `roverd` and `roverslam`. The twin renders a camera only while
+something reads its stream: the mast, which `roverslam` reads, always; the overview while a console watches it. Measured on the lab
+server (32 cores) on 2026-12-11 with `tools/sim_cost.py`: each simulator with a console attached (both cameras read) and Explore running
+for 90 s, other work (gates, other builders' simulators) running beside it:
+
+| simulators | CPU, all of them (cores) | per simulator: twin / `roverslam` / `roverd` | frames per second, each camera | simulated time per wall time | machine load (1 min mean) |
+|---|---|---|---|---|---|
+| 1 | 0.17 | 0.12 / 0.04 / 0.00 | 14.9 | 1.00 (lowest second 0.99) | 22.5 |
+| 2 | 0.33 | 0.12 / 0.04 / 0.00 | 14.9 | 1.00 (lowest second 0.97) | 8.8 |
+
+The memory of one is about 0.3 GB (twin 216 MB, `roverslam` 53 MB, `roverd` 15 MB, the launcher 30 MB, from `top`). So the cost
+is linear and small, and every simulator ran in real time while the machine was busy with other work. The service stays at
+`--max 3` (extrapolated, not measured: about 0.5 cores and 1 GB, far inside the unit's `MemoryMax=8G`; `Nice=5` and
+`CPUWeight=50` keep the gates and the night's training first). Three were not run at once, and neither was a simulator with
+`--video` (the logger recording both cameras: docs/recording.md). A simulator nobody is attached to still renders the mast, for the mapper,
+(`top` on one idle simulator: twin 0.08 and `roverslam` 0.05 cores). A console on another machine reads the camera
+streams at the lab server's address, which its window takes from the adapter endpoint it connected to (the twin's streams listen
+on every interface, `--listen-all`). `tools/sim_cost.py` repeats the measurement (`--sims 1 2 3`) on a machine that is quiet enough to say what the
+simulators alone cost.
 
 Where multicast does not get through, add `--connect tcp/192.168.2.5:7449`; a console's New Connection dialog
 reaches it there with `ROBO_LAB_SERVER=tcp/192.168.2.5:7449,tcp/192.168.2.5:7450` (the session service's port

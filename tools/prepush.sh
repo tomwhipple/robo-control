@@ -27,7 +27,7 @@ now() { date +%s; }
 
 limit_for() {   # limit_for <gate>: its time limit in seconds
   [ -n "${PREPUSH_LIMIT:-}" ] && { echo "$PREPUSH_LIMIT"; return; }
-  case $1 in pytest | playback-test) echo 300 ;; wander-test) echo 600 ;; *) echo 900 ;; esac
+  case $1 in pytest | playback-test) echo 300 ;; wander-test | parity-test) echo 600 ;; *) echo 900 ;; esac
 }
 
 run_gate() {   # run_gate <gate>: leaves <gate>.log, <gate>.secs and (last) <gate>.rc

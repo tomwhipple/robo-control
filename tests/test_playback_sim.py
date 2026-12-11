@@ -96,7 +96,7 @@ def stack(run_dir: Path, sessions: Path | None):
         clean["ROBO_SESSIONS_DIR"] = str(sessions)
     env = launch.stack_env(clean)
     twin = ["--no-render", "--start", *(f"{v:g}" for v in START)]
-    cmd = [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--no-console",
+    cmd = [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--core", "--no-console",
            "--bus-port", str(port), "--run-dir", str(run_dir), "--extra", "twin=" + " ".join(twin), "--no-build"]
     if sessions is None:
         cmd.append("--no-logger")

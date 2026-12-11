@@ -293,7 +293,18 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
 In `launch` commands, `{repo}` is the robot repo, `{build}` the launching checkout's build of it
 (`ROBO_CONTROL_BUILD` above, which each process also gets in its environment), `{python}` the console's
 interpreter, `{run_dir}` a per-run scratch directory, and `{port:<name>}` a free TCP port chosen per run
-(the same name gives the same port in every command), `{home:<channel>}` the channel's value in `home`.
+(the same name gives the same port in every command), `{home:<channel>}` the channel's value in `home`, `{bind}` the address
+a process that serves more than the bus listens on (`0.0.0.0` when the launcher runs with `--listen-all`, so a console on
+another machine can connect; else `127.0.0.1`).
+
+`launch.sim` lists the processes of the whole simulated robot, in the order they start (the rover's: the twin, `roverd
+--simulated`, and its mapper `roverslam`). A process may have, besides `name` and `cmd`: `bus` (`"listen"` for the one the
+others connect to; the default connects), `env` (more environment variables, expanded like `cmd`; a fixed one for the
+mapper's settings file), `mkdir` (directories made first), and what says it is ready before the next starts: `ready_file`
+(a path or a list), `ready_log` (a regular expression its log must match), `ready_timeout_s`; a `listen` process is also ready
+when its bus port accepts connections. `launch.sim_core`, when given, is the same without the mapper and in the simplest
+room: `robo.launch --core` starts it instead, for tests of the bus and the control. A console connected to the adapter at
+another host reaches a camera the adapter announced on loopback at that host (`robo.endpoints.reachable_url`).
 
 `mapper` (optional, true or false) says whether the robot has a mapper that answers §10. A console shows the Map tab
 from the start for a robot that has one, and says what the tab waits for ("no mapper heard", "mapper up, no map yet");
