@@ -137,6 +137,31 @@ produces about 270 keyframes, 18 minutes of model time: the map is complete **on
 if the model keeps 4 s a keyframe through the run. At 6.5 s a keyframe (the GPU contended) it is about 29 minutes of work,
 nine minutes after the end. `Labeller.status()["backlog"]` and `MapObjects.keyframes_waiting` say how many wait.
 
+## The console's edits and the cost of a rebuild (PR 3)
+
+The Map tab selects, combines, separates and undoes ([console.md](console.md#editing-the-objects)); `robo.maps` keeps the
+edit log in each snapshot. Every edit makes the labeller rebuild its store from the history under its service lock
+(`Labeller._rebuild`). Measured on the whole stored history the fixture holds for map-20261211-163337 (150 keyframes, 141
+with sightings, 628 crops, 158 objects), on a busy machine (load average 40 to 56), three runs:
+
+| | wall time |
+|---|---|
+| `_rebuild`, whole | 5.3 s (5.27, 5.42, 5.44) |
+| of it `History.restore` (replay every keyframe) | 4.4 to 5.0 s |
+| of that, features re-extracted from the crops (`detectAndCompute`, 628 crops) | 1.7 s |
+| of that, homographies for the appearance check (1739 `findHomography`) | 1.8 s |
+| of it consolidation | 0.9 s |
+
+The history of 246 keyframes (the complaint's full map) is not held anywhere as crops, so it was not measured; by proportion
+it is about 9 s. That is well over a second. While it runs the lock is held, and it blocks: the bus callback that hands the
+labeller the map's tiles (Zenoh's callback thread waits), a second edit arriving (it queues behind), `status()` and the 30 s
+publication of the objects (late by the same amount). The worker thread is the one rebuilding, so no keyframe is labelled
+meanwhile either way. **Verdict: it should not hold the lock while it reads and matches the crops.** The store is written
+only by the worker thread (the snapshot loop's consolidation is the one other writer, and its work on the store being
+replaced is lost anyway), so `restore` and `consolidate` on the new store can run outside the lock, and the lock taken
+for the swap and for the retired-id bookkeeping. Not changed in this PR: it is the labeller's service code, the console
+is this PR's, and an edit is a rare, deliberate act. Features and homographies of the crops could also be cached across rebuilds (about 3.5 of the 5 s).
+
 ## What was not measured
 
 * Stitching alone: its share of the removed duplicates and its false merges (it is one input of the calibrator, weight

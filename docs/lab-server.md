@@ -62,7 +62,7 @@ the lab keeps the record, nothing is copied off a robot). What it holds, the fil
 | | |
 |---|---|
 | command | `.venv/bin/python -m robo.maps serve` (unit `lab/systemd/robo-maps@.service`, instance = the bus namespace) |
-| follows | `<ns>/robot/*/{map/tiles, map/stations, map/objects, map/status, map/director, pose, info}` and `<ns>/session/state`, for every robot (`--robot ID`, repeatable, limits it). It publishes nothing and asks nothing of a robot: no query goes to the rover |
+| follows | `<ns>/robot/*/{map/tiles, map/stations, map/objects, map/object_edits (the labeller's operator edits, kept in each snapshot's meta as `object_edits`), map/status, map/director, pose, info}` and `<ns>/session/state`, for every robot (`--robot ID`, repeatable, limits it). It publishes nothing and asks nothing of a robot: no query goes to the rover |
 | archive | `~/rover-data/map-archive/<robot>/<map_id>/` and `<robot>/sessions.jsonl` (`ROBO_MAPS_DIR`); written to a temporary file and renamed. Nothing is deleted but thinned interval snapshots; the data is a few hundred KB per snapshot of a house-sized map |
 | settings | `ROBO_MAPS_PORT` (7454), `ROBO_MAPS_INTERVAL_S` (180, an interval snapshot at most this often, and only if the map changed), `ROBO_MAPS_HOST` (0.0.0.0); `~/.config/robo-control/maps-<ns>.env` |
 | HTTP | `0.0.0.0:7454`, `GET`/`HEAD` only: `/health`, `/maps.json` (one summary per map), `/sessions.json` and `/sessions.jsonl` (every index line), `/maps/<robot>/<map_id>/index.json`, `/maps/<robot>/<map_id>/<n>.json`, `.png`, `.npz` (`<n>` = a snapshot's number or `latest`) |

@@ -37,6 +37,8 @@ class BusBridge(QObject):
     map_candidates = pyqtSignal(object)      # the frontiers the mapper offers before a choice (the Map tab draws them)
     map_choice = pyqtSignal(object)          # the director's answer to one
     map_camera_view = pyqtSignal(object)
+    object_edit_ack = pyqtSignal(object)     # the labeller's answer to an ObjectEdit (any console's: the tab matches its own)
+    object_edit_log = pyqtSignal(object)     # the labeller's list of the edits of this map
     lab_pose = pyqtSignal(object)
 
     def __init__(self, bus: busmod.Bus, robot_id: str, parent: QObject | None = None) -> None:
@@ -61,6 +63,14 @@ class BusBridge(QObject):
         bus.subscribe(busmod.map_choice_key(robot_id), self._forward(self.map_choice))
         bus.subscribe(busmod.map_camera_view_key(robot_id), self._forward(self.map_camera_view))
         bus.subscribe(busmod.lab_pose_key(robot_id), self._forward(self.lab_pose))
+        bus.subscribe(busmod.map_object_edit_ack_key(robot_id), self._forward(self.object_edit_ack))
+        bus.subscribe(busmod.robot_key(robot_id, "map/object_edits"), self._forward(self.object_edit_log))
+
+    def send_object_edit(self, msg: pb.ObjectEdit) -> None:
+        """An operator's combine, separate or undo for the labeller. Publishing is quick (the bus queues it); the answer
+        comes back as `object_edit_ack`."""
+        if not self._closed:
+            self._bus.publish(busmod.map_object_edit_key(self._robot_id), msg)
 
     def send_instruction(self, msg: pb.DirectorInstruction) -> None:
         """An operator's goal, hint or clear for the explore director (docs/director.md). Not for the robot."""

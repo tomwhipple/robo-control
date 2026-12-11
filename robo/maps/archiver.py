@@ -63,7 +63,15 @@ def object_dict(o: pb.MapObject) -> dict:
     return {"id": o.id, "label": o.label, "confidence": round(o.confidence, 3), "x_m": round(o.x_m, 4),
             "y_m": round(o.y_m, 4), "size_x_m": round(o.size_x_m, 4), "size_y_m": round(o.size_y_m, 4),
             "yaw_rad": round(o.yaw_rad, 4), "height_m": round(o.height_m, 3), "keyframe_ids": list(o.keyframe_ids),
-            "first_seen_ns": o.first_seen_ns, "last_seen_ns": o.last_seen_ns}
+            "first_seen_ns": o.first_seen_ns, "last_seen_ns": o.last_seen_ns,
+            "operator_edited": o.operator_edited, "merged_from": list(o.merged_from)}
+
+
+def edit_dict(e: pb.ObjectEditRecord) -> dict:
+    """One line of the labeller's edit log (docs/labeller.md, operator edits), as a snapshot keeps it."""
+    return {"sender": e.sender, "edit_id": e.edit_id, "kind": pb.ObjectEditKind.Name(e.kind), "object_ids": list(e.object_ids),
+            "keyframe_ids": list(e.keyframe_ids), "undo_edit_id": e.undo_edit_id, "time_ns": e.time_ns, "undone": e.undone,
+            "result_ids": list(e.result_ids)}
 
 
 def rect_dict(r: pb.MapRect) -> dict:
@@ -84,6 +92,7 @@ class _Map:
         self.stations_revision = 0
         self.objects: list[dict] = []
         self.objects_revision = 0
+        self.object_edits: list[dict] = []     # the labeller's operator edit log (map/object_edits), kept with the snapshot
         self.labeller = ""
         self.off_limits: list[dict] = []
         self.trail: dict | None = None      # the newest MapTrail, as the snapshot's meta keeps it
@@ -101,6 +110,7 @@ class _Map:
     def signature(self) -> Any:
         return (self.mirror.revision, self.mirror.map_id, len(self.stations), self.stations_revision,
                 tuple((o["id"], o["label"], round(o["x_m"], 1), round(o["y_m"], 1)) for o in self.objects),
+                tuple((e["edit_id"], e["undone"]) for e in self.object_edits),
                 tuple(tuple(r.values()) for r in self.off_limits), self.began_at_home, self.name)
 
 
@@ -157,7 +167,7 @@ class Archiver:
                     self.counts["refused_names"] += 1
                     return
                 fn = {"map/tiles": self._on_tiles, "map/stations": self._on_stations, "map/objects": self._on_objects,
-                      "map/trail": self._on_trail,
+                      "map/object_edits": self._on_object_edits, "map/trail": self._on_trail,
                       "map/status": self._on_status, "pose": self._on_pose, "info": self._on_info,
                       "map/director": self._on_director}.get(topic)
                 if fn is not None:
@@ -231,6 +241,11 @@ class Archiver:
             mp.objects = [object_dict(o) for o in whole.objects]
             mp.objects_revision = whole.revision
             mp.labeller = whole.labeller
+
+    def _on_object_edits(self, r: _Robot, m: pb.ObjectEditLog, t: int) -> None:
+        mp = self._map(r, m.map_id, t)
+        if mp is not None:
+            mp.object_edits = [edit_dict(e) for e in m.edits]
 
     def _on_pose(self, r: _Robot, m: pb.PoseEstimate, t: int) -> None:
         r.pose = {**_pose(m.map_pose), "state": pb.PoseState.Name(m.state).removeprefix("POSE_"), "map_id": m.map_id,
@@ -470,7 +485,7 @@ class Archiver:
             "tile_cells": mp.mirror.tile_cells, "stale": mp.lagging, "imported": False,
             "run": run["run"] if run else None, "stats": stats, "stations": mp.stations, "edges": mp.edges,
             "stations_revision": mp.stations_revision, "objects": mp.objects, "objects_revision": mp.objects_revision,
-            "labeller": mp.labeller, "off_limits": mp.off_limits, "trail": mp.trail,
+            "object_edits": mp.object_edits, "labeller": mp.labeller, "off_limits": mp.off_limits, "trail": mp.trail,
             "home": {"began_at_home": mp.began_at_home, "evidence": mp.home_evidence},
             "pose": r.pose if r.pose and r.pose.get("map_id") == mp.map_id else None,
             "build": dict(r.info), "lab_session": sid,
