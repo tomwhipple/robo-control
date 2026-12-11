@@ -148,8 +148,11 @@ def _suffix(key: str) -> str:
 
 
 def _recorded():
-    dirs = sorted((p for p in SESSIONS.glob("*") if (p / "bus.mcap").exists()), key=lambda p: (p / "bus.mcap").stat().st_mtime,
-                  reverse=True)
+    # Only a finished recording: the lab's logger writes the newest session as the test reads it, and a half-written
+    # one holds a prefix of the poses (robo-control#155: the test failed on `1 > 20` when it was the newest).
+    done = {s.path for s in reader.list_sessions(SESSIONS) if s.finalized}
+    dirs = sorted((p for p in SESSIONS.glob("*") if (p / "bus.mcap").exists() and p in done),
+                  key=lambda p: (p / "bus.mcap").stat().st_mtime, reverse=True)
     for d in dirs[:4]:
         recs = [r for r in reader.iter_messages(d) if _suffix(r.key) in TYPES]
         for r in recs:

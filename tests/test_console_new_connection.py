@@ -21,6 +21,7 @@ from robo.console.window import ConsoleWindow
 from robo.robots import known_robots
 from robo.testing import mjpeg_source
 from robo.testing.fake_pad import FakePad, FakePadBackend
+from robo.testing.patience import HARD_WAIT_MS
 from robo.testing.wire import Wire, free_port
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -166,17 +167,19 @@ def test_entries_appear_and_disappear_live(qtbot, robots, cfg, listener):
     endpoint, sock = listener
     disc = FakeDiscovery()
     dlg = make_dialog(qtbot, robots, cfg, discovery=disc)
-    assert texts(dlg, nc.ROBOTS) == ["none found on the local network (multicast)"]
-    assert texts(dlg, nc.SIMS) == ["none running on this machine"]
+    # The first look has to finish before there is anything to see (it says "searching..." until then); how soon
+    # it does depends on the machine, so the test waits for the state, not for a moment (robo-control#155).
+    qtbot.waitUntil(lambda: texts(dlg, nc.ROBOTS) == ["none found on the local network (multicast)"]
+                    and texts(dlg, nc.SIMS) == ["none running on this machine"], timeout=HARD_WAIT_MS)
     disc.found = [nc.Discovered(NS, "rover", "diff_drive", "robot-a", [], True)]
     path = registry.write(registry.SIMS, sim_record(robots, endpoint), cfg)
     qtbot.waitUntil(lambda: keys(dlg, nc.ROBOTS) == [f"robot:{NS}/rover@robot-a"]
-                    and keys(dlg, nc.SIMS) == [f"sim:{os.getpid()}"], timeout=3000)
+                    and keys(dlg, nc.SIMS) == [f"sim:{os.getpid()}"], timeout=HARD_WAIT_MS)
     assert texts(dlg, nc.ROBOTS, 2) == ["simulated"]
     disc.found = []
     sock.close()                                                       # the simulator's endpoint goes away
     qtbot.waitUntil(lambda: texts(dlg, nc.ROBOTS) == ["none found on the local network (multicast)"]
-                    and texts(dlg, nc.SIMS) == ["none running on this machine"], timeout=3000)
+                    and texts(dlg, nc.SIMS) == ["none running on this machine"], timeout=HARD_WAIT_MS)
     assert not path.exists()                                           # a stale record is deleted
 
 

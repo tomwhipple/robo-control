@@ -15,6 +15,7 @@ import pytest
 
 import robo_v1_pb2 as pb
 from robo.controller import Controller
+from robo.testing.patience import HARD_WAIT_S
 from robo.testing.slam_fake import FakeMapper
 from robo.testing.wire import Wire
 
@@ -31,7 +32,7 @@ def wire(monkeypatch):
 @pytest.fixture
 def mapper(wire):
     m = FakeMapper(wire.bus(), wire.description, speed=6.0).start()
-    end = time.monotonic() + 15.0                # a command before the robot's ControlState reached it is refused
+    end = time.monotonic() + HARD_WAIT_S         # a command before the robot's ControlState reached it is refused
     while m.controller.control_state is None and time.monotonic() < end:
         time.sleep(0.05)
     assert m.controller.control_state is not None, "the fake mapper heard no ControlState"
@@ -70,7 +71,7 @@ class Tool:
                 return line
         raise AssertionError(f"no line with {text!r} in {self.seen}")
 
-    def finish(self, timeout: float = 30.0) -> tuple[int, str]:
+    def finish(self, timeout: float = HARD_WAIT_S * 2) -> tuple[int, str]:
         try:
             code = self.proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -82,7 +83,7 @@ class Tool:
         return code, "\n".join(self.seen)
 
 
-def wait(pred, timeout: float = 15.0, what: str = "") -> None:
+def wait(pred, timeout: float = HARD_WAIT_S, what: str = "") -> None:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if pred():
@@ -92,8 +93,16 @@ def wait(pred, timeout: float = 15.0, what: str = "") -> None:
 
 
 def test_explore_wait_follows_the_run_to_its_end_and_exits_0(wire, mapper):
+    # The run's first moment ("exploring, starting") is a few milliseconds at the fake's speed, and whether the tool
+    # sees it between two of its polls is a matter of how busy the machine is. The fake holds the run in that
+    # moment until the tool has printed it: the test waits for the line, not for a time (robo-control#155).
+    mapper.start_hold = threading.Event()
     tool = Tool(wire, "explore", "--wait", "--time-limit", "300", "--speed", "0.1")
-    code, out = tool.finish(60)
+    try:
+        tool.wait_line("exploring, starting", HARD_WAIT_S)
+    finally:
+        mapper.start_hold.set()
+    code, out = tool.finish(HARD_WAIT_S * 2)
     assert code == 0, out
     assert "accepted" in out and "exploring, starting" in out and "driving to a frontier" in out
     assert "END: done: nothing left to see" in out

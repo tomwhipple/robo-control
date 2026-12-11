@@ -57,6 +57,9 @@ def pytest_collection_modifyitems(config, items):
 def pytest_configure(config):
     # The run fails if a process it started outlives it (#66): robo.testing.procs, robo.testing.leakcheck.
     config.pluginmanager.import_plugin("robo.testing.leakcheck")
+    # Waits that are failure paths, not measurements: a gate beside other gates runs a test three or four
+    # times slower than alone (robo-control#155).
+    config.pluginmanager.import_plugin("robo.testing.patience")
     config.addinivalue_line("markers", "wander_sim: slow; the wander behaviour in the real simulated stack "
                                        "(make wander-test, which make prepush runs)")
     config.addinivalue_line("markers", "sim_parity: slow; a new rover simulator from the lab service is driven, seen and mapped "

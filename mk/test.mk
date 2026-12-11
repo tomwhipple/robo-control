@@ -1,5 +1,5 @@
 ##@ Tests: prepush runs host, pytest, wander-test and playback-test side by side; each runs alone
-.PHONY: test pytest host console-test robots-test launch-test wander-test playback-test parity-test prepush rover-built biped-built common-rules hooks
+.PHONY: flaky-check test pytest host console-test robots-test launch-test wander-test playback-test parity-test prepush rover-built biped-built common-rules hooks
 
 # pytest-xdist workers: a capped count, never `-n auto`. PYTEST_WORKERS=0 runs one process.
 # --dist loadgroup keeps each @pytest.mark.xdist_group on one worker. A venv without
@@ -49,6 +49,17 @@ PYTEST_ARGS ?= tests
 
 pytest: proto ## the Python tests (tests/) but the slow wander_sim ones: bus, controller and console rules on the wire, logger, crash reporting, launch; PYTEST_WORKERS=<n> sets the xdist workers (default 8, 0 = one process); PYTEST_ARGS="<files> -k <expr>" a subset
 	$(call run_pytest,$(ROVER_LOCK),-m 'not wander_sim and not playback_sim and not sim_parity' $(PYTEST_ARGS))
+
+# REPEAT=<n> PYTEST_ARGS="<test ids>": the tests n times, one process each time, and how many runs passed. For proving a
+# test holds under load (robo-control#155): start a synthetic load (tools/gate_load.py) beside it.
+REPEAT ?= 10
+MARKS ?= not wander_sim and not playback_sim and not sim_parity
+flaky-check: rover-built biped-built ## REPEAT=<n> PYTEST_ARGS="<test ids>": run those tests n times in one process each and count the passes (the load-sensitivity check of robo-control#155)
+	@pass=0; i=0; while [ $$i -lt $(REPEAT) ]; do i=$$((i+1)); \
+	  if $(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checkout $(CURDIR) --label $@ -- \
+	       $(PY) -m pytest -q -p no:xdist -p no:cacheprovider -m '$(MARKS)' $(PYTEST_ARGS) > build/flaky-run-$$i.log 2>&1; \
+	  then pass=$$((pass+1)); echo "run $$i: passed"; else echo "run $$i: FAILED (build/flaky-run-$$i.log)"; fi; done; \
+	echo "flaky-check: $$pass of $(REPEAT) passed"; [ $$pass = $(REPEAT) ]
 
 host: core ## core/'s C++ tests, under ASan/UBSan
 	ctest --test-dir $(CORE_BUILD) --output-on-failure
