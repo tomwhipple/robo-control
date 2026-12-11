@@ -73,7 +73,18 @@ for t in $first; do
   fi
 done
 
-printf '== gates: %s%s ==\n' "$*" "$([ "${PREPUSH_SERIAL:-0}" != 0 ] && echo ' (one at a time)')"
+# The path rule (tools/gate_plan.py, robo-control#155): a push of documents alone skips the simulator gates; the
+# steps above always ran. Anything unrecognised, an unreadable diff or PREPUSH_ALL=1 runs every gate. It says which
+# rule applied and what it skipped.
+if [ "${PREPUSH_ALL:-0}" != 0 ]; then
+  echo "gate plan: PREPUSH_ALL=1: every gate"
+elif planned=$(${PREPUSH_PYTHON:-python3} tools/gate_plan.py --base "${PREPUSH_BASE:-origin/main}" "$@" 2> "$dir/plan.txt") && [ -n "$planned" ]; then
+  sed 's/^/gate plan: /' "$dir/plan.txt"
+  set -- $planned
+else
+  echo "gate plan: could not be made: every gate"
+fi
+printf '== gates: %s%s ==\n' "$*""$([ "${PREPUSH_SERIAL:-0}" != 0 ] && echo ' (one at a time)')"
 # An interrupted gate stops each run_limited (its pid file), which stops what its command started; then the
 # gates' subshells, and waits for them, so nothing outlives the gate.
 stop_gates() {
