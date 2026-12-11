@@ -323,10 +323,14 @@ class MapControl:
         self._publish(cmd)
         return cmd
 
-    def confirm_pose(self) -> pb.MapCommand:
+    def confirm_pose(self, at_home: bool = False) -> pb.MapCommand:
         """Say the robot is where the map says (a continued map's pose was never checked; a person may have driven it by hand since:
-        the robot's own pose estimate now is the one vouched for). Refused while a run is on."""
+        the robot's own pose estimate now is the one vouched for). Refused while a run is on, and while the robot moves. The same word
+        finds a LOST pose again, with the robot standing still (rover-bot#46). at_home: the robot stands ON THE HOME MARKER, facing along
+        its centre line, and the map's origin is the marker: its pose becomes the origin (good to about 5 cm and 5 degrees)."""
         cmd = self._command(pb.MAP_COMMAND_CONFIRM_POSE)
+        if at_home:
+            cmd.at_home = True
         self._publish(cmd)
         return cmd
 
@@ -360,7 +364,8 @@ class MapControl:
 
     # -- what can be done now -------------------------------------------------------------------------
     def availability(self, *, online: bool, control: pb.ControlState | None, holds_control: bool,
-                     name: str = "", limits: pb.ExploreLimits | None = None, map_loaded: bool = True) -> Availability:
+                     name: str = "", limits: pb.ExploreLimits | None = None, map_loaded: bool = True,
+                     pose_lost: bool = False) -> Availability:
         """Which commands work. `control` is the robot's ControlState and `holds_control` whether this console holds
         it. Exploring is done by the robot as an agent, which takes control only when it is free: so this console
         must not hold it, and nobody else may. Stopping the run needs no control (the robot ends it and releases).
@@ -427,8 +432,11 @@ class MapControl:
             go_home = Can(True, "plan a way over the map to its origin, find the home marker and park on it")
         if exploring:
             confirm = Can(False, "stop exploring first")
-        elif not self.unverified:
+        elif not self.unverified and not pose_lost:
             confirm = Can(False, "the map's position is verified already")
+        elif not self.unverified:
+            confirm = Can(True, "the pose is LOST: with the robot standing still, say it is where the map says (tick 'on the home "
+                                "marker' when it stands on the triangle, facing along its centre line): the pose is found again")
         else:
             confirm = Can(True, "say the robot is where the map says it is (nothing has checked it since the map was continued): "
                                 "a start is then allowed")

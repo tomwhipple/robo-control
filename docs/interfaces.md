@@ -755,6 +755,12 @@ says: a continued map's pose is unverified until something checks it, and a star
 robot's own pose estimate at that moment is the one vouched for, so it covers a person having driven the robot by hand since the
 map was continued. The robot logs who sent it. Refused while a run is on (`BUSY`); on a map already verified it changes nothing
 and is accepted. A robot whose mapper does not know the kind refuses it as `REFUSAL_NOT_SUPPORTED`. `maprun confirm-pose` sends it.
+The same word finds a **LOST** pose again (rover-bot#46), with the robot standing still (a moving robot refuses it): the mapper sets
+the pose's covariance (an sd of 0.6 m and 0.3 rad, UNCERTAIN, not LOST) and a start is allowed. With `at_home` (8) set, as on
+`LOAD_MAP`, the robot stands ON THE HOME MARKER, facing along its centre line, on a map whose origin is the marker: its pose becomes
+the map's origin (good to about 5 cm and 5 degrees) whatever it was; a map that did not begin on the marker refuses it.
+`maprun confirm-pose --at-home` sends it. The Map tab shows **Confirm position** (with an "on the home marker" tick that is sent as
+`at_home`) while the pose is unverified or LOST.
 `MapStatus.map_unverified` (30, rover-bot#46) is set while the map's pose is unverified, and the Map tab shows its **Confirm
 position** button only then. A start of the mapper continues the newest cleanly saved map by itself, verified, when the first
 frame at rest agrees with the one saved with it; if the views differ it begins a new map and says why; a `LOAD_MAP` is checked the

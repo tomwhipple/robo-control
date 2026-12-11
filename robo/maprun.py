@@ -3,7 +3,7 @@
     python -m robo.maprun [--robot rover] [--connect HOST] explore [--box X0 Y0 X1 Y1] [--time-limit S]
                           [--speed MPS] [--director onboard|external] [--wait]
     python -m robo.maprun [--robot rover] [--connect HOST] home [--time-limit S] [--speed MPS] [--wait]
-    python -m robo.maprun stop | new-map | save NAME | load NAME [--at-home] | confirm-pose | off-limits [X0 Y0 X1 Y1 ...] | status
+    python -m robo.maprun stop | new-map | save NAME | load NAME [--at-home] | confirm-pose [--at-home] | off-limits [X0 Y0 X1 Y1 ...] | status
     python -m robo.maprun goal "TEXT" | hint "TEXT" | clear-goal      (to the explore director; docs/director.md)
     python -m robo.maprun explore --goal "TEXT" ...                    (the goal first, then the run, with the external director)
 
@@ -399,7 +399,11 @@ def _parser() -> argparse.ArgumentParser:
     ld.add_argument("--at-home", action="store_true",
                     help="the robot is ON THE HOME MARKER, facing along its centre line (switched off and set there): the map's pose "
                          "is its origin and counts as verified, whatever pose the map was saved with")
-    sub.add_parser("confirm-pose", help="say the robot is where the continued map says (ends 'unverified'; a person may have driven it by hand)")
+    cp = sub.add_parser("confirm-pose", help="say the robot is where the map says (ends 'unverified'; a person may have driven it by hand; "
+                                             "also finds a LOST pose again, with the robot standing still)")
+    cp.add_argument("--at-home", action="store_true",
+                    help="the robot stands ON THE HOME MARKER, facing along its centre line (a map that began on the marker): its pose "
+                         "becomes the map's origin, good to about 5 cm and 5 degrees, whatever pose the filter had")
     ol = sub.add_parser("off-limits", help="the rectangles the robot keeps out of, the whole list (none: clear it)")
     ol.add_argument("coords", nargs="*", type=float, metavar="X0 Y0 X1 Y1",
                     help="four numbers a rectangle, map frame, metres (corners in either order)")
@@ -487,7 +491,7 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
             if args.cmd == "load":
                 return run.plain(lambda: run.control.load_map(args.name, at_home=args.at_home))
             if args.cmd == "confirm-pose":
-                return run.plain(run.control.confirm_pose)
+                return run.plain(lambda: run.control.confirm_pose(at_home=args.at_home))
             if args.cmd == "off-limits":
                 return run.plain(lambda: run.control.set_off_limits(rects))
             return run.plain(lambda: run.control.save_map(args.name))
