@@ -252,6 +252,12 @@ def test_flags_in_the_order_they_matter():
     assert m.flags() == ["STUCK", "SLIP", "VISION_LOST", "ROCKY"]
 
 
+def test_tilted_flag_sits_after_stuck():
+    m = MapModel()
+    m.apply_pose(_pose(flags=["SLIP", "TILTED", "STUCK"]))
+    assert m.flags() == ["STUCK", "TILTED", "SLIP"]
+
+
 def test_a_pose_on_another_map_starts_it():
     m = MapModel()
     m.apply_tiles(tiles_msg(1, 0, [(0, 0, 1)], full=True)[0])

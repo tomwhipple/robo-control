@@ -34,7 +34,7 @@ from robo.controller import RobotDescription
 STALE_S = 2.0              # a pose older than this is shown as stale
 FULL_REQUEST_EVERY_S = 10.0
 MIN_SCALE, MAX_SCALE = 4.0, 3000.0     # pixels per metre
-FLAG_COLOURS = {"LOST": theme.BAD, "STUCK": theme.BAD, "SLIP": theme.WARN, "VISION_LOST": theme.WARN}
+FLAG_COLOURS = {"LOST": theme.BAD, "STUCK": theme.BAD, "TILTED": theme.BAD, "SLIP": theme.WARN, "VISION_LOST": theme.WARN}
 STATE_PILLS = {pb.POSE_TRACKING: ("TRACKING", theme.OK), pb.POSE_SLIPPING: ("SLIPPING", theme.WARN),
                pb.POSE_STUCK: ("STUCK", theme.BAD), pb.POSE_LOST: ("LOST", theme.BAD)}
 PATH_COLOUR = theme.INFO

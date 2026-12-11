@@ -24,7 +24,7 @@ LAYER_LABELS = {"occupancy": "occupancy", "surface_gain": "surface gain", "stuck
                 "off_limits": "off limits"}
 DEFAULT_LAYERS = frozenset({"occupancy", "stuck", "off_limits"})
 OFF_LIMITS_RGB = (217, 70, 239)    # the cells a person marked off limits (the rectangles are drawn in the same colour)
-FLAG_ORDER = ("LOST", "STUCK", "SLIP", "VISION_LOST")
+FLAG_ORDER = ("LOST", "STUCK", "TILTED", "SLIP", "VISION_LOST")
 GAIN_RANGE = (0.0, 0.6)      # m/s per volt, the ends of the surface-gain colour ramp
 OCC_FULL = 3.0               # log-odds at which a cell is drawn as sure
 OCC_EDGE_RGB = (238, 243, 250)   # the outline of an occupied region

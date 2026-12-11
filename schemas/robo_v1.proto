@@ -391,7 +391,8 @@ message PoseEstimate {
   map<string, float> surface_gains = 11;
   PoseState state = 12;           // the worst of `flags`: LOST, else STUCK, else SLIPPING, else TRACKING
   // Active conditions, stable codes: "STUCK", "SLIP", "VISION_LOST" (no usable camera: the wheels carry the pose),
-  // "LOST". A robot may add codes.
+  // "TILTED" (the body has left level by more than a few degrees for a moment: climbing onto or levered by something;
+  // the pose state stays as it is), "LOST". A robot may add codes.
   repeated string flags = 13;
   // Which measurements contributed to this estimate, from "wheels", "camera", "sonar", "imu", "tag"; the
   // docs write them joined: "camera+sonar+imu".
