@@ -56,19 +56,23 @@ class Simulator:
     sessions_dir: str = ""
     requester: str = ""
     simulated: bool = True
+    no_render: bool = False       # started without rendering: its twin makes no camera pictures
 
     @classmethod
     def from_pb(cls, m: pb.LabSimulator) -> "Simulator":
         return cls(id=m.id, robot_id=m.robot_id, name=m.name, namespace=m.namespace, endpoints=list(m.endpoints),
                    state=STATES.get(m.state, "unknown"), host=m.host, started_ns=m.started_ns,
                    description_commit=m.description_commit, run_dir=m.run_dir, sessions_dir=m.sessions_dir,
-                   requester=m.requester, simulated=m.simulated)
+                   requester=m.requester, simulated=m.simulated, no_render=m.no_render)
 
     def bus_env(self) -> dict[str, str]:
         """The bus environment of a console window on this simulator (docs/interfaces.md §1, "How a console
         window reaches its robot"): its namespace, scouting off, its adapter's endpoints. Every other
         ROBO_ZENOH_* of the opening process is dropped."""
-        return {"ROBO_NS": self.namespace, "ROBO_ZENOH_SCOUTING": "0", "ROBO_ZENOH_CONNECT": ",".join(self.endpoints)}
+        env = {"ROBO_NS": self.namespace, "ROBO_ZENOH_SCOUTING": "0", "ROBO_ZENOH_CONNECT": ",".join(self.endpoints)}
+        if self.no_render:      # the window says why its camera panes are empty (robo/console/camera_why.py)
+            env["ROBO_SIM_NO_RENDER"] = "1"
+        return env
 
     def as_dict(self) -> dict:
         return dict(self.__dict__)

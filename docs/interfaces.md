@@ -281,6 +281,7 @@ A robot's repo sits beside this one (`../<repo>`; `ROBO_ROBOT_PATH_<ID>` overrid
   "sensors":   [ {"name": "range", "unit": "cm", "min": 0, "max": 400, "warn_below": 80}, ... ],
   "power":     {"nominal_v": 11.1, "min_v": 10.5, "max_v": 12.6},
   "geometry":  { ... kind-specific, for the schematic ... },
+  "mapper":    true,                // optional: the robot has a mapper (§10), so its console always has the Map tab
   "model":     "sim/rover.xml",     // MuJoCo model, relative to the repo
   "launch": {
     "sim":  [ {"name": "twin", "cmd": ["..."]}, {"name": "adapter", "cmd": ["..."]} ],
@@ -293,6 +294,11 @@ In `launch` commands, `{repo}` is the robot repo, `{build}` the launching checko
 (`ROBO_CONTROL_BUILD` above, which each process also gets in its environment), `{python}` the console's
 interpreter, `{run_dir}` a per-run scratch directory, and `{port:<name>}` a free TCP port chosen per run
 (the same name gives the same port in every command), `{home:<channel>}` the channel's value in `home`.
+
+`mapper` (optional, true or false) says whether the robot has a mapper that answers §10. A console shows the Map tab
+from the start for a robot that has one, and says what the tab waits for ("no mapper heard", "mapper up, no map yet");
+for a robot without one the tab appears only when a pose or a map arrives. A description that says nothing has a
+mapper when its `kind` is `diff_drive`.
 
 Every robot has a HOME state ([requirements](../requirements.md), Safety and authority), so every
 description has `home`. A position-like channel missing from it homes to its `default`.
@@ -470,7 +476,9 @@ Discovery), which work over a VPN such as Tailscale or where multicast is droppe
   on a free port, and the rest of its stack does too, so a console that links to the adapter links to the
   others through gossip (peers do not relay).
 - It is listed as running only once its adapter's `Info` has said `simulated`; a stack whose adapter says
-  otherwise is stopped and the start fails. `LabSimulator.simulated` is always true.
+  otherwise is stopped and the start fails. `LabSimulator.simulated` is always true. `LabSimulator.no_render` is true
+  when the simulator was started without rendering (`--extra twin=--no-render`): its twin makes no camera pictures, and
+  the console's camera panes say so. (A local simulator's registry record, `robo/registry.py`, says the same.)
 - Its `id` is `<robot>-sim<k>` (`rover-sim1`), unique among the service's simulators while it runs.
 
 **Limits.** At most `max_running` simulators at once (3 on the lab server; a starting one counts); one start

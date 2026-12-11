@@ -71,7 +71,7 @@ class MjpegReader(QObject):
             except Exception as err:
                 if self._stop.is_set():
                     return
-                self._emit_status(f"no signal ({type(err).__name__}), retrying")
+                self._emit_status(f"no signal ({self._kind(err)}), retrying")
             finally:
                 if self._resp is not None:
                     try:
@@ -80,6 +80,14 @@ class MjpegReader(QObject):
                         pass
                     self._resp = None
             self._stop.wait(RECONNECT_S)
+
+    @staticmethod
+    def _kind(err: Exception) -> str:
+        """What went wrong, in a word: a refused connection says there is no camera service at that address."""
+        cause = getattr(err, "reason", err)
+        if isinstance(cause, ConnectionRefusedError):
+            return "connection refused"
+        return type(err).__name__
 
     def _read_parts(self, resp, boundary: str | None) -> None:
         marker = b"--" + boundary.encode() if boundary else None
@@ -148,6 +156,7 @@ class CameraView(QWidget):
         self.image: QImage | None = None
         self.capture_t = 0.0
         self.status = "no stream"
+        self.reason = ""        # why there is no picture, when the window can know (camera_why.py)
         self.overlay = ""
         self.overlay_colour = theme.TEXT
         self.compact = False
@@ -220,6 +229,12 @@ class CameraView(QWidget):
     def age_s(self) -> float | None:
         return None if self.image is None else max(0.0, time.time() - self.capture_t)
 
+    def set_reason(self, text: str) -> None:
+        """Why there is no picture (shown under the status while there is none)."""
+        if text != self.reason:
+            self.reason = text
+            self.update()
+
     def set_overlay(self, text: str, colour: str) -> None:
         if (text, colour) != (self.overlay, self.overlay_colour):
             self.overlay, self.overlay_colour = text, colour
@@ -243,7 +258,9 @@ class CameraView(QWidget):
             f.setPixelSize(13)
             p.setFont(f)
             p.setPen(theme.qc(theme.MUTED))
-            p.drawText(r, Qt.AlignmentFlag.AlignCenter, f"{self.name}\n{self.status}")
+            lines = f"{self.name}\n{self.status}" + (f"\n{self.reason}" if self.reason else "")
+            flags = Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value
+            p.drawText(r.adjusted(8, 0, -8, 0), flags, lines)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         f.setPixelSize(11 if self.compact else 12)
         f.setBold(True)

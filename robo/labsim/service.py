@@ -107,6 +107,7 @@ class Sim:
     state: int = pb.LAB_SIM_STARTING
     endpoints: list[str] = field(default_factory=list)
     description_commit: str = ""
+    no_render: bool = False
     proc: subprocess.Popen | None = None
     stop_requested: bool = False
     gone: threading.Event = field(default_factory=threading.Event)
@@ -115,7 +116,8 @@ class Sim:
         return pb.LabSimulator(id=self.id, robot_id=self.robot_id, name=self.name, namespace=self.namespace,
                                endpoints=self.endpoints, state=self.state, simulated=True,
                                started_ns=self.started_ns, host=host, description_commit=self.description_commit,
-                               run_dir=str(self.run_dir), sessions_dir=self.sessions_dir, requester=self.requester)
+                               run_dir=str(self.run_dir), sessions_dir=self.sessions_dir, requester=self.requester,
+                               no_render=self.no_render)
 
 
 class Service:
@@ -132,6 +134,9 @@ class Service:
         self.build = build
         self.logger = logger
         self.extra = list(extra or [])
+        # A twin told not to render makes no camera pictures: every simulator says so (LabSimulator.no_render)
+        self.no_render = any(name == "twin" and "--no-render" in shlex.split(rest)
+                             for name, _, rest in (e.partition("=") for e in self.extra))
         self.run_root = run_root
         self.sessions_root = sessions_root if sessions_root is not None else Path.home() / "lab-sessions"
         self.start_timeout_s = start_timeout_s
@@ -226,7 +231,7 @@ class Service:
                       run_dir=Path(tempfile.mkdtemp(prefix=f"labsim-{robot_id}-sim{k}-",
                                                     dir=str(self.run_root) if self.run_root else None)),
                       sessions_dir=str(self.sessions_root / ns) if self.logger else "",
-                      requester=requester, started_ns=time.time_ns())
+                      requester=requester, started_ns=time.time_ns(), no_render=self.no_render)
             self._sims[sim.id] = sim
         self._changed.set()
         return sim

@@ -383,6 +383,9 @@ class MapCanvas(QWidget):
         self.selected = 0
         self.hovered = 0
         self.simulated = False
+        # What the empty picture says it waits for: "no mapper heard" until the mapper's status arrives, then "mapper up, no map yet"
+        # (the Map tab sets it, MapTab._refresh_waiting)
+        self.waiting = "no mapper heard"
         self._press: QPointF | None = None
         self._dragged = False
         self.marking = False
@@ -601,7 +604,7 @@ class MapCanvas(QWidget):
         self._compass(p)
         if self.model.pose is None and not self.model.tiles:
             p.setPen(theme.qc(theme.MUTED))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "waiting for the robot's pose and map")
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.waiting)
         p.end()
 
     def _grid(self, p: QPainter) -> None:
@@ -2037,7 +2040,18 @@ class MapTab(QWidget):
             lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m = box
         return lim, mapcontrol.limits_problem(lim)
 
+    def waiting_text(self) -> str:
+        """What the empty picture waits for: the mapper itself, or its first pose and map."""
+        return "mapper up, no map yet" if self.control.present() else "no mapper heard"
+
+    def _refresh_waiting(self) -> None:
+        text = self.waiting_text()
+        if text != self.canvas.waiting:
+            self.canvas.waiting = text
+            self.canvas.update()
+
     def _refresh_mapper(self) -> None:
+        self._refresh_waiting()
         online, control, holds = self._ctx
         limits, problem = self._limits()
         pose = self.model.pose

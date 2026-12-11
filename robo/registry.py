@@ -38,6 +38,7 @@ class SimRecord:
     run_dir: str
     started: float         # time.time()
     description: str       # the robot.json the stack was started from
+    no_render: bool = False   # started without rendering (`--extra twin=--no-render`): the twin makes no camera pictures
     path: Path | None = field(default=None, compare=False, repr=False)
 
 
