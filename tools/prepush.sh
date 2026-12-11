@@ -12,7 +12,8 @@
 # worker that dies of a segfault leaves the pytest parent waiting for ever (robo-control#103), and that
 # must be a failure with a log, not a wait. The limits are several times a gate's usual time (host: about
 # 1 min, pytest 1 min alone and up to 4 times that beside other gates, wander-test 2 min, playback-test 1 min):
-# pytest 900 s and, because a slow run is not a hung one, 180 s without a line of output (PREPUSH_PYTEST_IDLE);
+# pytest 900 s and, because a slow run is not a hung one, 180 s without a line of output (PREPUSH_PYTEST_IDLE;
+# measured under load, pytest's log was never silent for more than 5 s and the slowest test took 30 s: robo-control#155);
 # wander-test 600 s, playback-test 300 s, host and any other gate 900 s. PREPUSH_LIMIT=<s>
 # sets one limit for all of them; PREPUSH_GRACE (default 10 s) is the wait between SIGTERM and SIGKILL.
 # Exit status 1 if anything failed.

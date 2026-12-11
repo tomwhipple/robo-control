@@ -110,6 +110,24 @@ def stack(run_dir: Path, sessions: Path | None):
         procs.stop(launcher, signal.SIGTERM, 30)   # not SIGINT: see robo/testing/procs.py
 
 
+def wait_link(ns: str, endpoint: str) -> None:
+    """Returns once the robot's State says IDLE: the adapter has the firmware's link. The twin's pose file and the
+    simulator's registry record come first; on a busy machine the link comes seconds later, and a replay started
+    in between found NO_LINK for its whole 5 s patience and gave up (robo-control#155)."""
+    prior = os.environ.get("ROBO_NS")
+    os.environ["ROBO_NS"] = ns
+    b = busmod.Bus(connect=[endpoint], scouting=False, listen=["tcp/127.0.0.1:0"])
+    try:
+        c = Controller(b, RobotDescription.load(ROVER / "robo" / "robot.json"), role=pb.ROLE_AGENT, label="link-check")
+        wait(lambda: c.state is not None and c.state.mode == "IDLE", 90, "the robot's link (an IDLE State)")
+    finally:
+        b.close()
+        if prior is None:
+            os.environ.pop("ROBO_NS", None)
+        else:
+            os.environ["ROBO_NS"] = prior
+
+
 def drive(ns: str, endpoint: str, run_dir: Path) -> list[list[float]]:
     """The scripted drive as an agent-role controller; returns the pose samples [t, x, y, yaw_deg],
     t from the first Intent."""
@@ -164,9 +182,11 @@ def test_a_driven_session_replayed_into_a_fresh_twin_reproduces_the_path(tmp_pat
 
     report_dir = Path(os.environ["PLAYBACK_REPORTS"]) if os.environ.get("PLAYBACK_REPORTS") else tmp_path / "report"
     with stack(tmp_path / "b", None) as (ns, endpoint, env):
+        wait_link(ns, endpoint)
         env = {k: v for k, v in env.items() if k != "ROBO_NS"}
         out = procs.run(
             [sys.executable, "-m", "robo.playback", str(session.path), "--pose-file", str(tmp_path / "b" / "pose.json"),
+             "--wait-limit", "30",          # patience for a stall of the link, which a starved twin can cause; a failure path
              "--recorded-path", str(tmp_path / "recorded_path.json"), "--report-dir", str(report_dir)],
             env=env, cwd=launch.CHECKOUT, capture_output=True, text=True, timeout=120)
     print("\n" + out.stdout + out.stderr)

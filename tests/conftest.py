@@ -11,6 +11,20 @@ import tempfile
 
 import pytest
 
+# One thread per numeric library in each test process (robo-control#155). Every xdist worker and every process a
+# test starts otherwise opens a pool as wide as the machine (32 threads on the lab server: OpenBLAS, OpenCV),
+# whose threads spin while they wait: a worker measured 159 threads, and the suite burned 1845 CPU seconds
+# where one thread per worker would do it in a third of that. Eight workers already fill their share of the
+# machine; wider pools only take cores from the other workers and from the other gates. Set before numpy is imported.
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+             "VECLIB_MAXIMUM_THREADS", "OPENCV_FOR_THREADS_NUM"):
+    os.environ.setdefault(_var, "1")
+try:
+    import cv2
+    cv2.setNumThreads(1)
+except ImportError:
+    pass
+
 _scratch = tempfile.mkdtemp(prefix="robo-pytest-")
 os.environ.setdefault("ROBO_CONFIG_DIR", os.path.join(_scratch, "config"))
 os.environ.setdefault("ROBO_CRASH_DIR", os.path.join(_scratch, "crashes"))
@@ -39,11 +53,16 @@ def pytest_unconfigure(config):
 # Test modules whose tests cannot run on two workers at once, by module name. Everything else is
 # isolated per test (tmp_path, a private bus namespace on a loopback port of the worker's slice).
 # With one process (PYTEST_WORKERS=0) the groups change nothing.
-# The modules that start the rover's whole simulated stack take turns, so pytest adds one stack at a time
-# to the load prepush already carries (wander-test and playback-test run theirs alongside).
-XDIST_GROUPS: dict[str, str] = {"test_launch": "sim_stack", "test_launch_biped": "sim_stack",
-                                "test_console_cli_biped": "sim_stack",
-                                "test_agent_sim": "sim_stack", "test_labsim": "sim_stack"}
+# The modules that start a whole simulated stack (real-time processes: twin, roverd, launcher) are held to at most
+# SIM_STACK_LANES at once, by putting them in that many groups, each of which runs on one worker; so pytest adds
+# two stacks to the load prepush already carries (wander-test, playback-test and parity-test run theirs alongside),
+# however many workers the pure-unit tests have. One lane took 105 s of the suite's 109 (robo-control#155); the
+# modules are split so that the two lanes are about as long. Measured on the lab server, alone.
+SIM_STACK_LANES = 2
+XDIST_GROUPS: dict[str, str] = {"test_labsim": "sim_stack_1", "test_launch": "sim_stack_2",
+                                "test_launch_biped": "sim_stack_2", "test_console_cli_biped": "sim_stack_2",
+                                "test_agent_sim": "sim_stack_2"}
+assert len(set(XDIST_GROUPS.values())) <= SIM_STACK_LANES
 
 
 # tryfirst: xdist's own modifyitems hook reads the xdist_group markers to tag each nodeid

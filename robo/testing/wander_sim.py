@@ -147,9 +147,15 @@ def read_pose(run_dir: Path) -> dict | None:
 
 
 def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wander_args: list[str] = (),
-        twin_args: list[str] = (), build: bool = False,
+        twin_args: list[str] = (), build: bool = False, sim_time: bool = False,
         during: Callable[[busmod.Bus, str, float, "WanderRun"], None] | None = None) -> WanderRun:
     """Start the stack at `start` (x, y, yaw_deg), run the wander for `duration` s, return the record.
+    `sim_time`: `duration` is seconds of the twin's own clock (the `t` of its pose file), not of the wall's. The
+    twin gives up simulated time it cannot keep up with (its max catch-up), so on a machine busy with other work
+    a wall-clock minute holds less driving than on a quiet one, and a bound on the path that is right alone fails
+    (robo-control#155: 1.6 m in 120 s against 2.5 m, three runs in three under starvation). The run then ends with
+    a SIGTERM to the wander (motion zero, HOME, RELEASE, as at the end of `--for`) once the twin has run `duration`
+    s, within a wall limit of four times that.
     `during(bus, namespace, elapsed_s, record)` is called about 10 times a second while it runs."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -196,19 +202,27 @@ def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wa
         wenv = launch.stack_env(dict(clean, ROBO_CONFIG_DIR=str(cfg)))
         wenv.pop("ROBO_NS", None)
         wander = procs.popen(
-            [sys.executable, "-m", "robo.autonomy.wander", "--robot", "rover", "--for", f"{duration:g}",
+            [sys.executable, "-m", "robo.autonomy.wander", "--robot", "rover", "--for",
+             f"{duration * 4 + 60 if sim_time else duration:g}",
              "--summary", str(summary), "--trace", str(run_dir / "trace.jsonl"), *wander_args],
             env=wenv, cwd=launch.CHECKOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         out: list[str] = []
         reader = threading.Thread(target=lambda: out.extend(wander.stdout), daemon=True)
         reader.start()
         t0 = time.monotonic()
-        deadline = t0 + duration + 45
+        deadline = t0 + (duration * 4 + 105 if sim_time else duration + 45)
+        sim0: float | None = None
+        ended = False
         while wander.poll() is None and time.monotonic() < deadline:
             p = read_pose(run_dir)
             if p is not None:
                 rec.path.append((time.monotonic() - t0, p["x"], p["y"], p["yaw_deg"]))
                 rec.wall.append(time.time())
+                if sim_time and "t" in p:
+                    sim0 = p["t"] if sim0 is None else sim0
+                    if not ended and p["t"] - sim0 >= duration:
+                        ended = True
+                        wander.send_signal(signal.SIGTERM)       # "SIGTERM received": HOME, RELEASE, exit 0
             if during is not None:
                 during(b, ns, time.monotonic() - t0, rec)
             c = last.get("control")

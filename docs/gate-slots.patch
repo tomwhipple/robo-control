@@ -1,0 +1,74 @@
+Gate slots on their own CPUs, and three of them (robo-control#155, docs/gate-cost.md).
+
+Apply:  cd ~/code/claude-runs && patch -p1 < <this file>      (check first: patch --dry-run -p1 < <this file>)
+Undo:   ROBO_GATE_PIN=0 ROBO_GATE_SLOTS=2 in the environment of the gates, or patch -R.
+
+--- a/bin/robo-gate
++++ b/bin/robo-gate
+@@ -30,9 +30,10 @@
+-# Two gates at a time (ROBO_GATE_SLOTS=n: n). Each robo-control checkout builds the rover's roverd into a
++# Three gates at a time (ROBO_GATE_SLOTS=n: n; each on CPUs of its own, see below). Each robo-control checkout builds the rover's roverd into a
+ # directory of its own, and the rover clone (~/code/rover-cam -> rover-bot) renames what it shares into
+ # place (robo-control#67), so two worktrees' gates no longer take turns on it; a branch older than #67
+ # still takes turns, under its robot_lock. More at once would crowd the night's training. A slot is a
+ # flock on /tmp/robo-gate.lock (the one older copies of this script take) or /tmp/robo-gate.lock.<n>.
+-slots=${ROBO_GATE_SLOTS:-2}
++slots=${ROBO_GATE_SLOTS:-3}
++full_slots=$slots
+ # Light targets (no simulator, no test run: generated code, linters) take a slot of their own pool, so a one-second
+ # `proto` or a three-minute `tidy` does not wait 20 minutes behind two full gates (2026-12-11: it did).
+ base=/tmp/robo-gate.lock
+@@ -57,5 +58,19 @@
+ done
+ touch "$STAMP"
+ cd "$dir"
+-exec unshare -rn sh -c 'ip link set lo up && ip link set lo multicast on && ip route add 224.0.0.0/4 dev lo &&
++# Each gate runs on CPUs of its own (robo-control#155, docs/gate-cost.md): a full slot n on ROBO_GATE_CORES physical
++# cores (both threads of each), the light pool on ROBO_GATE_LIGHT_CORES, laid out one after the other. CPU i and
++# i+half are one core's two threads (checked below). Nothing else on the machine is confined: it may use any CPU.
++# ROBO_GATE_PIN=0 turns this off; a slot that does not fit (more slots than cores) runs unpinned.
++pin=
++half=$(( $(nproc --all) / 2 ))
++if [ "${ROBO_GATE_PIN:-1}" = 1 ] && command -v taskset >/dev/null 2>&1 &&
++   [ "$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list 2>/dev/null)" = "0,$half" ]; then
++  if [ "$light" = 1 ]; then lo=$((full_slots * ${ROBO_GATE_CORES:-4})); w=${ROBO_GATE_LIGHT_CORES:-4}
++  else lo=$(((n - 1) * ${ROBO_GATE_CORES:-4})); w=${ROBO_GATE_CORES:-4}; fi
++  hi=$((lo + w - 1))
++  [ "$hi" -lt "$half" ] && pin="taskset -c $lo-$hi,$((lo + half))-$((hi + half))"
++fi
++echo "robo-gate: CPUs ${pin:-unpinned}" >&2
++exec $pin unshare -rn sh -c 'ip link set lo up && ip link set lo multicast on && ip route add 224.0.0.0/4 dev lo &&
+   exec unshare -U --map-user='"$uid"' --map-group='"$gid"' make "$@"' sh "$@"
+--- a/bin/rover-gate
++++ b/bin/rover-gate
+@@ -18,7 +18,8 @@
+ export CI=1 QT_QPA_PLATFORM=offscreen JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES=
+ export ROBO_CONTROL_DIR=${ROBO_CONTROL_DIR:-/home/claw/code/robo-control}
+ uid=$(id -u) gid=$(id -g)
+-slots=${ROBO_GATE_SLOTS:-2}
++slots=${ROBO_GATE_SLOTS:-3}
++full_slots=$slots
+ # Light targets (no simulator, no test run: linters) take a slot of their own pool, shared with robo-gate's, so a
+ # three-minute `tidy` does not wait 20 minutes behind two full gates (2026-12-11: it did).
+ base=/tmp/robo-gate.lock
+@@ -42,5 +43,19 @@
+   sleep 5
+ done
+ cd "$dir"
+-exec unshare -rn sh -c 'ip link set lo up && ip link set lo multicast on && ip route add 224.0.0.0/4 dev lo &&
++# Each gate runs on CPUs of its own (robo-control#155, docs/gate-cost.md): a full slot n on ROBO_GATE_CORES physical
++# cores (both threads of each), the light pool on ROBO_GATE_LIGHT_CORES, laid out one after the other. CPU i and
++# i+half are one core's two threads (checked below). Nothing else on the machine is confined: it may use any CPU.
++# ROBO_GATE_PIN=0 turns this off; a slot that does not fit (more slots than cores) runs unpinned.
++pin=
++half=$(( $(nproc --all) / 2 ))
++if [ "${ROBO_GATE_PIN:-1}" = 1 ] && command -v taskset >/dev/null 2>&1 &&
++   [ "$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list 2>/dev/null)" = "0,$half" ]; then
++  if [ "$light" = 1 ]; then lo=$((full_slots * ${ROBO_GATE_CORES:-4})); w=${ROBO_GATE_LIGHT_CORES:-4}
++  else lo=$(((n - 1) * ${ROBO_GATE_CORES:-4})); w=${ROBO_GATE_CORES:-4}; fi
++  hi=$((lo + w - 1))
++  [ "$hi" -lt "$half" ] && pin="taskset -c $lo-$hi,$((lo + half))-$((hi + half))"
++fi
++echo "rover-gate: CPUs ${pin:-unpinned}" >&2
++exec $pin unshare -rn sh -c 'ip link set lo up && ip link set lo multicast on && ip route add 224.0.0.0/4 dev lo &&
+   exec unshare -U --map-user='"$uid"' --map-group='"$gid"' make "$@"' sh "$@"

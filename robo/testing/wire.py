@@ -20,8 +20,8 @@ def free_port() -> int:
     the bind; otherwise the kernel picks one."""
     w = os.environ.get("PYTEST_XDIST_WORKER", "")
     if w.startswith("gw") and w[2:].isdigit():
-        width = 12000 // 16
-        lo = 20000 + (int(w[2:]) % 16) * width
+        width = 12000 // 32
+        lo = 20000 + (int(w[2:]) % 32) * width
         for _ in range(200):
             port = random.randrange(lo, lo + width)
             with socket.socket() as s:

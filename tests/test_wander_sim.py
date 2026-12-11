@@ -81,7 +81,10 @@ def test_wander_in_the_twin(pose, tmp_path, request):
     room = Room.from_model(ROVER / "sim" / "rover.xml")
     plots = os.environ.get("WANDER_PLOTS")
     run_dir = Path(plots) / f"wander_run_{pose}" if plots else tmp_path / "run"   # trace.jsonl, path.json, logs
-    rec = run(start, DURATION_S, run_dir, wander_args=extra)
+    # DURATION_S of the twin's clock, not the wall's: on a busy machine the twin falls behind the wall (it gives up
+    # time it cannot keep up with), and 120 wall seconds then hold too little driving for the bounds below
+    # (robo-control#155). Alone the two are the same.
+    rec = run(start, DURATION_S, run_dir, wander_args=extra, sim_time=True)
     png = Path(plots) / f"wander_path_{pose}.png" if plots else None
     m = report(rec, room, png, f"wander, {pose}{' ' + ' '.join(extra) if extra else ''}")
     hidden = [b.name for b in room.obstacles if not room.visible(b)]

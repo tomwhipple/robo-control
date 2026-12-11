@@ -10,7 +10,7 @@
 ## ARGS="..."   more arguments for the program behind the target (console, cameras, console-fake, logger, labeller, director)
 ## DEMO=1       console-fake: add the demo agent
 ## SESSIONS=dir where logger writes and history reads session directories (default ~/robo-sessions)
-## PYTEST_WORKERS=n  pytest-xdist workers for pytest, console-test, launch-test (default 8, a capped count; 0 = one process)
+## PYTEST_WORKERS=n  pytest-xdist workers for pytest, console-test, launch-test (default one per CPU nproc says, 4 to 16; 0 = one process)
 ## WANDER_PLOTS=dir wander-test: keep a PNG of each simulated path there
 ## PREPUSH_SERIAL=1  prepush: run the gates one at a time, not side by side
 ## MODEL=name PROMPT="..." BASE_URL=url  agent-chat: the model, what it should do, its OpenAI-compatible endpoint (default Ollama here)
