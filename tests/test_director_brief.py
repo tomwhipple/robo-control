@@ -38,7 +38,7 @@ def test_the_contract_keys_types_delivery_and_numbers(monkeypatch):
     assert nums(pb.ExploreCandidate) == dict(id=1, x_m=2, y_m=3, size_m=4, path_m=5, reachable=6, tries=7, stops=8, own_choice=9,
                                            unknown_m2=10)
     assert nums(pb.ExploreCandidates) == dict(header=1, map_id=2, decision_id=3, wait_s=4, pose=5, explore_time_s=6, path_m=7,
-                                              limits=8, candidates=9)
+                                              limits=8, candidates=9, for_information=10)
     assert nums(pb.ExploreChoice) == dict(header=1, director=2, decision_id=3, candidate_id=4, end=5, reason=6, took_s=7, map_id=8)
     assert nums(pb.ExploreLimits)["director"] == 8 and nums(pb.MapStatus)["last_choice_source"] == 23
     assert (pb.DIRECTOR_UNSPECIFIED, pb.DIRECTOR_ONBOARD, pb.DIRECTOR_EXTERNAL) == (0, 1, 2)
