@@ -241,8 +241,22 @@ without a history (`--no-history`) every edit is refused.
 The edits are in `<state dir>/<map>/edits.jsonl` (append-only; an undo is a line of its own), and **each is a
 hand-checked pair for the ground truth**: `verdicts.jsonl` gets S (combine: the refs of the combined objects) or D
 (separate: the refs of the two parts) with the sender, edit id and time; an undo appends a line that withdraws its edit.
-The refs are those of `tests/data/consolidation`, so the lines can be added to that fixture. Not done: the map archive
-(`robo.maps`) does not yet keep the edits with the map's objects.
+The refs are those of `tests/data/consolidation`, so the lines can be added to that fixture. The map archive
+(`robo.maps`) follows `map/object_edits` and keeps the log in each snapshot's meta (`object_edits`, one dict per record;
+`robo.maps compare` ignores it), and the objects there carry `operator_edited` and `merged_from`.
+
+**The console** (Map tab, `robo/console/objectedits.py`, [console.md](console.md#editing-the-objects)) is the operator's end:
+it selects, sends the `ObjectEdit`, waits for the ack with every edit action off, and shows what the labeller publishes. It
+never changes an object itself.
+
+**What a rebuild costs.** `_rebuild` replays every keyframe of the history through `Store.add_keyframe` and runs a
+consolidation pass, under the service lock. On the held-out map (150 keyframes with 628 crops, the fixture holds no more of
+it) it took 5.3 s of wall time, 4.4 to 5.0 s of it in `History.restore`, which reads each crop's JPEG again and extracts
+its features (1.7 s) and matches them against the objects held (homographies, 1.8 s); consolidation took 0.9 s. The machine
+was loaded (load average 40 to 56), so a quiet one is faster; 246 keyframes would take about 9 s by proportion (not
+measured). While it runs the worker thread labels nothing (an edit is handled on it, as before), and everything else that
+takes the lock waits: the bus callback that feeds the labeller's copy of the tiles, a second edit arriving, `status()` and the
+30 s publication of the objects.
 
 ## Clutter, the driven line, and what the map contradicts
 

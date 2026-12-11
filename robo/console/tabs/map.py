@@ -15,8 +15,8 @@ import time
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QStringListModel, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QBrush, QFont, QFontMetrics, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF,
-                         QTransform)
-from PyQt6.QtWidgets import (QToolTip, QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+                         QTransform, QAction, QKeySequence)
+from PyQt6.QtWidgets import (QMenu, QToolTip,QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
                              QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
@@ -25,6 +25,7 @@ from robo.frontiers import Frontier, FrontierBoard
 from robo.console import theme
 from robo.console.camera import CameraView
 from robo.console.keyframe_images import KeyframeImages, mirror_address
+from robo.console.objectedits import EditClient, EditsPanel, SeparateDialog
 from robo.console.settings import Settings
 from robo.console.mapmodel import (DEFAULT_LAYERS, DEFAULT_VIEW_RANGE_M, FLAG_ORDER, LAYER_LABELS, LAYERS, OFF_LIMITS_RGB,
                                    MapModel, ObjectView, TileKey, Wedge)
@@ -39,6 +40,8 @@ STATE_PILLS = {pb.POSE_TRACKING: ("TRACKING", theme.OK), pb.POSE_SLIPPING: ("SLI
                pb.POSE_STUCK: ("STUCK", theme.BAD), pb.POSE_LOST: ("LOST", theme.BAD)}
 PATH_COLOUR = theme.INFO
 OBJECT_COLOUR = "#f59e0b"
+ADD_MODIFIERS = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier     # Ctrl (⌘ on macOS: Qt swaps them)
+SELECTION_COLOUR = "#38bdf8"      # the objects of the selection (Ctrl+click, Shift+drag), and the ones an operator edited
 LAB_COLOUR = theme.HOME
 EXPLORE_BOX_COLOUR = "#38bdf8"
 WEDGE_COLOUR = "#a3e635"       # the camera's field of view
@@ -356,6 +359,8 @@ class MapCanvas(QWidget):
     object_hovered = pyqtSignal(int, QPointF)   # the MapObject id under the mouse (0: none) and where the mouse is
     rect_marked = pyqtSignal(object)          # (x0, y0, x1, y1) in the map frame: a rectangle dragged in marking mode
     frontier_clicked = pyqtSignal(int)        # a frontier's number (0: a click that is not on one)
+    selection_changed = pyqtSignal()          # the set of selected objects (`selection`) changed
+    context_requested = pyqtSignal(object)    # a right click: where on the screen (a QPoint), for the edit menu
 
     def __init__(self, model: MapModel, body_radius_m: float, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -380,7 +385,9 @@ class MapCanvas(QWidget):
         self.cone = None
         self.wedge: Wedge | None = None        # the camera's field of view
         self.selected_station = 0
-        self.selected = 0
+        self.selected = 0                      # the object last clicked (its picture and text are shown)
+        self.selection: set[int] = set()       # every selected object: Ctrl+click adds or removes, Shift+drag a rubber band
+        self._band: tuple[QPointF, QPointF] | None = None
         self.hovered = 0
         self.simulated = False
         # What the empty picture says it waits for: "no mapper heard" until the mapper's status arrives, then "mapper up, no map yet"
@@ -508,6 +515,8 @@ class MapCanvas(QWidget):
             if self.marking:
                 self._mark_from = self.to_map(ev.position())
                 self.mark_preview = None
+            elif ev.modifiers() & Qt.KeyboardModifier.ShiftModifier:      # Shift+drag: a rubber band (a plain drag pans)
+                self._band = (ev.position(), ev.position())
         elif ev.button() == Qt.MouseButton.RightButton and self._mark_from is not None:
             self._mark_from = self.mark_preview = None            # a right click drops the rectangle being dragged
             self._press = None
@@ -520,6 +529,10 @@ class MapCanvas(QWidget):
         if self._mark_from is not None:
             x, y = self.to_map(ev.position())
             self.mark_preview = mapcontrol.snap_rect(*self._mark_from, x, y, self.model.cell_m)
+            self.update()
+            return
+        if self._band is not None:
+            self._band = (self._band[0], ev.position())
             self.update()
             return
         d = ev.position() - self._press
@@ -543,9 +556,53 @@ class MapCanvas(QWidget):
             if math.hypot(d.x(), d.y()) >= 4:                    # a click is not a rectangle
                 self.rect_marked.emit(rect)
             return
+        if ev.button() == Qt.MouseButton.LeftButton and self._band is not None:
+            a, b = self._band
+            self._band = None
+            self._press = None
+            if math.hypot(b.x() - a.x(), b.y() - a.y()) >= 4:
+                self.select_in_band(a, b, add=bool(ev.modifiers() & ADD_MODIFIERS))
+            self.update()
+            return
         if ev.button() == Qt.MouseButton.LeftButton and self._press is not None and not self._dragged:
-            self.click_at(ev.position())
+            self.click_at(ev.position(), toggle=bool(ev.modifiers() & ADD_MODIFIERS))
         self._press = None
+
+    def _band_rect(self, p: QPainter) -> None:
+        if self._band is None:
+            return
+        r = QRectF(self._band[0], self._band[1]).normalized()
+        p.setPen(QPen(theme.qc(SELECTION_COLOUR), 1.0, Qt.PenStyle.DashLine))
+        p.setBrush(theme.qc(SELECTION_COLOUR, 40))
+        p.drawRect(r)
+
+    def select_in_band(self, a: QPointF, b: QPointF, add: bool = False) -> None:
+        """The objects drawn whose centre is inside the rectangle a-b (screen points) become the selection (or join it)."""
+        r = QRectF(a, b).normalized()
+        got = {o.id for o in self.model.objects.values()
+               if (self.object_drawn(o) or self.objects_mode == "all") and r.contains(self.to_screen(o.x_m, o.y_m))}
+        self.set_selection((self.selection | got) if add else got)
+
+    def set_selection(self, ids) -> None:
+        """Make `ids` the selection. The object whose picture is shown is the newest one of it (or none)."""
+        ids = {i for i in ids if i in self.model.objects}
+        if ids == self.selection:
+            return
+        self.selection = ids
+        if self.selected not in ids:
+            self.selected = max(ids) if ids else 0
+        self.update()
+        self.selection_changed.emit()
+
+    def contextMenuEvent(self, ev) -> None:
+        if self.marking:
+            return
+        o = self.model.object_at(*self.to_map(QPointF(ev.pos())), 8.0 / self.scale)
+        if o is not None and o.id not in self.selection:      # a right click on an object outside the selection selects it alone
+            self.selected = o.id
+            self.set_selection({o.id})
+            self.object_clicked.emit(self.selected)
+        self.context_requested.emit(ev.globalPos())
 
     def hover_at(self, p: QPointF | None) -> None:
         """The mouse is at p (None: off the map): says which object it is over, as `object_hovered`."""
@@ -564,13 +621,25 @@ class MapCanvas(QWidget):
         self.hover_at(None)
         super().leaveEvent(ev)
 
-    def click_at(self, p: QPointF) -> None:
-        """An object under the click is selected; else a station within a few pixels; else nothing."""
+    def click_at(self, p: QPointF, toggle: bool = False) -> None:
+        """An object under the click is selected; else a station within a few pixels; else nothing. With `toggle` (Ctrl) an
+        object is added to the selection, or taken out of it when it is in; a click on nothing then leaves the selection."""
         x, y = self.to_map(p)
         fid = self.frontier_at(p)
         o = None if fid else self.model.object_at(x, y, 8.0 / self.scale)
         s = None if o or fid else self.model.station_at(x, y, 9.0 / self.scale)
-        self.selected = o.id if o else 0
+        if toggle and o is not None:
+            new = self.selection ^ {o.id}
+            self.selected = o.id if o.id in new else (max(new) if new else 0)
+            self.selection = new
+            self.selection_changed.emit()
+        elif toggle:
+            self.selected = self.selected if self.selection else 0
+        else:
+            self.selected = o.id if o else 0
+            if self.selection != ({o.id} if o else set()):
+                self.selection = {o.id} if o else set()
+                self.selection_changed.emit()
         self.selected_station = s.id if s else 0
         self.selected_frontier = fid
         self.object_clicked.emit(self.selected)
@@ -596,6 +665,7 @@ class MapCanvas(QWidget):
         self._paths(p)
         self._home(p)
         self._objects(p)
+        self._band_rect(p)
         self._frontiers(p)
         self._lab(p)
         self._robot(p)
@@ -724,9 +794,13 @@ class MapCanvas(QWidget):
     def object_drawn(self, o: pb.MapObject) -> bool:
         """Whether this object gets a marker or box and may have a name: established ones (not in "none"), and the one
         under the mouse or selected. Tentative ones are faint dots in "all" and absent in "established"."""
-        if o.id in (self.selected, self.hovered):
+        if self.emphasised(o.id):
             return True
         return self.objects_mode != "none" and self.established(o)
+
+    def emphasised(self, oid: int) -> bool:
+        """The object is selected (one of the selection), or under the mouse."""
+        return oid in self.selection or oid in (self.selected, self.hovered)
 
     def object_counts(self) -> tuple[int, int]:
         """(shown in any form, all): what the count line says."""
@@ -757,7 +831,7 @@ class MapCanvas(QWidget):
         whole = QRectF(0, 0, self.width(), self.height())
         view = whole.adjusted(-20, -20, 20, 20)
         order = sorted(self.model.objects.values(),
-                       key=lambda o: (o.id not in (self.selected, self.hovered), -len(o.keyframe_ids),
+                       key=lambda o: (not self.emphasised(o.id), -len(o.keyframe_ids),
                                       -o.size_x_m * o.size_y_m, -o.confidence, math.hypot(o.x_m - ax, o.y_m - ay), o.id))
         placed: list[QRectF] = [self._compass_rect(), self._legend_rect(), *self.home_rects()]   # no name under what lies over the map
         if self.inset.isVisible():
@@ -767,7 +841,7 @@ class MapCanvas(QWidget):
             c = self.to_screen(o.x_m, o.y_m)
             if not view.contains(c):
                 continue
-            always = o.id in (self.selected, self.hovered)
+            always = self.emphasised(o.id)
             if not always and (len(out) >= self.label_budget() or not self.object_drawn(o) or not self.established(o)):
                 continue
             text = o.label or "?"
@@ -789,8 +863,9 @@ class MapCanvas(QWidget):
         labels = self.object_labels()
         for o in self.model.objects.values():
             c = self.to_screen(o.x_m, o.y_m)
-            sel = o.id in (self.selected, self.hovered)
-            if not self.object_drawn(o):                        # tentative: a small faint dot, no name (only in "all")
+            sel = self.emphasised(o.id)
+            picked = o.id in self.selection
+            if not self.object_drawn(o):                      # tentative: a small faint dot, no name (only in "all")
                 if self.objects_mode == "all":
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(theme.qc(OBJECT_COLOUR, 90))
@@ -810,6 +885,16 @@ class MapCanvas(QWidget):
                 p.setPen(QPen(theme.qc(OBJECT_COLOUR), 1.0))
                 p.setBrush(theme.qc(OBJECT_COLOUR, 160))
                 p.drawEllipse(c, 3.0, 3.0)
+            if picked:                                          # in the selection: a ring that nothing else draws
+                p.setPen(QPen(theme.qc(SELECTION_COLOUR), 2.5))
+                p.setBrush(theme.qc(SELECTION_COLOUR, 50))
+                r = max(max(o.size_x_m, o.size_y_m) * self.scale / 2, 6.0) + 5
+                p.drawEllipse(c, r, r)
+            elif o.operator_edited:                             # made or changed by the operator: a small diamond
+                p.setPen(QPen(theme.qc(SELECTION_COLOUR), 1.5))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPolygon(QPolygonF([QPointF(c.x(), c.y() - 7), QPointF(c.x() + 7, c.y()),
+                                         QPointF(c.x(), c.y() + 7), QPointF(c.x() - 7, c.y())]))
         for oid, (at, text) in labels.items():
             p.setPen(theme.qc("#0f1115"))
             for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
@@ -1309,6 +1394,7 @@ class MapTab(QWidget):
     frontiers_shown_changed = pyqtSignal(bool)  # the Frontiers layer's box: the window keeps it in the settings
     home_shown_changed = pyqtSignal(bool)       # the Home layer's box: the same
     objects_mode_changed = pyqtSignal(str)      # the Objects choice, to be remembered
+    edit_requested = pyqtSignal(object)         # an ObjectEdit for the labeller (the window sends it on the bus)
 
     def __init__(self, description: RobotDescription, parent: QWidget | None = None,
                  clock=time.monotonic, camera_inset: dict | None = None, orientation: str | None = None,
@@ -1360,6 +1446,23 @@ class MapTab(QWidget):
         self.images = KeyframeImages(self, mirror=(mirror_address(Settings.machine()) if keyframe_mirror is None
                                                    else keyframe_mirror))
         self.images.loaded.connect(self._image_loaded)
+        # The operator's edits of the objects: the client holds the edit that is out, the labeller does the work (objectedits.py)
+        self.edits = EditClient(self)
+        self.edits.edit_ready.connect(self.edit_requested)
+        self.edits.changed.connect(self._edits_changed)
+        self.combine_action = QAction("Combine objects", self)
+        self.combine_action.triggered.connect(self._combine_triggered)
+        self.separate_action = QAction("Separate...", self)
+        self.separate_action.triggered.connect(self._separate_triggered)
+        self.undo_action = QAction("Undo last edit", self)
+        self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
+        self.undo_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.undo_action.triggered.connect(self._undo_triggered)
+        self.edit_actions = [self.combine_action, self.separate_action, self.undo_action]
+        self.context_menu: QMenu | None = None
+        self.separate_dialog: SeparateDialog | None = None
+        self.canvas.selection_changed.connect(self._selection_changed)
+        self.canvas.context_requested.connect(self._context_menu)
         self.peek = ObjectPeek(self.canvas)
         self._hover_at = QPointF()
         self.canvas.object_hovered.connect(self._hovered)
@@ -1688,6 +1791,11 @@ class MapTab(QWidget):
         lb.addWidget(self.align_button)
         side.addWidget(lab)
 
+        self.edits_panel = EditsPanel()          # the edits of the objects, above the selected one's picture
+        self.edits_panel.setMaximumWidth(SIDE_W - 36)       # inside the viewport (the panel behind it is a little wider than it)
+        self.edits_panel.undo_clicked.connect(self._undo_edit_clicked)
+        side.addWidget(self.edits_panel)
+
         sel = QGroupBox("Selected")
         sl = QVBoxLayout(sel)
         self.selected_text = QLabel("click an object")
@@ -1825,13 +1933,91 @@ class MapTab(QWidget):
         if self.canvas.hovered:
             self._refresh_peek()
 
+    # -- the operator's edits of the objects (objectedits.py; the labeller does them, the result is the next MapObjects) ----
+    def show_edit_ack(self, ack: pb.ObjectEditAck) -> None:
+        self.edits.on_ack(ack)
+
+    def show_edit_log(self, log: pb.ObjectEditLog) -> None:
+        self.edits.set_map(self.model.map_id or log.map_id)
+        self.edits.on_log(log)
+
+    def _single_selected(self) -> pb.MapObject | None:
+        sel = self.canvas.selection
+        return self.model.objects.get(next(iter(sel))) if len(sel) == 1 else None
+
+    def refresh_edit_actions(self) -> None:
+        """Which of the three edits may be made now: none while one waits for its answer."""
+        n = len(self.canvas.selection)
+        can = self.edits.can_send()
+        wait = "" if can else ("waiting for the labeller's answer to the last edit" if self.edits.waiting else "no map yet")
+        one = self._single_selected()
+        newest = self.edits.newest()
+        self.combine_action.setText(f"Combine {n} objects" if n >= 2 else "Combine objects")
+        self.combine_action.setEnabled(can and n >= 2)
+        self.combine_action.setToolTip(wait or ("" if n >= 2 else "select two or more objects"))
+        self.separate_action.setEnabled(can and one is not None and len(one.keyframe_ids) >= 2)
+        self.separate_action.setToolTip(wait or ("" if one is not None else "select one object"))
+        self.undo_action.setEnabled(can and newest is not None)
+        self.undo_action.setToolTip(wait or ("" if newest is not None else "no edit in force"))
+        self.edits_panel.show_log(self.edits.log, can)
+
+    def _selection_changed(self) -> None:
+        self.refresh_edit_actions()
+        self._header()
+
+    def _edits_changed(self) -> None:
+        self.refresh_edit_actions()
+        self._header()
+
+    def _context_menu(self, global_pos) -> None:
+        n = len(self.canvas.selection)
+        self.refresh_edit_actions()
+        menu = QMenu(self)
+        if n >= 2:
+            menu.addAction(self.combine_action)
+        elif n == 1:
+            menu.addAction(self.separate_action)
+        menu.addAction(self.undo_action)
+        if self.context_menu is not None:
+            self.context_menu.deleteLater()
+        self.context_menu = menu
+        menu.popup(global_pos)           # not exec(): this returns at once, the GUI thread is never held in the menu's own loop
+
+    def _combine_triggered(self, _checked: bool = False) -> None:
+        self.edits.combine(sorted(self.canvas.selection))
+
+    def _separate_triggered(self, _checked: bool = False) -> None:
+        o = self._single_selected()
+        if o is None or not self.edits.can_send():
+            return
+        dlg = self.separate_dialog = SeparateDialog(o, self.model, self.images, self._ref, self)
+        dlg.accepted.connect(self._separate_accepted)
+        dlg.open()
+
+    def _separate_accepted(self) -> None:
+        dlg = self.separate_dialog
+        if dlg is not None:
+            self.edits.separate(dlg.obj.id, dlg.picked())
+
+    def _undo_triggered(self, _checked: bool = False) -> None:
+        self.edits.undo()
+
+    def _undo_edit_clicked(self, edit_id: int) -> None:
+        self.edits.undo(edit_id)
+
     def show_objects(self, msg: pb.MapObjects) -> None:
         before = self.model.map_id
         if self.model.apply_objects(msg):
             if self.model.map_id != before:
                 self._new_map()
+            self.edits.set_map(self.model.map_id)
+            if self.canvas.selection - self.model.objects.keys():          # an object that is gone leaves the selection
+                self.canvas.set_selection(self.canvas.selection & self.model.objects.keys())
+                if self.canvas.selected not in self.model.objects:
+                    self.canvas.selected = 0
             self._objects_rx = self.clock()
             self.canvas.update()
+            self.refresh_edit_actions()
             self._header()
             if self.canvas.selected:
                 self._show_object(self.canvas.selected)
@@ -1880,6 +2066,9 @@ class MapTab(QWidget):
                 note = "loading the picture" if self.images.pending(url) else f"no picture: {self.images.problem(url)}"
             else:
                 note = self.images.note(url)
+        if o.operator_edited:        # said in the hover too: this object is the operator's work
+            note = (note + "  ·  " if note else "") + "operator-edited" + (
+                f", combined from {', '.join('#%d' % i for i in o.merged_from)}" if o.merged_from else "")
         self.peek.set(o, view, image, note)
         self.peek.place(self._hover_at)
         self.peek.show()
@@ -1894,6 +2083,11 @@ class MapTab(QWidget):
             self._refresh_peek()
         if url == self.frame_url:
             self._show_frame()
+        if self.separate_dialog is not None:
+            try:
+                self.separate_dialog.refresh_pictures()
+            except RuntimeError:             # the dialog was closed and freed
+                self.separate_dialog = None
 
     def close_images(self) -> None:
         self.images.close()
@@ -2378,6 +2572,7 @@ class MapTab(QWidget):
         self.canvas.atlas.reset()
         self._undo.clear()                      # the rectangles of the old map were in its frame
         self.canvas.selected = self.canvas.hovered = self.canvas.selected_station = 0
+        self.canvas.selection = set()
         self.canvas.selected_frontier = self.canvas.hovered_frontier = 0
         if self.model.map_id and self.board.map_id != self.model.map_id:     # the frontiers were of the last map
             self.board.reset(self.model.map_id)
@@ -2435,6 +2630,13 @@ class MapTab(QWidget):
             bits.append("from " + ("+".join(pose.sources) if pose.sources else "nothing this frame"))   # what it says
         if m.needs_full:
             bits.append("waiting for the whole map")
+        waiting, named = m.backlog
+        if waiting or named:
+            bits.append(f"labelling: {waiting} waiting, {named} named")
+        if self.canvas.selection:
+            bits.append(f"{len(self.canvas.selection)} selected")
+        if self.edits.status:
+            bits.append(self.edits.status)
         if self._objects_rx is not None and self.clock() - self._objects_rx > LABELLER_SILENT_S:
             bits.append(f"labels last updated {self.clock() - self._objects_rx:.0f} s ago (labeller silent?)")
         self.info_text.setText("   ·   ".join(bits))

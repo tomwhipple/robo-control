@@ -231,6 +231,10 @@ class ConsoleWindow(QMainWindow):
         self.bridge.map_choice.connect(self.map_tab.show_choice)
         self.map_tab.instruction_requested.connect(self.bridge.send_instruction)
         self.map_tab.director.sender = self.controller.label     # who the director logs an instruction against
+        self.map_tab.edit_requested.connect(self.bridge.send_object_edit)
+        self.bridge.object_edit_ack.connect(self.map_tab.show_edit_ack)
+        self.bridge.object_edit_log.connect(self.map_tab.show_edit_log)
+        self.map_tab.edits.sender = f"console {self.controller.label}"      # who the labeller logs an edit against
 
         app = QApplication.instance()
         app.installEventFilter(self)
@@ -347,6 +351,13 @@ class ConsoleWindow(QMainWindow):
         self.close_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Close))
         self.close_action.triggered.connect(self.close)
         menu.addAction(self.close_action)
+        self._build_edit_menu()
+
+    def _build_edit_menu(self) -> None:
+        """Edit: the Map tab's edits of the labelled objects (combine, separate, undo), the same actions as its right-click menu."""
+        edit = self.menuBar().addMenu("&Edit")
+        for act in self.map_tab.edit_actions:
+            edit.addAction(act)
 
     def open_new_connection(self) -> None:
         """Show the New Connection dialog (one per window). It is modeless and sends nothing to this

@@ -172,6 +172,7 @@ class MapModel:
         self.stations_revision = -1
         self.objects: dict[int, pb.MapObject] = {}
         self.objects_revision = -1
+        self.backlog = (0, 0)                         # (keyframes waiting to be named, keyframes named) as the labeller says
         self.keyframes: dict[int, pb.Keyframe] = {}
         self.pose: pb.PoseEstimate | None = None
         self.trail: list[TrailSegment] = []           # the path driven: the rover's MapTrail, then the pose messages heard since
@@ -387,6 +388,7 @@ class MapModel:
             return False
         self.objects = {o.id: o for o in whole.objects}
         self.objects_revision = whole.revision
+        self.backlog = (whole.keyframes_waiting, whole.keyframes_named)
         return True
 
     def apply_keyframe(self, msg: pb.Keyframe) -> None:
@@ -523,6 +525,9 @@ class MapModel:
         was taken and the picture's address)."""
         lines = [f"{o.label or '(no label)'}  {o.confidence * 100:.0f}%",
                  f"at {o.x_m:.2f}, {o.y_m:.2f} m   {o.size_x_m:.2f} x {o.size_y_m:.2f} m"]
+        if o.operator_edited:
+            lines.append("made or changed by an operator" + (f" (combined from {', '.join('#%d' % i for i in o.merged_from)})"
+                                                              if o.merged_from else ""))
         if not o.keyframe_ids:
             lines.append("from: no keyframe")
         for kid in o.keyframe_ids[:4]:

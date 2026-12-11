@@ -446,7 +446,7 @@ def test_the_setup_button_and_the_menu_open_the_same_dialog(qtbot, console):
     first = console.new_connection_dialog
     console.new_connection_action.trigger()                            # one dialog per window: raised again
     assert console.new_connection_dialog is first
-    assert [a.text() for a in console.menuBar().actions()] == ["&File"]
+    assert [a.text() for a in console.menuBar().actions()] == ["&File", "&Edit"]
     assert [a.text() for a in console.menuBar().actions()[0].menu().actions() if a.text()] == [
         "New Connection…", "Lab Cameras", "Close Window"]
 

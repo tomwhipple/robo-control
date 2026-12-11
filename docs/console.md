@@ -219,6 +219,25 @@ nothing to the robot.
   the view zooms in. A footprint is drawn as a thin unfilled box only when it is not square: the labeller gives most
   objects a square footprint of a guessed size, and those get a round marker instead. Grouping identical labels is
   left to the labeller. ![the archived 175-object map, established objects only](img/objects-recorded-1220x760.png)
+  <a id="editing-the-objects"></a>**Editing the objects** (robo-control#99, [labeller.md](labeller.md#operator-edits-combine-separate-undo)).
+  *Select:* a click selects one object, Ctrl+click (⌘ on macOS) adds it to the selection or takes it out, Shift+drag draws
+  a rubber band that selects the objects inside (with Ctrl: adds them; a plain drag still pans). Selected objects are
+  ringed in blue and the status line counts them ("3 selected"). *Act:* right-click on a selection (a right click on an
+  object outside it selects that object alone) offers **Combine N objects** (two or more), **Separate...** (one object) and
+  **Undo last edit**; the **Edit** menu has the same three and Ctrl+Z is the undo of the newest edit in force. Separate opens
+  a dialog with the object's keyframe crops as thumbnails (from the rover, else the keyframe mirror, fetched off the GUI
+  thread); the operator ticks the pictures that show another thing (not none, not all), and a picture that cannot be had
+  leaves its keyframe id, station and bearing in words. Every action is an `ObjectEdit` on the bus and the result is
+  what the labeller publishes next: the console changes nothing itself. While an edit waits for its ack the three
+  actions are off and the status line says so ("combine sent, waiting for the labeller"); a refusal shows the ack's
+  detail ("combine refused: ..."); BUSY is sent once more; no answer in 12 s gives it up ("no answer from the labeller").
+  *The list:* the **Edits of the objects** panel above *Selected* shows the labeller's `ObjectEditLog` in order (time,
+  who, what), an undone edit struck through, and **Undo** on each edit in force. An object an operator made or changed
+  has a small blue diamond and says so in its details and in the hover (`operator_edited`, `merged_from`). The status
+  line also says "labelling: N waiting, M named" while the labeller has keyframes to name
+  (`MapObjects.keyframes_waiting` / `keyframes_named`; hidden when both are 0). Tests:
+  `tests/test_console_object_edits.py` (the fake labeller on the tab's signals and on a bus, and the real `Labeller` with a stored
+  history); pictures `build/console-shots/object-edits-selection-menu.png`, `object-edits-list.png`.
   **The frame behind a station or a label.** A click on a labelled object or on a station selects it and
   opens the keyframe picture it came from in the side panel (the JPEG at `image_url`, fetched like the hover
   picture, off the GUI thread, kept in the same cache), with the object's box outlined where it projects into that
