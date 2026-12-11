@@ -308,3 +308,39 @@ def test_the_ollama_request_is_structured_unthinking_and_keeps_the_model_loaded(
     assert body["think"] is False and body["stream"] is False and body["format"] == {"type": "object"}
     assert body["keep_alive"] == "10m" and body["options"] == {"temperature": 0, "seed": 42, "num_predict": 160, "num_ctx": 8192}
     assert body["messages"][1]["images"] and "images" not in m.request_body("s", "b", {}, None)["messages"][1]
+
+
+# --- camera pictures stay on the local network (robo/egress.py, docs/privacy.md) -------------------------------------
+def test_the_map_picture_is_not_sent_to_a_model_that_ollama_forwards_to_a_cloud(rig, capsys):
+    """/api/show names a remote host: the director asks nothing with a picture, the run goes on on the robot's own rule."""
+    from robo import egress
+    egress.forget_verdicts()
+    stub = StubOllama()
+    stub.remote_host = "https://ollama.com"
+    r = rig(stub, picture=True)
+    r.explore()
+    wait_until(lambda: r.director.status()["counts"].get("failed", 0) >= 2, 30, "two refused decisions")
+    assert not stub.chats, "no request, with a picture or without, was sent"
+    assert "forwarded to https://ollama.com" in r.director.status()["last_error"]
+    assert "local: NO" in capsys.readouterr().err
+    egress.forget_verdicts()
+
+
+def test_a_text_only_request_needs_no_verdict_and_a_picture_needs_a_local_endpoint():
+    from robo import egress
+    egress.forget_verdicts()
+    stub = StubOllama(reply=lambda body: json.dumps({"candidate": 1, "reason": "x"}))
+    try:
+        m = ollama.Ollama(stub.url, "qwen4:35b-a3b-nvfp4")
+        m.ask("s", "p", {"type": "object"}, None, 5)
+        assert not stub.shows and len(stub.chats) == 1
+        m.ask("s", "p", {"type": "object"}, b"\x89PNGxx", 5)
+        assert len(stub.shows) == 1 and len(stub.chats) == 2
+        m.ask("s", "p", {"type": "object"}, b"\x89PNGxx", 5)
+        assert len(stub.shows) == 1, "the verdict is kept for the process"
+        far = ollama.Ollama("http://203.0.113.9:11434", "qwen4:35b-a3b-nvfp4")
+        with pytest.raises(ollama.PicturesRefused, match="not on the local network"):
+            far.ask("s", "p", {"type": "object"}, b"\x89PNGxx", 5)
+    finally:
+        stub.close()
+        egress.forget_verdicts()

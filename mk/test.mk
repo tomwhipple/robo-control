@@ -1,5 +1,5 @@
 ##@ Tests: prepush runs host, pytest, wander-test and playback-test side by side; each runs alone
-.PHONY: flaky-check test pytest host console-test robots-test launch-test wander-test playback-test parity-test prepush rover-built biped-built common-rules hooks
+.PHONY: flaky-check test pytest host console-test robots-test launch-test wander-test playback-test parity-test prepush rover-built biped-built common-rules image-guard hooks
 
 # pytest-xdist workers: a capped count, never `-n auto`. PYTEST_WORKERS=0 runs one process.
 # --dist loadgroup keeps each @pytest.mark.xdist_group on one worker. A venv without
@@ -104,8 +104,11 @@ biped-built: generated ## the biped's `make robo-control` into build/robots/bipe
 	elif ! $(PY) -m robo.robot_lock --repo $(BIPED_DIR) --robot biped --checkout $(CURDIR) --label $@ --build; then \
 	  echo "SKIP: $@: the biped's make robo-control failed in $(BIPED_DIR) (above); the biped's launch tests skip"; fi
 
-prepush: ## every gate before main moves: common-rules, generated and the robots' builds first, then host, pytest, wander-test, playback-test and parity-test at the same time (PREPUSH_SERIAL=1: one at a time)
-	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "common-rules generated rover-built biped-built" host pytest wander-test playback-test parity-test
+prepush: ## every gate before main moves: common-rules, image-guard, generated and the robots' builds first, then host, pytest, wander-test, playback-test and parity-test at the same time (PREPUSH_SERIAL=1: one at a time)
+	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "common-rules image-guard generated rover-built biped-built" host pytest wander-test playback-test parity-test
+
+image-guard: ## every tracked picture, video or container of frames is in tools/tracked_images.tsv with its kind and checksum; no camera image is added without the operator's approval (docs/privacy.md)
+	@$(PY) -I tools/image_guard.py --check-tracked
 
 common-rules: ## AGENTS.md's common rules are the ones all three robot repos share (tools/check_common_rules.sh)
 	@sh tools/check_common_rules.sh

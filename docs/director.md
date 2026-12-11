@@ -5,7 +5,9 @@ director a local language model makes that choice, from the map, the labelled ob
 2026-12-09: "exploration should be driven by Qwen4 on the mac ... or at least we should be able to specify and see how that goes").
 The rover still plans the way, drives it and keeps every safety rule; the director only chooses among the places the rover
 offers. It runs on the lab server, asks a **local** Ollama (the Mac's, by default), and sends nothing beyond that endpoint: a model
-whose name ends in `:cloud` or `-cloud` and an endpoint on ollama.com are refused before a request is made.*
+whose name ends in `:cloud` or `-cloud` and an endpoint on ollama.com are refused before a request is made. The map picture goes
+only to an endpoint on the local network whose model Ollama serves itself (`/api/show` names no remote host); otherwise the
+request fails and the run goes on on the robot's own rule ([privacy.md](privacy.md)).*
 
 This is the first part of #122: the contract, the service, `maprun --director`, the tests and the measurements. The rover's side
 (offering candidates, taking a choice, the fallbacks) is rover-bot#148; the console's director selector and its instruction row are in

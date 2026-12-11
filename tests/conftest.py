@@ -15,6 +15,8 @@ _scratch = tempfile.mkdtemp(prefix="robo-pytest-")
 os.environ.setdefault("ROBO_CONFIG_DIR", os.path.join(_scratch, "config"))
 os.environ.setdefault("ROBO_CRASH_DIR", os.path.join(_scratch, "crashes"))
 os.environ.setdefault("ROBO_SESSIONS_DIR", os.path.join(_scratch, "sessions"))
+# The operator's approvals for camera pictures (robo/egress.py) are never read by a test: a file of this process, absent.
+os.environ["ROBO_IMAGE_EGRESS_APPROVED_FILE"] = os.path.join(_scratch, "config", "image-egress-approved")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # The New Connection dialog's multicast discovery stays off the network: tests reach fake adapters by endpoint.
 os.environ["ROBO_DISCOVERY"] = "0"

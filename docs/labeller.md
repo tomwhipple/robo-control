@@ -3,7 +3,9 @@
 *Objects the rover meets appear on its map with names, from a vision model that runs on the lab server (robo-control#99;
 the design is rover-bot `docs/slam.md`, "Labels"). It runs on the lab server, never on the Pi, never in the cloud: the
 labeller refuses a model whose name ends in `:cloud` or `-cloud` and an endpoint on ollama.com, and sends nothing
-beyond the Ollama endpoint it is given.*
+beyond the Ollama endpoint it is given. Before it sends a picture, the endpoint must be on the local network and Ollama must
+serve the model itself, not forward it to a cloud (`/api/show`); otherwise it publishes the status `pictures_not_sent` with the
+reason and keeps running without sending ([privacy.md](privacy.md)).*
 
 `python -m robo.labeller` (`make labeller`; the unit `robo-labeller@robo`, [lab-server.md](lab-server.md)) follows
 `<ns>/robot/<id>/map/keyframe` and `map/tiles` of every robot (`--robot ID` limits it), and for each keyframe:

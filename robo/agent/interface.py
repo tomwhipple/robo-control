@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
+from robo import egress
 from robo.agent.mcp import Call, Result, Tool, ToolError, image, text
 from robo.console.inputs import ChannelRoles      # Qt-free: which channel turns
 from robo.controller import ARM_CHANNEL, ARMED_FLAG, INTENT_HZ, Controller, RobotDescription, role_name
@@ -487,10 +488,15 @@ class AgentInterface:
         jpeg, captured_ns = grab_frame(cams[name])
         age = f"; captured {(time.time_ns() - captured_ns) / 1e6:.0f} ms ago" if captured_ns else ""
         self.note(f"get_camera_frame {link.robot_id}/{name} -> {len(jpeg)} bytes")
-        return self._result([f"{link.robot_id} camera '{name}': {len(jpeg)} byte JPEG{age}"],
+        shown = egress.mcp_pictures_allowed()
+        line = f"{link.robot_id} camera '{name}': {len(jpeg)} byte JPEG{age}"
+        if not shown:       # the client may be a cloud model: the picture stays here unless the operator approved (docs/privacy.md)
+            line += ("; the picture is not returned: the operator has not approved camera pictures for MCP clients "
+                     "(camera images stay on the local network)")
+        return self._result([line],
                             {"robot": link.robot_id, "camera": name, "bytes": len(jpeg),
-                             "capture_ns": captured_ns or None},
-                            extra=[image(jpeg, "image/jpeg")])
+                             "capture_ns": captured_ns or None, "picture_returned": shown},
+                            extra=[image(jpeg, "image/jpeg")] if shown else None)
 
     # -- drive -------------------------------------------------------------------------------------
     def _own_stop_latched(self, link: Link) -> bool:
