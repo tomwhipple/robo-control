@@ -87,7 +87,7 @@ class RobotConnectionBox(QGroupBox):
                                    "comma-separated, both ports. Saved for this machine, every window. "
                                    f"{LAB_SERVER_ENV} in a console's environment wins over it.")
         self.lab_server.editingFinished.connect(self.save_lab_server)
-        self.lab_server.textEdited.connect(lambda _t: self._lab_note(*self._lab_state(), edited=True))
+        self.lab_server.textEdited.connect(self._on_lab_edited)
         self.lab_server_note = QLabel()
         self.lab_server_note.setWordWrap(True)
         lab = QWidget()
@@ -124,6 +124,9 @@ class RobotConnectionBox(QGroupBox):
             return (f"Saved for this machine: New Connection and History also look for the lab server at "
                     f"{', '.join(ls.endpoints)}."), theme.MUTED
         return "Empty: New Connection looks for the lab server by multicast, History on this window's bus.", theme.MUTED
+
+    def _on_lab_edited(self, _text: str = "") -> None:
+        self._lab_note(*self._lab_state(), edited=True)
 
     def _lab_note(self, text: str, colour: str, edited: bool = False) -> None:
         if edited:

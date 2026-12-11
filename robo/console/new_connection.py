@@ -895,8 +895,8 @@ class NewConnectionDialog(QDialog):
             item.setExpanded(True)
             self._groups[g] = item
             self._keys[g] = []
-        self.tree.currentItemChanged.connect(lambda *_: self._selection_changed())
-        self.tree.itemDoubleClicked.connect(lambda item, _c: self._open_item(item))
+        self.tree.currentItemChanged.connect(self._on_current_item)
+        self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._context_menu)
         lay.addWidget(self.tree, 1)
@@ -914,7 +914,7 @@ class NewConnectionDialog(QDialog):
         for r in self.known:
             if r.present:
                 self.robot_pick.addItem(f"{r.name}  ({r.id})", r.id)
-        self.robot_pick.currentIndexChanged.connect(lambda _i: self._update_buttons())
+        self.robot_pick.currentIndexChanged.connect(self._on_robot_pick)
         row = QHBoxLayout()
         row.addWidget(self.host, 3)
         row.addWidget(QLabel("Robot description"))
@@ -1152,6 +1152,15 @@ class NewConnectionDialog(QDialog):
     def _say(self, text: str, colour: str) -> None:
         self.status.setText(text)
         self.status.setStyleSheet(f"color:{colour};")
+
+    def _on_robot_pick(self, _i: int = 0) -> None:
+        self._update_buttons()
+
+    def _on_current_item(self, *_args) -> None:
+        self._selection_changed()
+
+    def _on_item_double_clicked(self, item: QTreeWidgetItem, _column: int = 0) -> None:
+        self._open_item(item)
 
     def _open_item(self, item: QTreeWidgetItem) -> None:
         if item.data(0, Qt.ItemDataRole.UserRole) in self.entries:

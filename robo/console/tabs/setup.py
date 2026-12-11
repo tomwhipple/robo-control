@@ -165,7 +165,7 @@ class SetupTab(QWidget):
         self.pad_list = QListWidget()
         self.pad_list.setFixedHeight(96)
         self.pad_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.pad_list.currentRowChanged.connect(lambda _r: self._update_buttons())
+        self.pad_list.currentRowChanged.connect(self._on_pad_row)
         pl.addWidget(self.pad_list)
         row = QHBoxLayout()
         self.bind_btn = QPushButton("Bind to this window")
@@ -190,7 +190,7 @@ class SetupTab(QWidget):
             for k, text in options.items():
                 box.addItem(text, k)
             box.setCurrentIndex(box.findData(current))
-            box.currentIndexChanged.connect(lambda _i: self._look())
+            box.currentIndexChanged.connect(self._on_look_changed)
             look.addWidget(box, 1)
         pl.addLayout(look)
         self.axes_label = QLabel()
@@ -216,27 +216,27 @@ class SetupTab(QWidget):
             c.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             for o in options:
                 c.addItem(labels.get(o, o), o)
-            c.currentIndexChanged.connect(lambda _i, f=field, cb=c: self._set(f, cb.currentData()))
+            c.currentIndexChanged.connect(self._on_combo_changed)
             self.combos[field] = c
             return c
 
         self.layout_combo = QComboBox()
         self.layout_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.layout_combo.addItems(["Two sticks", "Single stick (left)"])
-        self.layout_combo.currentIndexChanged.connect(lambda i: self._set("single_stick", i == 1))
+        self.layout_combo.currentIndexChanged.connect(self._on_layout_changed)
         form.addRow("Driving", self.layout_combo)
         lin = QHBoxLayout()
         lin.addWidget(combo("linear", AXES, al_), 1)
         self.lin_inv = QCheckBox("invert")
         self.lin_inv.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.lin_inv.toggled.connect(lambda v: self._set("linear_invert", v))
+        self.lin_inv.toggled.connect(self._on_linear_invert)
         lin.addWidget(self.lin_inv)
         form.addRow("Forward", lin)
         ang = QHBoxLayout()
         ang.addWidget(combo("angular", AXES, al_), 1)
         self.ang_inv = QCheckBox("invert")
         self.ang_inv.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.ang_inv.toggled.connect(lambda v: self._set("angular_invert", v))
+        self.ang_inv.toggled.connect(self._on_angular_invert)
         ang.addWidget(self.ang_inv)
         form.addRow("Turn", ang)
         self.strafe_inv: QCheckBox | None = None
@@ -245,7 +245,7 @@ class SetupTab(QWidget):
             side.addWidget(combo("strafe", AXES, al_), 1)
             self.strafe_inv = QCheckBox("invert")
             self.strafe_inv.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            self.strafe_inv.toggled.connect(lambda v: self._set("strafe_invert", v))
+            self.strafe_inv.toggled.connect(self._on_strafe_invert)
             side.addWidget(self.strafe_inv)
             form.addRow("Sideways", side)
         aim = "Pan" if self.roles.aim in ("pan", None) else self.roles.aim.capitalize()
@@ -355,6 +355,32 @@ class SetupTab(QWidget):
         self._loading = False
         self._sync_enabled()
         self._highlight()
+
+    # Slots for the child widgets' signals: bound methods, not lambdas over self (a lambda makes a reference cycle that frees the
+    # tab at an arbitrary moment, robo-control#124).
+    def _on_pad_row(self, _row: int = 0) -> None:
+        self._update_buttons()
+
+    def _on_look_changed(self, _i: int = 0) -> None:
+        self._look()
+
+    def _on_combo_changed(self, _i: int = 0) -> None:
+        sender = self.sender()
+        for field, c in self.combos.items():
+            if c is sender:
+                self._set(field, c.currentData())
+
+    def _on_layout_changed(self, i: int) -> None:
+        self._set("single_stick", i == 1)
+
+    def _on_linear_invert(self, v: bool) -> None:
+        self._set("linear_invert", v)
+
+    def _on_angular_invert(self, v: bool) -> None:
+        self._set("angular_invert", v)
+
+    def _on_strafe_invert(self, v: bool) -> None:
+        self._set("strafe_invert", v)
 
     def _set(self, field: str, value) -> None:
         if getattr(self, "_loading", False):

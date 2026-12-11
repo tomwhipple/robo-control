@@ -148,7 +148,7 @@ class ConsoleWindow(QMainWindow):
         self.tabs.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.tabs.tabBar().setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.state_tab = StateTab(description, self.settings.get("camera_layout", "inset"))
-        self.state_tab.perception.layout_changed.connect(lambda m: self.settings.set("camera_layout", m))
+        self.state_tab.perception.layout_changed.connect(self._remember_camera_layout)
         self.tabs.addTab(self.state_tab, "Current state")
         # The Map tab joins the others once the robot publishes a pose or a map (and leaves with a new robot's window).
         self.map_tab = MapTab(description, camera_inset=self.settings.get("map_camera_inset"),
@@ -156,13 +156,13 @@ class ConsoleWindow(QMainWindow):
                               view_wedge=self.settings.get("map_view_wedge"),
                               frontiers_shown=self.settings.get("map_frontiers"), home_shown=self.settings.get("map_home"),
                               objects_mode=self.settings.get("map_objects"))
-        self.map_tab.objects_mode_changed.connect(lambda v: self.settings.set("map_objects", str(v)))
-        self.map_tab.home_shown_changed.connect(lambda v: self.settings.set("map_home", bool(v)))
-        self.map_tab.frontiers_shown_changed.connect(lambda v: self.settings.set("map_frontiers", bool(v)))
-        self.map_tab.view_wedge_changed.connect(lambda v: self.settings.set("map_view_wedge", v))
-        self.map_tab.orientation_changed.connect(lambda v: self.settings.set("map_orientation", v))
-        self.map_tab.first_data.connect(lambda: self.show_map_tab(True))
-        self.map_tab.camera_inset_changed.connect(lambda v: self.settings.set("map_camera_inset", v))
+        self.map_tab.objects_mode_changed.connect(self._remember_map_objects)
+        self.map_tab.home_shown_changed.connect(self._remember_map_home)
+        self.map_tab.frontiers_shown_changed.connect(self._remember_map_frontiers)
+        self.map_tab.view_wedge_changed.connect(self._remember_map_view_wedge)
+        self.map_tab.orientation_changed.connect(self._remember_map_orientation)
+        self.map_tab.first_data.connect(self._on_map_first_data)
+        self.map_tab.camera_inset_changed.connect(self._remember_map_camera_inset)
         # The Command line tab joins the others once the robot's Info offers a `cli` topic (the biped's adapter).
         self.cli_tab = CliTab(bus, description.id, self.controller.id)
         self.history_tab = self._history_tab()
@@ -176,7 +176,7 @@ class ConsoleWindow(QMainWindow):
                                   config_base=self.settings.path.parent)
         self.setup_tab.connection.new_connection_requested.connect(self.open_new_connection)
         self.setup_tab.look_changed.connect(self._set_pad_look)
-        self.setup_tab.mapping_changed.connect(lambda: self.settings.set("mapping", self.mapping.to_dict()))
+        self.setup_tab.mapping_changed.connect(self._remember_mapping)
         self.setup_tab.max_speed_changed.connect(self._set_max_speed)
         self.tabs.addTab(self.setup_tab, "Setup")
         lay.addWidget(self.tabs, 1)
@@ -186,7 +186,7 @@ class ConsoleWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self._on_tab_changed()
 
-        self.bar.stop_clicked.connect(lambda: self.stop("STOP button"))
+        self.bar.stop_clicked.connect(self._on_stop_button)
         self.bar.home_clicked.connect(self.home)
         self.bar.arm_clicked.connect(self.toggle_arm)
         self.bar.take_clicked.connect(self.take_control)
@@ -268,6 +268,42 @@ class ConsoleWindow(QMainWindow):
             lab.setWordWrap(True)
             return lab
 
+    # -- slots for the child widgets' signals: bound methods, not lambdas over self (a lambda makes a reference cycle, robo-control#124) --
+    def _remember_camera_layout(self, m: str) -> None:
+        self.settings.set("camera_layout", m)
+
+    def _remember_map_objects(self, v: str) -> None:
+        self.settings.set("map_objects", str(v))
+
+    def _remember_map_home(self, v: bool) -> None:
+        self.settings.set("map_home", bool(v))
+
+    def _remember_map_frontiers(self, v: bool) -> None:
+        self.settings.set("map_frontiers", bool(v))
+
+    def _remember_map_view_wedge(self, v) -> None:
+        self.settings.set("map_view_wedge", v)
+
+    def _remember_map_orientation(self, v: str) -> None:
+        self.settings.set("map_orientation", v)
+
+    def _remember_map_camera_inset(self, v) -> None:
+        self.settings.set("map_camera_inset", v)
+
+    def _remember_mapping(self) -> None:
+        self.settings.set("mapping", self.mapping.to_dict())
+
+    def _on_map_first_data(self) -> None:
+        self.show_map_tab(True)
+
+    def _on_stop_button(self) -> None:
+        self.stop("STOP button")
+
+    def _on_opening_changed(self) -> None:
+        o = self.sender()
+        if isinstance(o, Opening):
+            self._show_opening(o)
+
     # -- commands ----------------------------------------------------------------------------------
     def stop(self, reason: str) -> None:
         self.controller.stop(reason)
@@ -346,7 +382,7 @@ class ConsoleWindow(QMainWindow):
         """A window still opening when its dialog closed: progress and failure show in a strip here."""
         opening.setParent(self)
         self.openings.append(opening)
-        opening.changed.connect(lambda o=opening: self._show_opening(o))
+        opening.changed.connect(self._on_opening_changed)
         self._show_opening(opening)
 
     def _show_opening(self, o: Opening) -> None:

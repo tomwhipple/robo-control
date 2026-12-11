@@ -338,15 +338,15 @@ class HistoryTab(QWidget):
             if col not in (0, LABEL_COL):
                 header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._update_buttons)
-        self.table.itemDoubleClicked.connect(lambda *_: self.open_selected())
+        self.table.itemDoubleClicked.connect(self._on_open_clicked)
 
         self.refresh_btn = QPushButton("Refresh")
         self.open_btn = QPushButton("Open selected session in Rerun")
         self.video_btn = QPushButton("Open with video")
         self.live_btn = QPushButton("Open live view in Rerun")
         self.refresh_btn.clicked.connect(self.refresh)
-        self.open_btn.clicked.connect(lambda: self.open_selected())
-        self.video_btn.clicked.connect(lambda: self.open_selected(video=True))
+        self.open_btn.clicked.connect(self._on_open_clicked)
+        self.video_btn.clicked.connect(self._on_open_video_clicked)
         self.live_btn.clicked.connect(self.open_live)
         self.video_btn.hide()
         buttons = QHBoxLayout()
@@ -554,6 +554,12 @@ class HistoryTab(QWidget):
         p = self._spawn("--session", str(path))
         if p is not None:
             self._procs.append((p, f"session {session_id}"))
+
+    def _on_open_clicked(self, *_args) -> None:
+        self.open_selected()
+
+    def _on_open_video_clicked(self, *_args) -> None:
+        self.open_selected(video=True)
 
     def open_selected(self, video: bool = False) -> None:
         """Open the selected session: this machine's at once; the lab server's once a worker has copied it into
