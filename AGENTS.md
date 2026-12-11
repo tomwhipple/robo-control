@@ -107,6 +107,19 @@ acceptance test.
 The console is a Qt window; the History view is the Rerun viewer, a native application. A camera is an
 MJPEG stream the console reads, not a page.
 
+## Camera images stay on the local network
+
+The owner's rule, 2026-12-11: no image of a floor session leaves his local network without his approval
+([docs/privacy.md](docs/privacy.md): what is enforced, where, and what is not). For anyone working here:
+
+- An agent whose model is in the cloud never opens a camera picture (a JPEG, a video, a frame or crop in a container,
+  a screenshot that shows one). It works with a local model (Ollama on the lab server or the Mac), or with computed
+  measures, and reports in text. The project hook (`.claude/settings.json`, `tools/image_guard.py`) refuses the rest.
+- Code that sends a picture to a model calls `robo.egress` first; there is no other path.
+- Every tracked picture, video or container of frames is a row of `tools/tracked_images.tsv` (`make image-guard`, in the
+  gate). An agent never adds a `camera` row, never writes the approval files
+  (`~/.config/robo-control/image-egress-approved`, `~/.config/image-egress/approved`): those are the owner's.
+
 ## Robots live in their own repos
 
 Robot code (firmware, adapter, simulated twin, description) lives in the robot's repo, in a directory
@@ -121,7 +134,7 @@ rules in `robo/controller.py`; neither is reimplemented elsewhere.
 
 ## Gates
 
-`make prepush` first checks the common rules above (`common-rules`) and builds what the gates read (`generated`, the rover's and the biped's `make robo-control`: `rover-built`, `biped-built`, which says SKIP when the biped checkout has no `robo/robot.json`), then runs `host`, `pytest`, `wander-test`, `playback-test` and `parity-test` at the same time, each with its own log in `build/prepush-logs/<stamp>-<pid>/` (`PREPUSH_SERIAL=1`: one at a time). `make test` is `host` and `pytest`. The Python suites run in `PYTEST_WORKERS` pytest-xdist workers (default 8, a capped count; 0 = one process); a test takes its ports from `robo.testing.wire.free_port` and its files from `tmp_path`, starts a process with `robo.testing.procs` (in a group of its own, which `procs.stop` kills whole, on failure too), and a module that cannot share a process is listed in `XDIST_GROUPS` in `tests/conftest.py`. A run fails if a process it started is still alive at its end (`robo.testing.leakcheck`). The robot repos' checkouts are shared by every checkout of this repo (the main one and each worktree), but what a robot repo builds against this checkout (the rover's `roverd`) goes into this checkout's `build/robots/<id>` ([docs/interfaces.md](docs/interfaces.md) §3), so gates in two worktrees run their rover steps at the same time. Within one checkout, each step that builds that directory or runs from it holds its lock (`robo/robot_lock.py`): a build waits for the steps running from it, and a wait says so in the step's log (`robot-lock: ... waits for`).
+`make prepush` first checks the common rules above (`common-rules`) and the tracked pictures (`image-guard`) and builds what the gates read (`generated`, the rover's and the biped's `make robo-control`: `rover-built`, `biped-built`, which says SKIP when the biped checkout has no `robo/robot.json`), then runs `host`, `pytest`, `wander-test`, `playback-test` and `parity-test` at the same time, each with its own log in `build/prepush-logs/<stamp>-<pid>/` (`PREPUSH_SERIAL=1`: one at a time). `make test` is `host` and `pytest`. The Python suites run in `PYTEST_WORKERS` pytest-xdist workers (default 8, a capped count; 0 = one process); a test takes its ports from `robo.testing.wire.free_port` and its files from `tmp_path`, starts a process with `robo.testing.procs` (in a group of its own, which `procs.stop` kills whole, on failure too), and a module that cannot share a process is listed in `XDIST_GROUPS` in `tests/conftest.py`. A run fails if a process it started is still alive at its end (`robo.testing.leakcheck`). The robot repos' checkouts are shared by every checkout of this repo (the main one and each worktree), but what a robot repo builds against this checkout (the rover's `roverd`) goes into this checkout's `build/robots/<id>` ([docs/interfaces.md](docs/interfaces.md) §3), so gates in two worktrees run their rover steps at the same time. Within one checkout, each step that builds that directory or runs from it holds its lock (`robo/robot_lock.py`): a build waits for the steps running from it, and a wait says so in the step's log (`robot-lock: ... waits for`).
 
 A robot repo's own tests are that repo's gate, not this one's: `make robots-test` runs them on demand, and
 no failure there blocks a change here (nor does this repo's gate run in a robot repo's). `wander-test` and
@@ -137,6 +150,7 @@ Run the gate by hand there the same way (`robo-gate -C <worktree>`), not as a pl
 | target | covers |
 |---|---|
 | `make common-rules` | the common rules at the top of this file are the ones all three robot repos share (`tools/check_common_rules.sh`) |
+| `make image-guard` | every tracked picture, video or container of frames is in `tools/tracked_images.tsv` with its kind and checksum; a diagram that looks like a photograph, or a new `camera` row without the owner's approval, fails ([docs/privacy.md](docs/privacy.md)) |
 | `make pytest` | Python tests: bus, controller, console and agent-interface rules on the wire ([docs/agent.md](docs/agent.md)), logger, crash reporting, and the biped's simulated stack through its real `bipedd` (`tests/test_launch_biped.py`, which skips with the reason when the biped checkout has no description or bipedd does not build); `PYTEST_ARGS="<files> -k <expr>"` runs a subset |
 | `make host` | the C++ control lease, under ASan/UBSan |
 | `make robots-test` | each robot repo's tests against this checkout, the target its description names (`test_target`; the rover `make test`, the biped `make bipedd-test`); not in `make prepush` |

@@ -15,7 +15,8 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 
-from robo.labeller.ollama import ModelError, Refused, check_allowed, normalise_host   # noqa: F401  (re-exported)
+from robo.labeller.ollama import (ModelError, PicturesRefused, Refused, check_allowed, egress_status,   # noqa: F401  (re-exported)
+                                  guard_pictures, normalise_host)
 
 DEFAULT_HOST = "http://100.122.143.78:11434"      # the Mac's Ollama over Tailscale (Ollama 0.40.21)
 DEFAULT_MODEL = "qwen4:35b-a3b-nvfp4"
@@ -64,6 +65,7 @@ class Ollama:
 
     def _post(self, path: str, body: dict, timeout_s: float) -> dict:
         """One POST that is over within `timeout_s` (connecting: `connect_timeout_s` of it); ModelError otherwise."""
+        guard_pictures(self.host, self.model, body)     # a map picture is a picture: local endpoint and model only
         u = urllib.parse.urlsplit(self.host)
         t0 = time.monotonic()
         conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=min(self.connect_timeout_s, timeout_s))

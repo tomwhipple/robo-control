@@ -15,9 +15,11 @@ import argparse
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+from robo import egress
 from robo.agent.client import Client, result_text
 
 SYSTEM = "You control lab robots through the tools you are given. Be brief. Report what you did and what you saw."
@@ -37,9 +39,33 @@ def post(url: str, body: dict[str, Any], api_key: str = "", timeout: float = 600
         return json.loads(resp.read())
 
 
+def _ollama_root(base_url: str) -> str:
+    """`http://host:11434/v1` -> `http://host:11434` (where Ollama's /api/show is)."""
+    u = urllib.parse.urlsplit(base_url if "://" in base_url else "http://" + base_url)
+    return f"{u.scheme}://{u.netloc}"
+
+
+def pictures_refusal(base_url: str, model: str) -> str:
+    """Why camera pictures may not be shown to `model` at `base_url` ("" when they may): the endpoint must be on the local
+    network (or approved) and, for an Ollama, the model must be served by it and not forwarded to a cloud (robo.egress).
+    An endpoint that is not an Ollama cannot say, so pictures are not shown to it."""
+    try:
+        egress.require_pictures_ok(base_url, model, "camera pictures")
+    except egress.ImageEgressRefused as e:
+        return str(e)
+    except egress.VerdictUnavailable as e:
+        return f"camera pictures not shown: cannot tell whether the model is local ({e})"
+    return ""
+
+
 def run(client: Client, prompt: str, *, base_url: str, model: str, api_key: str = "", max_turns: int = 40,
         images: bool = False, out: Callable[[str], None] = lambda s: print(s, file=sys.stderr, flush=True)) -> str:
     """The chat loop; returns the model's final text."""
+    if images:
+        why = pictures_refusal(_ollama_root(base_url), model)
+        if why:
+            out(f"--images ignored: {why}. The run goes on with text only.")
+            images = False
     instructions = client.server.get("instructions", "")
     messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM + ("\n\n" + instructions if instructions else "")},
                                       {"role": "user", "content": prompt}]
@@ -97,7 +123,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-turns", type=int, default=40)
     ap.add_argument("--images", action="store_true", help="show camera frames to the model (a vision model)")
     args = ap.parse_args(argv)
-    client = Client([sys.executable, "-m", "robo.agent", *server_args], name=f"chat:{args.model}")
+    env = None
+    if args.images and not pictures_refusal(_ollama_root(args.base_url), args.model):
+        # the model is verified local: the server it starts may return pictures to it (robo.egress.mcp_pictures_allowed)
+        env = {**os.environ, egress.LOCAL_CLIENT_ENV: "1"}
+    client = Client([sys.executable, "-m", "robo.agent", *server_args], name=f"chat:{args.model}", env=env)
     try:
         print(run(client, args.prompt, base_url=args.base_url, model=args.model,
                   api_key=os.environ.get(args.api_key_env, ""), max_turns=args.max_turns, images=args.images))

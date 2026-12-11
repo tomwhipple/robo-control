@@ -461,10 +461,38 @@ def test_tool_calls_are_notes_on_the_bus_and_recording_is_reported(wire, agent):
         run.set()
 
 
-def test_camera_frame(monkeypatch):
+def test_camera_frame_is_not_returned_unless_the_operator_approved(monkeypatch, tmp_path):
+    """A picture stays with the agent server: its MCP client may be a hosted model (docs/privacy.md)."""
     src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=10, size=(160, 120)).start()
     w = Wire(monkeypatch, cameras={"mast": src.url}).start()
     a = agent_on(w)
+    monkeypatch.delenv("ROBO_AGENT_CLIENT_MODEL_IS_LOCAL", raising=False)
+    approvals = tmp_path / "approved"
+    monkeypatch.setenv("ROBO_IMAGE_EGRESS_APPROVED_FILE", str(approvals))
+    try:
+        r = call(a, "get_camera_frame", {"robot": "rover"})
+        assert not r.is_error, body(r)
+        assert not [c for c in r.content if c["type"] != "text"], "no picture bytes without the approval"
+        assert "not approved camera pictures for MCP clients" in body(r) and "byte JPEG" in body(r)
+        assert r.structured["picture_returned"] is False and r.structured["bytes"] > 0
+        approvals.write_text("# the operator's line\nmcp-client-images\n")
+        r = call(a, "get_camera_frame", {"robot": "rover"})
+        assert [c for c in r.content if c["type"] == "image"] and r.structured["picture_returned"] is True
+        approvals.write_text("host example.org\n")             # another line approves nothing for MCP
+        assert not [c for c in call(a, "get_camera_frame", {"robot": "rover"}).content if c["type"] == "image"]
+    finally:
+        a.close()
+        w.close()
+        src.close()
+
+
+def test_camera_frame(monkeypatch, tmp_path):
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=10, size=(160, 120)).start()
+    w = Wire(monkeypatch, cameras={"mast": src.url}).start()
+    a = agent_on(w)
+    approvals = tmp_path / "approved"
+    approvals.write_text("mcp-client-images\n")
+    monkeypatch.setenv("ROBO_IMAGE_EGRESS_APPROVED_FILE", str(approvals))
     try:
         r = call(a, "get_camera_frame", {"robot": "rover"})
         assert not r.is_error, body(r)

@@ -137,6 +137,7 @@ class Labeller:
         self._threads: list[threading.Thread] = []
         self._busy = False
         self._failing = False
+        self._pictures_refused = ""         # why pictures are not being sent (robo.egress), "" when they are
         self._last_error = ""
         self._last_status_log = 0.0
         self._counts: dict[str, int] = collections.Counter()
@@ -160,6 +161,12 @@ class Labeller:
             self.consolidate()          # a store that already has objects (none, for a service that has just started)
         self.log(f"following {robo_bus.robot_key('*', 'map/keyframe')} with {self.model.model} at {self.model.host}"
                  + ("" if self.s.appearance else " (appearance matching off)"))
+        verdict, line = ollama.egress_status(self.model.host, self.model.model)
+        self.log(line)
+        if verdict == "refused":
+            with self._lock:
+                self._pictures_refused = line
+            self._note(f"pictures are not being sent: {line}")
         return self
 
     def stop(self) -> None:
@@ -473,6 +480,17 @@ class Labeller:
             try:
                 self.label(rid, kf)
                 self._recovered()
+                with self._lock:
+                    self._pictures_refused = ""
+                return
+            except ollama.PicturesRefused as e:     # the keyframe is dropped, not retried: the service goes on without sending
+                with self._lock:
+                    self._counts["dropped_pictures_not_sent"] += 1
+                    first = not self._pictures_refused
+                    self._pictures_refused = self._last_error = str(e)
+                if first:
+                    self.log(f"pictures are not being sent: {e}")
+                    self._note(f"pictures are not being sent: {e}")
                 return
             except ollama.ImageError as e:
                 image_fails += 1
@@ -657,8 +675,10 @@ class Labeller:
                 "view_ms_median": med(self._view_ms), "merge_ms_median": med(merge_ms)}
 
     def _status_base(self, stores, secs) -> dict[str, Any]:
-        return {"state": "failing" if self._failing else ("rebuilding" if any(rb.rebuilding for rb in self._robots.values()) else
+        return {"state": "pictures_not_sent" if self._pictures_refused else
+                         "failing" if self._failing else ("rebuilding" if any(rb.rebuilding for rb in self._robots.values()) else
                                                           ("working" if self._busy else "idle")),
+                "pictures_not_sent_because": self._pictures_refused,
                 "model": self.model.model, "host": self.model.host, "num_ctx": self.model.num_ctx,
                 "queued": len(self._queue), "last_error": self._last_error,
                 "rebuilding": any(rb.rebuilding for rb in self._robots.values()),     # an operator's edit is being replayed

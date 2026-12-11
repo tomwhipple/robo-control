@@ -120,6 +120,10 @@ class Director:
         self._state_thread.start()
         self.log(f"following {key('*', 'map/candidates')} and {key('*', 'map/instruction')} with {self.who} "
                  f"(picture {'on' if self.s.picture else 'off'})")
+        if self.s.picture:
+            # the map picture goes to the model: the endpoint and the model must be local (robo.egress); a refusal is
+            # reported by every request (the model call fails, the robot's own rule decides)
+            self.log(ollama.egress_status(self.model.host, self.model.model)[1])
         return self
 
     def stop(self) -> None:

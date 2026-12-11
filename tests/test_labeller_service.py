@@ -42,6 +42,8 @@ class Stub:
     def __init__(self, replies, images=None):
         self.replies, self.images = replies, images or {}
         self.chats: list[dict] = []
+        self.shows: list[dict] = []
+        self.remote_host = ""
         self.unloads: list[dict] = []
         self.fail = 0
         self.gate: threading.Event | None = None
@@ -71,6 +73,9 @@ class Stub:
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/api/show":          # robo.egress asks before a picture is sent
+                    stub.shows.append(body)
+                    return self._send(200, {"details": {}, **({"remote_host": stub.remote_host} if stub.remote_host else {})})
                 if self.path == "/api/generate":
                     stub.unloads.append(body)
                     return self._send(200, {"done": True})
@@ -394,3 +399,46 @@ def test_settings_come_from_the_environment_and_the_defaults_are_the_chosen_mode
     assert ollama.jpeg_size(bench_jpeg()) == (648, 486)
     with pytest.raises(ollama.ImageError):
         ollama.jpeg_size(b"GIF89a")
+
+
+# --- camera pictures stay on the local network (robo/egress.py, docs/privacy.md) -------------------------------------
+def test_a_picture_is_not_sent_to_a_model_that_ollama_forwards_to_a_cloud(capsys):
+    """The endpoint is local, the model is not: `/api/show` names a remote host. The service keeps running, says so in its
+    status and sends nothing."""
+    from robo import egress
+    egress.forget_verdicts()
+    stub = Stub(lambda j: None)
+    stub.remote_host = "https://ollama.com"
+    lab = make(stub)
+    lab.start()
+    try:
+        lab._fetch = lambda url: bench_jpeg()
+        st = lab.status()
+        assert st["state"] == "pictures_not_sent" and "forwarded to https://ollama.com" in st["pictures_not_sent_because"]
+        assert "local: NO" in capsys.readouterr().err
+        lab.submit("rover", keyframe(stub))
+        wait_until(lambda: lab.status()["counts"].get("dropped_pictures_not_sent"), 5, "the keyframe dropped, not sent")
+        assert not stub.chats, "no request carried the picture"
+        assert lab.status()["state"] == "pictures_not_sent" and lab._threads[0].is_alive()
+        wait_until(lambda: any("not being sent" in n.text for n in lab.bus.of("session/note")), 5, "the note")
+    finally:
+        lab.stop()
+        stub.close()
+        egress.forget_verdicts()
+
+
+def test_a_local_endpoint_and_model_is_logged_as_local(capsys):
+    from robo import egress
+    egress.forget_verdicts()
+    stub = Stub(lambda j: None)
+    lab = make(stub)
+    lab.start()
+    try:
+        out = capsys.readouterr().err
+        assert f"pictures go to {stub.url}, model qwen3.5:ctx96k: local: yes" in out
+        assert lab.status()["state"] == "idle" and lab.status()["pictures_not_sent_because"] == ""
+        assert stub.shows and stub.shows[0] == {"model": "qwen3.5:ctx96k"}
+    finally:
+        lab.stop()
+        stub.close()
+        egress.forget_verdicts()

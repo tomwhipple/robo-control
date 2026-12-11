@@ -18,6 +18,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+from robo import egress  # noqa: E402  (camera pictures go only to a local endpoint and a local model: docs/privacy.md)
 SET = os.path.join(ROOT, "build", "set")
 
 SCHEMA = {"type": "object",
@@ -57,6 +59,7 @@ def images_for(variant, c):
 
 
 def post(host, body, timeout=180):
+    egress.require_pictures_ok(host, body["model"], "floor-opinion pictures")     # raises before any picture is sent
     req = urllib.request.Request(host + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
@@ -113,6 +116,10 @@ def main():
     a = ap.parse_args()
     if a.model.endswith("cloud"):
         sys.exit("refusing a cloud model")
+    try:
+        egress.require_pictures_ok(a.host, a.model, "floor-opinion pictures")
+    except (egress.ImageEgressRefused, egress.VerdictUnavailable) as e:
+        sys.exit(f"refusing: {e}")
     labels = json.load(open(os.path.join(ROOT, "build", "labels.json")))
     split_path = os.path.join(ROOT, "build", "split.json")
     if not os.path.exists(split_path):

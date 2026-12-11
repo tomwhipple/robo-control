@@ -23,6 +23,9 @@ class StubOllama:
         self.delay_s = delay_s
         self.fail = 0
         self.chats: list[dict] = []
+        self.shows: list[dict] = []
+        self.remote_host = ""                 # set: /api/show says the model is forwarded to this host (a cloud model)
+        self.remote_model = ""                # set: /api/show names the model it is forwarded as
         self.unloads: list[dict] = []
         self.in_flight = 0
         self.max_in_flight = 0
@@ -48,6 +51,10 @@ class StubOllama:
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/api/show":          # robo.egress asks before a picture is sent
+                    stub.shows.append(body)
+                    return self._send(200, {"details": {}, **({"remote_host": stub.remote_host} if stub.remote_host else {}),
+                                            **({"remote_model": stub.remote_model} if stub.remote_model else {})})
                 if self.path == "/api/generate":
                     stub.unloads.append(body)
                     return self._send(200, {"done": True})

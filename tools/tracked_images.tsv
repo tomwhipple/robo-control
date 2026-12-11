@@ -1,0 +1,30 @@
+# Every tracked picture, video, PDF with pictures, container of frames or crops, and text carrying a base64 picture (docs/privacy.md).
+# Checked by `make image-guard` (tools/image_guard.py --check-tracked), which runs in make prepush.
+# Columns, separated by one TAB: path, sha256, kind, note.
+# kind: diagram | plot | map | screenshot-simulator | simulator | data-not-image | camera
+#   diagram, plot, map   flat colour and thin lines; the guard fails one whose content looks like a photograph
+#   screenshot-simulator a screenshot of the console on the simulated twin or the fake room
+#   simulator            twin or synthetic data
+#   data-not-image       a container with no camera frames in it (the note says what it is)
+#   camera               a frame or crop from a real floor session, or a screenshot that shows one. The note starts with
+#                        `before-rule 2026-12-11` (already public when the rule was made; what happens to it is the operator's
+#                        decision) or `approved by the operator <date>: <where the approval is recorded>`.
+# A camera image needs the operator's approval before it is committed: do not add a `camera` row yourself.
+# before-rule-commit 039845e78b322c9afda9b91ebe5d314edfe45581
+path	sha256	kind	note
+docs/img/app-icon.png	9a01c8fb45cac87104d9c10b7fd6f531c188af541032cb61a8c16ad9ae504bcb	diagram	the console's application icon at five sizes
+docs/img/camera-view-overlay-free.png	9cfbe61589ed5fcc2d5905aae63b57c1a3f52a576b3a5695f9e6a8cf492a6a3d	camera	before-rule 2026-12-11; console camera view drawn over a camera frame from a floor session (tests/test_camera_overlay.py)
+docs/img/camera-view-overlay.png	5caf062ab231f69aca16975bd71c8b65135dba94ecee6c578d73ddd097864490	camera	before-rule 2026-12-11; console camera view drawn over a camera frame from a floor session (tests/test_camera_overlay.py)
+docs/img/frontiers-1220x760.png	7622b3280f2075c6474a230cba916c91bdb5ed72dccf7287ca481bfb4e6a12ba	screenshot-simulator	Map tab on the fake room (tests/test_console_frontiers.py); content measure: not photograph-like
+docs/img/frontiers-recorded-1220x760.png	203cc5701fea910854f5a031c2a1a73dfd0aec1718d3c8ab53413f7b7df121e4	camera	before-rule 2026-12-11; Map tab replaying a recorded floor session (tests/test_console_frontiers.py); content measure: photograph-like
+docs/img/map-late-home-trail-1220x760.png	52c97ae356fd1cfbbbe2cb40114875eecad86d454de3ebceecac99cf51e9e4a0	screenshot-simulator	Map tab of a console joining a simulated run (make console-shots-late); content measure: not photograph-like
+docs/img/objects-recorded-1220x760.png	c8d3ba1915ee705e8154c943bc45bd847fe2394866f08f0db9f6a667de3fbc31	map	Map tab with the objects of an archived map (tests/test_console_objects.py); names and boxes only, no keyframe pictures; content measure: not photograph-like
+robo/testing/data/rover_tour_b_map.bin	ac0a09a67eb5a00be5b0cc32cc99955f4056ec622e96a16dcd75f2c4bdc97e67	data-not-image	recorded poses and MapTiles messages of one simulated-twin drive (robo/testing/recorded_map.py); no JPEG or PNG bytes in it
+tests/data/consolidation/map-20261209-204438.crops.zip	5eaeb20e84fba151eee6411ed70741e991df6a100b4528e5d83d41f21bc23e6e	camera	before-rule 2026-12-11; JPEG crops cut from the keyframes of one floor session (consolidation test data)
+tests/data/consolidation/map-20261209-204438.keyframes.zip	1de19ff79e7fef92b17b2cdef2214dff87b5db6dfddf624e534d912b74b6d98c	camera	before-rule 2026-12-11; JPEG keyframes of one floor session (consolidation test data)
+tests/data/consolidation/map-20261209-233059.crops.zip	e67a9415e1faab79b6284eb1032ea74fb4fe871a7ad3327c4c919da08f9cfc76	camera	before-rule 2026-12-11; JPEG crops cut from the keyframes of one floor session (consolidation test data)
+tests/data/consolidation/map-20261209-233059.keyframes.zip	70c6f63d61141c03c8d0865b413e3e2daba886ac0becab8c6994e4090fcaf6a9	camera	before-rule 2026-12-11; JPEG keyframes of one floor session (consolidation test data)
+tests/data/consolidation/map-20261210-001119.crops.zip	908481cd98699514d0d02e7001a0f4315284f418437db93c5117930b30f73efd	camera	before-rule 2026-12-11; JPEG crops cut from the keyframes of one floor session (consolidation test data)
+tests/data/consolidation/map-20261210-001119.keyframes.zip	a48cf977c9e1c43312b3c4454b0c0c57601b21100dd5d9205f660674876e0a8e	camera	before-rule 2026-12-11; JPEG keyframes of one floor session (consolidation test data)
+tests/data/consolidation/map-20261211-163337.crops.zip	78da188119c9de5bc6ce246bed6156178180ac10442ec7ab16f8caf555258b48	camera	before-rule 2026-12-11; JPEG crops cut from the keyframes of one floor session (consolidation test data)
+tests/data/consolidation/map-20261211-163337.keyframes.zip	c39bc818dab6e3724b89757685369de0c21220605db2977a236fae35567e80b6	camera	before-rule 2026-12-11; JPEG keyframes of one floor session (consolidation test data)

@@ -15,7 +15,7 @@ itself, as a console would, with the agent role.
 |---|---|---|
 | `list_robots` | Robots on the bus: id, kind, simulated or real, host, cameras, control holder, whether this agent may drive it | no |
 | `read_state` | One robot's latest `State` (mode, flags, sensors, actuators, pack, at HOME), control, events of the last 60 s | no |
-| `get_camera_frame` | The next JPEG of one of the robot's cameras (`Info.cameras`), as an MCP image | no |
+| `get_camera_frame` | One of the robot's cameras (`Info.cameras`): a text line saying a picture exists and its size; the JPEG itself, as an MCP image, only when the operator approved it ([privacy.md](privacy.md)) | no |
 | `drive` | The robot's intent channels for `seconds` (at most 10), then motion zero and RELEASE: the rover's `linear`, `angular` (and optionally `pan`); any robot's, by name, in `channels` (the biped's `vx`, `vy`, `wz`, `crouch`); never `arm` | yes |
 | `stop` | STOP one robot (published on its key even if it has not answered), or every robot on the bus | stop only |
 | `query_session` | The logger's state and recent sessions; or one session's label, span, robots, notes and event counts | no |
@@ -23,7 +23,9 @@ itself, as a console would, with the agent role.
 Every result ends with the recording state: recording, paused (the logger is idle and resumes on the next
 command) or **not recorded** (no logger on the bus). Results carry the same data as `structuredContent`.
 
-With a hosted model, every camera frame the agent looks at leaves the local network.
+The server does not return camera pictures unless the operator's approval file has the line
+`mcp-client-images` ([privacy.md](privacy.md)): the client may be a hosted model, and a camera frame it looks at
+leaves the local network. `robo.agent.chat --images` is the exception for a model it has checked to be local.
 
 ## Its rules
 
@@ -83,7 +85,8 @@ support tool calls:
     # = python -m robo.agent.chat --base-url http://localhost:11434/v1 --model qwen3.5:ctx96k "<prompt>" -- --sim
 
 `BASE_URL=` points it elsewhere (another machine's Ollama: `http://<host>:11434/v1`); `--images` shows
-camera frames to a vision model; the key for an endpoint that needs one comes from `$OPENAI_API_KEY`.
+camera frames to a vision model, only when the endpoint is on the local network (or approved) and Ollama serves
+the model itself, not as a forwarder to a cloud (otherwise it says why and goes on with text); the key for an endpoint that needs one comes from `$OPENAI_API_KEY`.
 The tool calls and their results are printed on stderr, the model's answer on stdout. Any other MCP
 client that runs local models takes the same server, as a stdio server with command
 `~/code/robo-control/tools/robo-agent` and arguments `["--sim"]`; in the common JSON form:

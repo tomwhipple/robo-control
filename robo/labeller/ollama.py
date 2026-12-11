@@ -3,6 +3,10 @@ model over Ollama's `/api/chat`.
 
 Nothing goes further than the endpoint the settings name, and a cloud model is refused before a request is made:
 a model name ending in `:cloud` or `-cloud`, or an endpoint on ollama.com, raises `Refused`.
+
+A request that carries a picture is also checked by `robo.egress` before it is sent (docs/privacy.md): the endpoint must
+be on the local network or approved by the operator, and Ollama must serve the model itself (`/api/show` says no
+`remote_host`); otherwise `PicturesRefused` is raised and nothing is sent.
 """
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
+from robo import egress
 from robo.labeller import reply
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
@@ -34,6 +39,34 @@ class Refused(ValueError):
 
 class ModelError(RuntimeError):
     """The endpoint or the model failed: unreachable, timed out, an error status, a reply that is not Ollama's."""
+
+
+class PicturesRefused(egress.ImageEgressRefused, ModelError):
+    """A picture was not sent: the endpoint is not local and not approved, or the model is a cloud model's forwarder."""
+
+
+def guard_pictures(host: str, model: str, body: dict) -> None:
+    """Before a request goes out: when its messages carry pictures, the egress checks (robo.egress) must pass."""
+    if not any(m.get("images") for m in body.get("messages", []) if isinstance(m, dict)):
+        return
+    try:
+        egress.require_pictures_ok(host, model, "pictures")
+    except egress.ImageEgressRefused as e:
+        raise PicturesRefused(str(e)) from e
+    except egress.VerdictUnavailable as e:
+        raise ModelError(f"{e}; no picture is sent before the model is known to be local") from e
+
+
+def egress_status(host: str, model: str, timeout_s: float = 3.0) -> tuple[str, str]:
+    """(verdict, one log line) for a service's start-up: verdict is "local", "refused" or "unknown"."""
+    base = f"pictures go to {host}, model {model}"
+    try:
+        egress.require_pictures_ok(host, model, "pictures", timeout_s)
+    except egress.ImageEgressRefused as e:
+        return "refused", f"{base}: local: NO, {e}"
+    except egress.VerdictUnavailable as e:
+        return "unknown", f"{base}: local: not known yet ({e}); no picture is sent before it is"
+    return "local", f"{base}: local: yes"
 
 
 class ImageError(RuntimeError):
@@ -139,6 +172,7 @@ class Ollama:
                               "images": [base64.b64encode(jpeg).decode()]}]}
 
     def _post(self, path: str, body: dict, timeout_s: float) -> dict:
+        guard_pictures(self.host, self.model, body)
         req = urllib.request.Request(self.host + path, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
