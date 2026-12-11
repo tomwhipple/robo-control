@@ -601,7 +601,7 @@ frame's exposure start), a little before the Header's time.
 row-major, nine floats (empty = not known; `LOST` then); `forward_mps`, `turn_radps`; `surface_gains` by name (the
 rover: `gain_left`, `gain_right` in m/s per volt, `deadband_v`; others add names); `state` (`POSE_TRACKING`,
 `POSE_SLIPPING`, `POSE_STUCK`, `POSE_LOST`: the worst of the flags: LOST, else STUCK, else SLIPPING, else TRACKING);
-`flags`, which can hold several (`STUCK`, `SLIP`, `VISION_LOST`, `LOST`); `sources`, the measurements that contributed
+`flags`, which can hold several (`STUCK`, `SLIP`, `VISION_LOST`, `TILTED`, `LOST`; `TILTED` is the body off level, it does not change `state`); `sources`, the measurements that contributed
 (`wheels`, `camera`, `sonar`, `imu`, `tag`; written joined, "camera+sonar+imu"); `map_id` and `map_revision`. Every
 message stands alone: the newest replaces the last, and a lost one costs nothing. Best effort, dropped on congestion
 (the same as `state`).

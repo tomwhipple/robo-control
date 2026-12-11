@@ -225,6 +225,9 @@ def test_the_header_shows_the_pose_state_and_its_flags(tab):
     assert tab.state_pill.text() == "STUCK"
     lit = {f for f, p in tab.flag_pills.items() if "transparent" not in p.styleSheet()}
     assert lit == {"STUCK", "SLIP", "VISION_LOST"}
+    tab.show_pose(pose(["TILTED"], pb.POSE_TRACKING))
+    assert tab.state_pill.text() == "TRACKING"
+    assert {f for f, p in tab.flag_pills.items() if "transparent" not in p.styleSheet()} == {"TILTED"}
     tab.show_pose(pose(["LOST"], pb.POSE_LOST))
     assert tab.state_pill.text() == "LOST"
     assert {f for f, p in tab.flag_pills.items() if "transparent" not in p.styleSheet()} == {"LOST"}
