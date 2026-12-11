@@ -83,8 +83,23 @@ class PairChecker:
             return None
 
 
+@dataclass
+class _RebuildInputs:
+    """What a store rebuild takes under the lock, so that the long part can run outside it."""
+    old: merge.Store
+    map_id: str
+    marker: tuple
+    previous: dict
+    nxt: int
+    old_retired: dict
+    hints: Any
+    constraints: tuple
+    combines: list
+
+
 class _Robot:
     def __init__(self, pair_check=None) -> None:
+        self.rebuilding = False     # a store rebuild is running outside the lock (the consolidation pass leaves the store alone)
         self.store = merge.Store(pair_check=pair_check)
         self.mirror = slam.MapMirror()
         self.occ_rev: tuple[str, int] | None = None
@@ -284,6 +299,7 @@ class Labeller:
             ack.accepted, ack.refusal, ack.detail = False, code, detail
             self._counts["edits_refused"] += 1
 
+        committed = None
         with self._lock:
             rb = self._robot(rid)
             store = rb.store
@@ -305,20 +321,29 @@ class Labeller:
                     else:
                         try:
                             rb.edits.commit(plan)
-                            self._rebuild(rb)
-                            plan.result_ids = self._result_ids(rb, plan)
-                            rb.edits.set_result(plan, plan.result_ids)
-                            rb.edits.persist(plan)
-                            rb.edits.verdicts(plan, rb.store.map_id)
-                            ack.accepted = True
-                            ack.object_ids[:] = plan.result_ids
-                            ack.detail = {pb.OBJECT_EDIT_COMBINE: "combined", pb.OBJECT_EDIT_SEPARATE: "separated",
-                                          pb.OBJECT_EDIT_UNDO: "undone"}.get(msg.kind, "done")
-                            self._counts["edits_applied"] += 1
+                            committed = plan
                         except Exception as e:
                             self.log(f"edit {msg.sender}/{msg.edit_id} failed: {type(e).__name__}: {e}")
-                            rb.edits.discard(plan)
                             refuse(R.OBJECT_EDIT_REFUSAL_BAD_REQUEST, f"{type(e).__name__}: {e}")
+        if committed is not None:
+            try:
+                self._rebuild(rb)               # the lock is not held while the crops are read and matched
+                with self._lock:
+                    plan.result_ids = self._result_ids(rb, plan)
+                    rb.edits.set_result(plan, plan.result_ids)
+                    rb.edits.persist(plan)
+                    rb.edits.verdicts(plan, rb.store.map_id)
+                    ack.accepted = True
+                    ack.object_ids[:] = plan.result_ids
+                    ack.detail = {pb.OBJECT_EDIT_COMBINE: "combined", pb.OBJECT_EDIT_SEPARATE: "separated",
+                                  pb.OBJECT_EDIT_UNDO: "undone"}.get(msg.kind, "done")
+                    self._counts["edits_applied"] += 1
+            except Exception as e:
+                self.log(f"edit {msg.sender}/{msg.edit_id} failed: {type(e).__name__}: {e}")
+                with self._lock:
+                    rb.edits.discard(plan)
+                    refuse(R.OBJECT_EDIT_REFUSAL_BAD_REQUEST, f"{type(e).__name__}: {e}")
+        with self._lock:
             objects = rb.store.snapshot()
             rb.store.take_dirty()
             revision = rb.revision
@@ -329,25 +354,56 @@ class Labeller:
         self._ack(rid, ack)
         self._publish_edits(rid)
 
+    REBUILD_TRIES = 3
+
     def _rebuild(self, rb: _Robot) -> None:
-        """The store again from the history, under the constraints now in force, with the ids it had."""
-        new = merge.Store(rb.store.map_id, pair_check=self._pair_check)
-        new.must, new.cannot = rb.edits.constraints()
-        previous, nxt = dict(rb.store._owner), rb.store._next
-        old_retired = dict(rb.store.retired)
+        """The store again from the history, under the constraints now in force, with the ids it had. Call it WITHOUT the
+        service lock: it takes the lock for what it needs and for the swap, and does the long part (reading every crop
+        again, matching, consolidating: 5 s for 150 keyframes) outside it, so the tiles callback, `status()` and the
+        publication of the objects go on. A keyframe labelled meanwhile (the history grew) or a store replaced meanwhile
+        is not lost: the build is then done again from the longer history, up to REBUILD_TRIES times."""
+        for _ in range(self.REBUILD_TRIES):
+            with self._lock:
+                old = rb.store
+                inp = _RebuildInputs(
+                    old=old, map_id=old.map_id, marker=rb.history.marker(), previous=dict(old._owner), nxt=old._next,
+                    old_retired=dict(old.retired), hints=rb.edits.id_hints(),
+                    constraints=rb.edits.constraints(),
+                    combines=[(e.must[0], set(e.object_ids)) for e in rb.edits.in_force()
+                              if e.kind == pb.OBJECT_EDIT_COMBINE and e.must])
+                rb.rebuilding = True
+            try:
+                new = self._build_store(rb, inp)
+            except BaseException:
+                with self._lock:
+                    rb.rebuilding = False
+                raise
+            with self._lock:
+                if rb.store is old and rb.history.marker() == inp.marker:
+                    new.retired.update({k: v for k, v in old.retired.items() if k not in new.retired})
+                    rb.store = new
+                    rb.rebuilding = False
+                    return
+        with self._lock:
+            rb.rebuilding = False
+        raise RuntimeError("the history kept growing while the store was rebuilt")
+
+    def _build_store(self, rb: _Robot, inp: "_RebuildInputs") -> merge.Store:
+        """The new store, from what `_rebuild` took under the lock. Touches no state the other threads use."""
+        new = merge.Store(inp.map_id, pair_check=self._pair_check)
+        new.must, new.cannot = inp.constraints
         rb.history.restore(new)
         new.consolidate()
-        new.adopt_ids(previous, nxt, rb.edits.id_hints())
-        new.retired.update({k: v for k, v in old_retired.items() if k not in new.retired})
+        new.adopt_ids(inp.previous, inp.nxt, inp.hints)
+        new.retired.update({k: v for k, v in inp.old_retired.items() if k not in new.retired})
         new.mark_edited()
-        for e in rb.edits.in_force():
-            if e.kind == pb.OBJECT_EDIT_COMBINE and e.must:
-                owner = next((new._owner[r] for r in e.must[0] if r in new._owner), None)
-                if owner in new.tracks:
-                    new.tracks[owner].merged_from = sorted(set(new.tracks[owner].merged_from) | (set(e.object_ids) - {owner}))
+        for must0, object_ids in inp.combines:
+            owner = next((new._owner[r] for r in must0 if r in new._owner), None)
+            if owner in new.tracks:
+                new.tracks[owner].merged_from = sorted(set(new.tracks[owner].merged_from) | (object_ids - {owner}))
         for t in new.tracks.values():
             t.dirty = True
-        rb.store = new
+        return new
 
     @staticmethod
     def _result_ids(rb: _Robot, e) -> list[int]:
@@ -537,7 +593,8 @@ class Labeller:
         with self._lock:
             self._last_consolidation = time.monotonic()
             for rid, rb in self._robots.items():
-                retired += len(rb.store.consolidate())
+                if not rb.rebuilding:               # the store is being replaced: its pass would be thrown away
+                    retired += len(rb.store.consolidate())
             todo = [(rid, rb.store.map_id, rb.revision, rb.store.snapshot()) for rid, rb in self._robots.items()
                     if rb.store.map_id and rb.store.tracks and rb.store.take_dirty()]
         for rid, map_id, revision, objects in todo:
@@ -600,9 +657,11 @@ class Labeller:
                 "view_ms_median": med(self._view_ms), "merge_ms_median": med(merge_ms)}
 
     def _status_base(self, stores, secs) -> dict[str, Any]:
-        return {"state": "failing" if self._failing else ("working" if self._busy else "idle"),
+        return {"state": "failing" if self._failing else ("rebuilding" if any(rb.rebuilding for rb in self._robots.values()) else
+                                                          ("working" if self._busy else "idle")),
                 "model": self.model.model, "host": self.model.host, "num_ctx": self.model.num_ctx,
                 "queued": len(self._queue), "last_error": self._last_error,
+                "rebuilding": any(rb.rebuilding for rb in self._robots.values()),     # an operator's edit is being replayed
                 "backlog": {"waiting": len(self._queue), "named": sum(self._named.values()),
                             "seconds_per_keyframe": secs[len(secs) // 2] if secs else None,
                             "eta_s": round(len(self._queue) * secs[len(secs) // 2], 1) if secs else None},

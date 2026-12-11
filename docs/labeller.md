@@ -249,14 +249,20 @@ The refs are those of `tests/data/consolidation`, so the lines can be added to t
 it selects, sends the `ObjectEdit`, waits for the ack with every edit action off, and shows what the labeller publishes. It
 never changes an object itself.
 
-**What a rebuild costs.** `_rebuild` replays every keyframe of the history through `Store.add_keyframe` and runs a
-consolidation pass, under the service lock. On the held-out map (150 keyframes with 628 crops, the fixture holds no more of
-it) it took 5.3 s of wall time, 4.4 to 5.0 s of it in `History.restore`, which reads each crop's JPEG again and extracts
-its features (1.7 s) and matches them against the objects held (homographies, 1.8 s); consolidation took 0.9 s. The machine
-was loaded (load average 40 to 56), so a quiet one is faster; 246 keyframes would take about 9 s by proportion (not
-measured). While it runs the worker thread labels nothing (an edit is handled on it, as before), and everything else that
-takes the lock waits: the bus callback that feeds the labeller's copy of the tiles, a second edit arriving, `status()` and the
-30 s publication of the objects.
+**What a rebuild costs, and the lock.** `_rebuild` replays every keyframe of the history through `Store.add_keyframe` and
+runs a consolidation pass. On the held-out map (150 keyframes with 628 crops, the fixture holds no more of it) it took
+5.3 s of wall time on a loaded machine (load average 40 to 56), 4.4 to 5.0 s of it in `History.restore` (each crop's JPEG
+read again and its features extracted, 1.7 s; the matching, homographies, 1.8 s) and 0.9 s consolidation. It no longer
+holds the service lock for that: under the lock it takes what it needs (the constraints, the id map, the retired ids,
+`History.marker()`, the keyframes and poses written so far); **outside** the lock it builds the new store (`restore`,
+`consolidate`, `adopt_ids`); under the lock again it swaps, if the history's marker is unchanged and the store is the one it
+started from. If a keyframe was labelled meanwhile (the marker moved), the build is done again from the longer history (up to
+three times), so no sighting is lost; a second edit waits in the edit queue (the worker thread handles one thing at a time) and
+sees the first one's result. While it runs `status()` says `"state": "rebuilding"` and `"rebuilding": true`, and the
+consolidation pass of the 30 s loop leaves that robot's store alone. The tiles callback, `status()` and the publication of the
+objects go on meanwhile (the worker thread still labels nothing). The crops' features are kept in `History` (`record()` keeps the live
+view, `restore()` finds the rest once and keeps it), so a rebuild no longer extracts them: 3.0 s for the same 150 keyframes.
+246 keyframes would take about 5 s by proportion (not measured).
 
 ## Clutter, the driven line, and what the map contradicts
 
