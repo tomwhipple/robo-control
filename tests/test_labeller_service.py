@@ -183,6 +183,7 @@ def test_keyframes_of_the_fake_publisher_end_as_objects_in_the_consoles_map_mode
             else:
                 msg.header.Clear()
                 rover_bus.publish(key, msg)
+        wait_until(lab.idle, 10, "the labeller idle")      # the count rises before the worker clears its busy flag
         st = lab.status()
         wait_until(lambda: model.objects, 5, "objects in the console's map model")
 
