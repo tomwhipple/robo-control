@@ -97,7 +97,7 @@ class PerceptionPane(QWidget):
         self.main_combo = QComboBox()
         self.main_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.main_combo.setMinimumWidth(110)
-        self.main_combo.currentTextChanged.connect(lambda _t: self._arrange())
+        self.main_combo.currentTextChanged.connect(self._on_main_changed)
         head.addWidget(self.main_combo)
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
@@ -159,6 +159,9 @@ class PerceptionPane(QWidget):
         if current in names:
             self.main_combo.setCurrentText(current)
         self.main_combo.blockSignals(False)
+        self._arrange()
+
+    def _on_main_changed(self, _text: str = "") -> None:
         self._arrange()
 
     def _arrange(self) -> None:

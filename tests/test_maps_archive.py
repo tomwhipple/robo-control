@@ -838,3 +838,40 @@ def test_the_service_follows_the_bus_and_archives_a_run(monkeypatch, tmp_path):
         assert f.health()["dropped"] == 0
     finally:
         wire.close()
+
+
+def test_the_service_follows_the_trail_topic_and_the_snapshot_keeps_it(monkeypatch, tmp_path):
+    """The archiver handled map/trail but the service never subscribed to it (the live archive kept no trails until now)."""
+    from robo.maps.service import TOPICS
+    from robo.testing.slam_fake import FakeTrail
+    assert "map/trail" in TOPICS
+    wire = Wire(monkeypatch).start()
+    arch = Archive(tmp_path / "live-trail")
+    try:
+        arc = Archiver(arch, robo_bus.namespace())
+        f = Follower(wire.bus(), arc).start()
+        pub = wire.bus()
+        time.sleep(0.5)
+        script, _ = scenario(seconds=40)
+        tr = FakeTrail()
+        for i in range(30):
+            tr.add(0.06 * i, 0.0, 0.0, T0 + i * S)
+        trail = tr.message("room-1")
+        pub.publish(robo_bus.session_key("state"), pb.SessionState(recording=True, session_id="live-2", path="/x/live-2", service=True, host="h", pid=1))
+        for key, msg, t in script:
+            if key.endswith(("/pose", "map/director", "/info", "session/state")):
+                continue
+            msg.header.Clear()
+            pub.publish(key, msg)
+            if key.endswith("map/status"):
+                time.sleep(0.01)
+        pub.publish(robo_bus.map_trail_key("rover"), trail)
+        deadline = time.time() + 20
+        while time.time() < deadline and not arch.runs("rover"):
+            time.sleep(0.2)
+        f.stop()
+        (line,) = arch.runs("rover")
+        meta, _ = arch.read_snapshot("rover", "room-1", line["snapshot"])
+        assert len(meta["trail"]["x_mm"]) == 30
+    finally:
+        wire.close()
