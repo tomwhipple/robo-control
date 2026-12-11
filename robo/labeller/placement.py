@@ -312,3 +312,21 @@ def in_view(pose: pb.Pose2D, pan_rad: float, cam: Camera, x: float, y: float, *,
         return False
     half = math.atan((0.5 - margin) * cam.width / cam.fx)    # the field's half angle, less the margin
     return abs(math.atan2(left, ahead)) <= half
+
+
+LOS_CLEARANCE_M = 0.35      # an occupied cell this much nearer than an object hides it from the keyframe
+
+
+def visible_fn(pose: pb.Pose2D, pan_rad: float, cam: Camera, occ: "OccupancyView | None", truncated: bool):
+    """The `visible(track)` test Store.add_keyframe takes: the keyframe should have shown this object (in the field of
+    view, nothing occupied in front of it) and the model's list was complete (`truncated`: it was not)."""
+    def visible(t) -> bool:
+        if truncated or not in_view(pose, pan_rad, cam, t.x_m, t.y_m):
+            return False
+        if occ is None:
+            return True
+        cx, cy = camera_position(pose, cam)
+        r = math.hypot(t.x_m - cx, t.y_m - cy)
+        phi = math.atan2(t.y_m - cy, t.x_m - cx)
+        return occ.first_hit(cx, cy, phi, MIN_RAY_M, r - LOS_CLEARANCE_M - t.depth_m / 2) is None
+    return visible

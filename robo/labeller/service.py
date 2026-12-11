@@ -17,21 +17,21 @@ from __future__ import annotations
 
 import collections
 import json
-import math
 import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import slam
-from robo.labeller import appearance, merge, ollama, placement, reply
+from robo.labeller import appearance, history, merge, ollama, placement, reply
 
 NOTE_AUTHOR = "labeller"
 STATUS_LOG_S = 60.0
-LOS_CLEARANCE_M = 0.35      # an occupied cell this much nearer than an object hides it from the keyframe
+LOS_CLEARANCE_M = placement.LOS_CLEARANCE_M
 
 
 @dataclass
@@ -54,6 +54,7 @@ class Settings:
     appearance: bool = True              # keep crops and compare them; False: position and names only (the old rule)
     pair_check_per_min: int = 0          # yes/no questions to the model about undecided pairs, at most; 0 = off
     consolidate_period_s: float = 60.0   # how often the objects already there are merged by the same rule
+    state_dir: Path | None = None        # where each map's sightings and model replies are kept (history.py); None: not kept
 
 
 class PairChecker:
@@ -86,6 +87,7 @@ class _Robot:
         self.occ_rev: tuple[str, int] | None = None
         self.occ: placement.OccupancyView | None = None
         self.revision = 0
+        self.history: history.History | None = None
 
     def occupancy(self) -> placement.OccupancyView | None:
         """The occupancy as placement wants it, rebuilt only when the mirror's revision changed."""
@@ -173,7 +175,10 @@ class Labeller:
         with self._lock:
             self._counts["received"] += 1
             # Where the robot was when it took this keyframe is known now, labelled or not: it is the line it drove.
-            self._store_of(self._robot(rid), kf.map_id).note_pose(kf.id, kf.pose.x_m, kf.pose.y_m)
+            rb = self._robot(rid)
+            self._store_of(rb, kf.map_id).note_pose(kf.id, kf.pose.x_m, kf.pose.y_m)
+            if rb.history is not None:
+                rb.history.pose(kf.id, kf.pose.x_m, kf.pose.y_m)
             self._queue.append((rid, kf, time.monotonic()))
             while len(self._queue) > self.s.queue_max:
                 self._queue.popleft()
@@ -184,6 +189,18 @@ class Labeller:
         """The robot's store for this map: a new map id starts a new set of objects. Call with the lock held."""
         if rb.store.map_id != map_id:
             rb.store = merge.Store(map_id, pair_check=self._pair_check)
+            rb.history = None
+            if self.s.state_dir is not None and map_id:
+                try:
+                    rb.history = history.History(self.s.state_dir, map_id)
+                    n = rb.history.restore(rb.store) if self.s.appearance else 0
+                    if n:
+                        retired = len(rb.store.consolidate()) if self.s.appearance else 0
+                        self.log(f"map {map_id}: restored {n} keyframes ({len(rb.store.tracks)} objects, "
+                                 f"{retired} merged by the first pass)")
+                except Exception as e:      # a damaged history must not stop the labeller: it starts the map afresh
+                    self.log(f"map {map_id}: history not restored: {type(e).__name__}: {e}")
+                    rb.store = merge.Store(map_id, pair_check=self._pair_check)
         return rb.store
 
     def idle(self) -> bool:
@@ -293,18 +310,11 @@ class Labeller:
             for k, n in local.items():
                 self._counts[k] += n
 
-            def visible(t: merge.Track) -> bool:
-                """The keyframe should have shown this object, and the model's list was complete."""
-                if answer.done_reason == "length" or not placement.in_view(kf.pose, kf.pan_rad, cam, t.x_m, t.y_m):
-                    return False
-                if occ is None:
-                    return True
-                cx, cy = placement.camera_position(kf.pose, cam)
-                r = math.hypot(t.x_m - cx, t.y_m - cy)
-                phi = math.atan2(t.y_m - cy, t.x_m - cx)
-                return occ.first_hit(cx, cy, phi, placement.MIN_RAY_M, r - LOS_CLEARANCE_M - t.depth_m / 2) is None
-
+            visible = placement.visible_fn(kf.pose, kf.pan_rad, cam, occ, answer.done_reason == "length")
             rb.store.add_keyframe(sightings, t_ns, kf.id, visible)
+            if rb.history is not None and rb.history.map_id == kf.map_id:
+                rb.history.record(kf, cam, sightings, t_ns, occ, answer.done_reason == "length", answer.content,
+                                  self.model.model)
             self._view_ms = (self._view_ms + [t_views * 1000.0])[-200:]
             self._counts["labelled"] += 1
             self._counts["objects_seen"] += len(parsed.detections)
