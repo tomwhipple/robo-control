@@ -470,7 +470,26 @@ def console(qtbot, wire, tmp_path, monkeypatch):
     win.deleteLater()
 
 
-def test_the_tab_appears_when_the_robot_publishes_a_pose_or_a_map(qtbot, wire, console):
+@pytest.fixture
+def console_no_mapper(qtbot, wire, tmp_path, monkeypatch):
+    """A console for a robot whose description says it has no mapper (`"mapper": false`)."""
+    wire.description.raw["mapper"] = False
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
+    win = ConsoleWindow(wire.description, wire.bus(), label="test console", pad_backend=FakePadBackend(),
+                        settings=Settings("rover", tmp_path / "cfg"), usb_scanner=UsbScanner(enabled=False))
+    win.show()
+    qtbot.waitUntil(lambda: win._state is not None, timeout=8000)
+    yield win
+    win.shutdown()
+    win.deleteLater()
+
+
+def test_the_tab_is_there_from_the_start_for_a_robot_with_a_mapper(console):
+    assert console.tabs.indexOf(console.map_tab) == 1 and console.tabs.tabText(1) == "Map"
+
+
+def test_the_tab_appears_when_the_robot_publishes_a_pose_or_a_map(qtbot, wire, console_no_mapper):
+    console = console_no_mapper
     assert console.tabs.indexOf(console.map_tab) < 0
     rid = wire.description.id
     msgs = FakeSlam(robot=rid).messages(8.0, T0)
@@ -486,7 +505,9 @@ def test_the_tab_appears_when_the_robot_publishes_a_pose_or_a_map(qtbot, wire, c
     assert console.map_tab.model.map_id == MAP_ID
 
 
-def test_a_robot_that_publishes_only_a_map_gets_the_tab_too(qtbot, wire, console):
+def test_a_robot_that_publishes_only_a_map_gets_the_tab_too(qtbot, wire, console_no_mapper):
+    console = console_no_mapper
+    assert console.tabs.indexOf(console.map_tab) < 0
     rid = wire.description.id
     tiles = next(m for _, m, _ in FakeSlam(robot=rid).messages(8.0, T0) if isinstance(m, pb.MapTiles))
     tiles.header.Clear()

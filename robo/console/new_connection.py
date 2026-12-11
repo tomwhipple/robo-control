@@ -43,7 +43,8 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo import labsim, launch, registry
-from robo.console import theme
+from robo.console import camera_why, theme
+from robo.console.camera_why import no_render_env
 from robo.console.settings import Settings, config_dir
 from robo.endpoints import ROBO_DEFAULT_PORT, robot_endpoint
 from robo.robots import KnownRobot, known_robots
@@ -107,7 +108,8 @@ class Entry:
 def child_env(base: Mapping[str, str], namespace: str, **robo: str) -> dict[str, str]:
     """`base` with its bus settings replaced: ROBO_NS and the ROBO_ZENOH_* given, nothing else of the bus
     inherited. Other variables (ROBO_CONFIG_DIR, ROBO_ROBOT_PATH_*, the display) pass through."""
-    env = {k: v for k, v in base.items() if not k.startswith("ROBO_ZENOH_") and k != "ROBO_NS"}
+    env = {k: v for k, v in base.items()
+           if not k.startswith("ROBO_ZENOH_") and k not in ("ROBO_NS", camera_why.NO_RENDER_ENV)}
     env["ROBO_NS"] = namespace
     env.update(robo)
     return launch.stack_env(env)
@@ -128,7 +130,7 @@ def sim_launch(rec: registry.SimRecord, base: Mapping[str, str]) -> Launch:
     """The simulator's own bus: its namespace and endpoint, scouting off, like every process of its stack."""
     return console_launch(rec.robot_id, rec.description, f"the {rec.name} simulator",
                           child_env(base, rec.namespace, ROBO_ZENOH_SCOUTING="0", ROBO_ZENOH_CONNECT=rec.endpoint,
-                                    ROBO_ZENOH_LISTEN="tcp/127.0.0.1:0"))
+                                    ROBO_ZENOH_LISTEN="tcp/127.0.0.1:0", **no_render_env(rec.no_render)))
 
 
 def lab_launch(sim: labsim.Simulator, robot: KnownRobot, base: Mapping[str, str]) -> Launch:

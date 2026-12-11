@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 from robo import registry, robot_lock
+from robo.console.camera_why import no_render_env
 
 CHECKOUT = Path(__file__).resolve().parent.parent
 
@@ -259,6 +260,9 @@ def main(argv: list[str] | None = None) -> int:
     env[robot_lock.BUILD_ENV] = str(build)
     code = 1
     record = None
+    # The twin was told not to render: it makes no camera pictures. The registry record and the environment of the
+    # console this launcher opens say so, so the console's camera panes can say why they are empty.
+    no_render = args.sim and "--no-render" in extra.get("twin", [])
     try:
         if args.sim:
             with lock.shared() if lock else contextlib.nullcontext():
@@ -267,7 +271,8 @@ def main(argv: list[str] | None = None) -> int:
             record = registry.write(registry.SIMS, registry.SimRecord(
                 robot_id=description["id"], name=description.get("name", description["id"]),
                 namespace=env.get("ROBO_NS", "robo"), endpoint=env["ROBO_ZENOH_CONNECT"], pid=os.getpid(),
-                run_dir=str(run.run_dir), started=time.time(), description=str(description_path)))
+                run_dir=str(run.run_dir), started=time.time(), description=str(description_path),
+                no_render=no_render))
         if not args.no_logger:
             service = None if args.sim else find_logger_service(python, env, args.service_wait)
             if service:
@@ -290,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(0.2)
         console = run.start("console", [python, "-m", "robo.console", "--robot", description["id"],
                                         "--description", str(description_path)] + extra.get("console", []),
-                            env, CHECKOUT)
+                            dict(env, **no_render_env(no_render)), CHECKOUT)
         print(f"{description['name']}: console running; logs in {run.run_dir}", flush=True)
         while console.poll() is None:
             for name, proc in run.procs:

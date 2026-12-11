@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo import cli_relay
-from robo.console import camera_overlay, cameras, theme
+from robo.console import camera_overlay, camera_why, cameras, theme
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
 from robo.console.inputs import ChannelRoles, InputMixer, KeyboardState
@@ -96,6 +96,9 @@ class ConsoleWindow(QMainWindow):
         self._state_rx: float | None = None
         self._info: pb.Info | None = None
         self._info_rx: float | None = None
+        # The simulator this window is on was started without rendering (the launcher and the lab service say so in the
+        # environment of the window they open): the camera panes say that is why they are empty (camera_why.py).
+        self.sim_no_render = camera_why.no_render_from_env(os.environ)
         self._started_t = time.monotonic()
         self._attachment: tuple | None = None
         self._new_connection = new_connection or default_new_connection
@@ -150,7 +153,8 @@ class ConsoleWindow(QMainWindow):
         self.state_tab = StateTab(description, self.settings.get("camera_layout", "inset"))
         self.state_tab.perception.layout_changed.connect(self._remember_camera_layout)
         self.tabs.addTab(self.state_tab, "Current state")
-        # The Map tab joins the others once the robot publishes a pose or a map (and leaves with a new robot's window).
+        # The Map tab is there from the start for a robot with a mapper; for one without it joins the others once the
+        # robot publishes a pose or a map.
         self.map_tab = MapTab(description, camera_inset=self.settings.get("map_camera_inset"),
                               orientation=self.settings.get("map_orientation"),
                               view_wedge=self.settings.get("map_view_wedge"),
@@ -163,6 +167,8 @@ class ConsoleWindow(QMainWindow):
         self.map_tab.orientation_changed.connect(self._remember_map_orientation)
         self.map_tab.first_data.connect(self._on_map_first_data)
         self.map_tab.camera_inset_changed.connect(self._remember_map_camera_inset)
+        # A robot that has a mapper has its Map tab from the start; the tab says what it waits for (docs/interfaces.md §3).
+        self.show_map_tab(description.has_mapper)
         # The Command line tab joins the others once the robot's Info offers a `cli` topic (the biped's adapter).
         self.cli_tab = CliTab(bus, description.id, self.controller.id)
         self.history_tab = self._history_tab()
@@ -688,6 +694,9 @@ class ConsoleWindow(QMainWindow):
         else:
             self.bar.set_recording("idle — not recording", theme.MUTED, False)
         self.state_tab.perception.tick()
+        info = self._info
+        self.state_tab.perception.explain(heard=fresh and info is not None, simulated=bool(info and info.simulated),
+                                          no_render=self.sim_no_render, host=info.hostname if info else "")
         if self.tabs.currentWidget() is self.map_tab:
             self.map_tab.tick()
         rx = [t for t in (self._state_rx, self._info_rx) if t is not None]

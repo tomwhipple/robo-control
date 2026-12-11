@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QHBoxLayout, QL
 
 from robo.console import theme
 from robo.console.camera import CameraView
+from robo.console.camera_why import why_no_cameras, why_no_picture
 
 LAYOUTS = ("inset", "stacked", "single")
 
@@ -160,6 +161,16 @@ class PerceptionPane(QWidget):
             self.main_combo.setCurrentText(current)
         self.main_combo.blockSignals(False)
         self._arrange()
+
+    def explain(self, *, heard: bool, simulated: bool, no_render: bool, host: str = "") -> None:
+        """Say why a view shows no picture, or the pane no camera, when it can be known (robo/console/camera_why.py)."""
+        for view in self.views.values():
+            view.set_reason("" if view.image is not None else why_no_picture(
+                view.status, heard=heard, simulated=simulated, no_render=no_render, host=host))
+        if not self.urls:
+            text = "No cameras announced by the robot"
+            reason = why_no_cameras(heard=heard, simulated=simulated, no_render=no_render)
+            self.stage.placeholder.setText(f"{text}\n{reason}")
 
     def _on_main_changed(self, _text: str = "") -> None:
         self._arrange()

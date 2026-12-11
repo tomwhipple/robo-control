@@ -203,6 +203,7 @@ message LabSimulator {
   string run_dir = 11;            // its logs, on host
   string sessions_dir = 12;       // where its own logger records, on host; empty = no logger
   string requester = 13;          // who started it
+  bool no_render = 14;            // started without rendering (twin --no-render): it makes no camera pictures
 }
 
 // lab/simulators: published by the simulator service every 1 s and on each change. Absence for 3 s = no service.

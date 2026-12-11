@@ -133,6 +133,14 @@ class RobotDescription:
             raw=d,
         )
 
+    @property
+    def has_mapper(self) -> bool:
+        """Whether the robot has a mapper (the Map tab is always there for it). The description says so with
+        `"mapper": true|false`; one that says nothing has a mapper when it is a `diff_drive` robot (the rover's roverslam),
+        which is how the rover's description reads today (docs/interfaces.md §3)."""
+        flag = self.raw.get("mapper")
+        return bool(flag) if flag is not None else self.kind == "diff_drive"
+
     def channel(self, name: str) -> Channel | None:
         return next((c for c in self.channels if c.name == name), None)
 
