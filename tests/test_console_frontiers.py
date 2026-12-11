@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from PyQt6.QtCore import QEvent, QPoint, QPointF
 from PyQt6.QtGui import QHelpEvent, QImage
+from PyQt6.QtWidgets import QToolTip
 
 import robo_v1_pb2 as pb
 from robo.console.tabs import map as maptab
@@ -194,6 +195,7 @@ def test_hover_and_click_give_the_numbers_and_for_the_chosen_one_the_reason(qtbo
     assert c.hovered_frontier == 0
     ev = QHelpEvent(QEvent.Type.ToolTip, QPoint(int(at.x()), int(at.y())), c.mapToGlobal(QPoint(int(at.x()), int(at.y()))))
     assert c.event(ev)                              # the tooltip event is answered, with the words, not hidden
+    QToolTip.hideText()                             # a tip left showing outlives the canvas and crashes the next event pass
     c.click_at(at)
     assert c.selected_frontier == 30 and "Frontier #30" in t.selected_text.text() and "most promising" in t.selected_text.text().replace("\n", " ")
     c.click_at(QPointF(5, 5))
