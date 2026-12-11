@@ -4,7 +4,12 @@
 # pytest-xdist workers: a capped count, never `-n auto`. PYTEST_WORKERS=0 runs one process.
 # --dist loadgroup keeps each @pytest.mark.xdist_group on one worker. A venv without
 # pytest-xdist (not yet `make venv`) runs one process, with a warning.
-PYTEST_WORKERS ?= 8
+# Default: one worker per CPU this process may use (nproc follows a taskset), between 4 and 16. Measured on the lab
+# server (robo-control#155): the suite's tests spend 1320 s waiting on real time for 274 s of CPU, so the wall time
+# follows the number of workers (8: 175 s, 16: 109 s; 6 workers on 12 CPUs: 233 s), while the CPU they use is small
+# (2.5 cores on average at 16 workers, once each library has one thread).
+PYTEST_WORKERS ?= $(shell n=$$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8); w=$$n; \
+  [ $$w -gt 16 ] && w=16; [ $$w -lt 4 ] && w=4; echo $$w)
 PYTEST_PAR = $(if $(filter 0,$(PYTEST_WORKERS)),-p no:xdist,-n $(PYTEST_WORKERS) --dist loadgroup)
 
 # $(call run_pytest,<env assignments>,<pytest arguments>)
@@ -47,17 +52,18 @@ test: host pytest ## every test in this repo: host, then pytest (the robots' own
 # PYTEST_ARGS: what pytest runs instead of all of tests/ (`PYTEST_ARGS="tests/test_controller.py -k arm"`).
 PYTEST_ARGS ?= tests
 
-pytest: proto ## the Python tests (tests/) but the slow wander_sim ones: bus, controller and console rules on the wire, logger, crash reporting, launch; PYTEST_WORKERS=<n> sets the xdist workers (default 8, 0 = one process); PYTEST_ARGS="<files> -k <expr>" a subset
+pytest: proto ## the Python tests (tests/) but the slow wander_sim ones: bus, controller and console rules on the wire, logger, crash reporting, launch; PYTEST_WORKERS=<n> sets the xdist workers (default one per CPU, 4 to 16; 0 = one process); PYTEST_ARGS="<files> -k <expr>" a subset
 	$(call run_pytest,$(ROVER_LOCK),-m 'not wander_sim and not playback_sim and not sim_parity' $(PYTEST_ARGS))
 
 # REPEAT=<n> PYTEST_ARGS="<test ids>": the tests n times, one process each time, and how many runs passed. For proving a
 # test holds under load (robo-control#155): start a synthetic load (tools/gate_load.py) beside it.
 REPEAT ?= 10
+FLAKY_PAR ?= -p no:xdist
 MARKS ?= not wander_sim and not playback_sim and not sim_parity
 flaky-check: rover-built biped-built ## REPEAT=<n> PYTEST_ARGS="<test ids>": run those tests n times in one process each and count the passes (the load-sensitivity check of robo-control#155)
 	@pass=0; i=0; while [ $$i -lt $(REPEAT) ]; do i=$$((i+1)); \
 	  if $(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checkout $(CURDIR) --label $@ -- \
-	       $(PY) -m pytest -q -p no:xdist -p no:cacheprovider -m '$(MARKS)' $(PYTEST_ARGS) > build/flaky-run-$$i.log 2>&1; \
+	       $(PY) -m pytest -q $(FLAKY_PAR) -p no:cacheprovider -m '$(MARKS)' $(PYTEST_ARGS) > build/flaky-run-$$i.log 2>&1; \
 	  then pass=$$((pass+1)); echo "run $$i: passed"; else echo "run $$i: FAILED (build/flaky-run-$$i.log)"; fi; done; \
 	echo "flaky-check: $$pass of $(REPEAT) passed"; [ $$pass = $(REPEAT) ]
 
