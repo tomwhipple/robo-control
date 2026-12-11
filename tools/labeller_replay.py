@@ -190,13 +190,14 @@ def head_word(label: str) -> str:
 def evaluate(lab: Labeller, rid: str, grid: Grid, path: list[tuple[float, float]]) -> dict:
     store = lab._robots[rid].store
     objs = []
+    published = {o.id for o in store.snapshot()}       # what goes on the bus: not the contradicted, not the faded
     for t in sorted(store.tracks.values(), key=lambda t: t.id):
-        if t.confidence < merge.PUBLISH_MIN:
+        if t.id not in published:
             continue
         raw = grid.at(t.x_m, t.y_m)
         objs.append({"id": t.id, "label": t.display[t.name], "head": head_word(t.display[t.name]),
                      "x": round(t.x_m, 3), "y": round(t.y_m, 3), "sigma": round(t.sigma_m, 3),
-                     "confidence": round(t.confidence, 3), "hits": t.hits, "views": len(t.views), "rays": len(t.rays),
+                     "confidence": round(t.confidence, 3), "established": t.established, "hits": t.hits, "views": len(t.views), "rays": len(t.rays),
                      "triangulated": t.triangulated, "cell": raw,
                      "on_free": raw is not None and raw < 0, "on_occupied": raw is not None and raw >= 8,
                      "driven_over": distance_to_path(t.x_m, t.y_m, path) <= DRIVEN_M,
@@ -205,7 +206,8 @@ def evaluate(lab: Labeller, rid: str, grid: Grid, path: list[tuple[float, float]
     near = {r: sum(1 for i, a in enumerate(objs) for b in objs[i + 1:]
                    if a["head"] == b["head"] and math.hypot(a["x"] - b["x"], a["y"] - b["y"]) <= r)
             for r in (0.4, 0.7, 1.0)}      # pairs of one kind this near: duplicates, or neighbours
-    return {"published": len(objs), "tracks_total": len(store.tracks), "per_name": dict(counts.most_common()),
+    return {"published": len(objs), "established": sum(o["established"] for o in objs),
+            "tentative": sum(not o["established"] for o in objs), "tracks_total": len(store.tracks), "per_name": dict(counts.most_common()),
             "on_free": sum(o["on_free"] for o in objs), "driven_over": sum(o["driven_over"] for o in objs),
             "on_occupied": sum(o["on_occupied"] for o in objs), "same_kind_pairs_within_m": near,
             "triangulated": sum(o["triangulated"] for o in objs),

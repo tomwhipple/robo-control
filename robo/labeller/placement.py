@@ -42,7 +42,9 @@ median and about 1 degree at the 90th percentile).
 **Checking against the map.** When occupancy tiles are at hand, the first occupied cell along the bearing within
 `max(2.5 sigma_r, 0.10 m)` either side of r replaces r (the front face of what the sonar and the camera
 mapped: source `floor+map`, sigma `MAP_SIGMA_M`); with none in that window the floor distance stands (source
-`floor`).
+`floor`), unless a wall (a run of at least 1.5 occupied cells along the bearing) lies more than `WALL_CLAMP_MARGIN_M`
+nearer: the camera saw the object, so the range is shortened to the wall's front face (source `floor+wall`, sigma
+`WALL_SIGMA_M`). Without this a range that is too long put objects beyond the walls (docs/labeller.md, "Placement").
 
 **Objects that do not reach the floor** (the bottom edge above the horizon or too near it: a light, a wall
 mount, a shelf's top) are placed at the first occupied cell along the bearing of the box's centre, from
@@ -79,7 +81,10 @@ DEPTH_MAX_M = 0.6
 WIDTH_MIN_M = 0.03
 OCCUPIED_LOGODDS = 0.8        # a cell is occupied from this log-odds (the layer's raw values times its scale)
 
-FLOOR, FLOOR_MAP, MAP_RAY = "floor", "floor+map", "map-ray"
+WALL_CLAMP_MARGIN_M = 0.10    # a wall this much nearer than the floor range clamps the range to the wall
+WALL_SIGMA_M = 0.12
+
+FLOOR, FLOOR_MAP, MAP_RAY, FLOOR_WALL = "floor", "floor+map", "map-ray", "floor+wall"
 
 
 @dataclass(frozen=True)
@@ -169,6 +174,28 @@ class OccupancyView:
                 return r
         return None
 
+    def first_run(self, x0: float, y0: float, phi: float, r_from: float, r_to: float, min_cells: float = 1.5) -> float | None:
+        """The range where the ray first meets a *run* of occupied cells at least `min_cells` cells thick (a wall or a
+        large object, not a stray cell of noise) between r_from and r_to, or None."""
+        step = self.cell_m / 2.0
+        need = max(1, int(round(min_cells * 2)))
+        c, s = math.cos(phi), math.sin(phi)
+        run, start = 0, 0.0
+        n = int(max(0.0, r_to - r_from) / step) + 1
+        for i in range(n + 1):
+            r = r_from + i * step
+            if r > r_to:
+                break
+            if self.occupied(x0 + r * c, y0 + r * s):
+                if run == 0:
+                    start = r
+                run += 1
+                if run >= need:
+                    return start
+            else:
+                run = 0
+        return None
+
 
 @dataclass(frozen=True)
 class Placement:
@@ -231,6 +258,12 @@ def place_box(pose: pb.Pose2D, pan_rad: float, cam: Camera, box: tuple[float, fl
             hit = occ.first_hit(cam_x, cam_y, phi, max(0.05, r - w), r + w)
             if hit is not None:
                 r, sig_r, source = hit, MAP_SIGMA_M, FLOOR_MAP
+            else:
+                # The camera saw the object, so nothing solid stands between it and the object: a wall the floor range
+                # runs through is where the object is (or the range is too long). Put it at the wall's front face.
+                wall = occ.first_run(cam_x, cam_y, phi, MIN_RAY_M, r - WALL_CLAMP_MARGIN_M)
+                if wall is not None:
+                    r, sig_r, source = wall, WALL_SIGMA_M, FLOOR_WALL
         r_front = r
         # width at row v2 (the same row the range came from)
         width = max(WIDTH_MIN_M, r_front * abs(_angle(cam, u2, v2) - _angle(cam, u1, v2)))
@@ -252,6 +285,9 @@ def place_box(pose: pb.Pose2D, pan_rad: float, cam: Camera, box: tuple[float, fl
         width = max(WIDTH_MIN_M, r_front * abs(_angle(cam, u2, vm) - _angle(cam, u1, vm)))
         height = 0.0
     depth = min(width, DEPTH_MAX_M)
+    # Against a wall the wall is the object's back, not its front: the footprint ends at the wall's face.
+    if source == FLOOR_WALL:
+        r_front = max(MIN_RAY_M, r_front - depth)
     r_centre = r_front + depth / 2.0
     sigma = math.hypot(sig_r, r_front * BEARING_SIGMA_RAD, depth / 4.0)
     return Placement(x_m=cam_x + r_centre * math.cos(phi), y_m=cam_y + r_centre * math.sin(phi), range_m=r_front,
