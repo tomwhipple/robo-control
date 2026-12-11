@@ -83,12 +83,17 @@ class WanderRun:
             return False
         return sum(a.applied for a in m.actuators if a.name in ("left_wheel", "right_wheel")) > 0
 
-    def on_state(self, m: pb.State) -> None:
+    def on_state(self, m: pb.State, pose: dict | None = None) -> None:
+        """`pose`: the twin's pose read as this State arrived. Without it the last sample of the run loop is
+        used, which a stalled loop leaves stale (a turning rover then counts at the wrong heading;
+        robo-control#155)."""
         zone = self.in_slow_zone(m)
         if zone and not self._in_zone:
             self.slow_zone_entries += 1
         self._in_zone = zone
-        if self.path:
+        if pose is not None:
+            self._zone_poses.append((zone, (pose["x"], pose["y"], pose["yaw_deg"])))
+        elif self.path:
             _, x, y, yaw = self.path[-1]
             self._zone_poses.append((zone, (x, y, yaw)))
 
@@ -192,7 +197,7 @@ def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wa
 
         def on_state(_key: str, m: pb.State) -> None:
             last["state"] = m
-            rec.on_state(m)
+            rec.on_state(m, read_pose(run_dir) if rec.path else None)
 
         b.subscribe(f"{ns}/robot/rover/state", on_state)
         b.subscribe(f"{ns}/robot/rover/control/state", lambda k, m: last.__setitem__("control", m))
