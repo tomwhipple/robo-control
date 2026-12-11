@@ -211,6 +211,39 @@ restart no longer forgets the map, and a better merge rule is replayed over the 
 the stored replies, with no call to the model. Keyframes the labeller dropped (the queue holds 8) are not in it. A damaged
 history is logged and the map starts afresh.
 
+**Size.** The state directory is bounded across maps: when a map starts, the oldest maps' directories (by their newest
+file) are removed whole until at most `history_max_maps` (20) maps remain, the current one counted, and they hold at most
+`history_max_bytes` (4 GiB); the current map is never removed. Removal is Python deleting the listed files and
+directories one by one under the state directory (never a shell `rm`, never following a link).
+
+## Operator edits: combine, separate, undo
+
+`edits.py`, `schemas/robo_v1.proto` (`ObjectEdit`, `ObjectEditAck`, `ObjectEditLog`; docs/interfaces.md), robo-control#99.
+An operator who sees one thing as two objects says COMBINE (two or more object ids; the lowest id survives); one thing
+that holds two says SEPARATE (one object id and the keyframes whose sightings leave it; they become a new object and the
+two are never merged again); UNDO takes an earlier edit back (an edit id, or the newest in force). A console publishes an
+`ObjectEdit` on `<ns>/robot/<id>/map/object_edit`; the labeller acts on each (sender, edit_id) once, answers on
+`map/object_edit_ack` (`accepted`, a `refusal` code and `detail` in words, the ids the edit made or changed), and
+publishes the map's edits, undone ones marked, on `map/object_edits`.
+
+An edit is kept as a **constraint on sightings** (`Sighting.ref`, the keyframe id and the sighting's index in it), not on
+ids, because ids change when the store is rebuilt: COMBINE a `must` set (the sightings of the named objects are one
+object), SEPARATE a `cannot` pair of sets. The labeller then **rebuilds the store from the history** under the
+constraints in force (the same sightings in the same order; `Store.apply_must` merges the objects that hold one `must`
+set; the incremental merge and consolidation refuse a pair that a `cannot` forbids), runs a consolidation pass, and
+**gives the objects the ids their sightings had** (`Store.adopt_ids`: the lowest old id among those an object's sightings
+had, the larger share first; a new object gets a new id, never a reused one; an undone combine gives the folded ids
+back). The rebuild takes about a second a hundred keyframes and runs on the worker thread, so no keyframe is labelled
+meanwhile. An object an edit in force touches is `MapObject.operator_edited`; a combined object lists the ids it took
+over in `merged_from`. A combine of two objects that a separate in force keeps apart is refused until that is undone;
+without a history (`--no-history`) every edit is refused.
+
+The edits are in `<state dir>/<map>/edits.jsonl` (append-only; an undo is a line of its own), and **each is a
+hand-checked pair for the ground truth**: `verdicts.jsonl` gets S (combine: the refs of the combined objects) or D
+(separate: the refs of the two parts) with the sender, edit id and time; an undo appends a line that withdraws its edit.
+The refs are those of `tests/data/consolidation`, so the lines can be added to that fixture. Not done: the map archive
+(`robo.maps`) does not yet keep the edits with the map's objects.
+
 ## Clutter, the driven line, and what the map contradicts
 
 `merge.py`, `placement.py` (robo-control#99, [the measurement](2026-12-10-labeller-placement.md)).
@@ -232,12 +265,19 @@ history is logged and the map starts afresh.
 
 ## Failures and the queue
 
-One request is in flight. Keyframes that arrive meanwhile queue up to `--queue`; beyond it the oldest waiting one is
-dropped and counted (`dropped_queue`). If the model or its endpoint fails (unreachable, a status other than 200, a reply
+One request is in flight. **Every keyframe the labeller is told of waits its turn** (`queue_max`, 400 by default: past it
+the oldest waiting one is dropped and counted, `dropped_queue`); the picture stays in the keyframe mirror, so nothing is
+labelled in a hurry and nothing is lost to the model being slow. The next keyframe is chosen to **cover the map first**:
+the first keyframe of the newest station if no keyframe of that station is named yet; then, for each station with none
+named, newest station first, its first keyframe; then the rest, oldest first; keyframes of an older map come last. The
+labeller carries on after the run ends until the backlog is empty (`max_age_s` is now effectively off). The backlog is
+reported: `status()["backlog"]` (`waiting`, `named`, `seconds_per_keyframe`, `eta_s`) and, on the wire, `MapObjects.
+keyframes_waiting` and `keyframes_named`. A keyframe named before a restart (it is in the history) is not named again.
+If the model or its endpoint fails (unreachable, a status other than 200, a reply
 that is not Ollama's, a timeout), the service does not crash: the status says `failing` with the error, a `session/note`
 from `labeller` says so once, the same keyframe is asked again after 2, 4, 8 ... 60 s, and a second note says when the
-model answers again. A keyframe whose JPEG cannot be fetched is dropped after three tries (`dropped_image`); one that
-has waited more than 15 minutes is dropped (`dropped_stale`); one without a usable camera or `image_url` is refused
+model answers again. A keyframe whose JPEG cannot be fetched is dropped after three tries (`dropped_image`); one older
+than `max_age_s` is dropped (`dropped_stale`; off by default); one without a usable camera or `image_url` is refused
 (`bad_keyframes`).
 
 The status (a JSON line in the journal every minute and on a change of state; `Labeller.status()`) has the state

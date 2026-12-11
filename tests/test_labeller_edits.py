@@ -1,0 +1,319 @@
+"""The operator's combine, separate and undo (robo/labeller/edits.py, Labeller._handle_edit), the keyframe backlog's order,
+the bound on the history directory, and the new messages on the wire (robo-control#99)."""
+import base64
+import dataclasses
+import json
+import os
+
+import pytest
+
+import robo_v1_pb2 as pb
+from robo import bus as robo_bus
+from robo.labeller import edits as edits_mod
+from robo.labeller import fixture, history, merge
+from robo.labeller.service import Labeller, Settings
+
+MAP = fixture.HELD_OUT
+K = pb.ObjectEditKind
+
+
+class FakeBus:
+    def __init__(self):
+        self.published = []
+
+    def publish(self, key, msg):
+        self.published.append((key, msg))
+
+    def subscribe(self, *a, **k):
+        pass
+
+    def of(self, topic):
+        return [m for k, m in self.published if k.endswith(topic)]
+
+
+def labeller_with_map(tmp_path, n_kf=70):
+    """A Labeller (not started) whose store, history and edit log hold the first keyframes of the held-out fixture map."""
+    fm = fixture.load(MAP)
+    lab = Labeller(FakeBus(), Settings(state_dir=tmp_path, snapshot_period_s=3600))
+    rb = lab._robot("rover")
+    rb.store = merge.Store(MAP)
+    rb.history = history.History(tmp_path, MAP)
+    rb.edits = edits_mod.EditLog(rb.history.dir)
+    for kf in fm.kfs[:n_kf]:
+        rb.store.note_pose(kf["id"], kf["x"], kf["y"])
+        rb.history.pose(kf["id"], kf["x"], kf["y"])
+        ss = fm.sightings.get(kf["id"])
+        if ss is None:
+            continue
+        rb.store.add_keyframe([dataclasses.replace(s) for s in ss], kf["t_ns"], kf["id"], fm.visible(kf["id"]))
+        m = pb.Keyframe()
+        m.ParseFromString(base64.b64decode(kf["pb"]))
+        rb.history.record(m, fm.camera, ss, kf["t_ns"], fm._occ[kf["occ"]], kf.get("length", False), "{}", "stub")
+    rb.store.consolidate()
+    return lab, rb
+
+
+def edit(kind, ids=(), kfs=(), undo=0, id_=1, sender="console test"):
+    return pb.ObjectEdit(map_id=MAP, sender=sender, edit_id=id_, kind=kind, object_ids=list(ids), keyframe_ids=list(kfs),
+                         undo_edit_id=undo)
+
+
+def last_ack(lab):
+    return lab.bus.of("object_edit_ack")[-1]
+
+
+def multi(rb, n=2):
+    return [t for t in sorted(rb.store.tracks.values(), key=lambda t: t.id) if len({r[0] for r in t.refs}) >= n]
+
+
+def test_combine_merges_two_objects_keeps_ids_and_logs_a_verdict(tmp_path):
+    lab, rb = labeller_with_map(tmp_path)
+    a, b = multi(rb)[:2]
+    before = set(rb.store.tracks)
+    refs = a.refs | b.refs
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [b.id, a.id]))
+    ack = last_ack(lab)
+    assert ack.accepted and ack.detail == "combined" and list(ack.object_ids) == [a.id]
+    t = rb.store.tracks[a.id]
+    assert b.id not in rb.store.tracks and refs <= t.refs
+    assert t.edited and b.id in t.merged_from
+    # every other object keeps its id, and none was invented
+    others_before = before - {a.id, b.id}
+    assert others_before <= set(rb.store.tracks) | set(rb.store.retired)
+    objs = lab.bus.of("map/objects")[-1].objects
+    assert any(o.id == a.id and o.operator_edited and list(o.merged_from) == [b.id] for o in objs)
+    v = [json.loads(line) for line in (rb.history.dir / "verdicts.jsonl").read_text().splitlines()]
+    assert v[0]["verdict"] == "S" and sorted(v[0]["objects"]) == [a.id, b.id] and len(v[0]["refs"]) == len(refs)
+    log = lab.bus.of("map/object_edits")[-1]
+    assert [e.kind for e in log.edits] == [K.OBJECT_EDIT_COMBINE] and not log.edits[0].undone
+
+
+def test_a_repeated_edit_is_answered_not_applied_twice(tmp_path):
+    lab, rb = labeller_with_map(tmp_path)
+    a, b = multi(rb)[:2]
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [a.id, b.id], id_=7))
+    first = last_ack(lab)
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [a.id, b.id], id_=7))
+    again = last_ack(lab)
+    assert again.accepted and again.detail == "already applied" and list(again.object_ids) == list(first.object_ids)
+    assert len(rb.edits.edits) == 1
+
+
+def test_undo_gives_the_ids_back_and_the_edit_stays_in_the_log(tmp_path):
+    lab, rb = labeller_with_map(tmp_path)
+    a, b = multi(rb)[:2]
+    ra, rb_refs = set(a.refs), set(b.refs)
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [a.id, b.id], id_=1))
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_UNDO, id_=2))
+    ack = last_ack(lab)
+    assert ack.accepted and ack.detail == "undone"
+    assert a.id in rb.store.tracks and b.id in rb.store.tracks
+    assert rb.store.tracks[b.id].refs & rb_refs and not rb.store.tracks[b.id].refs & ra
+    log = lab.bus.of("map/object_edits")[-1]
+    assert [(e.kind, e.undone) for e in log.edits] == [(K.OBJECT_EDIT_COMBINE, True), (K.OBJECT_EDIT_UNDO, False)]
+    # an undone edit cannot be undone again
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_UNDO, undo=1, id_=3))
+    assert not last_ack(lab).accepted and last_ack(lab).refusal == pb.OBJECT_EDIT_REFUSAL_UNKNOWN_EDIT
+
+
+def test_separate_splits_an_object_and_it_stays_split(tmp_path):
+    lab, rb = labeller_with_map(tmp_path)
+    t = multi(rb, 3)[0]
+    kfs = sorted({r[0] for r in t.refs})
+    leave = kfs[:1]
+    part = {r for r in t.refs if r[0] in leave}
+    top = max(rb.store.tracks)
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_SEPARATE, [t.id], leave, id_=1))
+    ack = last_ack(lab)
+    assert ack.accepted and ack.detail == "separated" and len(ack.object_ids) == 2
+    owners = {rb.store._owner[r] for r in part}
+    assert len(owners) == 1 and owners != {t.id} and next(iter(owners)) > top, "the part is a new object with a new id"
+    assert t.id in rb.store.tracks and not rb.store.tracks[t.id].refs & part
+    v = [json.loads(line) for line in (rb.history.dir / "verdicts.jsonl").read_text().splitlines()]
+    assert v[-1]["verdict"] == "D"
+    # a later consolidation does not put them together again
+    rb.store.consolidate()
+    assert rb.store._owner[next(iter(part))] != rb.store._owner[next(iter(t.refs - part))]
+    # and a combine of the two is refused while the separate is in force
+    a, b = rb.store._owner[next(iter(part))], t.id
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [a, b], id_=2))
+    assert not last_ack(lab).accepted and "separated" in last_ack(lab).detail
+
+
+def test_refusals(tmp_path):
+    lab, rb = labeller_with_map(tmp_path, 30)
+    a = multi(rb)[0]
+    cases = [
+        (edit(K.OBJECT_EDIT_COMBINE, [a.id], id_=1), pb.OBJECT_EDIT_REFUSAL_BAD_REQUEST),
+        (edit(K.OBJECT_EDIT_COMBINE, [a.id, 99999], id_=2), pb.OBJECT_EDIT_REFUSAL_UNKNOWN_OBJECT),
+        (edit(K.OBJECT_EDIT_SEPARATE, [a.id], [], id_=3), pb.OBJECT_EDIT_REFUSAL_BAD_REQUEST),
+        (edit(K.OBJECT_EDIT_SEPARATE, [a.id], sorted({r[0] for r in a.refs}), id_=4), pb.OBJECT_EDIT_REFUSAL_BAD_REQUEST),
+        (edit(K.OBJECT_EDIT_SEPARATE, [a.id], [99999], id_=5), pb.OBJECT_EDIT_REFUSAL_BAD_REQUEST),
+        (edit(K.OBJECT_EDIT_UNDO, id_=6), pb.OBJECT_EDIT_REFUSAL_UNKNOWN_EDIT),
+        (edit(K.OBJECT_EDIT_UNSPECIFIED, id_=7), pb.OBJECT_EDIT_REFUSAL_BAD_REQUEST),
+    ]
+    for msg, code in cases:
+        lab._handle_edit("rover", msg)
+        ack = last_ack(lab)
+        assert not ack.accepted and ack.refusal == code and ack.edit_id == msg.edit_id, (msg, ack)
+    other = edit(K.OBJECT_EDIT_COMBINE, [a.id, a.id + 1])
+    other.map_id = "some-other-map"
+    lab._handle_edit("rover", other)
+    assert last_ack(lab).refusal == pb.OBJECT_EDIT_REFUSAL_OTHER_MAP
+    assert not rb.edits.edits and not (rb.history.dir / "edits.jsonl").exists()
+
+
+def test_edits_survive_a_restart(tmp_path):
+    lab, rb = labeller_with_map(tmp_path)
+    a, b = multi(rb)[:2]
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [a.id, b.id]))
+    refs = set(rb.store.tracks[a.id].refs)
+    # a new service on the same state directory: the map's first keyframe brings the store back with the edit in force
+    lab2 = Labeller(FakeBus(), Settings(state_dir=tmp_path, snapshot_period_s=3600))
+    rb2 = lab2._robot("rover")
+    with lab2._lock:
+        lab2._store_of(rb2, MAP)
+    t = rb2.store.tracks[a.id]
+    assert refs <= t.refs and t.edited and b.id not in rb2.store.tracks
+    assert len(rb2.edits.edits) == 1
+
+
+def test_no_history_means_no_edits():
+    lab = Labeller(FakeBus(), Settings(snapshot_period_s=3600))
+    rb = lab._robot("rover")
+    rb.store = merge.Store(MAP)
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [1, 2]))
+    assert not last_ack(lab).accepted and "history" in last_ack(lab).detail
+
+
+# --- the backlog ------------------------------------------------------------------------------------------------
+def kf(i, station, map_id="m1"):
+    return pb.Keyframe(map_id=map_id, id=i, station_id=station, pose=pb.Pose2D(), capture_ns=i, image_url="http://x/%d.jpg" % i)
+
+
+def order(lab):
+    out = []
+    with lab._lock:
+        while lab._queue:
+            rid, k, _ = lab._queue.pop(lab._pick())
+            out.append(k.id)
+            lab._stations_named.add((k.map_id, k.station_id))
+            lab._named[k.map_id] += 1
+    return out
+
+
+def test_the_backlog_covers_the_map_first():
+    lab = Labeller(FakeBus(), Settings(snapshot_period_s=3600))
+    # stations 1..4, three keyframes each, told of in order
+    for s in range(1, 5):
+        for j in range(3):
+            lab.submit("rover", kf(s * 10 + j, s))
+    got = order(lab)
+    assert got[0] == 40, "the newest station's first keyframe first"
+    assert got[1:4] == [30, 20, 10], "then one per station not yet named, newest first"
+    assert got[4:] == [11, 12, 21, 22, 31, 32, 41, 42], "then the rest, oldest first"
+
+
+def test_a_keyframe_of_a_new_station_jumps_the_queue_and_an_old_map_waits():
+    lab = Labeller(FakeBus(), Settings(snapshot_period_s=3600))
+    lab.submit("rover", kf(1, 1, "old"))
+    for j in range(3):
+        lab.submit("rover", kf(10 + j, 1, "new"))
+    lab.submit("rover", kf(20, 2, "new"))
+    assert order(lab) == [20, 10, 11, 12, 1], "the newest station, then the map's own, the older map last"
+
+
+def test_the_backlog_is_reported_and_bounded():
+    lab = Labeller(FakeBus(), Settings(snapshot_period_s=3600, queue_max=5))
+    for i in range(8):
+        lab.submit("rover", kf(i, 1))
+    b = lab.backlog("m1")
+    assert b["waiting"] == 5 and b["named"] == 0 and lab.status()["counts"]["dropped_queue"] == 3
+    assert lab.status()["backlog"]["waiting"] == 5
+    lab._seconds = [4.0]
+    assert lab.backlog()["eta_s"] == 20.0
+    assert Settings().max_age_s > 1e6 and Settings().queue_max >= 200
+
+
+# --- the history directory --------------------------------------------------------------------------------------
+def make_map(root, name, size, mtime):
+    d = root / name
+    (d / "crops").mkdir(parents=True)
+    (d / "keyframes.jsonl").write_bytes(b"x" * size)
+    (d / "crops" / "1-0.jpg").write_bytes(b"y" * 10)
+    for p in (d / "keyframes.jsonl", d / "crops" / "1-0.jpg"):
+        os.utime(p, (mtime, mtime))
+
+
+def test_prune_removes_the_oldest_maps_whole_and_never_the_current(tmp_path):
+    for i, name in enumerate(["m1", "m2", "m3", "m4"]):
+        make_map(tmp_path, name, 100, 1000 + i)
+    (tmp_path / "stray.txt").write_text("not a map")
+    gone = history.prune(tmp_path, keep="m4", max_maps=2, max_bytes=10 ** 9)
+    assert gone == ["m1", "m2"] and sorted(p.name for p in tmp_path.iterdir()) == ["m3", "m4", "stray.txt"]
+    # the current map is the oldest and still stays
+    make_map(tmp_path, "m0", 100, 1)
+    gone = history.prune(tmp_path, keep="m0", max_maps=1, max_bytes=10 ** 9)
+    assert "m0" not in gone and (tmp_path / "m0").is_dir() and len(gone) == 2
+
+
+def test_prune_by_size(tmp_path):
+    for i, name in enumerate(["a", "b", "c"]):
+        make_map(tmp_path, name, 1000, 1000 + i)
+    gone = history.prune(tmp_path, keep="c", max_maps=10, max_bytes=2100)
+    assert gone == ["a"] and (tmp_path / "b").is_dir()
+    assert history.prune(tmp_path, keep="c", max_maps=10, max_bytes=2100) == []
+    assert history.prune(tmp_path / "nowhere", keep="c") == []
+
+
+def test_prune_does_not_follow_a_link(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious.txt").write_text("keep")
+    root = tmp_path / "state"
+    make_map(root, "old", 10, 1)
+    os.symlink(outside, root / "old" / "link")
+    make_map(root, "new", 10, 2000)
+    assert history.prune(root, keep="new", max_maps=1) == ["old"]
+    assert (outside / "precious.txt").read_text() == "keep" and not (root / "old").exists()
+
+
+def test_a_new_map_prunes_the_state_directory(tmp_path):
+    for i, name in enumerate(["m1", "m2", "m3"]):
+        make_map(tmp_path, name, 50, 1000 + i)
+    lab = Labeller(FakeBus(), Settings(state_dir=tmp_path, history_max_maps=2, snapshot_period_s=3600))
+    lab.submit("rover", kf(1, 1, "m4"))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["m3", "m4"]
+
+
+# --- the messages -----------------------------------------------------------------------------------------------
+def test_the_new_messages_have_keys_and_types():
+    for topic, cls in (("map/object_edit", pb.ObjectEdit), ("map/object_edit_ack", pb.ObjectEditAck),
+                       ("map/object_edits", pb.ObjectEditLog)):
+        assert robo_bus.message_type(robo_bus.robot_key("rover", topic)) is cls
+    assert robo_bus.map_object_edit_key("rover") == robo_bus.robot_key("rover", "map/object_edit")
+    assert robo_bus.map_object_edit_ack_key("rover").endswith("map/object_edit_ack")
+    assert robo_bus.map_object_edits_key("rover").endswith("map/object_edits")
+    assert "map/object_edit" not in robo_bus.DROP_ON_CONGESTION and "map/object_edit_ack" not in robo_bus.DROP_ON_CONGESTION
+    assert "map/object_edits" in robo_bus.DROP_ON_CONGESTION
+
+
+def test_messages_round_trip_and_old_readers_still_parse_objects():
+    e = edit(K.OBJECT_EDIT_SEPARATE, [4], [7, 9], id_=12345)
+    assert pb.ObjectEdit.FromString(e.SerializeToString()) == e
+    ack = pb.ObjectEditAck(map_id="m", sender="s", edit_id=3, accepted=False, refusal=pb.OBJECT_EDIT_REFUSAL_BUSY,
+                           detail="d", revision=9, object_ids=[1, 2])
+    assert pb.ObjectEditAck.FromString(ack.SerializeToString()) == ack
+    log = pb.ObjectEditLog(map_id="m", edits=[pb.ObjectEditRecord(sender="s", edit_id=3, kind=K.OBJECT_EDIT_UNDO,
+                                                                   undone=True, result_ids=[5])])
+    assert pb.ObjectEditLog.FromString(log.SerializeToString()) == log
+    o = pb.MapObject(id=3, label="chair", operator_edited=True, merged_from=[8, 9])
+    objs = pb.MapObjects(map_id="m", objects=[o], keyframes_waiting=12, keyframes_named=30)
+    back = pb.MapObjects.FromString(objs.SerializeToString())
+    assert back.objects[0].operator_edited and list(back.objects[0].merged_from) == [8, 9]
+    assert back.keyframes_waiting == 12 and back.keyframes_named == 30
+    # field numbers added after the old ones, none reused
+    assert pb.MapObject.DESCRIPTOR.fields_by_name["operator_edited"].number == 13
+    assert pb.MapObjects.DESCRIPTOR.fields_by_name["keyframes_waiting"].number == 9
+    plain = pb.MapObject(id=3, label="chair", x_m=1.0)
+    assert not plain.operator_edited and not plain.merged_from

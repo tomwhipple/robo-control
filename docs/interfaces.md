@@ -28,6 +28,9 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/trail` | `MapRequest` → `MapTrail` | anyone (a Zenoh query) | on demand: the whole trail (§9) |
 | `<ns>/robot/<id>/map/keyframe` | `Keyframe` | the same | one per keyframe, a few a minute; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/objects` | `MapObjects` | the labeller (lab server) | on change and every 30 s; reliable, dropped on congestion (§9) |
+| `<ns>/robot/<id>/map/object_edit` | `ObjectEdit` | a console (an operator) | on demand, reliable, never dropped; the labeller acts on each (sender, edit_id) once (robo-control#99) |
+| `<ns>/robot/<id>/map/object_edit_ack` | `ObjectEditAck` | the labeller | one per `ObjectEdit`, also for a repeat; reliable, never dropped |
+| `<ns>/robot/<id>/map/object_edits` | `ObjectEditLog` | the labeller | the map's edits in order, undone ones marked; on change and every 30 s; reliable, dropped on congestion |
 | `<ns>/robot/<id>/map/command` | `MapCommand` | the console (or any controller of the map) | on demand, reliable, never dropped (§10) |
 | `<ns>/robot/<id>/map/status` | `MapStatus` | the robot's mapper | on change, 1 Hz while exploring, every 2 s otherwise; reliable, dropped on congestion (§10) |
 | `<ns>/robot/<id>/map/candidates` | `ExploreCandidates` | the robot's mapper, in a run whose director is external (and, `for_information`, in an on-board run of a mapper that offers them) | before each choice of the run; reliable, dropped on congestion (§11) |

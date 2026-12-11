@@ -28,6 +28,7 @@ import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import slam
 from robo.labeller import appearance, history, merge, ollama, placement, reply
+from robo.labeller import edits as edits_mod
 
 NOTE_AUTHOR = "labeller"
 STATUS_LOG_S = 60.0
@@ -40,9 +41,9 @@ class Settings:
     model: str = ollama.DEFAULT_MODEL
     num_ctx: int | None = ollama.DEFAULT_NUM_CTX
     keep_alive: str = "2m"          # how long Ollama keeps the model on the GPU after the last frame
-    queue_max: int = 8
+    queue_max: int = 400            # keyframes kept waiting, per service: every one it is told of, in hundreds; past it the oldest go
     max_objects: int = reply.MAX_OBJECTS
-    max_age_s: float = 900.0
+    max_age_s: float = 1e9          # a waiting keyframe is labelled however old: its picture stays in the keyframe mirror
     snapshot_period_s: float = slam.SNAPSHOT_PERIOD_S
     backoff_min_s: float = 2.0
     backoff_max_s: float = 60.0
@@ -55,6 +56,8 @@ class Settings:
     pair_check_per_min: int = 0          # yes/no questions to the model about undecided pairs, at most; 0 = off
     consolidate_period_s: float = 60.0   # how often the objects already there are merged by the same rule
     state_dir: Path | None = None        # where each map's sightings and model replies are kept (history.py); None: not kept
+    history_max_maps: int = history.MAX_MAPS     # maps kept in the state directory (the newest; never the current one)
+    history_max_bytes: int = history.MAX_BYTES   # and their size together: the oldest maps go whole until both hold
 
 
 class PairChecker:
@@ -88,6 +91,7 @@ class _Robot:
         self.occ: placement.OccupancyView | None = None
         self.revision = 0
         self.history: history.History | None = None
+        self.edits: edits_mod.EditLog | None = None
 
     def occupancy(self) -> placement.OccupancyView | None:
         """The occupancy as placement wants it, rebuilt only when the mirror's revision changed."""
@@ -107,7 +111,12 @@ class Labeller:
                                             keep_alive=self.s.keep_alive, timeout_s=self.s.request_timeout_s)
         self._fetch = fetch or (lambda url: ollama.fetch_image(url, self.s.fetch_timeout_s))
         self._lock = threading.Condition()
-        self._queue: collections.deque[tuple[str, pb.Keyframe, float]] = collections.deque()
+        self._queue: list[tuple[str, pb.Keyframe, float]] = []     # waiting keyframes, in arrival order; _pick chooses
+        self._edit_queue: collections.deque[tuple[str, pb.ObjectEdit]] = collections.deque()
+        self._stations_named: set[tuple[str, int]] = set()          # (map id, station) with a keyframe labelled
+        self._newest_station: dict[str, int] = {}
+        self._latest_map: dict[str, str] = {}                       # robot -> the map id of its newest keyframe
+        self._named: collections.Counter = collections.Counter()    # map id -> keyframes labelled
         self._robots: dict[str, _Robot] = {}
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -127,6 +136,7 @@ class Labeller:
     def start(self) -> "Labeller":
         self.bus.subscribe(robo_bus.robot_key("*", "map/keyframe"), self._on_keyframe_msg, pb.Keyframe)
         self.bus.subscribe(robo_bus.robot_key("*", "map/tiles"), self._on_tiles_msg, pb.MapTiles)
+        self.bus.subscribe(robo_bus.robot_key("*", "map/object_edit"), self._on_edit_msg, pb.ObjectEdit)
         for name, target in (("labeller-worker", self._work_loop), ("labeller-snapshots", self._snapshot_loop)):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
@@ -179,23 +189,68 @@ class Labeller:
             self._store_of(rb, kf.map_id).note_pose(kf.id, kf.pose.x_m, kf.pose.y_m)
             if rb.history is not None:
                 rb.history.pose(kf.id, kf.pose.x_m, kf.pose.y_m)
+                if kf.id in rb.history.labelled:           # named before a restart: not again
+                    self._counts["already_named"] += 1
+                    return
             self._queue.append((rid, kf, time.monotonic()))
+            self._latest_map[rid] = kf.map_id
+            self._newest_station[kf.map_id] = max(self._newest_station.get(kf.map_id, -1), kf.station_id)
             while len(self._queue) > self.s.queue_max:
-                self._queue.popleft()
+                self._queue.pop(0)
                 self._counts["dropped_queue"] += 1
             self._lock.notify_all()
+
+    def _pick(self) -> int:
+        """Which waiting keyframe to label next (lock held, queue not empty): the one that covers the map first. The first
+        keyframe of the newest station if nothing of that station is named yet; then, for each station with nothing named
+        yet, newest station first, its first keyframe; then the rest, oldest first. Keyframes of an older map come last."""
+        def key(i: int):
+            rid, kf, _ = self._queue[i]
+            fresh = (kf.map_id, kf.station_id) not in self._stations_named
+            if kf.map_id != self._latest_map.get(rid):
+                tier = 3
+            elif fresh and kf.station_id == self._newest_station.get(kf.map_id):
+                tier = 0
+            elif fresh:
+                tier = 1
+            else:
+                tier = 2
+            return (tier, -kf.station_id if tier == 1 else 0, i)
+        return min(range(len(self._queue)), key=key)
+
+    def backlog(self, map_id: str | None = None) -> dict[str, float | int | None]:
+        """What waits: keyframes told of and not named, those named, the median seconds a keyframe takes and the time the
+        waiting ones need at that rate."""
+        with self._lock:
+            waiting = sum(1 for _, kf, _ in self._queue if map_id is None or kf.map_id == map_id)
+            named = sum(self._named.values()) if map_id is None else self._named[map_id]
+            secs = sorted(self._seconds)
+            per = secs[len(secs) // 2] if secs else None
+        return {"waiting": waiting, "named": named, "seconds_per_keyframe": per,
+                "eta_s": round(waiting * per, 1) if per else None}
 
     def _store_of(self, rb: _Robot, map_id: str) -> merge.Store:
         """The robot's store for this map: a new map id starts a new set of objects. Call with the lock held."""
         if rb.store.map_id != map_id:
             rb.store = merge.Store(map_id, pair_check=self._pair_check)
             rb.history = None
+            rb.edits = None
             if self.s.state_dir is not None and map_id:
                 try:
+                    history.prune(self.s.state_dir, keep=map_id, max_maps=self.s.history_max_maps,
+                                  max_bytes=self.s.history_max_bytes)
+                except Exception as e:
+                    self.log(f"history not pruned: {type(e).__name__}: {e}")
+                try:
                     rb.history = history.History(self.s.state_dir, map_id)
+                    rb.edits = edits_mod.EditLog(rb.history.dir)
+                    rb.store.must, rb.store.cannot = rb.edits.constraints()
                     n = rb.history.restore(rb.store) if self.s.appearance else 0
                     if n:
                         retired = len(rb.store.consolidate()) if self.s.appearance else 0
+                        rb.store.mark_edited()
+                        self._named[map_id] = n
+                        self._stations_named |= {(map_id, st) for st in rb.store.seen_stations}
                         self.log(f"map {map_id}: restored {n} keyframes ({len(rb.store.tracks)} objects, "
                                  f"{retired} merged by the first pass)")
                 except Exception as e:      # a damaged history must not stop the labeller: it starts the map afresh
@@ -203,19 +258,140 @@ class Labeller:
                     rb.store = merge.Store(map_id, pair_check=self._pair_check)
         return rb.store
 
+    # -- the operator's edits ----------------------------------------------------------------------------
+    def _on_edit_msg(self, key: str, msg: pb.ObjectEdit) -> None:
+        rid = self._robot_of(key)
+        if rid:
+            with self._lock:
+                self._edit_queue.append((rid, msg))
+                self._lock.notify_all()
+
+    def _ack(self, rid: str, ack: pb.ObjectEditAck) -> None:
+        self.bus.publish(robo_bus.map_object_edit_ack_key(rid), ack)
+
+    def _publish_edits(self, rid: str) -> None:
+        rb = self._robots.get(rid)
+        if rb is not None and rb.edits is not None and rb.store.map_id:
+            self.bus.publish(robo_bus.map_object_edits_key(rid), rb.edits.to_pb(rb.store.map_id))
+
+    def _handle_edit(self, rid: str, msg: pb.ObjectEdit) -> None:
+        """One edit: plan it against the objects as they are, keep it, rebuild the store from the history with the
+        constraints in force, keep the ids, publish, answer. The worker thread only: no keyframe is labelled meanwhile."""
+        R = pb.ObjectEditRefusal
+        ack = pb.ObjectEditAck(map_id=msg.map_id, sender=msg.sender, edit_id=msg.edit_id)
+
+        def refuse(code: int, detail: str) -> None:
+            ack.accepted, ack.refusal, ack.detail = False, code, detail
+            self._counts["edits_refused"] += 1
+
+        with self._lock:
+            rb = self._robot(rid)
+            store = rb.store
+            ack.revision = rb.revision
+            if rb.history is None or rb.edits is None:
+                refuse(R.OBJECT_EDIT_REFUSAL_BAD_REQUEST, "no history is kept (--no-history): edits cannot be replayed")
+            elif msg.map_id and msg.map_id != store.map_id:
+                refuse(R.OBJECT_EDIT_REFUSAL_OTHER_MAP, f"the labeller is on {store.map_id}")
+            else:
+                ack.map_id = store.map_id
+                known = rb.edits.find(msg.sender, msg.edit_id)
+                if known is not None:                      # a repeat: the same answer
+                    ack.accepted, ack.object_ids[:] = True, known.result_ids
+                    ack.detail = "already applied"
+                else:
+                    plan = rb.edits.plan(store, msg)
+                    if isinstance(plan, edits_mod.Refusal):
+                        refuse(plan.code, plan.detail)
+                    else:
+                        try:
+                            rb.edits.commit(plan)
+                            self._rebuild(rb)
+                            plan.result_ids = self._result_ids(rb, plan)
+                            rb.edits.set_result(plan, plan.result_ids)
+                            rb.edits.persist(plan)
+                            rb.edits.verdicts(plan, rb.store.map_id)
+                            ack.accepted = True
+                            ack.object_ids[:] = plan.result_ids
+                            ack.detail = {pb.OBJECT_EDIT_COMBINE: "combined", pb.OBJECT_EDIT_SEPARATE: "separated",
+                                          pb.OBJECT_EDIT_UNDO: "undone"}.get(msg.kind, "done")
+                            self._counts["edits_applied"] += 1
+                        except Exception as e:
+                            self.log(f"edit {msg.sender}/{msg.edit_id} failed: {type(e).__name__}: {e}")
+                            rb.edits.discard(plan)
+                            refuse(R.OBJECT_EDIT_REFUSAL_BAD_REQUEST, f"{type(e).__name__}: {e}")
+            objects = rb.store.snapshot()
+            rb.store.take_dirty()
+            revision = rb.revision
+            map_id = rb.store.map_id
+        ack.revision = revision
+        if ack.accepted and map_id:
+            self._publish(rid, map_id, revision, objects)
+        self._ack(rid, ack)
+        self._publish_edits(rid)
+
+    def _rebuild(self, rb: _Robot) -> None:
+        """The store again from the history, under the constraints now in force, with the ids it had."""
+        new = merge.Store(rb.store.map_id, pair_check=self._pair_check)
+        new.must, new.cannot = rb.edits.constraints()
+        previous, nxt = dict(rb.store._owner), rb.store._next
+        old_retired = dict(rb.store.retired)
+        rb.history.restore(new)
+        new.consolidate()
+        new.adopt_ids(previous, nxt, rb.edits.id_hints())
+        new.retired.update({k: v for k, v in old_retired.items() if k not in new.retired})
+        new.mark_edited()
+        for e in rb.edits.in_force():
+            if e.kind == pb.OBJECT_EDIT_COMBINE and e.must:
+                owner = next((new._owner[r] for r in e.must[0] if r in new._owner), None)
+                if owner in new.tracks:
+                    new.tracks[owner].merged_from = sorted(set(new.tracks[owner].merged_from) | (set(e.object_ids) - {owner}))
+        for t in new.tracks.values():
+            t.dirty = True
+        rb.store = new
+
+    @staticmethod
+    def _result_ids(rb: _Robot, e) -> list[int]:
+        """The objects an edit made or changed, as they are now: for each set of sightings it names, the object that holds
+        most of them."""
+        t = rb.edits.find_id(e.undo_edit_id) if e.kind == pb.OBJECT_EDIT_UNDO else e
+        sets = [set(g) for g in (t.must if t else [])]
+        for a, b in (t.cannot if t else []):
+            sets += [set(a), set(b)]
+        out = set()
+        for refs in sets:
+            share = collections.Counter(rb.store._owner[r] for r in refs if r in rb.store._owner)
+            if share:
+                out.add(share.most_common(1)[0][0])
+        return sorted(out)
+
     def idle(self) -> bool:
         with self._lock:
-            return not self._queue and not self._busy
+            return not self._queue and not self._edit_queue and not self._busy
 
     def _work_loop(self) -> None:
         while not self._stop.is_set():
+            edit = None
             with self._lock:
-                while not self._queue and not self._stop.is_set():
+                while not self._queue and not self._edit_queue and not self._stop.is_set():
                     self._lock.wait(timeout=1.0)
                 if self._stop.is_set():
                     return
-                rid, kf, arrived = self._queue.popleft()
-                self._busy = True
+                if self._edit_queue:                       # an operator's edit goes before the next keyframe
+                    edit = self._edit_queue.popleft()
+                    self._busy = True
+                else:
+                    rid, kf, arrived = self._queue.pop(self._pick())
+                    self._busy = True
+            if edit is not None:
+                try:
+                    self._handle_edit(*edit)
+                except Exception as e:
+                    self.log(f"edit: unexpected {type(e).__name__}: {e}")
+                finally:
+                    with self._lock:
+                        self._busy = False
+                        self._lock.notify_all()
+                continue
             try:
                 self._handle(rid, kf, arrived)
             except Exception as e:     # a bug in one keyframe's handling must not end the service
@@ -317,6 +493,8 @@ class Labeller:
                                   self.model.model)
             self._view_ms = (self._view_ms + [t_views * 1000.0])[-200:]
             self._counts["labelled"] += 1
+            self._named[kf.map_id] += 1
+            self._stations_named.add((kf.map_id, kf.station_id))
             self._counts["objects_seen"] += len(parsed.detections)
             if answer.done_reason == "length":
                 self._counts["truncated_replies"] += 1
@@ -334,7 +512,10 @@ class Labeller:
         return objects
 
     def _publish(self, rid: str, map_id: str, revision: int, objects: list[pb.MapObject]) -> None:
+        waiting = sum(1 for _, kf, _ in self._queue if kf.map_id == map_id)
+        named = self._named[map_id]
         for m in slam.object_messages(map_id, revision, objects, labeller=f"{self.model.model} (robo.labeller)"):
+            m.keyframes_waiting, m.keyframes_named = waiting, named
             self.bus.publish(robo_bus.map_objects_key(rid), m)
 
     def _snapshot_loop(self) -> None:
@@ -346,6 +527,7 @@ class Labeller:
                         if rb.store.map_id and rb.store.tracks]
             for rid, map_id, revision, objects in todo:
                 self._publish(rid, map_id, revision, objects)
+                self._publish_edits(rid)
             self._maybe_log_status()
 
     def consolidate(self) -> int:
@@ -421,6 +603,9 @@ class Labeller:
         return {"state": "failing" if self._failing else ("working" if self._busy else "idle"),
                 "model": self.model.model, "host": self.model.host, "num_ctx": self.model.num_ctx,
                 "queued": len(self._queue), "last_error": self._last_error,
+                "backlog": {"waiting": len(self._queue), "named": sum(self._named.values()),
+                            "seconds_per_keyframe": secs[len(secs) // 2] if secs else None,
+                            "eta_s": round(len(self._queue) * secs[len(secs) // 2], 1) if secs else None},
                 "counts": dict(self._counts), "refused": dict(self._refused),
                 "seconds_median": secs[len(secs) // 2] if secs else None,
                 "objects": sum(len(s.snapshot()) for s in stores),

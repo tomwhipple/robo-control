@@ -122,6 +122,21 @@ differ in what they were made from: the same id, label and position (under 5 cm)
 describe the rule on that set of keyframes, not on what the live service holds. The live service's own 60 to 86 objects
 could not be scored.
 
+## The backlog (added with the operator's edits)
+
+The replay above found the labeller had named only 86 of the first 150 keyframes: its queue held 8 and dropped the oldest
+while the model was busy. Now every keyframe it is told of waits (up to 400), chosen to cover the map first (newest
+station, one per station not yet named, then the rest), and it works on after the run ends.
+
+The cost, measured on the 150-keyframe bus replay of map-20261211-163337 with the labeller's own model and prompt: **604 s
+of model time for 150 keyframes, 4.03 s a keyframe** (the GPU shared with other work; placement, crops' features and the
+merge add about a tenth of a second). A full pass over the map's 246 keyframes is therefore about **990 s, 16.5 minutes**.
+The rover took about 14 keyframes a minute in that run (68 in the first 5 minutes of the complaint's run); the labeller
+does about 15 a minute, so it nearly keeps pace and the backlog stays short while the rover drives. A 20 minute run
+produces about 270 keyframes, 18 minutes of model time: the map is complete **one to three minutes after the run ends**
+if the model keeps 4 s a keyframe through the run. At 6.5 s a keyframe (the GPU contended) it is about 29 minutes of work,
+nine minutes after the end. `Labeller.status()["backlog"]` and `MapObjects.keyframes_waiting` say how many wait.
+
 ## What was not measured
 
 * Stitching alone: its share of the removed duplicates and its false merges (it is one input of the calibrator, weight
