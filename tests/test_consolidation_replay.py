@@ -22,8 +22,30 @@ LEGACY = {
 }
 
 
+# Loading a map decodes its crops, and a replay runs every keyframe through the rule: seconds of CPU each, and
+# beside other gates the most expensive tests of the suite. Each is done once for a worker (a replay does not
+# change its map: the sightings are copied), and the tests of a map share one worker (xdist_group), so that
+# once is once for the run (robo-control#155).
+_LOADED: dict[str, fixture.FixtureMap] = {}
+_SUMMARIES: dict[tuple[str, str], dict] = {}
+
+
+def loaded(name: str) -> fixture.FixtureMap:
+    if name not in _LOADED:
+        _LOADED[name] = fixture.load(name)
+    return _LOADED[name]
+
+
+def summary(fm: fixture.FixtureMap, rule: str) -> dict:
+    """The summary of the map replayed through `rule` (a copy: a test may not change the others' numbers)."""
+    key = (fm.name, rule)
+    if key not in _SUMMARIES:
+        _SUMMARIES[key] = fixture.summarise(fm, fixture.replay(fm, rule=rule))
+    return dict(_SUMMARIES[key])
+
+
 def test_the_fixture_is_whole():
-    ms = fixture.maps()
+    ms = [loaded(n) for n in fixture.names()]
     assert [m.name for m in ms] == sorted(CALIBRATED)
     assert sum(1 for m in ms for p in m.pairs if p.verdict == "S") == 57
     assert sum(1 for m in ms for p in m.pairs if p.verdict == "D") == 83
@@ -34,14 +56,14 @@ def test_the_fixture_is_whole():
             assert p.crop_a and p.crop_b and p.keyframe_a and p.keyframe_b, p.key
 
 
-@pytest.fixture(scope="module", params=sorted(CALIBRATED))
+@pytest.fixture(scope="module", params=[pytest.param(n, marks=pytest.mark.xdist_group(f"consolidation-{n}"))
+                                        for n in sorted(CALIBRATED)])
 def fm(request):
-    return fixture.load(request.param)
+    return loaded(request.param)
 
 
 def test_calibrated_rule_is_not_worse_than_the_floor(fm):
-    st = fixture.replay(fm, rule="calibrated")
-    s = fixture.summarise(fm, st)
+    s = summary(fm, "calibrated")
     missed, false, objects = CALIBRATED[fm.name]
     assert s["false_merges"] <= false, s
     assert s["missed"] <= missed, s
@@ -49,16 +71,15 @@ def test_calibrated_rule_is_not_worse_than_the_floor(fm):
 
 
 def test_the_legacy_rule_is_the_baseline(fm):
-    st = fixture.replay(fm, rule="legacy")
-    s = fixture.summarise(fm, st)
+    s = summary(fm, "legacy")
     missed, false, objects = LEGACY[fm.name]
     assert (s["missed"], s["false_merges"]) == (missed, false), s
     assert abs(s["objects"] - objects) <= 2, s
 
 
 def test_the_new_rule_beats_the_old_on_duplicates(fm):
-    new = fixture.summarise(fm, fixture.replay(fm, rule="calibrated"))
-    old = fixture.summarise(fm, fixture.replay(fm, rule="legacy"))
+    new = summary(fm, "calibrated")
+    old = summary(fm, "legacy")
     assert new["missed"] < old["missed"]
     assert new["objects"] < old["objects"]
 
@@ -66,7 +87,7 @@ def test_the_new_rule_beats_the_old_on_duplicates(fm):
 def test_the_registry_takes_a_new_scorer_in_one_call():
     try:
         pairscore.add_scorer("test_constant", lambda e: 1.0)
-        fm = fixture.load(fixture.HELD_OUT)
+        fm = loaded(fixture.HELD_OUT)
         st = fixture.replay(fm, rule="legacy", consolidate=False)
         (p, e), = [(p, e) for p, e in fixture.legacy_evidence(fm, st) if e is not None][:1]
         sc = pairscore.scores(e)

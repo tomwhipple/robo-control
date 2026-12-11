@@ -11,8 +11,9 @@
 # Every gate also has a hard time limit (tools/run_limited.py kills its whole process group): a pytest
 # worker that dies of a segfault leaves the pytest parent waiting for ever (robo-control#103), and that
 # must be a failure with a log, not a wait. The limits are several times a gate's usual time (host: about
-# 2 min, pytest 85 s, wander-test 2 min, playback-test 1 min, all side by side on a loaded machine):
-# pytest 300 s, wander-test 600 s, playback-test 300 s, host and any other gate 900 s. PREPUSH_LIMIT=<s>
+# 1 min, pytest 1 min alone and up to 4 times that beside other gates, wander-test 2 min, playback-test 1 min):
+# pytest 900 s and, because a slow run is not a hung one, 180 s without a line of output (PREPUSH_PYTEST_IDLE);
+# wander-test 600 s, playback-test 300 s, host and any other gate 900 s. PREPUSH_LIMIT=<s>
 # sets one limit for all of them; PREPUSH_GRACE (default 10 s) is the wait between SIGTERM and SIGKILL.
 # Exit status 1 if anything failed.
 set -u
@@ -27,12 +28,23 @@ now() { date +%s; }
 
 limit_for() {   # limit_for <gate>: its time limit in seconds
   [ -n "${PREPUSH_LIMIT:-}" ] && { echo "$PREPUSH_LIMIT"; return; }
-  case $1 in pytest | playback-test) echo 300 ;; wander-test | parity-test) echo 600 ;; *) echo 900 ;; esac
+  case $1 in playback-test) echo 300 ;; wander-test | parity-test) echo 600 ;; *) echo 900 ;; esac
+}
+
+idle_for() {    # idle_for <gate>: seconds its log may stay silent (0: no such limit); pytest prints as tests end
+  case $1 in pytest) echo "${PREPUSH_PYTEST_IDLE:-180}" ;; *) echo 0 ;; esac
 }
 
 run_gate() {   # run_gate <gate>: leaves <gate>.log, <gate>.secs and (last) <gate>.rc
+  [ -e "$dir/stopping" ] && { echo 130 > "$dir/$1.rc"; echo 0 > "$dir/$1.secs"; return; }
   t0=$(now)
-  ${PREPUSH_PYTHON:-python3} tools/run_limited.py "$(limit_for "$1")" "${PREPUSH_GRACE:-10}" $MAKE_CMD "$1" > "$dir/$1.log" 2>&1
+  # run_limited is started in the background so that its pid is known (<gate>.pid): an interrupted gate
+  # signals run_limited itself, which stops the command's group and every process it started in a session
+  # of its own (a simulator stack of a test), instead of leaving them behind (robo-control#155).
+  RUN_LIMITED_IDLE=$(idle_for "$1") RUN_LIMITED_WATCH="$dir/$1.log" \
+    ${PREPUSH_PYTHON:-python3} tools/run_limited.py "$(limit_for "$1")" "${PREPUSH_GRACE:-10}" $MAKE_CMD "$1" > "$dir/$1.log" 2>&1 &
+  echo $! > "$dir/$1.pid"
+  wait $!
   r=$?
   echo $(( $(now) - t0 )) > "$dir/$1.secs"
   echo $r > "$dir/$1.rc.tmp"
@@ -61,7 +73,15 @@ for t in $first; do
 done
 
 printf '== gates: %s%s ==\n' "$*" "$([ "${PREPUSH_SERIAL:-0}" != 0 ] && echo ' (one at a time)')"
-trap 'kill $(jobs -p) 2>/dev/null; exit 130' INT TERM
+# An interrupted gate stops each run_limited (its pid file), which stops what its command started; then the
+# gates' subshells, and waits for them, so nothing outlives the gate.
+stop_gates() {
+  : > "$dir/stopping"
+  for f in "$dir"/*.pid; do [ -f "$f" ] && kill -TERM "$(cat "$f")" 2>/dev/null; done
+  wait 2>/dev/null
+  exit 130
+}
+trap stop_gates INT TERM
 t_all=$(now)
 if [ "${PREPUSH_SERIAL:-0}" != 0 ]; then
   for g in "$@"; do run_gate "$g"; report "$g"; done

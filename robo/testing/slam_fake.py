@@ -380,6 +380,11 @@ class FakeMapper:
         # New map and Load: the rover's roverslam ends and is started again, and says nothing meanwhile. `restart_s` is
         # how long (real seconds); 0 makes the change at once.
         self.restart_s = restart_s
+        # A threading.Event a test may set before an explore starts: the run then stays in its first activity
+        # (STARTING, control held) until the test sets the event. The status of that moment lasts a few
+        # milliseconds at full speed, and a tool that polls the status sees it or not by how busy the machine
+        # is; a test that needs the tool to print it holds it here until the line is out (robo-control#155).
+        self.start_hold = None
         self._silent_until = 0.0
         self._after_restart = None
         self.bus = bus
@@ -738,6 +743,8 @@ class FakeMapper:
             if self.phase == "taking":
                 if c.holds_control and self._mode == "home":
                     self._start_homing(now)
+                elif c.holds_control and self.start_hold is not None and not self.start_hold.is_set():
+                    pass                                 # held in STARTING by the test (start_hold)
                 elif c.holds_control:
                     self.phase, self._phase_t0, self.activity = "driving", now, pb.ACTIVITY_PLANNING
                 elif cs is not None and cs.holder_id and cs.holder_id != c.id:

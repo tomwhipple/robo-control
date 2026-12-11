@@ -9,12 +9,13 @@ from robo.agent import mcp
 from robo.agent.interface import AgentInterface, Bus
 from robo.controller import Controller
 from robo.testing.fake_biped import DEFAULT_DESCRIPTION as BIPED, FakeBiped
+from robo.testing.patience import HARD_WAIT_S
 from robo.testing.wire import Wire
 
 pytestmark = pytest.mark.timeout(60)
 
 
-def wait(pred, timeout=3.0):
+def wait(pred, timeout=HARD_WAIT_S):     # a wait for a state: it ends when the state is there; the limit is a failure path
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if pred():
@@ -64,12 +65,12 @@ def armed_by_a_person(wire) -> Controller:
     assert wait(lambda: c.control_state is not None and c.state is not None, 5)
     c.take()
     assert wait(lambda: c.holds_control)
-    end = time.monotonic() + 3
+    end = time.monotonic() + HARD_WAIT_S
     while time.monotonic() < end and not c.can_arm:
         c.tick()
         time.sleep(0.05)
     assert c.set_arm(True)
-    end = time.monotonic() + 3
+    end = time.monotonic() + HARD_WAIT_S
     while time.monotonic() < end and not (wire.adapter.L and c.arm_status().robot_armed):
         c.tick()
         time.sleep(0.05)
@@ -125,5 +126,11 @@ def test_a_fall_ends_the_agents_walk(wire, agent):
     threading.Timer(0.4, lambda: wire.adapter.bench_self("DISARMED_FALL", "torso past 45 deg")).start()
     r = call(agent, "drive", {"robot": "biped", "seconds": 4.0, "channels": {"vx": 0.2}})
     assert r.is_error and r.structured["outcome"] == "unfit" and "not armed" in body(r), body(r)
-    assert wait(lambda: not wire.adapter.L, 3)
-    assert [e.code for e in wire.adapter.events if e.code in ("ARMED", "BENCHED")] == ["ARMED", "BENCHED"]
+    # The adapter drops L and then says BENCHED, on its own thread: the second event is waited for, not
+    # assumed to be there the moment L reads 0 (robo-control#155: it was not, on a loaded machine).
+    def armed_and_benched():
+        return [e.code for e in list(wire.adapter.events) if e.code in ("ARMED", "BENCHED")]
+
+    assert wait(lambda: not wire.adapter.L)
+    assert wait(lambda: len(armed_and_benched()) >= 2)
+    assert armed_and_benched() == ["ARMED", "BENCHED"]
