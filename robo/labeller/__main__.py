@@ -4,9 +4,10 @@ import argparse
 import signal
 import sys
 import threading
+from pathlib import Path
 
 from robo import bus as robo_bus
-from robo.labeller import ollama
+from robo.labeller import history, ollama
 from robo.labeller.service import Labeller, Settings
 
 
@@ -28,6 +29,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--pair-check-per-min", type=int, default=0, metavar="N",
                     help="ask the model at most N times a minute whether two crops show one object, for the pairs the "
                          "features leave undecided (default 0: off)")
+    ap.add_argument("--state-dir", default=None, metavar="DIR",
+                    help="keep each map's sightings and the model's replies here, and restore them on a restart "
+                         "(default $ROBO_LABELLER_STATE or ~/.local/state/robo-control/labeller/<namespace>)")
+    ap.add_argument("--no-history", action="store_true", help="keep nothing: a restart starts every map afresh")
     return ap
 
 
@@ -43,7 +48,9 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(sig, lambda *_: stop.set())
     settings = Settings(host=args.host, model=args.model, num_ctx=args.num_ctx, keep_alive=args.keep_alive,
                         queue_max=args.queue, robots=frozenset(args.robot) or None,
-                        appearance=not args.no_appearance, pair_check_per_min=args.pair_check_per_min)
+                        appearance=not args.no_appearance, pair_check_per_min=args.pair_check_per_min,
+                        state_dir=None if args.no_history else (Path(args.state_dir) if args.state_dir
+                                                                else history.default_state_dir(robo_bus.namespace())))
     bus = robo_bus.Bus()
     labeller = Labeller(bus, settings).start()
     stop.wait()

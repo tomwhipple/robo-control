@@ -91,11 +91,17 @@ def answer_logit(logprobs: list | None) -> float | None:
     for i, tok in enumerate(logprobs):
         text = str(tok.get("token", "")).strip().lower()
         if text in ("true", "false"):
-            lp = {str(t.get("token", "")).strip().lower(): float(t.get("logprob", -30.0))
-                  for t in tok.get("top_logprobs", [])}
-            lp.setdefault(text, float(tok.get("logprob", -30.0)))
-            yes, no = lp.get("true", -30.0), lp.get("false", -30.0)
-            return max(-12.0, min(12.0, yes - no))
+            # the same word comes as several tokens (' true', 'true'): their probabilities add (not overwrite)
+            mass = {"true": 0.0, "false": 0.0}
+            alts = [(str(t.get("token", "")).strip().lower(), float(t.get("logprob", -30.0)))
+                    for t in tok.get("top_logprobs", [])]
+            for word, lpv in alts:
+                if word in mass:
+                    mass[word] += math.exp(lpv)
+            if mass[text] == 0.0:
+                mass[text] = math.exp(float(tok.get("logprob", -30.0)))
+            yes, no = max(mass["true"], 1e-13), max(mass["false"], 1e-13)
+            return max(-12.0, min(12.0, math.log(yes) - math.log(no)))
     return None
 
 

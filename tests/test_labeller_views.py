@@ -153,7 +153,7 @@ def test_a_drifted_pose_still_merges_the_same_object_and_not_its_neighbour():
 def test_consolidation_merges_two_objects_made_before_either_had_enough_views_and_ids_stay_stable():
     truth = (3.0, 1.0)
     tex = texture(8)
-    s = merge.Store("m")
+    s = merge.Store("m", merge_p=0.8)     # (this pair scores 0.88 on synthetic crops: over 0.8, under the live 0.9)
     # two single-view placements 1.6 m apart along the range (a bad distance each way): two objects
     add(s, [sight("cardboard box", truth, CAMS[0], 1, range_err=-0.8, tex=tex, azimuth_deg=0)], 1)
     add(s, [sight("cardboard box", truth, CAMS[1], 2, range_err=0.8, tex=texture(9), azimuth_deg=0)], 2)

@@ -81,17 +81,7 @@ class FixtureMap:
         import robo_v1_pb2 as pb
         kf = pb.Keyframe()
         kf.ParseFromString(base64.b64decode(k["pb"]))
-        cam, occ, length = self.camera, self._occ[k["occ"]], k.get("length", False)
-
-        def visible(t):
-            if length or not placement.in_view(kf.pose, kf.pan_rad, cam, t.x_m, t.y_m):
-                return False
-            cx, cy = placement.camera_position(kf.pose, cam)
-            import math
-            r = math.hypot(t.x_m - cx, t.y_m - cy)
-            phi = math.atan2(t.y_m - cy, t.x_m - cx)
-            return occ.first_hit(cx, cy, phi, placement.MIN_RAY_M, r - 0.35 - t.depth_m / 2) is None
-        return visible
+        return placement.visible_fn(kf.pose, kf.pan_rad, self.camera, self._occ[k["occ"]], k.get("length", False))
 
 
 def names() -> list[str]:

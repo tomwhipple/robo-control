@@ -167,8 +167,23 @@ single-view average; then the position is the information-form (matrix inverse-v
 placements, as before. The check against the map stays where it was, in each sighting's own placement
 (`floor+map`, `map-ray`); an intersection is not moved to an occupied cell.
 
-**4. What is already there.** `Store.consolidate` runs the same decision over pairs of existing objects (not named by one
-keyframe, the nearest first, at most 60 pairs a pass, each pair by the strongest thing any pair of their views says).
+**4. What is already there (consolidation, since 2026-12-11).** `Store.consolidate` scores **every** pair of objects of
+compatible names less than 1.5 m apart (a grid of that cell size finds them; no all-pairs scan) and merges the pairs whose
+calibrated probability is at least `merge.MERGE_P` (0.9, the conservative end: [the record](2026-12-11-object-consolidation.md)
+has the whole trade-off). A pair's score is a **logistic regression over named scorers** (`pairscore.py`, weights in
+`pair_weights.json`, fitted offline on the hand-checked pairs): SIFT inliers, the colour signature, the share of views that
+find a colour-similar view of the other object, the distance in metres, in the object's sizes and in the *calibrated*
+sigmas (the range sigma is `geometry.range_sigma`, measured: about 3 times the old constant), whether the two objects'
+rays cross where they are (union chi2), whether two boxes at one station overlap in bearing and rows (stitching: no range
+needed), the size ratio, the names, and *named in one keyframe* (a strong hand-set penalty). A scorer that has nothing to
+say (no crop, no crossing rays) contributes nothing and sets its own `_missing` input. **Appearance is a score, not a veto.**
+Verdicts are cached per pair and the two objects' revisions (`Track.rev`, raised when an object takes a sighting or a
+merge), at most `CONSOLIDATE_NEW_PAIRS` (200) pairs are newly scored per pass (nearest first; the rest wait for the next
+pass, nothing starves), and operator `cannot_link` pairs are never merged. A pass over the largest recorded map takes
+0.35 s (median, 0.6 s worst) while it grows and 12 ms when nothing changed. A second opinion from the local vision model
+(`judge.py`) exists but is **off**: measured at AUC 0.67 and below, it is not a judge. **A new scorer is a drop-in**:
+`pairscore.add_scorer(name, fn)`, then `python tools/score_pairs.py --module M --scorer NAME` scores it on the fixture
+(`robo.labeller.fixture`, `tests/data/consolidation/`). The rule before is `Store(rule="legacy")` (the replay's baseline).
 It runs at the start for a store that has objects, every 60 s (`consolidate_period_s`) and at the end of a replay. The
 older id survives and takes the other's sightings, names, views and rays. **What a consumer sees when an id is retired:**
 the retired id disappears from `MapObjects` (the whole list is republished; an object absent from it is gone), and the
@@ -183,6 +198,18 @@ Status counters added (nothing removed): `merged_by_appearance`, `merged_by_ray`
 `pair_checks_asked`, `retired_ids`, `views`, `view_bytes`, `rays`, `view_ms_median` (making the crops' features, per
 keyframe), `merge_ms_median` (the merge, per keyframe) and in `counts` `views_made`, `views_too_small`. `--no-appearance`
 turns all of this off (the old rule).
+
+## History: what a restart keeps
+
+`history.py`. With a state directory (`--state-dir`, `$ROBO_LABELLER_STATE`, default
+`~/.local/state/robo-control/labeller/<namespace>`; `--no-history` turns it off) the labeller keeps, per map, every
+keyframe's sightings (as made), their crops, the model's reply (text), the keyframe message without its picture, the
+occupancy it was checked against and the driven line, as append-only files (`poses.jsonl`, `keyframes.jsonl`, `crops/`,
+`occ-*.json`). When a keyframe of a map arrives and the history holds that map, the store is **rebuilt from it before
+anything else** (same sightings, same order, same visibility tests) and one consolidation pass runs over all of it: a
+restart no longer forgets the map, and a better merge rule is replayed over the stored sightings, a better parser over
+the stored replies, with no call to the model. Keyframes the labeller dropped (the queue holds 8) are not in it. A damaged
+history is logged and the map starts afresh.
 
 ## Clutter, the driven line, and what the map contradicts
 
