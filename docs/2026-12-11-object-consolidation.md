@@ -153,14 +153,19 @@ with sightings, 628 crops, 158 objects), on a busy machine (load average 40 to 5
 | of it consolidation | 0.9 s |
 
 The history of 246 keyframes (the complaint's full map) is not held anywhere as crops, so it was not measured; by proportion
-it is about 9 s. That is well over a second. While it runs the lock is held, and it blocks: the bus callback that hands the
+it is about 9 s (before the change below). That is well over a second. While it ran the lock was held, and it blocked: the bus callback that hands the
 labeller the map's tiles (Zenoh's callback thread waits), a second edit arriving (it queues behind), `status()` and the 30 s
 publication of the objects (late by the same amount). The worker thread is the one rebuilding, so no keyframe is labelled
-meanwhile either way. **Verdict: it should not hold the lock while it reads and matches the crops.** The store is written
-only by the worker thread (the snapshot loop's consolidation is the one other writer, and its work on the store being
-replaced is lost anyway), so `restore` and `consolidate` on the new store can run outside the lock, and the lock taken
-for the swap and for the retired-id bookkeeping. Not changed in this PR: it is the labeller's service code, the console
-is this PR's, and an edit is a rare, deliberate act. Features and homographies of the crops could also be cached across rebuilds (about 3.5 of the 5 s).
+meanwhile either way. **Verdict: it should not hold the lock while it reads and matches the crops, and it no longer does**
+(the second commit of this PR): the inputs are taken under the lock, `restore` and `consolidate` run on the new store
+outside it, the swap is under the lock and only if the history did not grow (else the build is done again). Tested: the lock is
+free and `status()` answers during the build; a keyframe landing during the build is in the new store; two edits back to back
+both apply; a failing build refuses the edit and clears the flag. The crops' features are cached in `History`:
+
+| 150 keyframes, 628 crops | before | after |
+|---|---|---|
+| `_rebuild` wall time | 5.3 s (5.27 to 5.44) | 3.0 s (3.04, 3.07, 3.05) |
+| service lock held for it | all of it | the inputs and the swap (milliseconds) |
 
 ## What was not measured
 

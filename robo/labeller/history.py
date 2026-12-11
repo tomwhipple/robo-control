@@ -115,6 +115,13 @@ class History:
         self._poses: set[int] = set()
         self.records = 0
         self.labelled: set[int] = set()       # the keyframes whose sightings are kept
+        # The crops' features, found once: restore() would otherwise read and extract every crop again at every rebuild
+        # (1.7 s of 5.3 for 150 keyframes). Keyed by crop, checked against the file's size and time and the view's numbers.
+        self._views: dict[tuple[int, int], tuple[tuple, appearance.View | None]] = {}
+
+    def marker(self) -> tuple[int, int]:
+        """How much has been written (keyframes recorded, poses noted): two markers that differ say the history grew between."""
+        return (self.records, len(self._poses))
 
     # -- writing -----------------------------------------------------------------------------------------
     def _append(self, name: str, row: dict) -> None:
@@ -145,9 +152,13 @@ class History:
             d = {k: getattr(s, k) for k in SIGHTING_FIELDS}
             d["box"] = list(s.box) if s.box is not None else None
             if s.view is not None:
-                (self.dir / "crops" / f"{kf.id}-{i}.jpg").write_bytes(s.view.crop_jpeg)
+                crop = self.dir / "crops" / f"{kf.id}-{i}.jpg"
+                crop.write_bytes(s.view.crop_jpeg)
                 d["view"] = {"bearing": s.view.bearing, "cam_x": s.view.cam_x, "cam_y": s.view.cam_y,
                              "size": [s.view.width, s.view.height]}
+                st = crop.stat()      # the live view is the cache entry: a rebuild never has to find its features again
+                self._views[(kf.id, i)] = ((st.st_size, st.st_mtime_ns, s.view.cam_x, s.view.cam_y, s.view.bearing,
+                                            (s.view.width, s.view.height)), s.view)
             rows.append(d)
         slim = pb.Keyframe()
         slim.CopyFrom(kf)
@@ -204,8 +215,7 @@ class History:
                 s = merge.Sighting(**kw)
                 crop = self.dir / "crops" / f"{r['id']}-{i}.jpg"
                 if v is not None and crop.exists():
-                    s.view = appearance.view_from_jpeg(crop.read_bytes(), r["id"], v["cam_x"], v["cam_y"], v["bearing"],
-                                                       size=tuple(v["size"]))
+                    s.view = self._view(crop, r["id"], i, v)
                 sightings.append(s)
             visible = placement.visible_fn(kf.pose, kf.pan_rad, cam, self._occ(r["occ"], occs), r["truncated"])
             store.add_keyframe(sightings, r["t_ns"], r["id"], visible)
@@ -213,5 +223,17 @@ class History:
             n += 1
         for p in poses[j:]:
             store.note_pose(p["id"], p["x"], p["y"])
-        self.records = n
+        self.records = max(self.records, n)
         return n
+
+    def _view(self, crop: Path, kf_id: int, i: int, v: dict) -> appearance.View | None:
+        """The view of a stored crop, from the cache when the file and the numbers are as when it was made. A View is only
+        read after it is made, so stores share it."""
+        st = crop.stat()
+        sig = (st.st_size, st.st_mtime_ns, v["cam_x"], v["cam_y"], v["bearing"], tuple(v["size"]))
+        hit = self._views.get((kf_id, i))
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        view = appearance.view_from_jpeg(crop.read_bytes(), kf_id, v["cam_x"], v["cam_y"], v["bearing"], size=tuple(v["size"]))
+        self._views[(kf_id, i)] = (sig, view)
+        return view
