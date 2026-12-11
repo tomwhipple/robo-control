@@ -582,6 +582,9 @@ message MapObject {
   repeated uint32 keyframe_ids = 10;  // the keyframes it was seen in
   uint64 first_seen_ns = 11;      // UTC, MapObjects.stamp_clock
   uint64 last_seen_ns = 12;
+  // Added for the operator's edits (robo-control#99); nothing above changed.
+  bool operator_edited = 13;      // an operator combined or separated this object (an edit in force made it what it is)
+  repeated uint32 merged_from = 14;   // the ids this object took over by an operator's combine (they are gone from the list)
 }
 
 // robot/<id>/map/objects: the labelled objects on the map, the whole list every time. Published by the labeller
@@ -595,6 +598,78 @@ message MapObjects {
   uint32 part = 6;
   uint32 parts = 7;
   TimeBase stamp_clock = 8;       // the clock of first_seen_ns and last_seen_ns
+  // Added for the labeller's backlog (robo-control#99); nothing above changed.
+  uint32 keyframes_waiting = 9;   // keyframes of this map the labeller was told of and has not named yet
+  uint32 keyframes_named = 10;    // and those it has
+}
+
+// ---- The operator's edits of the labelled objects (robo-control#99). Additive: nothing above changed. ----
+// An operator says "these objects are one thing" (COMBINE), "this object holds two things" (SEPARATE) or takes an
+// earlier edit back (UNDO). The labeller keeps each edit as a constraint on sightings (not on object ids: ids change
+// when it rebuilds), rebuilds the objects with the constraints in force, publishes them, and answers with an ack.
+
+enum ObjectEditKind {
+  OBJECT_EDIT_UNSPECIFIED = 0;
+  OBJECT_EDIT_COMBINE = 1;        // object_ids (two or more): they are one thing; the lowest id survives
+  OBJECT_EDIT_SEPARATE = 2;       // object_ids (one): the sightings from keyframe_ids leave it and become their own object,
+                                  // and the two are never merged again; keyframe_ids is required (BAD_REQUEST when empty,
+                                  // or when they name every keyframe of the object: nothing would be left)
+  OBJECT_EDIT_UNDO = 3;           // undo_edit_id: take that edit back (0: the newest edit in force)
+}
+
+enum ObjectEditRefusal {
+  OBJECT_EDIT_REFUSAL_NONE = 0;
+  OBJECT_EDIT_REFUSAL_UNKNOWN_OBJECT = 1;   // an id is not on the map (any more)
+  OBJECT_EDIT_REFUSAL_BAD_REQUEST = 2;      // too few objects, no keyframes to separate, an unknown kind
+  OBJECT_EDIT_REFUSAL_UNKNOWN_EDIT = 3;     // UNDO of an edit that does not exist or is already undone
+  OBJECT_EDIT_REFUSAL_OTHER_MAP = 4;        // map_id is not the map the labeller is labelling
+  OBJECT_EDIT_REFUSAL_BUSY = 5;             // a rebuild is running; send again
+}
+
+// robot/<id>/map/object_edit: from a console to the labeller. Reliable, never dropped; the labeller acts on each
+// (sender, edit_id) once and answers each, also a repeat, with the same ack.
+message ObjectEdit {
+  Header header = 1;
+  string map_id = 2;
+  string sender = 3;              // who sends, for the log: "console tw@mac"
+  uint64 edit_id = 4;             // the sender's own, rising (the time in microseconds)
+  ObjectEditKind kind = 5;
+  repeated uint32 object_ids = 6;
+  repeated uint32 keyframe_ids = 7;
+  uint64 undo_edit_id = 8;
+}
+
+// robot/<id>/map/object_edit_ack: the labeller's answer to one ObjectEdit. Reliable, never dropped.
+message ObjectEditAck {
+  Header header = 1;
+  string map_id = 2;
+  string sender = 3;              // the sender and edit_id of the edit this answers
+  uint64 edit_id = 4;
+  bool accepted = 5;
+  ObjectEditRefusal refusal = 6;
+  string detail = 7;              // in words, for the log and the console's status line
+  uint64 revision = 8;            // the MapObjects.revision the result was published at
+  repeated uint32 object_ids = 9; // the objects the edit made or changed (ids as now published)
+}
+
+message ObjectEditRecord {
+  string sender = 1;
+  uint64 edit_id = 2;
+  ObjectEditKind kind = 3;
+  repeated uint32 object_ids = 4;     // as the sender named them
+  repeated uint32 keyframe_ids = 5;
+  uint64 undo_edit_id = 6;
+  uint64 time_ns = 7;                 // when the labeller took it, UTC
+  bool undone = 8;                    // an UNDO took this edit back
+  repeated uint32 result_ids = 9;     // the objects it made or changed, as published then
+}
+
+// robot/<id>/map/object_edits: the edits of this map in order, undone ones marked; on change and every 30 s so a console
+// that opens later sees them. Reliable, dropped on congestion.
+message ObjectEditLog {
+  Header header = 1;
+  string map_id = 2;
+  repeated ObjectEditRecord edits = 3;
 }
 
 // ---- Driving a robot's mapper from the console (docs/interfaces.md section 10; design: rover-bot docs/slam.md) ----

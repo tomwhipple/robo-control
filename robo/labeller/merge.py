@@ -165,6 +165,7 @@ class Sighting:
     box: tuple | None = None      # the box in the keyframe's pixels (u1, v1, u2, v2), where the sender has it
     bearing_a: float = 0.0        # the map bearings of the box's left and right columns (with `box`)
     bearing_b: float = 0.0
+    ref: tuple | None = None      # (keyframe id, index in that keyframe's list): Store.add_keyframe sets it; stable across a rebuild
 
 
 @dataclass
@@ -198,6 +199,9 @@ class Track:
     use_stations: bool = False                                # the store has seen more than one station id
     obs: list = field(default_factory=list)                   # Store._obs of the sightings (at most MAX_OBS)
     rev: int = 0                                              # rises whenever the object changes (pair verdict cache)
+    refs: set = field(default_factory=set)                    # the Sighting.ref of every sighting it took
+    edited: bool = False                                      # an operator's edit in force touches it
+    merged_from: list = field(default_factory=list)           # ids an operator's combine folded into it
 
     def __post_init__(self) -> None:
         if self.cov is None:
@@ -254,7 +258,11 @@ class Store:
         self.judge = judge
         self.judge_budget = judge_mod.Budget(judge_per_pass)
         self.merge_p = MERGE_P if merge_p is None else merge_p
-        self.cannot_link: set[frozenset[int]] = set()      # pairs of ids that must stay two (an operator said so)
+        # What an operator said, as sets of sighting refs (not object ids: ids change when the store is rebuilt):
+        # `must`: the sightings of each set are one object; `cannot`: no object holds sightings of both sets of a pair.
+        self.must: list[frozenset] = []
+        self.cannot: list[tuple[frozenset, frozenset]] = []
+        self._owner: dict[tuple, int] = {}                 # sighting ref -> the id of the object that holds it
         self._verdicts: dict[tuple[int, int], tuple[int, int, float, bool]] = {}   # (a, b) -> revs, p, undecided
         self.last_pass: dict = {}
         self.tracks: dict[int, Track] = {}
@@ -362,6 +370,8 @@ class Store:
         # nothing, and an object is established by its keyframes alone.
         self.seen_stations |= {s.station for s in sightings if s.station >= 0}
         use = len(self.seen_stations) > 1
+        for i, s in enumerate(sightings):
+            s.ref = (keyframe_id, i)
         for t in self.tracks.values():
             t.use_stations = use
         if any(s.cam_x is not None for s in sightings):          # the labeller's, with cameras
@@ -459,7 +469,104 @@ class Store:
             counts["model_different" if got is False else "model_skipped"] += 1
         return None
 
+    # -- what an operator said ---------------------------------------------------------------------------
+    def _blocked(self, refs_a, refs_b) -> bool:
+        """Whether a `cannot` pair puts one side's sightings in `refs_a` and the other's in `refs_b`."""
+        for x, y in self.cannot:
+            if (not x.isdisjoint(refs_a) and not y.isdisjoint(refs_b)) or (not y.isdisjoint(refs_a) and not x.isdisjoint(refs_b)):
+                return True
+        return False
+
+    def _forced(self, s: Sighting, taken: dict[int, str]) -> Track | None:
+        """The object a `must` set says this sighting belongs to: the one holding the set's other sightings."""
+        if s.ref is None or not self.must:
+            return None
+        for g in self.must:
+            if s.ref in g:
+                owners = sorted({self._owner[r] for r in g if r in self._owner})
+                for o in owners:
+                    t = self.tracks.get(o)
+                    if t is not None and t.id not in taken and s.keyframe_id not in t.kfs and not self._blocked({s.ref}, t.refs):
+                        return t
+        return None
+
+    def apply_must(self) -> list[tuple[int, int]]:
+        """Merge the objects that hold sightings of one `must` set (the lowest id survives); [(survivor, retired)]."""
+        done = []
+        for g in self.must:
+            while True:
+                owners = sorted({self._owner[r] for r in g if r in self._owner and self._owner[r] in self.tracks})
+                if len(owners) < 2:
+                    break
+                a, b = self.tracks[owners[0]], self.tracks[owners[1]]
+                if self._blocked(a.refs, b.refs):
+                    break
+                self.stats["merged_by_operator"] += 1
+                self._absorb(a, b)
+                done.append((a.id, b.id))
+        return done
+
+    def mark_edited(self) -> None:
+        sets = list(self.must) + [x for p in self.cannot for x in p]
+        for t in self.tracks.values():
+            e = any(not g.isdisjoint(t.refs) for g in sets)
+            if e != t.edited:
+                t.edited, t.dirty = e, True
+
+    def adopt_ids(self, previous: dict[tuple, int], next_id: int, hints: dict[tuple, int] | None = None) -> dict[int, int]:
+        """After a rebuild: give the objects the ids their sightings had before (`previous`: ref -> old id), so a
+        console that holds an id still holds the same thing. An object takes the lowest old id among those its sightings
+        had, that no larger share has taken; an object with none free gets a new id from `next_id` on. Returns
+        {old id: the id that took over most of its sightings} for the ids that went."""
+        if hints:       # an id a combine took over (it is in no object now) goes back to the sightings it had
+            gone = {i for i in hints.values() if i not in set(previous.values())}
+            previous = {**previous, **{r: i for r, i in hints.items() if i in gone}}
+        order = sorted(self.tracks.values(), key=lambda t: (-len(t.refs), t.id))
+        claimed: dict[int, int] = {}            # old id -> the track (by temporary key) that took it
+        mapping: dict[int, int] = {}
+        nxt = next_id
+        for t in order:
+            olds = sorted({previous[r] for r in t.refs if r in previous})
+            free = [o for o in olds if o not in claimed]
+            if free:
+                mapping[t.id] = free[0]
+                claimed[free[0]] = t.id
+            else:
+                back = collections.Counter(hints[r] for r in t.refs if hints and r in hints and hints[r] not in claimed)
+                if back:                         # an id an undone combine had taken over: it comes back
+                    mapping[t.id] = back.most_common(1)[0][0]
+                    claimed[mapping[t.id]] = t.id
+                else:
+                    mapping[t.id] = nxt
+                    nxt += 1
+        tracks = {}
+        for t in self.tracks.values():
+            t.id = mapping[t.id]
+            tracks[t.id] = t
+        self.tracks = tracks
+        self._owner = {r: t.id for t in tracks.values() for r in t.refs}
+        self._next = nxt
+        self._verdicts.clear()
+        went = {}
+        for old in {o for o in previous.values()} - set(tracks):
+            share = collections.Counter(self._owner[r] for r, o in previous.items() if o == old and r in self._owner)
+            if share:
+                went[old] = share.most_common(1)[0][0]
+        self.retired.update(went)
+        return went
+
     def _best_track(self, s: Sighting, words: tuple[str, ...], taken: dict[int, str]) -> Track | None:
+        forced = self._forced(s, taken)
+        if forced is not None:
+            self.stats["merged_by_operator"] += 1
+            return forced
+        got = self._best_track_free(s, words, taken)
+        if got is not None and self.cannot and s.ref is not None and self._blocked({s.ref}, got.refs):
+            self.stats["kept_apart_by_operator"] += 1
+            return None
+        return got
+
+    def _best_track_free(self, s: Sighting, words: tuple[str, ...], taken: dict[int, str]) -> Track | None:
         if s.cam_x is None or s.cam_y is None:        # the old rule
             best, best_d = None, 0.0
             for t in self.tracks.values():
@@ -558,6 +665,9 @@ class Store:
                 t.views = [s.view]
         self._next += 1
         self.tracks[t.id] = t
+        if s.ref is not None:
+            t.refs.add(s.ref)
+            self._owner[s.ref] = t.id
         return t
 
     def _merge(self, t: Track, s: Sighting, words: tuple[str, ...]) -> None:
@@ -597,6 +707,9 @@ class Store:
             del t.keyframe_ids[:-MAX_KEYFRAME_IDS]
         t.dirty = True
         t.rev += 1
+        if s.ref is not None:
+            t.refs.add(s.ref)
+            self._owner[s.ref] = t.id
 
     # -- consolidating what is there ---------------------------------------------------------------------
     def _pair_verdict(self, a: Track, b: Track) -> appearance.Verdict:
@@ -643,7 +756,7 @@ class Store:
                         for b in there:
                             if a.id >= b.id or not compatible(a.name, b.name):
                                 continue
-                            if frozenset((a.id, b.id)) in self.cannot_link:
+                            if self.cannot and self._blocked(a.refs, b.refs):
                                 continue
                             d = math.hypot(a.x_m - b.x_m, a.y_m - b.y_m)
                             if d <= MAX_SEPARATION_M + 0.3:
@@ -683,6 +796,7 @@ class Store:
             return self._consolidate_legacy(CONSOLIDATE_PAIRS if max_pairs is None else max_pairs)
         t0 = time.monotonic()
         self.stats["consolidation_passes"] += 1
+        forced = self.apply_must() if self.must else []
         budget = CONSOLIDATE_NEW_PAIRS if max_pairs is None else max_pairs
         if self.judge is not None:
             self.judge_budget.reset()
@@ -704,7 +818,7 @@ class Store:
             if p >= self.merge_p:
                 want.append((-p, a.id, b.id, a.rev, b.rev))
         want.sort()
-        done: list[tuple[int, int]] = []
+        done: list[tuple[int, int]] = list(forced)
         for _, ia, ib, ra, rb in want:
             a, b = self.tracks.get(ia), self.tracks.get(ib)
             if a is None or b is None:
@@ -714,7 +828,7 @@ class Store:
                 self._verdicts[(ia, ib)] = (a.rev, b.rev, p, False)
                 if p < self.merge_p:
                     continue
-            if frozenset((ia, ib)) in self.cannot_link:
+            if self.cannot and self._blocked(a.refs, b.refs):
                 continue
             self.stats["consolidated_by_score"] += 1
             self._absorb(a, b)
@@ -786,6 +900,10 @@ class Store:
         a.obs = (a.obs + b.obs)[-MAX_OBS:]
         a.dirty = True
         a.rev += 1
+        a.refs |= b.refs
+        for r in b.refs:
+            self._owner[r] = a.id
+        a.merged_from = sorted(set(a.merged_from) | set(b.merged_from))
         del self.tracks[b.id]
         self.retired[b.id] = a.id
         self.stats["tracks_consolidated"] += 1
@@ -820,7 +938,8 @@ class Store:
             out.append(pb.MapObject(id=t.id, label=t.display[t.name], confidence=round(t.confidence, 3), x_m=t.x_m,
                                     y_m=t.y_m, size_x_m=t.depth_m, size_y_m=t.width_m, yaw_rad=t.yaw_rad,
                                     height_m=t.height_m, keyframe_ids=t.keyframe_ids, first_seen_ns=t.first_seen_ns,
-                                    last_seen_ns=t.last_seen_ns))
+                                    last_seen_ns=t.last_seen_ns, operator_edited=t.edited,
+                                    merged_from=t.merged_from))
         return out
 
     def take_dirty(self) -> bool:

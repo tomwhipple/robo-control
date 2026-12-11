@@ -32,6 +32,73 @@ from robo.labeller import appearance, merge, placement
 SIGHTING_FIELDS = [f.name for f in dataclasses.fields(merge.Sighting) if f.name != "view"]
 
 
+MAX_MAPS = 20                       # maps kept in a state directory
+MAX_BYTES = 4 * 1024 ** 3           # and their size together
+
+
+def _size(path: Path) -> int:
+    total = 0
+    for dirpath, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _newest(path: Path) -> float:
+    best = 0.0
+    for dirpath, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                best = max(best, os.lstat(os.path.join(dirpath, f)).st_mtime)
+            except OSError:
+                pass
+    return best
+
+
+def _remove_tree(root: Path, target: Path) -> None:
+    """Delete one map's directory: its files and directories one by one, by explicit path, never following a link, and
+    only if it is a real directory directly under `root`."""
+    if target.parent.resolve() != root.resolve() or target.is_symlink() or not target.is_dir():
+        raise ValueError(f"not a map directory under {root}: {target}")
+    for dirpath, dirs, files in os.walk(target, topdown=False, followlinks=False):
+        for f in files:
+            os.unlink(os.path.join(dirpath, f))
+        for d in dirs:
+            p = os.path.join(dirpath, d)
+            if os.path.islink(p):
+                os.unlink(p)
+            else:
+                os.rmdir(p)
+    os.rmdir(target)
+
+
+def prune(root: Path, keep: str, max_maps: int = MAX_MAPS, max_bytes: int = MAX_BYTES) -> list[str]:
+    """Bound the state directory: the oldest maps' directories (by their newest file) are removed whole until at most
+    `max_maps` maps are left and they hold at most `max_bytes`. The map `keep` (the current one) is never removed, and
+    counts. Returns the map ids removed."""
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    maps = [(p, _newest(p), _size(p)) for p in root.iterdir() if p.is_dir() and not p.is_symlink()]
+    maps.sort(key=lambda m: m[1])                       # oldest first
+    total = sum(s for _, _, s in maps)
+    count = len(maps) + (0 if any(p.name == keep for p, _, _ in maps) else 1)   # the current map counts, there or not yet
+    removed = []
+    for p, _, size in maps:
+        if count <= max_maps and total <= max_bytes:
+            break
+        if p.name == keep:
+            continue
+        _remove_tree(root, p)
+        removed.append(p.name)
+        count -= 1
+        total -= size
+    return removed
+
+
 def default_state_dir(namespace: str) -> Path:
     base = Path(os.environ.get("ROBO_LABELLER_STATE") or (Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
                                                           / "robo-control" / "labeller"))
@@ -47,6 +114,7 @@ class History:
         self._occ_written: set[str] = {p.name for p in self.dir.glob("occ-*.json")}
         self._poses: set[int] = set()
         self.records = 0
+        self.labelled: set[int] = set()       # the keyframes whose sightings are kept
 
     # -- writing -----------------------------------------------------------------------------------------
     def _append(self, name: str, row: dict) -> None:
@@ -88,6 +156,7 @@ class History:
             "camera": dataclasses.asdict(cam), "occ": self._occupancy(occ), "truncated": truncated,
             "reply": reply, "model": model, "sightings": rows})
         self.records += 1
+        self.labelled.add(kf.id)
 
     # -- reading -----------------------------------------------------------------------------------------
     def _lines(self, name: str):
@@ -140,6 +209,7 @@ class History:
                 sightings.append(s)
             visible = placement.visible_fn(kf.pose, kf.pan_rad, cam, self._occ(r["occ"], occs), r["truncated"])
             store.add_keyframe(sightings, r["t_ns"], r["id"], visible)
+            self.labelled.add(r["id"])
             n += 1
         for p in poses[j:]:
             store.note_pose(p["id"], p["x"], p["y"])

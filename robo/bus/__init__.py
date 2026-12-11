@@ -43,6 +43,9 @@ MESSAGE_TYPES: dict[str, type] = {
     "cli/out": pb.CliOutput,
     "flight": pb.FlightRecord,
     "map/camera_view": pb.CameraView,
+    "map/object_edit": pb.ObjectEdit,
+    "map/object_edit_ack": pb.ObjectEditAck,
+    "map/object_edits": pb.ObjectEditLog,
 }
 # Published best effort (a lost message is replaced by the next) and dropped on congestion.
 BEST_EFFORT = {"state", "cmd/intent", "pose"}
@@ -51,7 +54,8 @@ BEST_EFFORT = {"state", "cmd/intent", "pose"}
 # A robot's text command line out (docs/interfaces.md §12) and its flight records (§13) are the same: neither may
 # stall its adapter.
 DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects", "map/trail", "map/status",
-                                    "map/candidates", "map/director", "cli/out", "flight", "map/camera_view"}
+                                    "map/candidates", "map/director", "cli/out", "flight", "map/camera_view",
+                                    "map/object_edits"}
 
 
 def namespace() -> str:
@@ -130,6 +134,21 @@ def map_candidates_key(robot_id: str) -> str:
 def map_choice_key(robot_id: str) -> str:
     """`<ns>/robot/<id>/map/choice`: `ExploreChoice`, the explore director's answer (docs/interfaces.md §11)."""
     return robot_key(robot_id, "map/choice")
+
+
+def map_object_edit_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/object_edit`: `ObjectEdit`, an operator's combine, separate or undo for the labeller."""
+    return robot_key(robot_id, "map/object_edit")
+
+
+def map_object_edit_ack_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/object_edit_ack`: `ObjectEditAck`, the labeller's answer to one `ObjectEdit`."""
+    return robot_key(robot_id, "map/object_edit_ack")
+
+
+def map_object_edits_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/object_edits`: `ObjectEditLog`, the map's edits in order."""
+    return robot_key(robot_id, "map/object_edits")
 
 
 def map_instruction_key(robot_id: str) -> str:
