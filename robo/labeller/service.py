@@ -278,11 +278,16 @@ class Labeller:
                                             p.cam_y_m, p.bearing_rad)
                 t_views += time.monotonic() - tv
                 local["views_made" if view is not None else "views_too_small"] += 1
+            bpx = tuple(placement.box_pixels(det.box, cam))
+            vc = 0.5 * (bpx[1] + bpx[3])
             sightings.append(merge.Sighting(det.label, p.x_m, p.y_m, p.sigma_m, p.width_m, p.depth_m, p.height_m,
                                             p.bearing_rad, kf.id, t_ns,
                                             cam_x=p.cam_x_m if self.s.appearance else None,
                                             cam_y=p.cam_y_m if self.s.appearance else None,
-                                            sigma_range_m=p.sigma_range_m, view=view, station=kf.station_id))
+                                            sigma_range_m=p.sigma_range_m, view=view, station=kf.station_id,
+                                            box=bpx,
+                                            bearing_a=placement.bearing_of(kf.pose, kf.pan_rad, cam, bpx[0], vc),
+                                            bearing_b=placement.bearing_of(kf.pose, kf.pan_rad, cam, bpx[2], vc)))
             local["placed_" + p.source] += 1
         with self._lock:
             for k, n in local.items():

@@ -82,6 +82,7 @@ class View:
     colour: np.ndarray              # (16,) float32, sums to 1
     uid: int = field(default_factory=lambda: next(_UIDS))
     _sift_inliers: dict = field(default_factory=dict, repr=False)
+    context_jpeg: bytes = b""       # the whole keyframe, shrunk, with the box outlined (the same-item judge's context)
 
     @property
     def textured(self) -> bool:
@@ -139,9 +140,26 @@ def _detector():
     return _sift
 
 
+CONTEXT_PX = 320
+
+
+def context_picture(img, box_px: tuple[float, float, float, float]) -> bytes:
+    """The whole keyframe shrunk to CONTEXT_PX on its long side, the box outlined in red, as a JPEG."""
+    if cv2 is None or img is None:
+        return b""
+    h, w = img.shape[:2]
+    k = min(1.0, CONTEXT_PX / max(h, w))
+    small = cv2.resize(img, (max(1, round(w * k)), max(1, round(h * k))), interpolation=cv2.INTER_AREA)
+    u1, v1, u2, v2 = (int(round(c * k)) for c in box_px)
+    cv2.rectangle(small, (u1, v1), (u2, v2), (0, 0, 255), 2)
+    ok, enc = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 70])
+    return enc.tobytes() if ok else b""
+
+
 def make_view(img, box_px: tuple[float, float, float, float], kf: int, cam_x: float, cam_y: float,
-              bearing: float) -> View | None:
-    """The view of a box (u1, v1, u2, v2 in the image's pixels) in a decoded keyframe, or None when it is too small."""
+              bearing: float, context: bool = False) -> View | None:
+    """The view of a box (u1, v1, u2, v2 in the image's pixels) in a decoded keyframe, or None when it is too small.
+    With `context`, the view also keeps the whole picture with the box outlined (for the same-item judge)."""
     if cv2 is None or img is None:
         return None
     ih, iw = img.shape[:2]
@@ -156,6 +174,26 @@ def make_view(img, box_px: tuple[float, float, float, float], kf: int, cam_x: fl
     ok, enc = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
     if not ok:
         return None
+    return _view_of_crop(crop, enc.tobytes(), kf, cam_x, cam_y, bearing,
+                         context_picture(img, box_px) if context else b"")
+
+
+def view_from_jpeg(jpeg: bytes, kf: int, cam_x: float, cam_y: float, bearing: float,
+                   size: tuple[int, int] | None = None) -> View | None:
+    """The view of a stored crop (the test fixture's, a mirror's): features and colour found again from the picture.
+    `size` (width, height) is the crop's size when it was taken, where the stored picture was shrunk."""
+    if cv2 is None:
+        return None
+    crop = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    if crop is None:
+        return None
+    v = _view_of_crop(crop, jpeg, kf, cam_x, cam_y, bearing, b"")
+    if size is not None:
+        v.width, v.height = size
+    return v
+
+
+def _view_of_crop(crop, jpeg: bytes, kf: int, cam_x: float, cam_y: float, bearing: float, context_jpeg: bytes) -> View:
     h, w = crop.shape[:2]
     k = min(1.0, FEATURE_PX / max(h, w))
     small = cv2.resize(crop, (max(1, round(w * k)), max(1, round(h * k))), interpolation=cv2.INTER_AREA) if k < 1 else crop
@@ -166,8 +204,9 @@ def make_view(img, box_px: tuple[float, float, float, float], kf: int, cam_x: fl
         kp_arr = np.array([k_.pt for k_ in kps], np.float32)
         desc_arr = np.clip(np.rint(desc), 0, 255).astype(np.uint8)
     inner = crop[int(0.1 * h):max(int(0.1 * h) + 1, int(0.9 * h)), int(0.1 * w):max(int(0.1 * w) + 1, int(0.9 * w))]
-    return View(kf=kf, cam_x=cam_x, cam_y=cam_y, bearing=bearing, crop_jpeg=enc.tobytes(), width=w, height=h,
-                kp=kp_arr, desc=desc_arr, shrunk=(small.shape[1], small.shape[0]), colour=colour_signature(inner))
+    return View(kf=kf, cam_x=cam_x, cam_y=cam_y, bearing=bearing, crop_jpeg=jpeg, width=w, height=h,
+                kp=kp_arr, desc=desc_arr, shrunk=(small.shape[1], small.shape[0]), colour=colour_signature(inner),
+                context_jpeg=context_jpeg)
 
 
 def inliers(a: View, b: View) -> int:
