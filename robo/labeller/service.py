@@ -172,11 +172,19 @@ class Labeller:
         """Queue a keyframe; past the bound the oldest waiting one is dropped and counted."""
         with self._lock:
             self._counts["received"] += 1
+            # Where the robot was when it took this keyframe is known now, labelled or not: it is the line it drove.
+            self._store_of(self._robot(rid), kf.map_id).note_pose(kf.id, kf.pose.x_m, kf.pose.y_m)
             self._queue.append((rid, kf, time.monotonic()))
             while len(self._queue) > self.s.queue_max:
                 self._queue.popleft()
                 self._counts["dropped_queue"] += 1
             self._lock.notify_all()
+
+    def _store_of(self, rb: _Robot, map_id: str) -> merge.Store:
+        """The robot's store for this map: a new map id starts a new set of objects. Call with the lock held."""
+        if rb.store.map_id != map_id:
+            rb.store = merge.Store(map_id, pair_check=self._pair_check)
+        return rb.store
 
     def idle(self) -> bool:
         with self._lock:
@@ -251,8 +259,8 @@ class Labeller:
         pixels = appearance.decode_jpeg(jpeg) if self.s.appearance else None
         with self._lock:
             rb = self._robot(rid)
-            if rb.store.map_id != kf.map_id:
-                rb.store = merge.Store(kf.map_id, pair_check=self._pair_check)
+            store = self._store_of(rb, kf.map_id)
+            store.note_pose(kf.id, kf.pose.x_m, kf.pose.y_m)     # (a keyframe not submitted first: a replay)
             occ = rb.occupancy() if rb.mirror.map_id == kf.map_id else None
         # Placement and the crops' features are the keyframe's own work: done outside the lock.
         t_views = 0.0
@@ -274,7 +282,7 @@ class Labeller:
                                             p.bearing_rad, kf.id, t_ns,
                                             cam_x=p.cam_x_m if self.s.appearance else None,
                                             cam_y=p.cam_y_m if self.s.appearance else None,
-                                            sigma_range_m=p.sigma_range_m, view=view))
+                                            sigma_range_m=p.sigma_range_m, view=view, station=kf.station_id))
             local["placed_" + p.source] += 1
         with self._lock:
             for k, n in local.items():
@@ -386,7 +394,9 @@ class Labeller:
                 k: stats.get(k, 0) for k in ("merged_by_appearance", "merged_by_ray", "merged_by_model",
                                              "merged_by_position", "tracks_consolidated", "triangulated",
                                              "kept_apart_by_appearance", "consolidation_passes",
-                                             "consolidation_kept_apart_by_appearance")},
+                                             "consolidation_kept_apart_by_appearance", "clutter_joined",
+                                             "clutter_capped", "snapped_off_path", "rejected_on_driven_path",
+                                             "suppressed_on_driven_path", "restored_off_driven_path")},
                 "appearance_paths": dict(paths), "consolidation_paths": dict(cons_paths),
                 "pair_checks_asked": self._pair_check.asked if self._pair_check else 0,
                 "retired_ids": sum(len(s.retired) for s in stores), **dict(mem),
@@ -399,6 +409,8 @@ class Labeller:
                 "counts": dict(self._counts), "refused": dict(self._refused),
                 "seconds_median": secs[len(secs) // 2] if secs else None,
                 "objects": sum(len(s.snapshot()) for s in stores),
+                "objects_established": sum(1 for s in stores for o in s.snapshot()
+                                           if o.confidence >= merge.ESTABLISHED_MIN_CONF),
                 "names_reconciled": sum(s.reconciled for s in stores),
                 "names_exact": sum(s.exact for s in stores)}
 

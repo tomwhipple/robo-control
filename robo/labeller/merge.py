@@ -48,6 +48,7 @@ An object under `PUBLISH_MIN` is not published (it keeps its id, and is publishe
 from __future__ import annotations
 
 import collections
+import dataclasses
 import functools
 import math
 import re
@@ -72,7 +73,9 @@ MAX_KEYFRAME_IDS = 12
 NARROW_D2 = 3.5 ** 2          # squared Mahalanobis gate, geometry alone
 MID_D2 = 4.5 ** 2             # with features matching (12 to 14 inliers)
 WIDE_D2 = 5.5 ** 2            # with features matching confidently (15 or more)
-FEATURE_REACH_M = 1.0         # two crops that match by features (15 or more inliers; 0.7 m at 12 to 14) are one thing
+FEATURE_REACH_M = 1.3         # two crops that match by features (15 or more inliers; 0.9 m at 12 to 14) are one thing
+                              # (was 1.0 and 0.7: a box seen from two stations that matched by 12 features was 0.8 m
+                              # apart and stayed two objects, map-20261210-222933)
                               # if the places are this near, whatever the covariances (which are overconfident
                               # when a pose has drifted)
 MAX_SEPARATION_M = 1.5       # whatever the covariance says, two sightings further apart than this are two things
@@ -80,9 +83,28 @@ MAX_CANDIDATES = 5            # appearance is compared with the nearest this man
 MAX_OTHER_NAMES = 2           # ... and this many of other names
 CONSOLIDATE_PAIRS = 60        # appearance comparisons of one consolidation pass, at most
 
+RANGE_SIGMA_SCALE = 2.0       # the single-view range's sigma as placement states it is too small by this much, measured
+                              # on map-20261210-222933 (docs/labeller.md, "Placement error, measured")
+RANGE_SIGMA_MIN_M = 0.10
+COLOUR_EXEMPT_D2 = 1.5 ** 2   # inside this (squared sigmas) the positions agree so well that a colour objection is ignored
+CLUTTER = frozenset({"cable", "tag", "paper", "tape"})   # flat or thin things: parts, background colour, one crop per segment
+CLUTTER_JOIN_M = 0.6          # clutter of one kind in one keyframe this near each other is one thing
+CLUTTER_PER_KEYFRAME = 3      # and at most this many of one kind are taken from one keyframe
+CLUTTER_MIN_KEYFRAMES = 3     # a clutter object needs this many keyframes to be established, others ESTABLISH_KEYFRAMES
+ESTABLISH_KEYFRAMES = 2       # sightings (in different keyframes) before an object is established
+ESTABLISH_STATIONS = 2        # ... and from this many different stations when the keyframes say which (Keyframe.station_id)
+TENTATIVE_MAX_CONF = 0.4      # a tentative object is published with at most this confidence (established: from 0.5)
+ESTABLISHED_MIN_CONF = 0.5
+DRIVEN_CLEAR_M = 0.20         # an object this near the line the robot drove is contradicted by the driving
+DRIVEN_MAX_STEP_M = 1.2       # two consecutive keyframe poses further apart than this are a jump, not a drive
+SNAP_STEP_M = 0.05
+
 ARTICLES = frozenset({"a", "an", "the"})
 SYNONYMS = {"carton": "box", "crate": "box", "tub": "bin", "bucket": "bin", "basket": "bin", "tote": "bin",
-            "container": "bin", "table": "desk", "cupboard": "cabinet"}
+            "container": "bin", "table": "desk", "cupboard": "cabinet",
+            "cord": "cable", "wire": "cable", "lead": "cable", "cabling": "cable",
+            "document": "paper", "envelope": "paper", "magazine": "paper", "sheet": "paper", "note": "paper",
+            "sticker": "tag", "label": "tag", "sofa": "couch", "rack": "shelf"}
 _IRREGULAR = {"shelves": "shelf", "boxes": "box", "glasses": "glass", "couches": "couch"}
 
 
@@ -133,6 +155,7 @@ class Sighting:
     cam_y: float | None = None
     sigma_range_m: float = 0.0
     view: "appearance.View | None" = None
+    station: int = -1             # the station the keyframe was taken at (-1: not known)
 
 
 @dataclass
@@ -161,6 +184,9 @@ class Track:
     views: list = field(default_factory=list)                 # appearance.View, at most MAX_VIEWS
     kfs: set = field(default_factory=set)                     # every keyframe that named it
     triangulated: bool = False
+    stations: set = field(default_factory=set)                # the stations (>= 0) of the keyframes that named it
+    contradicted: bool = False                                # the driven line passes through it: not published
+    use_stations: bool = False                                # the store has seen more than one station id
 
     def __post_init__(self) -> None:
         if self.cov is None:
@@ -169,9 +195,31 @@ class Track:
             self.fused = (np.array([self.x_m, self.y_m]), self.cov.copy())
 
     @property
-    def confidence(self) -> float:
+    def raw_confidence(self) -> float:
         n = max(0.0, self.hits - MISS_WEIGHT * self.misses)
         return 1.0 - CONF_BASE ** n
+
+    @property
+    def clutter(self) -> bool:
+        return head(self.name) in CLUTTER
+
+    @property
+    def established(self) -> bool:
+        """Seen in enough different keyframes (and from enough different stations, where the keyframes say which)
+        and not lost again since."""
+        need = CLUTTER_MIN_KEYFRAMES if self.clutter else ESTABLISH_KEYFRAMES
+        if len(self.kfs) < need:
+            return False
+        if self.use_stations and len(self.stations) < ESTABLISH_STATIONS:
+            return False
+        return self.raw_confidence >= ESTABLISHED_MIN_CONF
+
+    @property
+    def confidence(self) -> float:
+        """What is published: the sightings' confidence, but at most TENTATIVE_MAX_CONF until the object is
+        established (the console tells the two apart by `confidence >= 0.5`)."""
+        c = self.raw_confidence
+        return c if self.established else min(c, TENTATIVE_MAX_CONF)
 
     def best_name(self) -> tuple[str, ...]:
         best = self.name
@@ -198,9 +246,88 @@ class Store:
         self.paths: collections.Counter = collections.Counter()   # what the appearance said, per candidate looked at
         self.cons_paths: collections.Counter = collections.Counter()   # the same, for consolidation's pairs
         self.merge_ms: list[float] = []                    # per keyframe, the last 200
+        self.path: list[tuple[float, float]] = []          # the robot's poses at the keyframes, in order
+        self.posed: set[int] = set()                       # the keyframes whose pose is in `path`
+        self.seen_stations: set[int] = set()
+        self._segs: np.ndarray | None = None               # (n, 4) the driven segments, rebuilt when the path grew
 
     def _gate(self, t: Track, s: Sighting) -> float:
         return min(GATE_MAX_M, max(GATE_MIN_M, GATE_SIGMAS * math.hypot(t.sigma_m, s.sigma_m)))
+
+    # -- what the driving says ---------------------------------------------------------------------------
+    def note_pose(self, keyframe_id: int, x: float, y: float) -> None:
+        """The robot was at (x, y) when keyframe `keyframe_id` was taken (keyframes come in the order they were
+        taken; one that is noted twice counts once)."""
+        if keyframe_id in self.posed:
+            return
+        self.posed.add(keyframe_id)
+        self.path.append((x, y))
+        self._segs = None
+
+    def _segments(self) -> np.ndarray:
+        if self._segs is None:
+            pts = self.path
+            segs = [(a[0], a[1], b[0], b[1]) for a, b in zip(pts, pts[1:])
+                    if math.hypot(a[0] - b[0], a[1] - b[1]) <= DRIVEN_MAX_STEP_M]
+            segs += [(p[0], p[1], p[0], p[1]) for p in pts]          # a pose alone is a place the robot stood
+            self._segs = np.array(segs, dtype=float).reshape(-1, 4)
+        return self._segs
+
+    def driven_clearance(self, x: float, y: float) -> float:
+        """The distance from (x, y) to the line the robot has driven (consecutive keyframe poses not further apart
+        than DRIVEN_MAX_STEP_M, and every pose it stood at); infinity when there is no path."""
+        segs = self._segments()
+        if segs.size == 0:
+            return float("inf")
+        ax, ay, bx, by = segs[:, 0], segs[:, 1], segs[:, 2], segs[:, 3]
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        t = np.where(l2 > 0, np.clip(((x - ax) * dx + (y - ay) * dy) / np.where(l2 > 0, l2, 1.0), 0.0, 1.0), 0.0)
+        return float(np.min(np.hypot(x - (ax + t * dx), y - (ay + t * dy))))
+
+    def _off_path(self, s: Sighting) -> Sighting | None:
+        """The sighting where the driving allows it: as it is when the line the robot drove is far enough from it,
+        else moved along its own bearing (the range is the weak part) by at most twice the range's sigma to the
+        nearest place that is, else None (the driving contradicts it)."""
+        if self.driven_clearance(s.x_m, s.y_m) >= DRIVEN_CLEAR_M:
+            return s
+        if s.cam_x is None or s.cam_y is None:
+            return None
+        reach = max(0.3, RANGE_SIGMA_SCALE * s.sigma_range_m)
+        c, sn = math.cos(s.yaw_rad), math.sin(s.yaw_rad)
+        k = 1
+        while k * SNAP_STEP_M <= reach:
+            for sign in (1.0, -1.0):
+                off = sign * k * SNAP_STEP_M
+                x, y = s.x_m + off * c, s.y_m + off * sn
+                if (x - s.cam_x) * c + (y - s.cam_y) * sn > 0.1 and self.driven_clearance(x, y) >= DRIVEN_CLEAR_M:
+                    self.stats["snapped_off_path"] += 1
+                    return dataclasses.replace(s, x_m=x, y_m=y)
+            k += 1
+        return None
+
+    def _thin_clutter(self, sightings: list[Sighting]) -> list[Sighting]:
+        """One keyframe's flat or thin things: a long cable is boxed in several pieces and one bundle in several
+        boxes. Clutter of one kind within CLUTTER_JOIN_M of one already taken is the same thing (the better placed
+        one stays), and at most CLUTTER_PER_KEYFRAME of a kind are taken."""
+        out: list[Sighting] = []
+        taken: dict[str, list[Sighting]] = {}
+        order = sorted(range(len(sightings)), key=lambda i: sightings[i].sigma_m)
+        for i in order:
+            s = sightings[i]
+            h = head(normalise(s.label))
+            if h in CLUTTER:
+                group = taken.setdefault(h, [])
+                if any(math.hypot(g.x_m - s.x_m, g.y_m - s.y_m) <= CLUTTER_JOIN_M for g in group):
+                    self.stats["clutter_joined"] += 1
+                    continue
+                if len(group) >= CLUTTER_PER_KEYFRAME:
+                    self.stats["clutter_capped"] += 1
+                    continue
+                group.append(s)
+            out.append(s)
+        out.sort(key=sightings.index)
+        return out
 
     def add_keyframe(self, sightings: list[Sighting], t_ns: int, keyframe_id: int,
                      visible=lambda track: False) -> dict[int, str]:
@@ -209,6 +336,22 @@ class Store:
         went to."""
         t0 = time.monotonic()
         taken: dict[int, str] = {}
+        # A sender that does not say which station a keyframe belongs to leaves 0 in every one: then stations tell
+        # nothing, and an object is established by its keyframes alone.
+        self.seen_stations |= {s.station for s in sightings if s.station >= 0}
+        use = len(self.seen_stations) > 1
+        for t in self.tracks.values():
+            t.use_stations = use
+        if any(s.cam_x is not None for s in sightings):          # the labeller's, with cameras
+            sightings = self._thin_clutter(sightings)
+            moved = []
+            for s in sightings:
+                s2 = self._off_path(s)
+                if s2 is None:
+                    self.stats["rejected_on_driven_path"] += 1
+                else:
+                    moved.append(s2)
+            sightings = moved
         for s in sightings:
             words = normalise(s.label)
             if not words:
@@ -241,7 +384,7 @@ class Store:
         if s.cam_x is None or s.cam_y is None:
             return geometry.isotropic_cov(max(SIGMA_FLOOR_M, s.sigma_m))
         r = math.hypot(s.x_m - s.cam_x, s.y_m - s.cam_y)
-        sa = max(SIGMA_FLOOR_M, math.hypot(s.sigma_range_m, s.depth_m / 4.0))
+        sa = max(SIGMA_FLOOR_M, RANGE_SIGMA_MIN_M, math.hypot(RANGE_SIGMA_SCALE * s.sigma_range_m, s.depth_m / 4.0))
         # a pose that has drifted (a few centimetres to a few decimetres between keyframes) moves everything it placed
         return geometry.anisotropic_cov(s.yaw_rad, sa, geometry.perp_sigma(r)) + geometry.POSE_DRIFT_M ** 2 * np.eye(2)
 
@@ -257,7 +400,7 @@ class Store:
         return geometry.mahalanobis2(ax - bx, ay - by, ca + cb + slack ** 2 * np.eye(2)), dist
 
     def _decide(self, d2: float, dist: float, names_ok: bool, v: appearance.Verdict, ask,
-                counts: collections.Counter, prefix: str) -> tuple[str, tuple] | None:
+                counts: collections.Counter, prefix: str, clutter: bool = False) -> tuple[str, tuple] | None:
         """Whether two things are one: (path, rank) to merge, None to keep apart (module docstring)."""
         counts[v.kind] += 1
         kind = v.kind
@@ -277,7 +420,10 @@ class Store:
             return None
         if d2 > NARROW_D2:
             return None
-        if kind == appearance.NEUTRAL and v.colour > appearance.COLOUR_NEUTRAL_MAX:
+        if (kind == appearance.NEUTRAL and v.colour > appearance.COLOUR_NEUTRAL_MAX
+                and not (clutter or d2 <= COLOUR_EXEMPT_D2)):
+            # (A thin or flat thing's crop is mostly what is behind it, so its colours say nothing about it; and two
+            # sightings that agree this well on where it is are one thing whatever the colours.)
             if names_ok:
                 self.stats[prefix + "kept_apart_by_colour"] += 1
             return None
@@ -321,7 +467,7 @@ class Store:
             ask = None
             if self.pair_check is not None and s.view is not None and t.views:
                 ask = functools.partial(self.pair_check, s.view, v.best or t.views[-1])
-            got = self._decide(d2, dist, names_ok, v, ask, self.paths, "")
+            got = self._decide(d2, dist, names_ok, v, ask, self.paths, "", head(words) in CLUTTER)
             if got is not None:
                 accepted.append((got[1], got[0], t))
         if not accepted:
@@ -365,7 +511,8 @@ class Store:
                   depth_m=s.depth_m, height_m=s.height_m, yaw_rad=s.yaw_rad, first_seen_ns=s.t_ns,
                   last_seen_ns=s.t_ns, hits=1, names={words: 1}, name_order=[words], name=words,
                   display={words: " ".join(s.label.lower().split())}, keyframe_ids=[s.keyframe_id],
-                  kfs={s.keyframe_id})
+                  kfs={s.keyframe_id}, stations={s.station} if s.station >= 0 else set(),
+                  use_stations=len(self.seen_stations) > 1)
         if s.cam_x is not None and s.cam_y is not None:
             t.cov = self._sighting_cov(s)
             t.fused = (np.array([s.x_m, s.y_m]), t.cov.copy())
@@ -393,6 +540,8 @@ class Store:
             self._refit(t)
             self._take_view(t, s)
         t.kfs.add(s.keyframe_id)
+        if s.station >= 0:
+            t.stations.add(s.station)
         n = t.hits
         t.width_m = (t.width_m * n + s.width_m) / (n + 1)
         t.depth_m = (t.depth_m * n + s.depth_m) / (n + 1)
@@ -455,7 +604,8 @@ class Store:
             ask = None
             if self.pair_check is not None and a.views and b.views:
                 ask = functools.partial(self.pair_check, b.views[-1], a.views[-1])
-            got = self._decide(d2, dist, compatible(b.name, a.name), v, ask, self.cons_paths, "consolidation_")
+            got = self._decide(d2, dist, compatible(b.name, a.name), v, ask, self.cons_paths, "consolidation_",
+                               a.clutter and b.clutter)
             if got is not None:
                 self.stats["consolidated_by_" + got[0]] += 1
                 self._absorb(a, b)
@@ -482,6 +632,7 @@ class Store:
         a.name = a.best_name()
         a.keyframe_ids = sorted(set(a.keyframe_ids) | set(b.keyframe_ids))[-MAX_KEYFRAME_IDS:]
         a.kfs |= b.kfs
+        a.stations |= b.stations
         a.fused = geometry.fuse(a.fused[0], a.fused[1], b.fused[0], b.fused[1])
         a.rays = geometry.thin_rays(a.rays + b.rays)
         self._refit(a)
@@ -506,10 +657,17 @@ class Store:
             del self.tracks[t.id]
 
     def snapshot(self) -> list[pb.MapObject]:
-        """The published objects: those at or above PUBLISH_MIN, by id."""
+        """The published objects: those at or above PUBLISH_MIN, by id, except those the driving contradicts (the
+        line the robot drove runs through them; they keep their ids and come back if the line proves not to)."""
         out = []
         for t in sorted(self.tracks.values(), key=lambda t: t.id):
             if t.confidence < PUBLISH_MIN:
+                continue
+            now = self.driven_clearance(t.x_m, t.y_m) < DRIVEN_CLEAR_M
+            if now != t.contradicted:
+                t.contradicted, t.dirty = now, True
+                self.stats["suppressed_on_driven_path" if now else "restored_off_driven_path"] += 1
+            if t.contradicted:
                 continue
             out.append(pb.MapObject(id=t.id, label=t.display[t.name], confidence=round(t.confidence, 3), x_m=t.x_m,
                                     y_m=t.y_m, size_x_m=t.depth_m, size_y_m=t.width_m, yaw_rad=t.yaw_rad,

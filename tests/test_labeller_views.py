@@ -178,7 +178,8 @@ def test_consolidation_merges_two_objects_made_before_either_had_enough_views_an
 
 def test_objects_seen_together_are_never_consolidated():
     s = merge.Store("m")
-    add(s, [sight("cable", (2.0, 0.0), CAMS[0], 1), sight("cable", (2.0, 0.2), CAMS[0], 1)], 1)
+    # (two cables boxed in one picture would be joined as pieces of one: the clutter rule, test_labeller_clutter.py)
+    add(s, [sight("stool", (2.0, 0.0), CAMS[0], 1), sight("stool", (2.0, 0.2), CAMS[0], 1)], 1)
     assert len(s.tracks) == 2
     assert s.consolidate() == [] and len(s.tracks) == 2
 

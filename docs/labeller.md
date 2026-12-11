@@ -52,7 +52,11 @@ like are refused; at most 24 objects a frame. Each refusal is counted by reason 
   2.4 m for the rover's camera, most of it from the 1 degree allowed for the tilt being a ruler's measurement. The
   placement's real error was far inside that in the synthetic tests; the stated sigma is for a real, uncalibrated rover.
 - **Checked against the map**: with occupancy tiles, the first occupied cell along the bearing within
-  `max(2.5 sigma, 0.10 m)` of that distance replaces it (source `floor+map`, 0.06 m).
+  `max(2.5 sigma, 0.10 m)` of that distance replaces it (source `floor+map`, 0.06 m). With none in that window, a wall
+  (a run of at least 1.5 occupied cells along the bearing) more than 0.10 m nearer than the floor distance clamps it:
+  the camera saw the object, so nothing solid stands in front of it, and the object is at the wall's face, its footprint
+  ending there (source `floor+wall`, 0.12 m; a single cell of noise does not count). Before this a range that came out
+  too long put the object beyond the wall.
 - **Objects that do not reach the floor** go to the first occupied cell along the bearing (source `map-ray`, 0.2 m plus
   5 % of the range); with no map, or no occupied cell, they are not placed and are counted (`unplaced`).
 - The footprint is as deep as the box is wide (at most 0.6 m); the position is its centre, half the depth behind the front
@@ -74,7 +78,9 @@ uncertain, at most 1.2 m; position and size are inverse-variance averages.)
 
 **Names are reconciled without a model.** Labels vary between frames ("box", "cardboard box", "boxes", "carton"). Two are
 compatible when, with each word singular and articles dropped, their last words are the same (carton and crate count as
-box, tub, bucket, basket, tote and container as bin, table as desk, cupboard as cabinet) or the words of one are among
+box, tub, bucket, basket, tote and container as bin, table as desk, cupboard as cabinet, cord, wire and lead as
+cable, document, envelope, magazine, sheet and note as paper, sticker and label as tag, sofa as couch, rack as shelf)
+or the words of one are among
 the words of the other. Compatible labels near each other are one object; the same words, or different ones, at
 one place that are not compatible stay two objects. The object is called what it has most often been called (the
 longer on a tie). The status counts how often the rule fired (`names_reconciled`: merged under a differently written
@@ -85,6 +91,17 @@ should have shown the object (inside its field of view, within 6 m, not hidden b
 0.35 m, and the model's list complete: not cut off) and did not name it. Under 0.15 an object is not published; it keeps
 its id and comes back with it if it is seen again. **Ids** rise from 1 within a map, are never reused and never change; a
 new `map_id` starts a new set.
+
+**Established and tentative** (robo-control#99). An object is *established* when it has been named in at least two
+different keyframes (three for clutter: cable, tag, paper, tape), from at least two different stations when the
+keyframes say which (`Keyframe.station_id`; a sender that leaves every station 0 is read as not saying), and it has not
+been looked for and missed since (the sighting confidence above is at least 0.5). Anything else is *tentative*, and a
+tentative object is published with `confidence` at most **0.4** (what a single sighting gives; two sightings from one
+spot would give 0.64 and are held down to 0.4 until the object is seen from elsewhere). **What the console should read:
+`confidence >= 0.5` is established, below that tentative** (`keyframe_ids` of an established object has at least two
+entries as a cross-check, but it keeps only the latest 12, so do not use it for more). A tentative object is worth
+drawing faintly and without its name, or not at all. The status counts both: `objects` (published) and
+`objects_established`. Nothing about the wire changed.
 
 ## Seeing the same thing twice
 
@@ -107,8 +124,12 @@ the sigma of the single-view range) and the set of every keyframe that named it.
 along it. Its position is compared with each object's in units of their combined covariance, which is not round: the
 range's sigma along the ray (`sigma_range`, growing as r squared) and `hypot(0.03 r, 0.05 m)` across it (the bearing and
 the pose), plus a slack for the object's size (a quarter of the larger width, at most 0.15 m). The squared
-Mahalanobis distance must be at most 3.5^2 (`NARROW_D2`), and the two positions at most 1.5 m apart. An object never
-takes two sightings of one keyframe (things seen together are different things). The nearest four candidates inside
+Mahalanobis distance must be at most 3.5^2 (`NARROW_D2`), and the two positions at most 1.5 m apart. The range's sigma
+that placement states is **doubled** (`RANGE_SIGMA_SCALE`, and at least 0.10 m) and the pose's drift is 0.12 m, because
+on map-20261210-222933 the single-view positions of one object scattered 0.25 m along the ray and 0.15 m across it at
+under 1.5 m, 0.47 m and 0.17 m at 1.5 to 2.5 m ("Why the map was a mess", below): along the ray about twice what
+placement says. An object never takes two sightings of one keyframe (things seen together are different things). The
+nearest four candidates inside
 5.5 sigma are compared by appearance:
 
 | what the crops say | meaning | decision |
@@ -118,6 +139,11 @@ takes two sightings of one keyframe (things seen together are different things).
 | colour: Bhattacharyya distance 0.55 or more | different | kept apart |
 | colour 0.30 or less, names not compatible, inside 3.5 sigma | open | the model's yes/no question, if configured and under its budget; else kept apart |
 | anything else (poor texture, no near viewpoint, no crop) | neutral | names compatible and inside 3.5 sigma: merge by *ray* |
+
+(In the neutral row a colour distance over 0.45 is an objection, except for clutter, whose crop is mostly what is behind
+it, and where the two places agree to within 1.5 sigma. Before that exemption 35 of the 198 same-name pairs within a metre
+of each other, some 3 cm apart, stayed two objects on the colour alone. The reach of a features match is 1.3 m
+(0.9 m at 12 to 14 inliers), up from 1.0 and 0.7: a box seen from two stations matched by 12 features at 0.8 m.)
 
 The features are silent from a very different viewpoint (a failed match then proves nothing) and the colour fallback is
 the honest cheap path for the white desk leg and the cable on carpet. The status counts what each candidate comparison
@@ -157,6 +183,25 @@ Status counters added (nothing removed): `merged_by_appearance`, `merged_by_ray`
 `pair_checks_asked`, `retired_ids`, `views`, `view_bytes`, `rays`, `view_ms_median` (making the crops' features, per
 keyframe), `merge_ms_median` (the merge, per keyframe) and in `counts` `views_made`, `views_too_small`. `--no-appearance`
 turns all of this off (the old rule).
+
+## Clutter, the driven line, and what the map contradicts
+
+`merge.py`, `placement.py` (robo-control#99, [the measurement](2026-12-10-labeller-placement.md)).
+
+- **Clutter** (names whose head is cable, tag, paper or tape): in one keyframe, clutter of one kind within 0.6 m of one
+  already taken is the same thing (the better placed one stays; a long cable is boxed in pieces), and at most three of a
+  kind are taken from a keyframe (`clutter_joined`, `clutter_capped`). Clutter needs three keyframes to be established.
+- **The driven line.** The service notes the pose of every keyframe it is sent (also those it drops), and the line the
+  rover drove is the segments between consecutive poses less than 1.2 m apart, and the poses. A sighting whose position is
+  within 0.20 m of it is moved along its own bearing by up to twice its range sigma (at least 0.3 m) to the nearest
+  position that is not (`snapped_off_path`), else refused (`rejected_on_driven_path`). An object the line later runs
+  through (the line grows) is held back from `MapObjects` while it does (`suppressed_on_driven_path`; it keeps its id
+  and comes back if its position moves off the line, `restored_off_driven_path`).
+- **Walls.** A range that runs through a wall is clamped to it (Placement, above).
+- **Not done: pose corrections.** Placed objects are not moved when the station graph is corrected. On this map no station
+  ever moved (345 keyframes: the corrected pose equals the announced one, to the millimetre; no loop closure and no marker
+  fix on the bus), so the measurement does not support the work; it will when a map is corrected. It needs each sighting
+  kept with its keyframe's pose and `map/stations` followed.
 
 ## Failures and the queue
 
@@ -255,6 +300,12 @@ runs the benchmark's 15 frames through the service against the real Ollama and i
 the gate). `tests/test_labeller_views.py` (in the gate) tests the view matching on synthetic geometry and textures: two
 and three views triangulate to within 0.15 m and 0.12 m, two objects 0.4 m apart seen from four places stay two, a pose
 0.2 m and 5 degrees off still merges the object and not its neighbour, ids survive consolidation and are not reused.
+
+`tests/test_labeller_clutter.py` (in the gate) tests the wall clamp, clutter joining and capping, the driven line (a
+sighting slid off it or refused, an object it later runs through held back and restored), established against
+tentative (keyframes, stations, clutter, a sender that gives no stations), the colour exemption, and replays 30
+keyframes of map-20261210-222933 from `tests/data/labeller_map-20261210-222933_slice.json` (the model's replies, the
+poses and the occupancy as text; no pictures) through `Labeller.label`.
 
 `tools/labeller_replay.py` replays a saved map's keyframes (`objects/kf-N.rvkf` and `.jpg`, the rover's map store, copied
 to `~/rover-data/maps/<map_id>/`) through `Labeller.label` offline, once with the old rule and once with the new, with
