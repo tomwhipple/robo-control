@@ -32,6 +32,7 @@ MESSAGE_TYPES: dict[str, type] = {
     "map/stations": pb.MapStations,
     "map/keyframe": pb.Keyframe,
     "map/objects": pb.MapObjects,
+    "map/trail": pb.MapTrail,
     "map/command": pb.MapCommand,
     "map/status": pb.MapStatus,
     "map/candidates": pb.ExploreCandidates,
@@ -49,7 +50,7 @@ BEST_EFFORT = {"state", "cmd/intent", "pose"}
 # must never stall its control loop. Each repairs itself (a revision gap, a periodic full message, a query).
 # A robot's text command line out (docs/interfaces.md §12) and its flight records (§13) are the same: neither may
 # stall its adapter.
-DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects", "map/status",
+DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects", "map/trail", "map/status",
                                     "map/candidates", "map/director", "cli/out", "flight", "map/camera_view"}
 
 
@@ -104,6 +105,11 @@ def map_keyframe_key(robot_id: str) -> str:
 def map_objects_key(robot_id: str) -> str:
     """`<ns>/robot/<id>/map/objects`: `MapObjects`, the labelled objects."""
     return robot_key(robot_id, "map/objects")
+
+
+def map_trail_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/trail`: `MapTrail`, the path the robot drove, thinned; a query here answers with the whole trail."""
+    return robot_key(robot_id, "map/trail")
 
 
 def map_command_key(robot_id: str) -> str:

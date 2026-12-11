@@ -86,6 +86,7 @@ class _Map:
         self.objects_revision = 0
         self.labeller = ""
         self.off_limits: list[dict] = []
+        self.trail: dict | None = None      # the newest MapTrail, as the snapshot's meta keeps it
         self.name = ""
         self.began_at_home: bool | None = None
         self.home_evidence = ""
@@ -156,6 +157,7 @@ class Archiver:
                     self.counts["refused_names"] += 1
                     return
                 fn = {"map/tiles": self._on_tiles, "map/stations": self._on_stations, "map/objects": self._on_objects,
+                      "map/trail": self._on_trail,
                       "map/status": self._on_status, "pose": self._on_pose, "info": self._on_info,
                       "map/director": self._on_director}.get(topic)
                 if fn is not None:
@@ -209,6 +211,18 @@ class Archiver:
             mp.stations = [station_dict(s) for s in whole.stations]
             mp.edges = [edge_dict(e) for e in whole.edges]
             mp.stations_revision = whole.revision
+
+    def _on_trail(self, r: _Robot, m: pb.MapTrail, t: int) -> None:
+        """The newest path history the robot sent of this map, kept with each snapshot (`trail` in the meta: the message's
+        arrays as they are; older than the one held is not taken)."""
+        mp = self._map(r, m.map_id, t)
+        if mp is None or len(m.y_mm) != len(m.x_mm):
+            return
+        if mp.trail is not None and m.last_stamp_ns and m.last_stamp_ns < mp.trail["last_stamp_ns"]:
+            return
+        mp.trail = {"revision": m.revision, "spacing_m": round(m.spacing_m, 4), "x_mm": list(m.x_mm), "y_mm": list(m.y_mm),
+                    "flags": list(m.flags), "first_stamp_ns": m.first_stamp_ns, "last_stamp_ns": m.last_stamp_ns,
+                    "stamp_clock": pb.TimeBase.Name(m.stamp_clock)}
 
     def _on_objects(self, r: _Robot, m: pb.MapObjects, t: int) -> None:
         mp = self._map(r, m.map_id, t)
@@ -456,7 +470,7 @@ class Archiver:
             "tile_cells": mp.mirror.tile_cells, "stale": mp.lagging, "imported": False,
             "run": run["run"] if run else None, "stats": stats, "stations": mp.stations, "edges": mp.edges,
             "stations_revision": mp.stations_revision, "objects": mp.objects, "objects_revision": mp.objects_revision,
-            "labeller": mp.labeller, "off_limits": mp.off_limits,
+            "labeller": mp.labeller, "off_limits": mp.off_limits, "trail": mp.trail,
             "home": {"began_at_home": mp.began_at_home, "evidence": mp.home_evidence},
             "pose": r.pose if r.pose and r.pose.get("map_id") == mp.map_id else None,
             "build": dict(r.info), "lab_session": sid,

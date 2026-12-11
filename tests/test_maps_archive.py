@@ -327,6 +327,28 @@ def test_a_go_home_run_that_parked_on_the_marker_says_the_map_began_at_home(arch
     assert arch.map_meta("rover", "room-1")["began_at_home"] is True
 
 
+def test_a_snapshot_keeps_the_newest_trail_the_robot_sent(arch):
+    from robo.testing.slam_fake import FakeTrail
+    script, _ = scenario(run=(1.0, 37.0))
+    tr = FakeTrail()
+    for i in range(40):
+        tr.add(0.06 * i, 0.0, 0.0, T0 + i * S)
+    old, new = tr.message("room-1"), None
+    for i in range(40, 60):
+        tr.add(0.06 * i, 0.0, 0.0, T0 + i * S)
+    new = tr.message("room-1")
+    script = sorted(script + [(robo_bus.map_trail_key("rover"), new, T0 + 20 * S),
+                              (robo_bus.map_trail_key("rover"), old, T0 + 30 * S)], key=lambda m: m[2])   # the older one arrived last
+    arc = Archiver(arch, "robo")
+    feed(arc, script)
+    arc.finish()
+    (line,) = arch.runs("rover")
+    meta, _ = arch.read_snapshot("rover", "room-1", line["snapshot"])
+    t = meta["trail"]
+    assert len(t["x_mm"]) == 60 and t["x_mm"][-1] == new.x_mm[-1] and t["revision"] == new.revision
+    assert t["flags"][0] == pb.TRAIL_SEGMENT_START and t["last_stamp_ns"] == T0 + 59 * S and t["stamp_clock"] == "TIME_BASE_UTC"
+
+
 def test_a_map_nothing_happened_on_is_not_archived(arch):
     from robo import slam
     arc = Archiver(arch, "robo")

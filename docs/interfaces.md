@@ -24,6 +24,8 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/tiles` | `MapTiles` | the same | changed tiles at most once a second, a full map every 60 s; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/tiles` | `MapRequest` → `MapTiles` (one or more) | anyone (a Zenoh query) | on demand: the whole map (§9) |
 | `<ns>/robot/<id>/map/stations` | `MapStations` | the same | on change and every 30 s; reliable, dropped on congestion (§9) |
+| `<ns>/robot/<id>/map/trail` | `MapTrail` | the same | when the path driven changed, at most every 10 s; reliable, dropped on congestion (§9) |
+| `<ns>/robot/<id>/map/trail` | `MapRequest` → `MapTrail` | anyone (a Zenoh query) | on demand: the whole trail (§9) |
 | `<ns>/robot/<id>/map/keyframe` | `Keyframe` | the same | one per keyframe, a few a minute; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/objects` | `MapObjects` | the labeller (lab server) | on change and every 30 s; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/command` | `MapCommand` | the console (or any controller of the map) | on demand, reliable, never dropped (§10) |
@@ -644,6 +646,20 @@ list, `MapObject{id, label, confidence, x_m, y_m, size_x_m, size_y_m, yaw_rad, h
 last_seen_ns}`, the footprint a box at (x, y) of that size turned by `yaw_rad`; on change and every 30 s. A snapshot
 too big for one message is sent in `parts`, as above (`SnapshotAssembler`).
 
+**`MapTrail`** (`robot/<id>/map/trail`; rover-bot#163, robo-control#148): the path the robot drove on this map, thinned, so a
+console that opens mid-run draws the history it never heard. `map_id`; `revision`, which rises with every change of the trail
+within a map (it is not the tiles' revision); `spacing_m`, the distance the robot now keeps between kept points; and packed
+parallel arrays of equal length: `x_mm` and `y_mm` (`sint32`, the map frame, millimetres) and `flags` (`uint32`, `TrailFlag`
+bits: bit 0 `TRAIL_SEGMENT_START`, no line into this point, set on the oldest point, after a correction of the pose (a home
+fix, a landmark correction, a confirmed pose) and where the pose jumped; bit 1 `TRAIL_BY_HAND`, the robot was driven by hand
+there); `first_stamp_ns` and `last_stamp_ns` (on `stamp_clock`) of the first and last point. No headings. The rover holds at
+most 2048 points; when full it widens `spacing_m` and drops every second point, then the oldest. Nothing is added while the pose
+is LOST. Delivery as the tiles': reliable, dropped on congestion, sent when the trail changed and at most every 10 s, and
+*Query*: a Zenoh query on the same key with a `MapRequest` (`map_id` empty = the map the robot is on) is answered with the whole
+trail as one message (2048 points are about 14 KiB). A console asks once it knows the map and holds no trail
+(`MapModel.apply_trail`): the trail replaces what it drew itself up to `last_stamp_ns`, the poses it heard after that stay and
+the line goes on from the trail's end. A robot without a trail answers nothing and the console draws from the moment it joined.
+
 **`Keyframe`** (`robot/<id>/map/keyframe`): a keyframe exists, once: `id`, `station_id`, `pose` (the robot when it was
 taken, before later corrections), `pan_rad`, `capture_ns` (the exposure start; `capture_clock`), the `CameraModel`
 (intrinsics, distortion and the mount: forward offset, height, pitch, which with the pose and pan turn a pixel into a
@@ -669,6 +685,7 @@ compresses to about 100 bytes, a tile of a mapped room to about 0.2-1 KiB. Expec
 | `MapTiles`, changed | at most 1/s, only while the map changes | 1-4 KiB with a few tiles; 32 KiB at most |
 | `MapTiles`, full | every 60 s, and on a query | a house (about 12 x 12 m, 16 tiles x 4 layers): an estimate of 30-60 KiB with real, noisier cells (the fake room's whole map is 1 KiB), in a few parts |
 | `MapStations` | on change and every 30 s | 30 bytes a station and an edge: under 32 KiB up to a few hundred stations |
+| `MapTrail` | on change, at most every 10 s | about 7 bytes a point: 14 KiB at 2048 points |
 | `Keyframe` | a few a minute | about 250 bytes |
 | `MapObjects` | on change and every 30 s | about 60 bytes an object |
 
@@ -791,7 +808,9 @@ refused while a run is on (`REFUSAL_ALREADY_EXPLORING`). A robot may also return
 was set up to (rover-bot `slam_explore_return_home`): then `home_phase` is set during that part of the run and the end
 is the explore run's. Also for the console's Home layer (robo-control#124; additive): `home_map` (field 31; 30 is `map_unverified`), this map's origin is
 the home marker (the tape triangle's centre is map (0, 0), its point toward +x); `home_fixes`, `home_fix_age_s` and
-`home_fix_shift_m`, the home fixes applied to this map's frame, how long ago the last one was and how far it moved the pose. A
+`home_fix_shift_m`, the home fixes applied to this map's frame, how long ago the last one was and how far it moved the pose;
+and `home_stage_x_m`, `home_stage_y_m`, `home_stage_valid` (fields 35 to 37), the staging pose a go-home run drives to first
+(map frame; valid while `home_phase` is `"approach"` or `"search"`), which the Map tab draws as a ring named "stage". A
 mapper that does not publish them leaves them 0/false and the console draws no marker. `python -m robo.maprun home [--wait] [--time-limit S]` sends it; the Map tab's Mapper group has a
 "Go home" button beside Explore and Stop (the top bar's HOME button homes the servos and is another thing).
 

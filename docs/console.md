@@ -144,12 +144,13 @@ nothing to the robot.
   a stretch driven by hand, when `MapStatus.end_text` says "mapping (driven by hand)", is dashed and paler) with the
   stations as numbered dots on it (redrawn when a correction moves them, the places recognised again dashed; nothing is
   drawn straight from station to station: stations exist only where the rover stopped to sweep, so that line cut corners and,
-  after a stretch driven by hand, crossed walls). **A console that opens mid-run has no pose history**, and the bus offers
-  none (`MapStatus` and `MapStations` carry no trajectory; tiles show where it drove, not the order): it sees the stations
-  as dots and the track from the moment it joined. The follow-up is for the mapper to publish a decimated trajectory with
-  the map (it would also be saved with it and survive restarts), proposed as `MapTrail` (`map_id`, `revision`, and per
-  unbroken stretch `hand_driven` and packed x, y floats at the same decimation; reliable, dropped on congestion, repeated
-  every 10 s and on a query like the tiles); the model takes one with `MapModel.set_trail` once a topic exists. The labelled objects (a click
+  after a stretch driven by hand, crossed walls). **A console that opens mid-run** has no pose history of its own, so
+  it asks the robot for its **`MapTrail`** (`map/trail`, [interfaces.md](interfaces.md) §9: the rover's own thinned path, 2048
+  points at most, pushed when it changed at most every 10 s and answered on a query like the tiles): `MapModel.apply_trail` draws
+  it in place of what the console drew itself up to the trail's last point, keeps the poses heard after that and goes on from its
+  end; a segment start (a home fix, a loaded map, the oldest point) breaks the line, and a stretch driven by hand keeps its dashed
+  pale style. The console asks once it knows the map and holds no trail, every 10 s up to 6 times (a robot without a trail
+  publishes none and is not asked for ever); the map archive keeps the newest trail in each snapshot's meta (`trail`). The labelled objects (a click
   shows label, confidence and the keyframes it was seen in; the mouse over one shows its picture beside it: the
   newest keyframe it was seen in that frames its whole box, else the newest that shows its centre, cropped to the
   box and outlined, its place in the picture found by projecting the box through the keyframe's `CameraModel` (a
@@ -183,12 +184,18 @@ nothing to the robot.
   ![Frontiers over the fake room, 1220x760](img/frontiers-1220x760.png)
   A recorded real session (the rover's run of 2026-12-10, 1220x760):
   ![Frontiers over a recorded real run](img/frontiers-recorded-1220x760.png)
+  A console that joined mid-run (the fake mapper, `make console-shots-late`): the home marker, and the path driven before it
+  existed, from the mapper's `MapTrail`:
+  ![A console that joined mid-run: home marker and the path so far](img/map-late-home-trail-1220x760.png)
   **Home layer.** The home marker, the 30 cm tape triangle (outline, its centre at the map's origin, its point toward +x), drawn
   in true size (never under a few pixels) and orientation under the view's rotation, named "home", in the legend. Only
   for a map whose mapper says its origin is the home marker: `MapStatus.home_map` (additive, field 31, with `home_fixes`,
   `home_fix_age_s`, `home_fix_shift_m` for the tooltip: when the last home fix was applied and how far it moved the pose).
   Nothing is assumed: a mapper that does not publish `home_map` shows no marker, and the box's tooltip says why (the rover's
-  mapper keeps the fact in the map's manifest line `home 1` and in `run.txt`; publishing it is the field to add in rover-bot).
+  mapper keeps the fact in the map's manifest line `home 1` and in `run.txt`; rover-bot#163 publishes it). During a Go home
+  run the **staging spot** the run drives to first is drawn as a ring with a cross, named "stage", with a dashed line to the
+  marker (`MapStatus.home_stage_x_m`, `home_stage_y_m`, `home_stage_valid`, fields 35 to 37, set while `home_phase` is approach or
+  search); its tooltip gives its distance from the marker and the phase.
   **The robot's viewpoint.** *Camera*
   in the View panel puts one of the robot's cameras (the mast first) over a corner of the map, with its frame age, so
   the map and the camera are seen at once. It is on by default for a robot that announces a camera; once the operator

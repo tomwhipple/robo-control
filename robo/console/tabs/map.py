@@ -59,6 +59,9 @@ FRONTIER_FAINT = "#1c6b78"         # the legend's swatch for one offered earlier
 HOME_MARKER_COLOUR = "#facc15"     # the home marker's yellow tape
 HOME_SIDE_M = 0.30                 # its outer edge (the owner's tape measure, rover-bot docs/2026-12-09-home-marker.md)
 HOME_MIN_R_PX = 5.0
+STAGE_R_PX = 8.0                   # the staging spot's ring (a Go home run's first stop, rover-bot#149)
+TRAIL_REQUEST_EVERY_S = 10.0       # a console that holds no MapTrail asks the robot for one this often ...
+TRAIL_REQUESTS_MAX = 6             # ... this many times for a map (a robot that publishes none is not asked for ever)
 FRONTIER_HALF = 7.0                # px: the diamond's half-diagonal (5 for an earlier one)
 FRONTIER_HIT_PX = 11.0             # a hover or click this close to a frontier is on it
 HOME_TIP_MAP = "The home marker (the yellow tape triangle): this map's origin, where the mapper says its map begins."
@@ -924,16 +927,37 @@ class MapCanvas(QWidget):
             pts.append(QPointF(vx * math.cos(a) - vy * math.sin(a), vx * math.sin(a) + vy * math.cos(a)))
         return c, r, QPolygonF(pts)
 
+    def stage_shown(self) -> bool:
+        """The staging spot of a Go home run is drawn: the layer is on and the mapper says where the run is heading first."""
+        h = self.home_info
+        return self.home_on and h is not None and h.home_stage_valid
+
+    def _stage_centre(self) -> QPointF:
+        return self.to_screen(self.home_info.home_stage_x_m, self.home_info.home_stage_y_m)
+
     def home_rects(self) -> list[QRectF]:
-        """What the marker covers on the screen (the triangle and its name), for names to keep clear of."""
-        if not self.home_shown():
-            return []
-        c, r, _ = self._home_geometry()
+        """What the marker covers on the screen (the triangle and its name; the staging spot), for names to keep clear of."""
+        out: list[QRectF] = []
         fm = QFontMetrics(self._label_font())
-        return [QRectF(c.x() - r - 3, c.y() - r - 3, 2 * r + 6, 2 * r + 6),
-                QRectF(c.x() + r + 2, c.y() - fm.ascent() / 2 - 2, fm.horizontalAdvance("home") + 6, fm.height() + 2)]
+        if self.stage_shown():
+            s = self._stage_centre()
+            out.append(QRectF(s.x() - STAGE_R_PX - 3, s.y() - STAGE_R_PX - 3, 2 * STAGE_R_PX + fm.horizontalAdvance("stage") + 12,
+                              2 * STAGE_R_PX + 6))
+        if not self.home_shown():
+            return out
+        c, r, _ = self._home_geometry()
+        return out + [QRectF(c.x() - r - 3, c.y() - r - 3, 2 * r + 6, 2 * r + 6),
+                      QRectF(c.x() + r + 2, c.y() - fm.ascent() / 2 - 2, fm.horizontalAdvance("home") + 6, fm.height() + 2)]
 
     def home_tip(self, p: QPointF) -> str:
+        if self.stage_shown():
+            s = self._stage_centre()
+            if math.hypot(p.x() - s.x(), p.y() - s.y()) <= STAGE_R_PX + 4:
+                h = self.home_info
+                d = math.hypot(h.home_stage_x_m, h.home_stage_y_m)
+                return (f"Go home: the staging spot, {d:.2f} m from the home marker (map {h.home_stage_x_m:.2f}, "
+                        f"{h.home_stage_y_m:.2f} m). The robot drives here first and looks for the marker from it "
+                        f"(phase: {h.home_phase or 'not said'}).")
         if not self.home_shown():
             return ""
         c, r, _ = self._home_geometry()
@@ -948,7 +972,31 @@ class MapCanvas(QWidget):
             text += "No home fix applied on this map (or this mapper does not say)."
         return text
 
+    def _stage(self, p: QPainter) -> None:
+        """Where a Go home run is heading first: a ring with a cross in the home marker's yellow, a dashed line to the marker's
+        centre (the way the run goes on from here), and its name."""
+        if not self.stage_shown():
+            return
+        s = self._stage_centre()
+        if self.home_info.home_map:
+            p.setPen(QPen(theme.qc(HOME_MARKER_COLOUR, 150), 1.5, Qt.PenStyle.DashLine))
+            p.drawLine(s, self.to_screen(0.0, 0.0))
+        p.setPen(QPen(theme.qc(HOME_MARKER_COLOUR), 2.0))
+        p.setBrush(theme.qc(HOME_MARKER_COLOUR, 45))
+        p.drawEllipse(s, STAGE_R_PX, STAGE_R_PX)
+        p.drawLine(QPointF(s.x() - STAGE_R_PX - 3, s.y()), QPointF(s.x() + STAGE_R_PX + 3, s.y()))
+        p.drawLine(QPointF(s.x(), s.y() - STAGE_R_PX - 3), QPointF(s.x(), s.y() + STAGE_R_PX + 3))
+        f = self._label_font()
+        p.setFont(f)
+        at = QPointF(s.x() + STAGE_R_PX + 5, s.y() + QFontMetrics(f).ascent() / 2 - 1)
+        p.setPen(theme.qc("#0f1115"))
+        for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+            p.drawText(QPointF(at.x() + dx, at.y() + dy), "stage")
+        p.setPen(theme.qc(HOME_MARKER_COLOUR))
+        p.drawText(at, "stage")
+
     def _home(self, p: QPainter) -> None:
+        self._stage(p)
         if not self.home_shown():
             return
         c, r, tri = self._home_geometry()
@@ -1159,6 +1207,8 @@ class MapCanvas(QWidget):
             rows.append((EXPLORE_BOX_COLOUR, "explore box"))
         if self.home_shown():
             rows.append((HOME_MARKER_COLOUR, "home marker (tape triangle)"))
+        if self.stage_shown():
+            rows.append((HOME_MARKER_COLOUR, "go home: staging spot"))
         return rows + self.frontier_legend_rows()
 
     def _legend_rect(self) -> QRectF:
@@ -1247,6 +1297,7 @@ class MapTab(QWidget):
     what a click selected)."""
     first_data = pyqtSignal()           # the robot published a pose or a map: the window shows the tab
     full_requested = pyqtSignal()       # the tiles show a gap: ask the robot for the whole map
+    trail_requested = pyqtSignal()      # no path history held for this map: ask the robot for its MapTrail
     command_requested = pyqtSignal(object)   # a MapCommand for the robot's mapper (the window sends it on the bus)
     instruction_requested = pyqtSignal(object)  # a DirectorInstruction for the explore director (the window sends it)
     orientation_changed = pyqtSignal(str)      # where map +x points on the screen: the window keeps it in the settings
@@ -1291,6 +1342,8 @@ class MapTab(QWidget):
         self._state: pb.State | None = None
         self._announced = False
         self._last_full_request = -FULL_REQUEST_EVERY_S
+        self._last_trail_request = -TRAIL_REQUEST_EVERY_S
+        self._trail_requests: dict[str, int] = {}       # map id -> how many times its trail was asked for
         g = description.geometry
         self.canvas = MapCanvas(self.model, float(g.get("body_radius_m", 0.1)))
         self.canvas.view_moved_by_user.connect(self._sync_follow)
@@ -1740,6 +1793,28 @@ class MapTab(QWidget):
             self._header()
         self._available()
 
+    def show_trail(self, msg: pb.MapTrail) -> None:
+        """The robot's own path history (a push, or the answer to a query): drawn in place of what this console drew itself up to
+        the trail's last point; the poses heard after that go on from its end."""
+        before = self.model.map_id
+        changed = self.model.apply_trail(msg)
+        if self.model.map_id != before:
+            self._new_map()
+        if changed:
+            self.canvas.update()
+        self._available()
+
+    def _ask_for_trail(self) -> None:
+        """A console that joined mid-run holds no history: it asks (a query like the tiles') once it knows the map, and again
+        every TRAIL_REQUEST_EVERY_S while nothing came, at most TRAIL_REQUESTS_MAX times for a map."""
+        mid = self.model.map_id
+        if not mid or self.model.trail_stamp_ns or self._trail_requests.get(mid, 0) >= TRAIL_REQUESTS_MAX:
+            return
+        if self.clock() - self._last_trail_request >= TRAIL_REQUEST_EVERY_S:
+            self._last_trail_request = self.clock()
+            self._trail_requests[mid] = self._trail_requests.get(mid, 0) + 1
+            self.trail_requested.emit()
+
     def show_keyframe(self, msg: pb.Keyframe) -> None:
         self.model.apply_keyframe(msg)
         if self.canvas.selected:
@@ -1936,6 +2011,7 @@ class MapTab(QWidget):
         self.board.apply_status(msg)
         self.model.set_hand_driven("driven by hand" in msg.end_text)    # (the rover's own words: docs/slam.md, rover-bot)
         self._refresh_home(msg)
+        self._ask_for_trail()           # not only from tick(): that runs only while this tab is the one shown
         self.control.apply_status(msg)
         self._refresh_mapper()
         self._header()                  # a restart is in the header too
@@ -2250,6 +2326,7 @@ class MapTab(QWidget):
         camera inset so its frame age keeps counting (a live one repaints per frame)."""
         self._header()
         self._refresh_mapper()
+        self._ask_for_trail()
         if self._update_cone():
             self.canvas.update()
         inset = self.canvas.inset

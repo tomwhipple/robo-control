@@ -209,6 +209,8 @@ class ConsoleWindow(QMainWindow):
         self.bridge.map_objects.connect(self.map_tab.show_objects)
         self.bridge.lab_pose.connect(self.map_tab.show_lab_pose)
         self.map_tab.full_requested.connect(self.bridge.fetch_map)
+        self.bridge.map_trail.connect(self.map_tab.show_trail)
+        self.map_tab.trail_requested.connect(self.bridge.fetch_trail)
         self.bridge.map_status.connect(self.map_tab.show_status)
         # What the robot believes it sees, over its video wherever it is shown; one switch, remembered
         self.rover_view = camera_overlay.OverlayState(bool(self.settings.get("camera_overlay", True)))

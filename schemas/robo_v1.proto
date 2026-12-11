@@ -503,6 +503,38 @@ message MapStations {
   TimeBase stamp_clock = 8;       // the clock of every Station.stamp_ns
 }
 
+// How a MapTrail point is marked (MapTrail.flags is a bitwise OR of these).
+enum TrailFlag {
+  TRAIL_FLAG_NONE = 0;
+  TRAIL_SEGMENT_START = 1;            // bit 0: no line into this point (the first of the history, or after a jump of the pose)
+  TRAIL_BY_HAND = 2;                  // bit 1: the robot was driven by hand when it was here (not on a run's legs)
+}
+
+// robot/<id>/map/trail: the path the robot itself drove on this map, thinned, so a console that opens mid-run (or after
+// the pose messages that drew it were missed) can draw the history (rover-bot#163, robo-control#148). Packed parallel
+// arrays of the same length n: point i is (x_mm[i], y_mm[i]) in the map frame of `map_id`, in millimetres, marked by
+// flags[i] (TrailFlag). A point with TRAIL_SEGMENT_START begins an unbroken stretch: no line is drawn into it (the map's
+// frame was corrected there, a map was loaded, or the point is the oldest held); every other point is joined to the one
+// before it. No headings. At most 2048 points on the rover; when it is full the rover widens `spacing_m` and drops every
+// second point (up to 8 times its first spacing), and then the oldest points, so the history gets coarser and finally shorter.
+//
+// Delivery: reliable, dropped on congestion; published when the trail has changed, at most every 10 s. Query: a Zenoh query
+// on this key with a MapRequest (map_id empty = the map the robot is on; `layers` is not looked at) is answered with the
+// whole trail as one MapTrail, as the map's tiles are. A console takes the newest it has heard (`last_stamp_ns`) and goes on
+// from the pose messages it receives itself after that.
+message MapTrail {
+  Header header = 1;
+  string map_id = 2;
+  uint64 revision = 3;                // rises with every change of the trail within a map_id (not the map's tile revision)
+  float spacing_m = 4;                // the distance the rover now keeps between kept points
+  repeated sint32 x_mm = 5;
+  repeated sint32 y_mm = 6;
+  repeated uint32 flags = 7;          // TrailFlag bits
+  uint64 first_stamp_ns = 8;          // when the first point was made (0 with no points)
+  uint64 last_stamp_ns = 9;           // when the last was
+  TimeBase stamp_clock = 10;          // the clock of both
+}
+
 // The camera a Keyframe was taken with, enough to turn a pixel into a bearing and, with the mount, a floor point.
 message CameraModel {
   string name = 1;                // as Info.cameras
@@ -738,6 +770,12 @@ message MapStatus {
   uint32 home_fixes = 32;            // home fixes applied to this map's frame since it began (or was loaded)
   float home_fix_age_s = 33;         // how long ago the last of them was applied; 0 with home_fixes 0
   float home_fix_shift_m = 34;       // how far that fix moved the robot's pose (the map frame's shift); 0 with home_fixes 0
+  // Added for the console's staging spot (rover-bot#149, rover-bot docs/2026-12-10-go-home.md); additive. Where a go-home run is
+  // heading first, so the console can draw it: set while home_phase is "approach" or "search"; 0/false otherwise (a console
+  // draws nothing then, and a mapper that does not publish it leaves it so).
+  float home_stage_x_m = 35;         // the staging pose, map frame (the place the marker is looked for from)
+  float home_stage_y_m = 36;
+  bool home_stage_valid = 37;        // true when home_stage_x_m / _y_m say something
 }
 
 // Who made a choice (MapStatus.last_choice_source).

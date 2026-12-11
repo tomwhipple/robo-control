@@ -1,5 +1,5 @@
 # Console helpers (still the Run section).
-.PHONY: console-fake console-shots console-shots-director tick-probe
+.PHONY: console-fake console-shots console-shots-late console-shots-director tick-probe
 CONSOLE_SHOTS := $(BUILD)/console-shots
 
 console-fake: proto ## the console against a fake rover, no robot repo (DEMO=1: with the demo agent)
@@ -101,7 +101,16 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	    --size $$size --press bar.take:2 --press bar.arm:3 \
 	    --screenshot $(CONSOLE_SHOTS)/biped-fallen-$$size.png --screenshot-after 8 --exit-after 9 || exit 1; \
 	done
+	$(MAKE) --no-print-directory console-shots-late
 	$(MAKE) --no-print-directory console-shots-director
+
+# A console that joins 7 s into a run (21 s of the room's time): the home marker (MapStatus.home_map) and the path driven
+# before it existed, which the rover's MapTrail brings (robo-control#148, rover-bot#163).
+console-shots-late: proto ## screenshot of a console that joined mid-run: home marker and the path so far, into build/console-shots/
+	mkdir -p $(CONSOLE_SHOTS)
+	QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	$(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 --mapper-head-start 7 -- --tab map --size 1220x760 \
+	  --screenshot $(CONSOLE_SHOTS)/map-late-home-trail-1220x760.png --screenshot-after 7 --exit-after 8
 
 # The instruction row of the Map tab (robo-control#122): External chosen, a goal and two hints sent to a real director
 # (stand-in model), then a run; the row shows what the director holds and its last choice. Both sizes.

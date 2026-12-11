@@ -31,7 +31,7 @@ int main() {
     CHECK(best_effort("cmd/intent"));
     CHECK(best_effort("pose"));
     CHECK(!best_effort("map/tiles"));
-    for (const char* t : {TOPIC_MAP_TILES, TOPIC_MAP_STATIONS, TOPIC_MAP_KEYFRAME, TOPIC_MAP_OBJECTS, TOPIC_POSE}) {
+    for (const char* t : {TOPIC_MAP_TILES, TOPIC_MAP_STATIONS, TOPIC_MAP_KEYFRAME, TOPIC_MAP_OBJECTS, TOPIC_MAP_TRAIL, TOPIC_POSE}) {
         CHECK(drop_on_congestion(t));
     }
     ::unsetenv("ROBO_NS");
@@ -40,6 +40,7 @@ int main() {
     CHECK(robot_key("rover", TOPIC_MAP_STATIONS) == "robo/robot/rover/map/stations");
     CHECK(robot_key("rover", TOPIC_MAP_KEYFRAME) == "robo/robot/rover/map/keyframe");
     CHECK(robot_key("rover", TOPIC_MAP_OBJECTS) == "robo/robot/rover/map/objects");
+    CHECK(robot_key("rover", TOPIC_MAP_TRAIL) == "robo/robot/rover/map/trail");
     CHECK(robot_key("rover", TOPIC_MAP_COMMAND) == "robo/robot/rover/map/command");
     CHECK(robot_key("rover", TOPIC_MAP_STATUS) == "robo/robot/rover/map/status");
     CHECK(robot_key("rover", TOPIC_MAP_CANDIDATES) == "robo/robot/rover/map/candidates");

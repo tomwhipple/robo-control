@@ -49,7 +49,8 @@ inline bool best_effort(const std::string& topic) {
 // dropped on congestion; each repairs itself, docs/interfaces.md section 9). Everything else is reliable/BLOCK.
 inline bool drop_on_congestion(const std::string& topic) {
     return best_effort(topic) || topic == "map/tiles" || topic == "map/stations" ||
-           topic == "map/keyframe" || topic == "map/objects" || topic == "map/status" || topic == "map/candidates" ||
+           topic == "map/keyframe" || topic == "map/objects" || topic == "map/trail" || topic == "map/status" ||
+           topic == "map/candidates" ||
            topic == "cli/out" || topic == "flight" || topic == "map/camera_view";
 }
 
@@ -59,6 +60,7 @@ inline constexpr const char* TOPIC_MAP_TILES = "map/tiles";
 inline constexpr const char* TOPIC_MAP_STATIONS = "map/stations";
 inline constexpr const char* TOPIC_MAP_KEYFRAME = "map/keyframe";
 inline constexpr const char* TOPIC_MAP_OBJECTS = "map/objects";
+inline constexpr const char* TOPIC_MAP_TRAIL = "map/trail";   // the path the robot drove, thinned (reliable, dropped on congestion; answers a query)
 // The robot's mapper, driven from the console (docs/interfaces.md section 10): commands in (reliable, never dropped),
 // the status out (reliable, dropped on congestion).
 inline constexpr const char* TOPIC_MAP_COMMAND = "map/command";
