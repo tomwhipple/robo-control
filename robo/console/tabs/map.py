@@ -52,8 +52,7 @@ INSET_W, INSET_H = 0.32, 0.45   # the camera inset's largest share of the pictur
 INSET_MIN_W, INSET_MARGIN = 160, 10
 PEEK_MAX_W, PEEK_MAX_H, PEEK_MIN_W = 280, 200, 180   # the hovered object's picture, at most (pixels)
 MAX_LABELS = 30            # object names written at once at most; fewer when zoomed out; the rest are dots
-ESTABLISHED_KEYFRAMES = 2  # an object is established when seen in this many keyframes ...
-ESTABLISHED_CONFIDENCE = 0.9   # ... or at least this sure
+ESTABLISHED_CONFIDENCE = 0.5   # the labeller's convention: >= 0.5 is an established object, at most 0.4 is tentative
 OBJECTS_MODES = ("established", "all", "none")
 FRONTIER_COLOUR = "#22d3ee"        # a frontier the mapper offers (robo-control#124): diamond, its number beside it
 FRONTIER_FAINT = "#1c6b78"         # the legend's swatch for one offered earlier and not now
@@ -713,19 +712,21 @@ class MapCanvas(QWidget):
         return f
 
     def established(self, o: pb.MapObject) -> bool:
-        """Seen in at least two keyframes, or surely enough: the objects worth a box and a name by default."""
-        return len(o.keyframe_ids) >= ESTABLISHED_KEYFRAMES or o.confidence >= ESTABLISHED_CONFIDENCE
+        """The labeller's convention: confidence >= 0.5 is an established object, below it (at most 0.4) is tentative."""
+        return o.confidence >= ESTABLISHED_CONFIDENCE
 
     def object_drawn(self, o: pb.MapObject) -> bool:
-        """Whether the Objects choice gives this object its marker/box (the rest are faint dots; none: nothing)."""
-        if self.objects_mode == "none":
-            return o.id in (self.selected, self.hovered)
-        return self.objects_mode == "all" or self.established(o) or o.id in (self.selected, self.hovered)
+        """Whether this object gets a marker or box and may have a name: established ones (not in "none"), and the one
+        under the mouse or selected. Tentative ones are faint dots in "all" and absent in "established"."""
+        if o.id in (self.selected, self.hovered):
+            return True
+        return self.objects_mode != "none" and self.established(o)
 
     def object_counts(self) -> tuple[int, int]:
-        """(drawn with a marker or box, all): what the count line says."""
-        objs = self.model.objects.values()
-        return sum(1 for o in objs if self.object_drawn(o)), len(self.model.objects)
+        """(shown in any form, all): what the count line says."""
+        objs = list(self.model.objects.values())
+        shown = sum(1 for o in objs if self.object_drawn(o) or (self.objects_mode == "all" and not self.established(o)))
+        return shown, len(objs)
 
     @staticmethod
     def footprint_measured(o: pb.MapObject) -> bool:
@@ -783,8 +784,8 @@ class MapCanvas(QWidget):
         for o in self.model.objects.values():
             c = self.to_screen(o.x_m, o.y_m)
             sel = o.id in (self.selected, self.hovered)
-            if not self.object_drawn(o):                        # seen once and not sure: a small faint dot, no name
-                if self.objects_mode == "established":
+            if not self.object_drawn(o):                        # tentative: a small faint dot, no name (only in "all")
+                if self.objects_mode == "all":
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(theme.qc(OBJECT_COLOUR, 90))
                     p.drawEllipse(c, 1.8, 1.8)
@@ -1575,8 +1576,8 @@ class MapTab(QWidget):
         for mode in OBJECTS_MODES:
             self.objects_combo.addItem(f"Objects: {mode}", mode)
         self.objects_combo.setCurrentIndex(OBJECTS_MODES.index(self.canvas.objects_mode))
-        self.objects_combo.setToolTip("established: objects seen in at least 2 keyframes or at least 90% sure get a marker "
-                                      "and a name; the rest are faint dots. all: every object. none: no objects.")
+        self.objects_combo.setToolTip("established: objects the labeller is at least 50% sure of get a marker and a name. "
+                                      "all: the tentative ones too, as faint dots without a name (hover for it). none: no objects.")
         self.objects_combo.currentIndexChanged.connect(self._objects_mode_changed)
         ll.addWidget(self.objects_combo, frow + 1, 0, 1, 2)
         self.explore_box_check = QCheckBox("Explore box")       # not a map layer: the box in force, or the one typed

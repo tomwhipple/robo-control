@@ -204,10 +204,11 @@ nothing to the robot.
   632) = 54.3 degrees, from the rover-bot calibration); the legend names the angle and the reach. It is what the map
   can learn from at the moment, and it takes the sonar cone's place now that the rover has no range sensor that
   hears. **Objects choice** (Layers, `established` / `all` / `none`, remembered as `map_objects`). By default an object
-  gets a marker and a name only when it is established: seen in at least 2 keyframes, or at least 90% sure; the others
-  are small faint dots with no name (all: a marker each; none: no objects). The count line says "129 shown of 175
-  objects". Names are written without the confidence (it is in the tooltip), never over one another, and few when
-  zoomed out (3 + scale / 10, at most 30), chosen by sightings, then footprint size, then confidence; more appear as
+  gets a marker and a name only when it is established, the labeller's convention: `confidence >= 0.5` (tentative
+  ones are at most 0.4); the tentative ones are not drawn. `all` adds them as small faint dots with no name (hover for
+  it); `none` hides objects. The count line says "129 shown of 175 objects" (an object under the mouse or selected is
+  always drawn). Names are written without the confidence (it is in the tooltip), never over one another, and few when
+  zoomed out (3 + scale / 10, at most 30), chosen by sightings (keyframes), then footprint size, then confidence; more appear as
   the view zooms in. A footprint is drawn as a thin unfilled box only when it is not square: the labeller gives most
   objects a square footprint of a guessed size, and those get a round marker instead. Grouping identical labels is
   left to the labeller. ![the archived 175-object map, established objects only](img/objects-recorded-1220x760.png)
