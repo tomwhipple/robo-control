@@ -40,6 +40,8 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
     ap.add_argument("--mapper-speed", type=float, default=3.0, help="how much faster than real time the mapper's room is driven")
     ap.add_argument("--mapper-restart", type=float, default=0.0, metavar="S", help="New map and Load: the mapper says nothing "
                     "for S seconds first, as the rover's roverslam does while it is started again")
+    ap.add_argument("--mapper-head-start", type=float, default=0.0, metavar="S", help="with --mapper: an explore run is started and the "
+                    "console is launched only S seconds later, so it joins mid-run (it asks the mapper for its MapTrail)")
     ap.add_argument("--director", action="store_true", help="with --mapper: a real explore director (robo/director) answers "
                     "its offers, its model a stand-in that takes the last candidate (robo/testing/director_stub.py)")
     ap.add_argument("--description", default=str(DEFAULT_DESCRIPTION),
@@ -113,6 +115,18 @@ def main(argv: list[str] | None = None, inspect=None) -> int:
         from robo.testing.slam_fake import FakeMapper
         mapper = FakeMapper(bus, adapter.d, speed=args.mapper_speed, image_base=image_base,
                             restart_s=args.mapper_restart).start()
+        if args.mapper_head_start > 0:
+            import time
+
+            from robo import bus as robo_bus
+            import robo_v1_pb2 as pb
+            end = time.monotonic() + 8.0
+            while mapper.controller.control_state is None and time.monotonic() < end:
+                time.sleep(0.1)                     # the mapper must have heard the robot's ControlState, or a start is refused
+            bus.publish(robo_bus.map_command_key(adapter.robot_id), pb.MapCommand(
+                requester="fake_session", request_id=time.time_ns() // 1000, kind=pb.MAP_COMMAND_EXPLORE,
+                limits=pb.ExploreLimits(time_limit_s=600, speed_cap_mps=0.15)))
+            time.sleep(args.mapper_head_start)
     director = stub = None
     if args.director:
         from robo.director.service import Director, Settings

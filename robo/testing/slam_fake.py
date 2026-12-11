@@ -33,6 +33,7 @@ CAMERA = pb.CameraModel(name="mast", width=640, height=480, fx=520.0, fy=520.0, 
                         distortion_model="plumb_bob", distortion=[-0.08, 0.01, 0.0, 0.0, 0.0],
                         mount_x_m=0.06, mount_height_m=0.22, mount_pitch_rad=0.3)
 MAP_ID = "room-1"
+HOME_STAGE_M = 0.85                                   # a go-home run's staging spot: this far from the marker (rover-bot#149)
 _ORIGIN_CELL = -slam.TILE_CELLS                       # the arrays below span tiles -1 and 0 in both directions
 _N = 2 * slam.TILE_CELLS
 
@@ -258,6 +259,69 @@ class FakeSlam:
             bus.publish(key, msg)
 
 
+class FakeTrail:
+    """What a mapper keeps of the path it drove, as the rover's `Trail` does (rover-bot pi/slam/trail.hpp): a point every
+    `step_m` or `step_rad`, a segment start after `break_segment()` or a step over `jump_m`, one revision for every change.
+    `message()` is the `MapTrail` of it (docs/interfaces.md section 9). Safe to read from the thread that answers a query
+    while the mapper's thread adds."""
+
+    def __init__(self, step_m: float = 0.05, step_rad: float = math.radians(5.0), jump_m: float = 0.25,
+                 capacity: int = 2048) -> None:
+        import threading
+        self.step_m, self.step_rad, self.jump_m, self.capacity = step_m, step_rad, jump_m, capacity
+        self._lock = threading.Lock()
+        self.revision = 0
+        self.clear()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._pts: list[tuple[int, int, int, int]] = []        # x_mm, y_mm, flags, stamp_ns
+            self._last: tuple[float, float, float] | None = None   # the last kept: x, y, yaw
+            self._offered: tuple[float, float] | None = None
+            self._break = True
+            self.revision += 1
+
+    def break_segment(self) -> None:
+        with self._lock:
+            self._break = True
+
+    def add(self, x: float, y: float, yaw: float, stamp_ns: int, by_hand: bool = False) -> bool:
+        with self._lock:
+            jump = self._offered is not None and math.hypot(x - self._offered[0], y - self._offered[1]) > self.jump_m
+            self._offered = (x, y)
+            keep, start = False, False
+            if self._last is None or self._break or jump:
+                keep, start = True, True
+            else:
+                lx, ly, lyaw = self._last
+                keep = (math.hypot(x - lx, y - ly) >= self.step_m
+                        or abs(math.atan2(math.sin(yaw - lyaw), math.cos(yaw - lyaw))) >= self.step_rad)
+            if not keep:
+                return False
+            if len(self._pts) >= self.capacity:
+                del self._pts[: self.capacity // 2]
+                self._pts[0] = (*self._pts[0][:2], self._pts[0][2] | pb.TRAIL_SEGMENT_START, self._pts[0][3])
+            flags = (pb.TRAIL_SEGMENT_START if start else 0) | (pb.TRAIL_BY_HAND if by_hand else 0)
+            self._pts.append((round(x * 1000), round(y * 1000), flags, stamp_ns))
+            self._last, self._break = (x, y, yaw), False
+            self.revision += 1
+            return True
+
+    def points(self) -> int:
+        with self._lock:
+            return len(self._pts)
+
+    def message(self, map_id: str) -> pb.MapTrail:
+        with self._lock:
+            pts = list(self._pts)
+            rev = self.revision
+        msg = pb.MapTrail(map_id=map_id, revision=rev, spacing_m=self.step_m, x_mm=[p[0] for p in pts],
+                          y_mm=[p[1] for p in pts], flags=[p[2] for p in pts], stamp_clock=pb.TIME_BASE_UTC)
+        if pts:
+            msg.first_stamp_ns, msg.last_stamp_ns = pts[0][3], pts[-1][3]
+        return msg
+
+
 # -- the mapper's service: explore, stop, new map, save (docs/interfaces.md §10) -----------------------------------------
 DEFAULT_LIMITS = dict(time_limit_s=600.0, speed_cap_mps=0.15)
 DEFAULT_BOX = (-3.0, -3.0, 3.0, 3.0)
@@ -306,7 +370,8 @@ class FakeMapper:
     def __init__(self, bus: robo_bus.Bus, description: Any, *, speed: float = 1.0, pose_lost: bool = False,
                  map_unverified: bool = False, has_map_store: bool = True, image_base: str = "",
                  wait_s: float = 2.0, stop_ids: tuple[int, ...] = (), restart_s: float = 0.0,
-                 home_seen: bool = True, home_blocked: bool = False) -> None:
+                 home_seen: bool = True, home_blocked: bool = False, home_map: bool = True,
+                 trail_period_s: float = 10.0) -> None:
         import queue
         import threading
 
@@ -334,6 +399,18 @@ class FakeMapper:
         self._threading = threading
         self._stop_evt = threading.Event()
         self._thread = threading.Thread(target=self._run, name="fake-mapper", daemon=True)
+        # the map's origin is the home marker (`home_map`), the home fixes applied to it, and the path driven (MapTrail)
+        self.home_map = home_map
+        self.home_fixes = 0
+        self.home_fix_shift_m = 0.0
+        self._home_fix_t = 0.0
+        self.home_stage: tuple[float, float] | None = None       # a go-home run's staging spot, while approach or search
+        self.trail = FakeTrail()
+        self._mirror = slam.MapMirror()                           # the map as published so far: what a query on the tiles gets
+        self._mirror_lock = threading.Lock()
+        self.trail_period_s = trail_period_s                      # at most one MapTrail this often (real seconds)
+        self._trail_published = (-1, "")                          # (revision, map id) last sent
+        self._trail_next_t = 0.0
         self._maps = 1
         self._reset_world(MAP_ID)
         self.state = pb.EXPLORE_IDLE
@@ -380,6 +457,9 @@ class FakeMapper:
         self._director_heard = False
         self._cand_tries: dict[int, list[int]] = {}
         self._choice_status: tuple[int, str, int, int] = (pb.CHOICE_SOURCE_UNSPECIFIED, "", 0, 0)
+        # a console that joins late asks for the path so far, as it asks for the tiles
+        bus.serve(robo_bus.map_tiles_key(self.robot), self._whole_map, pb.MapRequest)
+        bus.serve(robo_bus.map_trail_key(self.robot), lambda _req: self.trail.message(self.map_id), pb.MapRequest)
         bus.subscribe(robo_bus.map_command_key(self.robot), self._on_command, pb.MapCommand)
         bus.subscribe(robo_bus.map_choice_key(self.robot), lambda _k, m: self._inbox_choices.put((m, time.monotonic())),
                       pb.ExploreChoice)
@@ -389,6 +469,10 @@ class FakeMapper:
         self.slam = FakeSlam(robot=self.robot, map_id=map_id, image_base=self.image_base)
         self.map_id = map_id
         self.map_revision = 0
+        self.trail.clear()                          # a new or loaded map has no path yet
+        with self._mirror_lock:
+            self._mirror = slam.MapMirror()
+        self.home_fixes, self.home_fix_shift_m = 0, 0.0
         self._off_tiles = set()
         self.legs = FakeSlam(robot=self.robot).route()
         self.script = self.slam.messages(self.legs[-1].t1 + 2.0, self.T0_NS)   # (key, message, t_ns) from T0_NS
@@ -430,6 +514,7 @@ class FakeMapper:
             while not self.commands.empty():
                 self._handle(self.commands.get_nowait(), now)
             self._step(now, dt)
+            self._publish_trail(now)
             self._publish_status(now)
 
     # -- commands ------------------------------------------------------------------------------------
@@ -719,8 +804,11 @@ class FakeMapper:
         the way). No way known: the run ends at once, BLOCKED."""
         p = self._last_pose.map_pose
         self.phase, self._phase_t0 = "homing", now
-        self._home = {"from": (p.x_m, p.y_m, p.yaw_rad), "t": 0.0, "parked": False,
-                      "dist": math.hypot(p.x_m, p.y_m), "pose_t": 0.0}
+        d = math.hypot(p.x_m, p.y_m)
+        ux, uy = (p.x_m / d, p.y_m / d) if d > 0.05 else (-1.0, 0.0)
+        self.home_stage = (HOME_STAGE_M * ux, HOME_STAGE_M * uy)       # the spot the marker is looked for from, on the robot's side
+        self._home = {"from": (p.x_m, p.y_m, p.yaw_rad), "t": 0.0, "parked": False, "fixed": False,
+                      "dist": math.hypot(p.x_m - self.home_stage[0], p.y_m - self.home_stage[1]), "pose_t": 0.0}
         self.home_phase = "approach"
         self.activity = pb.ACTIVITY_PLANNING
         if self.home_blocked:
@@ -734,16 +822,21 @@ class FakeMapper:
         approach_s = max(0.5, h["dist"] / SPEED_MPS)
         t = h["t"]
         x0, y0, yaw0 = h["from"]
+        sx, sy = self.home_stage or (0.0, 0.0)
         if t < approach_s:
             f = t / approach_s
             self.home_phase, self.activity = "approach", pb.ACTIVITY_DRIVING
-            pose = (x0 * (1 - f), y0 * (1 - f), yaw0 * (1 - f))
+            pose = (x0 + (sx - x0) * f, y0 + (sy - y0) * f, yaw0 * (1 - f))       # to the staging spot
         elif t < approach_s + self.HOME_SEARCH_S:
             self.home_phase, self.activity = "search", pb.ACTIVITY_SWEEPING
-            pose = (0.0, 0.0, 0.0)
+            pose = (sx, sy, 0.0)
         elif t < approach_s + self.HOME_SEARCH_S + self.HOME_FINAL_S:
+            if not h["fixed"] and self.home_seen:                 # the marker was found: a home fix moves the pose a little
+                h["fixed"] = True
+                self.apply_home_fix(0.12)
+            f = min(1.0, (t - approach_s - self.HOME_SEARCH_S) / (0.7 * self.HOME_FINAL_S))     # on the marker, then still
             self.home_phase, self.activity = "final", pb.ACTIVITY_DRIVING
-            pose = (0.0, 0.0, 0.0)
+            pose = (sx * (1 - f), sy * (1 - f), 0.0)              # the last leg onto the marker
         else:
             self.home_seen_now = self.home_seen
             self.home_park_error_m = 0.05 if self.home_seen else 0.35
@@ -778,8 +871,33 @@ class FakeMapper:
             self._next_pose_t = now + 1 / slam.POSE_HZ
             msg = pb.PoseEstimate()
             msg.CopyFrom(self._last_pose)
+            self._trail_add(msg)
             self.bus.publish(robo_bus.pose_key(self.robot), msg)
             self.published_pose += 1
+
+    # -- the path driven and the home fix (MapTrail, MapStatus.home_*) -----------------------------------
+    def _trail_add(self, pose: pb.PoseEstimate) -> None:
+        """Every pose the mapper publishes goes into the trail; the pose is never added while it is LOST."""
+        if pose.state != pb.POSE_LOST and "LOST" not in pose.flags:
+            self.trail.add(pose.map_pose.x_m, pose.map_pose.y_m, pose.map_pose.yaw_rad, pose.stamp_ns)
+
+    def apply_home_fix(self, shift_m: float, now: float | None = None) -> None:
+        """A home fix has been applied to the map's frame: the pose jumped by `shift_m`, so the trail breaks (never drawn as a drive)."""
+        self.home_fixes += 1
+        self.home_fix_shift_m = shift_m
+        self._home_fix_t = time.monotonic() if now is None else now
+        self.trail.break_segment()
+
+    def _publish_trail(self, now: float) -> None:
+        """MapTrail when the trail changed (or the map did), at most every `trail_period_s`."""
+        if now < self._trail_next_t:
+            return
+        key = (self.trail.revision, self.map_id)
+        if key == self._trail_published or not self.trail.points():
+            return
+        self._trail_next_t = now + self.trail_period_s
+        self._trail_published = key
+        self.bus.publish(robo_bus.map_trail_key(self.robot), self.trail.message(self.map_id))
 
     def _drive(self, now: float) -> None:
         c = self.controller
@@ -878,6 +996,7 @@ class FakeMapper:
                 msg.CopyFrom(self._last_pose)
                 msg.header.Clear()
                 msg.forward_mps = 0.0
+                self._trail_add(msg)
                 self.bus.publish(robo_bus.pose_key(self.robot), msg)
                 self.published_pose += 1
             return
@@ -890,9 +1009,12 @@ class FakeMapper:
             self.bus.publish(key, out)
             if isinstance(msg, pb.MapTiles):
                 self.map_revision = max(self.map_revision, msg.revision)
+                with self._mirror_lock:
+                    self._mirror.apply(out)
             if isinstance(msg, pb.PoseEstimate):
                 self._last_pose = msg
                 self.published_pose += 1
+                self._trail_add(msg)
 
     def _publish_off_limits(self) -> None:
         """The off_limits layer's tiles that changed: those the rectangles cover, and those that held some before."""
@@ -913,7 +1035,18 @@ class FakeMapper:
             return
         tiles = [(tx, ty, "off_limits", v) for (tx, ty), v in sorted(cells.items())]
         for m in slam.tile_messages(self.map_id, self.map_revision, self.map_revision, tiles, [spec]):
+            with self._mirror_lock:
+                self._mirror.apply(m)
             self.bus.publish(robo_bus.map_tiles_key(self.robot), m)
+
+    def _whole_map(self, _req: pb.MapRequest) -> list[pb.MapTiles]:
+        """The answer to a query on map/tiles: the map as published so far, as full messages (a console that joins mid-run)."""
+        with self._mirror_lock:
+            mirror = self._mirror
+            if mirror.revision == 0 or not mirror.tiles or mirror.map_id != self.map_id:
+                return []
+            tiles = [(tx, ty, layer, cells.copy()) for (layer, tx, ty), cells in mirror.tiles.items()]
+            return slam.tile_messages(mirror.map_id, mirror.revision, 0, tiles, list(mirror.specs.values()), full=True)
 
     def _publish_status(self, now: float, force: bool = False) -> None:
         known, left = self._frontiers()
@@ -930,8 +1063,13 @@ class FakeMapper:
             last_choice_reason=self._choice_status[1], last_choice_decision_id=self._choice_status[2],
             last_choice_candidate_id=self._choice_status[3], home_phase=self.home_phase,
             home_park_error_m=self.home_park_error_m if self.home_phase == "parked" else 0.0,
-            home_seen=self.home_seen_now and self.home_phase == "parked", map_unverified=self.map_unverified)
-        key = (st.map_id, st.map_name, st.saved_revision, st.explore_state, st.activity, st.end_reason, st.end_text,
+            home_seen=self.home_seen_now and self.home_phase == "parked", map_unverified=self.map_unverified,
+            home_map=self.home_map, home_fixes=self.home_fixes,
+            home_fix_age_s=round(now - self._home_fix_t, 1) if self.home_fixes else 0.0,
+            home_fix_shift_m=self.home_fix_shift_m if self.home_fixes else 0.0)
+        if self.home_stage is not None and self.home_phase in ("approach", "search"):
+            st.home_stage_x_m, st.home_stage_y_m, st.home_stage_valid = self.home_stage[0], self.home_stage[1], True
+        key = (self.home_map, self.home_fixes, st.home_stage_valid,st.map_id, st.map_name, st.saved_revision, st.explore_state, st.activity, st.end_reason, st.end_text,
                st.frontiers_left, st.reply_to, tuple(self.off_limits), tuple(st.saved_maps), self._choice_status,
                st.home_phase, st.map_unverified)
         period = 1.0 if self.state == pb.EXPLORE_EXPLORING else 2.0

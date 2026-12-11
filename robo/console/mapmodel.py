@@ -44,6 +44,9 @@ class TrailSegment:
     """One unbroken stretch of the path driven, map frame; `hand` was driven by hand (no run), not on a run's legs."""
     points: list[tuple[float, float]] = field(default_factory=list)
     hand: bool = False
+    # When each point was heard, the pose message's stamp_ns (UTC), parallel to `points`; 0 where not known (a point that came
+    # from a MapTrail, a trail set by hand). Only a MapTrail's merge reads them: what this console heard after its last point.
+    times: list[int] = field(default_factory=list)
 
 
 def project(kf: pb.Keyframe, x: float, y: float, z: float = 0.0) -> tuple[float, float] | None:
@@ -171,7 +174,10 @@ class MapModel:
         self.objects_revision = -1
         self.keyframes: dict[int, pb.Keyframe] = {}
         self.pose: pb.PoseEstimate | None = None
-        self.trail: list[TrailSegment] = []           # the path driven, from the pose messages heard (a late joiner has none before)
+        self.trail: list[TrailSegment] = []           # the path driven: the rover's MapTrail, then the pose messages heard since
+        self.trail_stamp_ns = 0                       # the last_stamp_ns of the MapTrail it was built on (0: none heard)
+        self.trail_revision = 0
+        self.trail_spacing_m = 0.0
         self._trail_kept: tuple[float, float, float] | None = None     # the last point kept: x, y, yaw
         self._trail_prev: tuple[float, float] | None = None            # the last pose message's place
         self.hand_driven = False
@@ -191,7 +197,8 @@ class MapModel:
         """True when the pose belongs to a new map (the whole picture is to be redrawn)."""
         switched = bool(msg.map_id) and self._enter(msg.map_id)
         self.pose = msg
-        self._extend_trail(msg.map_pose.x_m, msg.map_pose.y_m, msg.map_pose.yaw_rad)
+        self._extend_trail(msg.map_pose.x_m, msg.map_pose.y_m, msg.map_pose.yaw_rad,
+                           msg.stamp_ns if msg.stamp_clock == pb.TIME_BASE_UTC else 0)
         return switched
 
     # -- the path driven ----------------------------------------------------------------------------------
@@ -201,9 +208,10 @@ class MapModel:
         if hand != self.hand_driven:
             self.hand_driven = hand
             if self.trail and self.trail[-1].points:
-                self.trail.append(TrailSegment([self.trail[-1].points[-1]], hand))
+                last = self.trail[-1]
+                self.trail.append(TrailSegment([last.points[-1]], hand, [last.times[-1] if last.times else 0]))
 
-    def _extend_trail(self, x: float, y: float, yaw: float) -> None:
+    def _extend_trail(self, x: float, y: float, yaw: float, t_ns: int = 0) -> None:
         prev, self._trail_prev = self._trail_prev, (x, y)
         if prev is not None and math.hypot(x - prev[0], y - prev[1]) > TRAIL_JUMP_M:
             self._trail_kept = None                          # a home fix, a loaded map: the line breaks, it does not cross
@@ -215,6 +223,7 @@ class MapModel:
         if k is None or math.hypot(x - k[0], y - k[1]) >= TRAIL_STEP_M or abs(_wrap(yaw - k[2])) >= TRAIL_STEP_RAD:
             if k is None or (x, y) != (k[0], k[1]):
                 seg.points.append((x, y))
+                seg.times.append(t_ns)
             self._trail_kept = (x, y, yaw)
             self._trim_trail()
 
@@ -223,6 +232,7 @@ class MapModel:
         while total > TRAIL_MAX_POINTS and self.trail:
             drop = min(total - TRAIL_MAX_POINTS, len(self.trail[0].points))
             del self.trail[0].points[:drop]
+            del self.trail[0].times[:drop]
             total -= drop
             if not self.trail[0].points and len(self.trail) > 1:
                 self.trail.pop(0)
@@ -231,10 +241,59 @@ class MapModel:
         """A trajectory the mapper published with the map (`(hand, points)` for each unbroken stretch): it replaces what this
         console heard itself, and live poses go on from its end. For a console that joined mid-run, or reopens a saved map
         (no such message exists yet: the follow-up docs/console.md describes)."""
-        self.trail = [TrailSegment(list(p), bool(h)) for h, p in segments if p]
+        self.trail = [TrailSegment(list(p), bool(h), [0] * len(p)) for h, p in segments if p]
         last = self.trail[-1].points[-1] if self.trail else None
         self._trail_kept = None if last is None else (last[0], last[1], self.pose.map_pose.yaw_rad if self.pose else 0.0)
         self._trim_trail()
+
+    def apply_trail(self, msg: pb.MapTrail) -> bool:
+        """The rover's own thinned path of this map (docs/interfaces.md section 9, `MapTrail`): it replaces what this console
+        drew up to the trail's last point, and the poses this console heard after that time stay, drawn on from the trail's end,
+        so a console opened mid-run (or one that missed poses) shows the whole history and then keeps drawing live. A segment
+        start breaks the line; a stretch driven by hand keeps its own style. True when the trail changed.
+
+        Not taken: a trail of another map than the one held (the pose and the tiles say which map is the robot's), and one that
+        ends earlier than the trail already held (a reply that arrived after a newer message)."""
+        if not msg.x_mm or len(msg.y_mm) != len(msg.x_mm):
+            return False
+        if self.map_id and msg.map_id and msg.map_id != self.map_id:
+            return False
+        if msg.map_id and not self.map_id:
+            self._enter(msg.map_id)
+        if self.trail_stamp_ns and msg.last_stamp_ns and msg.last_stamp_ns < self.trail_stamp_ns:
+            return False
+        flags = list(msg.flags) + [0] * (len(msg.x_mm) - len(msg.flags))
+        segs: list[TrailSegment] = []
+        for x_mm, y_mm, f in zip(msg.x_mm, msg.y_mm, flags):
+            pt, hand = (x_mm / 1000.0, y_mm / 1000.0), bool(f & pb.TRAIL_BY_HAND)
+            if not segs or f & pb.TRAIL_SEGMENT_START:
+                segs.append(TrailSegment([pt], hand, [0]))
+            elif segs[-1].hand != hand:                  # the driver changed: the line goes on, in the new style
+                segs.append(TrailSegment([segs[-1].points[-1], pt], hand, [0, 0]))
+            else:
+                segs[-1].points.append(pt)
+                segs[-1].times.append(0)
+        # What this console heard itself after the trail's last point stays (only when the clocks are the same, UTC).
+        cut = msg.last_stamp_ns if msg.stamp_clock == pb.TIME_BASE_UTC and msg.last_stamp_ns else None
+        for own in self.trail if cut is not None else []:
+            newer = [(p, t) for p, t in zip(own.points, own.times) if t > cut]
+            if not newer:
+                continue
+            began_before = own.times[0] <= cut          # a stretch that was going on when the trail ended continues it
+            if began_before and segs and segs[-1].hand == own.hand:
+                segs[-1].points.extend(p for p, _ in newer)
+                segs[-1].times.extend(t for _, t in newer)
+            elif began_before and segs:
+                segs.append(TrailSegment([segs[-1].points[-1]] + [p for p, _ in newer], own.hand,
+                                         [0] + [t for _, t in newer]))
+            else:
+                segs.append(TrailSegment([p for p, _ in newer], own.hand, [t for _, t in newer]))
+        self.trail = segs
+        self.trail_stamp_ns, self.trail_revision, self.trail_spacing_m = msg.last_stamp_ns, msg.revision, msg.spacing_m
+        last = segs[-1].points[-1]
+        self._trail_kept = (last[0], last[1], self.pose.map_pose.yaw_rad if self.pose else 0.0)
+        self._trim_trail()
+        return True
 
     def trail_points(self) -> int:
         return sum(len(s.points) for s in self.trail)

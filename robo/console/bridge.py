@@ -32,6 +32,7 @@ class BusBridge(QObject):
     map_keyframe = pyqtSignal(object)
     map_objects = pyqtSignal(object)
     map_status = pyqtSignal(object)
+    map_trail = pyqtSignal(object)           # the robot's own path history (MapTrail), pushed or answered
     director_state = pyqtSignal(object)
     map_candidates = pyqtSignal(object)      # the frontiers the mapper offers before a choice (the Map tab draws them)
     map_choice = pyqtSignal(object)          # the director's answer to one
@@ -43,6 +44,7 @@ class BusBridge(QObject):
         self._closed = False
         self._bus, self._robot_id = bus, robot_id
         self._fetching = False
+        self._fetching_trail = False
         signals = {"state": self.state, "info": self.info, "event": self.event, "control/state": self.control,
                    "control/request": self.request, "cmd/stop": self.stop}
         for topic in ROBOT_TOPICS:
@@ -53,6 +55,7 @@ class BusBridge(QObject):
                                            self.map_objects)):
             bus.subscribe(busmod.robot_key(robot_id, topic), self._forward(sig))
         bus.subscribe(busmod.map_status_key(robot_id), self._forward(self.map_status))
+        bus.subscribe(busmod.map_trail_key(robot_id), self._forward(self.map_trail))
         bus.subscribe(busmod.map_director_key(robot_id), self._forward(self.director_state))   # the explore director's view
         bus.subscribe(busmod.map_candidates_key(robot_id), self._forward(self.map_candidates))
         bus.subscribe(busmod.map_choice_key(robot_id), self._forward(self.map_choice))
@@ -98,6 +101,26 @@ class BusBridge(QObject):
                 self._fetching = False
 
         threading.Thread(target=run, name="map-fetch", daemon=True).start()
+        return True
+
+    def fetch_trail(self) -> bool:
+        """Ask the robot for its path history (a query on map/trail); the reply comes back through `map_trail`. On a thread of
+        its own, one at a time; False when one is already out. No answer is not an error: the next push settles it."""
+        if self._closed or self._fetching_trail:
+            return False
+        self._fetching_trail = True
+
+        def run() -> None:
+            try:
+                key = busmod.map_trail_key(self._robot_id)
+                for msg in self._bus.request_all(key, pb.MapRequest(), pb.MapTrail, FETCH_TIMEOUT_S):
+                    self._forward(self.map_trail)(key, msg)
+            except Exception:
+                pass
+            finally:
+                self._fetching_trail = False
+
+        threading.Thread(target=run, name="trail-fetch", daemon=True).start()
         return True
 
     def close(self) -> None:

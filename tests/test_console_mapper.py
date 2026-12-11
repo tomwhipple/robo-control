@@ -34,7 +34,8 @@ def _full_status() -> pb.MapStatus:
         reply_accepted=True, reply_refusal=pb.REFUSAL_CONTROL_HELD, reply_text="control is held by tom",
         director=pb.DIRECTOR_EXTERNAL, last_choice_source=pb.CHOICE_ONBOARD_LATE, last_choice_reason="no choice came within wait_s",
         last_choice_decision_id=7, last_choice_candidate_id=3, home_phase="parked", home_park_error_m=0.07, home_seen=True,
-        map_unverified=True, home_map=True, home_fixes=2, home_fix_age_s=31.5, home_fix_shift_m=0.12)
+        map_unverified=True, home_map=True, home_fixes=2, home_fix_age_s=31.5, home_fix_shift_m=0.12,
+        home_stage_x_m=0.6, home_stage_y_m=-0.6, home_stage_valid=True)
 
 
 def test_keys_types_and_delivery(monkeypatch):
@@ -71,7 +72,13 @@ def test_nothing_that_existed_changed():
                  "ChoiceSource"):
         assert pb.DESCRIPTOR.enum_types_by_name[enum].values[0].number == 0
     numbers = [f.number for f in pb.MapStatus.DESCRIPTOR.fields]
-    assert numbers == sorted(numbers) == list(range(1, 35))          # 22 to 26: the explore director (#122); 27 to 29: go home (#149); 30: unverified (#46); 31 to 34: home map and fixes (#124)
+    assert numbers == sorted(numbers) == list(range(1, 38))          # 22 to 26: the explore director (#122); 27 to 29: go home (#149); 30: unverified (#46); 31 to 34: home map and fixes (#124); 35 to 37: the go-home staging pose (#148)
+    ms = pb.MapStatus.DESCRIPTOR.fields_by_name
+    assert {k: ms[k].number for k in ("home_map", "home_fixes", "home_fix_age_s", "home_fix_shift_m", "home_stage_x_m",
+                                      "home_stage_y_m", "home_stage_valid")} == \
+        {"home_map": 31, "home_fixes": 32, "home_fix_age_s": 33, "home_fix_shift_m": 34, "home_stage_x_m": 35,
+         "home_stage_y_m": 36, "home_stage_valid": 37}
+    assert pb.ExploreCandidates.DESCRIPTOR.fields_by_name["for_information"].number == 10     # untouched (rover-bot#148)
     assert [f.number for f in pb.ExploreLimits.DESCRIPTOR.fields] == list(range(1, 9))   # 8: director
     # Off limits and loading (#98) only added: the earlier commands, refusals and fields are where they were.
     assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 9))     # 8: at_home (rover-bot#46)
