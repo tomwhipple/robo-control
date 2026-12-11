@@ -13,6 +13,7 @@
 ## PYTEST_WORKERS=n  pytest-xdist workers for pytest, console-test, launch-test (default one per CPU nproc says, 4 to 16; 0 = one process)
 ## WANDER_PLOTS=dir wander-test: keep a PNG of each simulated path there
 ## PREPUSH_SERIAL=1  prepush: run the gates one at a time, not side by side
+## PREPUSH_ALL=1     prepush: run every gate even when the diff is documents alone (tools/gate_plan.py)
 ## MODEL=name PROMPT="..." BASE_URL=url  agent-chat: the model, what it should do, its OpenAI-compatible endpoint (default Ollama here)
 ## APPS=dir    install, uninstall on macOS: where the app goes (default /Applications)
 ## PY=path      the Python interpreter (default: the main checkout's .venv)
