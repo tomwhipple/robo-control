@@ -322,9 +322,16 @@ def test_manifest_records_each_hosts_clock(net, tmp_path):
 def test_session_state_at_1hz(net, tmp_path):
     rec = make_recorder(net, tmp_path, idle_s=30)
     n0 = len(net.states)
-    time.sleep(1.0)
+
+    def wait_for(cond, what, limit=60.0):       # conditions, not sleeps: a starved machine delays the 1 Hz states
+        end = time.time() + limit
+        while not cond():
+            assert time.time() < end, what
+            time.sleep(0.05)
+
+    wait_for(lambda: len(net.states) > n0, "no SessionState before the stop")
     net.send(net.key("r1", "cmd/stop"), pb.Stop(sender_id="c"))
-    time.sleep(3.2)
+    wait_for(lambda: len(net.states) >= n0 + 3 and net.states[-1].recording, "no recording SessionState after the stop")
     rec.stop()
     got = net.states[n0:]
     times = [s.header.source_time_ns / 1e9 for s in got]
