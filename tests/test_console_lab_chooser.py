@@ -80,7 +80,7 @@ class LabServer:
         args = [a for rid, repo in robots.items() for a in ("--robot", f"{rid}={repo}")]
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "robo.labsim.service", *args, "--max", str(max_running), "--loopback",
-             "--no-build", "--no-logger", "--run-root", str(run_root), "--start-timeout", "60"],
+             "--no-build", "--no-logger", "--core", "--run-root", str(run_root), "--start-timeout", "60"],
             env=env, cwd=launch.CHECKOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.lines: list[str] = []
         threading.Thread(target=lambda: self.lines.extend(self.proc.stdout), daemon=True).start()

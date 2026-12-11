@@ -72,7 +72,7 @@ class Lab:
         self.run_root.mkdir()
         self.proc = procs.popen(
             [sys.executable, "-m", "robo.labsim.service", "--robot", f"rover={repo}", "--loopback", "--no-build",
-             "--no-logger", "--run-root", str(self.run_root), "--start-timeout", "60", *args],
+             "--no-logger", "--core", "--run-root", str(self.run_root), "--start-timeout", "60", *args],
             env=env, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.lines: list[str] = []
         threading.Thread(target=lambda: self.lines.extend(self.proc.stdout), daemon=True).start()

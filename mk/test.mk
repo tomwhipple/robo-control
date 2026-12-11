@@ -1,5 +1,5 @@
 ##@ Tests: prepush runs host, pytest, wander-test and playback-test side by side; each runs alone
-.PHONY: test pytest host console-test robots-test launch-test wander-test playback-test prepush rover-built biped-built common-rules hooks
+.PHONY: test pytest host console-test robots-test launch-test wander-test playback-test parity-test prepush rover-built biped-built common-rules hooks
 
 # pytest-xdist workers: a capped count, never `-n auto`. PYTEST_WORKERS=0 runs one process.
 # --dist loadgroup keeps each @pytest.mark.xdist_group on one worker. A venv without
@@ -48,7 +48,7 @@ test: host pytest ## every test in this repo: host, then pytest (the robots' own
 PYTEST_ARGS ?= tests
 
 pytest: proto ## the Python tests (tests/) but the slow wander_sim ones: bus, controller and console rules on the wire, logger, crash reporting, launch; PYTEST_WORKERS=<n> sets the xdist workers (default 8, 0 = one process); PYTEST_ARGS="<files> -k <expr>" a subset
-	$(call run_pytest,$(ROVER_LOCK),-m 'not wander_sim and not playback_sim' $(PYTEST_ARGS))
+	$(call run_pytest,$(ROVER_LOCK),-m 'not wander_sim and not playback_sim and not sim_parity' $(PYTEST_ARGS))
 
 host: core ## core/'s C++ tests, under ASan/UBSan
 	ctest --test-dir $(CORE_BUILD) --output-on-failure
@@ -76,6 +76,11 @@ playback-test: proto ## a driven session replayed into a fresh rover twin reprod
 	@echo "$(PY) -m pytest -q -s -m playback_sim tests/test_playback_sim.py"; \
 	$(ROVER_LOCK) $(PY) -m pytest -q -s -m playback_sim tests/test_playback_sim.py
 
+# A new rover simulator from the lab service, with its camera and mapper, driven by a gamepad's Intents (robo-control#153).
+parity-test: proto ## a new rover simulator is driven, seen and mapped like the real one: square, camera frames, map, Explore and Stop (needs the rover's recipe with its mapper)
+	@echo "$(PY) -m pytest -q -s -m sim_parity tests/test_sim_parity.py"; \
+	$(ROVER_LOCK) $(PY) -m pytest -q -s -m sim_parity tests/test_sim_parity.py
+
 # The rover side the gates run from (make robo-control into ROVER_BUILD): built once, alone, before them.
 rover-built: generated
 	$(PY) -m robo.robot_lock --repo $(ROVER_DIR) --robot rover --checkout $(CURDIR) --label $@ --build
@@ -88,8 +93,8 @@ biped-built: generated ## the biped's `make robo-control` into build/robots/bipe
 	elif ! $(PY) -m robo.robot_lock --repo $(BIPED_DIR) --robot biped --checkout $(CURDIR) --label $@ --build; then \
 	  echo "SKIP: $@: the biped's make robo-control failed in $(BIPED_DIR) (above); the biped's launch tests skip"; fi
 
-prepush: ## every gate before main moves: common-rules, generated and the robots' builds first, then host, pytest, wander-test and playback-test at the same time (PREPUSH_SERIAL=1: one at a time)
-	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "common-rules generated rover-built biped-built" host pytest wander-test playback-test
+prepush: ## every gate before main moves: common-rules, generated and the robots' builds first, then host, pytest, wander-test, playback-test and parity-test at the same time (PREPUSH_SERIAL=1: one at a time)
+	@ROBO_ROVER_BUILT=1 sh tools/prepush.sh "common-rules generated rover-built biped-built" host pytest wander-test playback-test parity-test
 
 common-rules: ## AGENTS.md's common rules are the ones all three robot repos share (tools/check_common_rules.sh)
 	@sh tools/check_common_rules.sh

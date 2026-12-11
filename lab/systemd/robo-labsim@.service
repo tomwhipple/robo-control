@@ -22,8 +22,10 @@ Environment=ROBO_ZENOH_LISTEN=tcp/[::]:7449
 EnvironmentFile=-%h/.config/robo-control/lab.env
 EnvironmentFile=-%h/.config/robo-control/labsim-%i.env
 ExecStartPre=/usr/bin/make -C @MAIN@ --no-print-directory proto
-# The twins do not render cameras: their MJPEG streams listen on the lab server's loopback only.
-ExecStart=@PY@ -m robo.labsim.service --max 3 --extra twin=--no-render
+# The twins render (on the CPU: Mesa llvmpipe) the mast camera, which the rover's mapper reads, and the overview camera while
+# a console watches it; their MJPEG streams listen on every interface, as the simulators' buses do. Each simulator costs about
+# what docs/lab-server.md ("Simulator service", Cost) says, which is what --max is set from.
+ExecStart=@PY@ -m robo.labsim.service --max 3
 Restart=always
 RestartSec=5
 # Every simulator is a child of the service, so these bound all of them together.

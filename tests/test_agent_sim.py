@@ -59,7 +59,7 @@ def stack(tmp_path):
     env = launch.stack_env(dict(clean, ROBO_NS=ns, ROBO_CONFIG_DIR=str(cfg), QT_QPA_PLATFORM="offscreen"))
     twin = "--start 0 0 0 --no-render"     # get_camera_frame is tested against an MJPEG source (test_agent.py)
     proc = procs.popen(
-        [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--no-console", "--no-build",
+        [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--core", "--no-console", "--no-build",
          "--bus-port", str(port), "--run-dir", str(tmp_path), "--extra", f"twin={twin}",
          "--extra", f"logger=--dir {sessions}"],
         env=env, cwd=launch.CHECKOUT, stdout=open(tmp_path / "launch.out", "w"), stderr=subprocess.STDOUT)

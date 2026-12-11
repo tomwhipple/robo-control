@@ -39,7 +39,7 @@ def stack(tmp_path, monkeypatch):
     ns = "t_launch_" + uuid.uuid4().hex[:8]
     env = dict(os.environ, ROBO_NS=ns, QT_QPA_PLATFORM="offscreen")
     proc = procs.popen(
-        [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--no-console", "--no-logger",
+        [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--core", "--no-console", "--no-logger",
          "--bus-port", str(port), "--run-dir", str(tmp_path), "--extra", "twin=--no-render"],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     monkeypatch.setenv("ROBO_NS", ns)
@@ -217,7 +217,7 @@ def test_new_simulator_from_the_dialog_then_a_second_console_on_it(qtbot, tmp_pa
 
     def dialog() -> nc.NewConnectionDialog:
         d = nc.NewConnectionDialog(None, spawner=spawner,
-                                   launcher_extra=["--no-logger", "--extra", "twin=--no-render",
+                                   launcher_extra=["--no-logger", "--core", "--extra", "twin=--no-render",
                                                    "--bus-port", str(free_port())])
         qtbot.addWidget(d)
         d.show()

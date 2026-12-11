@@ -85,6 +85,29 @@ def _listen_host_port(endpoint: str) -> tuple[str, str, str] | None:
     return m.group(1), m.group(2).strip("[]"), m.group(3)
 
 
+def reachable_url(url: str, connect: list[str]) -> str:
+    """A camera URL the adapter announced as seen from a window that reached the adapter at `connect`.
+
+    A simulator on another machine (the lab server's) announces its camera streams on loopback, which is its own
+    machine's; for a window that connected to the adapter's tcp endpoint at another host the same port is on that
+    host. A URL whose host is not loopback, and a window on the adapter's own machine, keep the URL."""
+    m = re.fullmatch(r"(https?://)(\[[^\]]*\]|[^:/?#]*)(.*)", url)
+    if not m or m.group(2).strip("[]") not in ("127.0.0.1", "localhost", "::1"):
+        return url
+    for endpoint in connect:
+        parts = _listen_host_port(endpoint)
+        if parts and parts[0] == "tcp":
+            host = parts[1]
+            try:
+                if ipaddress.ip_address(host).is_loopback or ipaddress.ip_address(host).is_unspecified:
+                    continue
+            except ValueError:
+                if host == "localhost":
+                    continue
+            return f"{m.group(1)}{f'[{host}]' if ':' in host else host}{m.group(3)}"
+    return url
+
+
 def local_ipv4_addresses() -> list[str]:
     """This machine's primary non-loopback IPv4 address (the standard library cannot list interfaces)."""
     try:

@@ -59,5 +59,7 @@ def pytest_configure(config):
     config.pluginmanager.import_plugin("robo.testing.leakcheck")
     config.addinivalue_line("markers", "wander_sim: slow; the wander behaviour in the real simulated stack "
                                        "(make wander-test, which make prepush runs)")
+    config.addinivalue_line("markers", "sim_parity: slow; a new rover simulator from the lab service is driven, seen and mapped "
+                                       "(make parity-test, which make prepush runs)")
     config.addinivalue_line("markers", "playback_sim: slow; a driven session replayed in the real simulated stack "
                                        "(make playback-test, which make prepush runs)")

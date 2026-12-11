@@ -159,7 +159,7 @@ def run(start: tuple[float, float, float], duration: float, run_dir: Path, *, wa
     clean = {k: v for k, v in os.environ.items() if not k.startswith("ROBO_ZENOH_")}
     env = launch.stack_env(dict(clean, ROBO_NS=ns, ROBO_CONFIG_DIR=str(cfg), QT_QPA_PLATFORM="offscreen"))
     twin = ["--no-render", "--start", *(f"{v:g}" for v in start), *twin_args]
-    cmd = [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--no-console", "--no-logger",
+    cmd = [sys.executable, "-m", "robo.launch", "--robot", "rover", "--sim", "--core", "--no-console", "--no-logger",
            "--bus-port", str(port), "--run-dir", str(run_dir), "--extra", "twin=" + " ".join(twin)]
     if not build:
         cmd.append("--no-build")
