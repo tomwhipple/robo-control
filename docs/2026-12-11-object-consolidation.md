@@ -85,10 +85,10 @@ The unsure pairs (U): 1 of 22 merged by the shipped weights (map 204438).
 ## The judge (a second opinion from a local vision model)
 
 One request at a time, local models, all 57 S and 83 D pairs (crops only; the "context" variant also shows the whole
-keyframes). **Correction.** The first measurement used an `answer_logit` that overwrote the probability of ` true` by
-that of `true` (two tokens for one word) and so gave log-odds that were anti-correlated with the model's own answer; the
-AUCs first reported (0.67 and below chance) were void. The answer itself (the boolean) was right all along, and is the
-accuracy below. After the fix only the labeller's own model was re-measured:
+keyframes). **Correction, one line:** `answer_logit` overwrote the probability of ` true` with that of `true` (two tokens
+for one word), so every log-odds first reported (AUC 0.67 and below chance) were void; the yes/no answers were right, and
+are the accuracy columns. Re-measured with the fix (`tests/test_labeller_judge.py` pins it): qwen3.5 crops and qwen3-vl:8b
+crops; the others are not re-measured.
 
 | model, input | yes on S | no on D | accuracy | AUC (corrected) | median s per pair |
 |---|---|---|---|---|---|
@@ -96,13 +96,15 @@ accuracy below. After the fix only the labeller's own model was re-measured:
 | qwen3.5:ctx96k, context | 0.77 | 0.64 | 0.69 | not re-measured | 0.83 |
 | qwen3-vl:4b, crops | 0.79 | 0.61 | 0.69 | not re-measured | 1.05 |
 | qwen3-vl:4b, context | 0.70 | 0.75 | 0.73 | not re-measured | 1.91 |
-| qwen3-vl:8b, crops | 0.77 | 0.71 | 0.74 | not re-measured | 1.44 |
+| qwen3-vl:8b, crops | 0.77 | 0.71 | 0.74 | **0.81** | 1.42 |
 
 The corrected AUC of 0.83 is the best single score on the fixture (inliers 0.78, colour agreement 0.80). Added to the
 calibrator (leave-one-map-out, three tuned maps, `vlm` weight +1.4): at p 0.7, missed 14/39 and false 3/63, against 17/39
 and 2/63 without it; at 0.5, 12/39 and 5/63 against 14/39 and 4/63. A modest gain at the cost of a model call per
 borderline pair (0.6 s, on the GPU the labeller shares). The judge is not wired into the service (the `Store` takes a
-`judge` and a per-pass budget; `Labeller` does not make one): that is a decision, not an oversight.
+`judge` and a per-pass budget; `Labeller` does not make one): that is a decision, not an oversight. Whether and how it is wired waits for the embedding
+measurement on this fixture; the calibrator is then fitted once over geometry, inliers, colour, the embedding cues and
+the judge, and the judge wired only if it still earns its place at 0.63 s a pair.
 
 ## Cost
 
