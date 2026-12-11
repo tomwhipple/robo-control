@@ -43,7 +43,9 @@ def test_established_objects_get_names_and_the_rest_are_faint_dots(qtbot, run):
     assert "3 objects" in tab.info_text.text() and "shown of" not in tab.info_text.text()
     tab.objects_combo.setCurrentIndex(2)
     assert c.object_counts()[0] == 0 and not c.object_labels()
-    assert ESTABLISHED_CONFIDENCE > 0.5
+    assert ESTABLISHED_CONFIDENCE == 0.5               # the labeller's convention: >= 0.5 established, at most 0.4 tentative
+    give(tab, [obj(1, "edge", 0.0, 0.0, 1, conf=0.5), obj(2, "weak", 1.0, 0.0, 5, conf=0.4)])
+    assert [o.id for o in tab.model.objects.values() if c.established(o)] == [1]   # sightings do not matter, confidence does
 
 
 def test_the_choice_is_remembered_and_applied_at_start(qtbot, run):
@@ -91,7 +93,8 @@ def test_a_recorded_real_map_is_legible_at_the_standard_size(qtbot, run):
     c.centre = ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
     c.scale = min(c.width() * 0.8 / (max(xs) - min(xs)), c.height() * 0.8 / (max(ys) - min(ys)))
     shown, total = c.object_counts()
-    assert shown < total == len(objs)
+    assert shown <= total == len(objs)
+    assert shown == sum(o.confidence >= 0.5 for o in objs)
     labels = c.object_labels()
     assert 0 < len(labels) <= c.label_budget()
     SHOTS.mkdir(parents=True, exist_ok=True)
