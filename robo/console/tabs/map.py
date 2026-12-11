@@ -1439,13 +1439,13 @@ class MapTab(QWidget):
         self.instruction_edit.setMinimumWidth(120)
         self.instruction_edit.setClearButtonEnabled(True)
         self.set_goal_button = QPushButton("Set goal")
-        self.set_goal_button.clicked.connect(lambda _c=False: self._send_instruction(pb.INSTRUCTION_GOAL))
+        self.set_goal_button.clicked.connect(self._set_goal_clicked)
         self.add_hint_button = QPushButton("Add hint")
-        self.add_hint_button.clicked.connect(lambda _c=False: self._send_instruction(pb.INSTRUCTION_HINT))
+        self.add_hint_button.clicked.connect(self._add_hint_clicked)
         self.clear_goal_button = QPushButton("Clear")
         self.clear_goal_button.setToolTip("Drop the goal and the hints sent from a console (a goal from the director's file "
                                           "or argument applies again)")
-        self.clear_goal_button.clicked.connect(lambda _c=False: self._send_instruction(pb.INSTRUCTION_CLEAR))
+        self.clear_goal_button.clicked.connect(self._clear_goal_clicked)
         drow.addWidget(QLabel("director"))
         drow.addWidget(self.director_combo)
         drow.addSpacing(8)
@@ -1480,14 +1480,14 @@ class MapTab(QWidget):
         buttons.addWidget(self.mapper_note, 1)
         for w in (self.time_limit, self.speed_cap, self.box_edit, self.map_name, self.instruction_edit):
             w.setFocusPolicy(Qt.FocusPolicy.ClickFocus)       # keys drive the robot unless a field was clicked
-        self.instruction_edit.textChanged.connect(lambda _t: self._refresh_director())
+        self.instruction_edit.textChanged.connect(self._instruction_text_changed)
         self.instruction_edit.returnPressed.connect(self._enter_instruction)
         self._director_choice = pb.DIRECTOR_ONBOARD               # the free choice for the next Explore
         self.director_combo.currentIndexChanged.connect(self._director_picked)
-        self.box_edit.textChanged.connect(lambda _t: self._refresh_mapper())
-        self.map_name.textChanged.connect(lambda _t: self._refresh_mapper())
-        self.time_limit.valueChanged.connect(lambda _v: self._refresh_mapper())
-        self.speed_cap.valueChanged.connect(lambda _v: self._refresh_mapper())
+        self.box_edit.textChanged.connect(self._mapper_inputs_changed)
+        self.map_name.textChanged.connect(self._mapper_inputs_changed)
+        self.time_limit.valueChanged.connect(self._mapper_inputs_changed)
+        self.speed_cap.valueChanged.connect(self._mapper_inputs_changed)
         root.addWidget(mapper)
 
         view = QGroupBox("View")
@@ -1532,7 +1532,7 @@ class MapTab(QWidget):
         self.overlay_box.setChecked(True)
         self.overlay_box.setToolTip("draw over the inset where the robot thinks the floor ends and the line it will stop at")
         self.overlay_state = None
-        self.overlay_box.toggled.connect(lambda on: self.overlay_state is not None and self.overlay_state.set_enabled(on))
+        self.overlay_box.toggled.connect(self._overlay_toggled)
         cl.addWidget(self.overlay_box)
         vv.addLayout(cl)
         wl = QHBoxLayout()
@@ -1647,10 +1647,10 @@ class MapTab(QWidget):
         nav.setSpacing(4)
         self.frame_prev = QPushButton("Prev")
         self.frame_next = QPushButton("Next")
-        for b, d in ((self.frame_prev, -1), (self.frame_next, 1)):
+        for b, slot in ((self.frame_prev, self._previous_frame_clicked), (self.frame_next, self._next_frame_clicked)):
             b.setFixedWidth(64)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.clicked.connect(lambda _c=False, d=d: self._step_frame(d))
+            b.clicked.connect(slot)
         self.frame_caption = QLabel("")
         self.frame_caption.setStyleSheet(f"color:{theme.MUTED};")
         self.frame_caption.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -2455,6 +2455,36 @@ class MapTab(QWidget):
             bar.setValue(max(0, top - self.selected_text.sizeHint().height() // 2))
         except RuntimeError:         # the tab was closed first
             pass
+
+    # Slots for the tab's own widgets. They are bound methods and not lambdas that capture `self` on purpose: PyQt keeps a lambda
+    # alive on the sender, so a lambda over `self` connected to a child of `self` is a reference cycle, the tab then outlives
+    # its last name until the cyclic collector runs, and that can be in the middle of the tab's own paint (the canvas is
+    # deleted under paintEvent: RuntimeError, then a segmentation fault, in gates of 2026-12-11). A bound method of a QObject
+    # holds no reference to it. tests/test_console_map_lifetime.py checks that the tab is freed when its last name goes.
+    def _set_goal_clicked(self, _checked: bool = False) -> None:
+        self._send_instruction(pb.INSTRUCTION_GOAL)
+
+    def _add_hint_clicked(self, _checked: bool = False) -> None:
+        self._send_instruction(pb.INSTRUCTION_HINT)
+
+    def _clear_goal_clicked(self, _checked: bool = False) -> None:
+        self._send_instruction(pb.INSTRUCTION_CLEAR)
+
+    def _instruction_text_changed(self, _text: str = "") -> None:
+        self._refresh_director()
+
+    def _mapper_inputs_changed(self, _value: object = None) -> None:
+        self._refresh_mapper()
+
+    def _overlay_toggled(self, on: bool) -> None:
+        if self.overlay_state is not None:
+            self.overlay_state.set_enabled(on)
+
+    def _previous_frame_clicked(self, _checked: bool = False) -> None:
+        self._step_frame(-1)
+
+    def _next_frame_clicked(self, _checked: bool = False) -> None:
+        self._step_frame(1)
 
     def _step_frame(self, d: int) -> None:
         if self._frames:
