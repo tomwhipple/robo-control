@@ -44,6 +44,8 @@ class Ray:
     phi: float
     sigma_a: float            # sigma of the single-view range along the ray
     kf: int = 0
+    r_m: float = 0.0          # the single-view range placement gave (0: not known)
+    depth_m: float = 0.0      # the box's depth as placement assumed it
 
 
 def perp_sigma(r: float) -> float:
@@ -121,6 +123,53 @@ def triangulate(rays: list[Ray], x0: float, y0: float,
     if math.hypot(p[0] - x0, p[1] - y0) > max(TRI_CONSISTENCY_M, 3.0 * sigma0):
         return None
     return float(p[0]), float(p[1]), cov
+
+
+RANGE_SIGMA_BASE_M = 0.30     # measured single-view range error (docs/2026-12-11-object-consolidation.md): about 0.45 m
+RANGE_SIGMA_PER_M = 0.15      # at 1 m, 0.6 at 2 m, 0.75 at 3 m (one sigma), where placement's own sigma says 0.1 to 0.3
+RANGE_SIGMA_MIN_M = 0.10
+RANGE_SIGMA_SCALE = 2.0
+
+
+def range_sigma(r: float, raw_sigma: float, depth: float) -> float:
+    """The sigma of a single-view range as measured on real maps: placement's own sigma (scaled, with the box's
+    depth) or the measured law of the range, whichever is larger."""
+    return max(RANGE_SIGMA_MIN_M, math.hypot(RANGE_SIGMA_SCALE * raw_sigma, depth / 4.0),
+               RANGE_SIGMA_BASE_M + RANGE_SIGMA_PER_M * r)
+
+
+PAIR_DRIFT_M = 0.20           # the pose's drift between two stations as seen in object positions (perpendicular error
+                              # of single views against the triangulated point: median 0.06 to 0.14, p90 0.2 to 0.5)
+
+
+def ray_cov(ray: Ray) -> np.ndarray:
+    """The covariance of a ray's single-view point, along the measured range sigma and across the bearing's."""
+    sa = range_sigma(ray.r_m, ray.sigma_a, ray.depth_m)
+    return anisotropic_cov(ray.phi, sa, perp_sigma(ray.r_m)) + PAIR_DRIFT_M ** 2 * np.eye(2)
+
+
+def calibrated_fuse(rays: list[Ray]) -> tuple[np.ndarray, np.ndarray] | None:
+    """The information-form average of the rays' single-view points with the measured range sigma; None when no ray
+    knows its range."""
+    p = c = None
+    for r in rays:
+        if r.r_m <= 0:
+            continue
+        pt = np.array([r.ox + r.r_m * math.cos(r.phi), r.oy + r.r_m * math.sin(r.phi)])
+        cv = ray_cov(r)
+        p, c = (pt, cv) if p is None else fuse(p, c, pt, cv)
+    return None if p is None else (p, c)
+
+
+def residual_chi2(rays: list[Ray], x: float, y: float) -> float:
+    """Sum of the squared perpendicular distances of (x, y) to the rays' lines in units of their bearing sigma (with
+    the pose's drift), per degree of freedom (rays less two, at least one)."""
+    s = 0.0
+    for r in rays:
+        d = (x - r.ox) * -math.sin(r.phi) + (y - r.oy) * math.cos(r.phi)
+        rng = max(MIN_RANGE_FOR_WEIGHT_M, math.hypot(x - r.ox, y - r.oy))
+        s += d * d / (perp_sigma(rng) ** 2 + PAIR_DRIFT_M ** 2)
+    return s / max(1, len(rays) - 2)
 
 
 def thin_rays(rays: list[Ray], keep: int = MAX_RAYS) -> list[Ray]:

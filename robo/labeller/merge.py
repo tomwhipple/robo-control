@@ -59,7 +59,8 @@ from typing import Callable
 import numpy as np
 
 import robo_v1_pb2 as pb
-from robo.labeller import appearance, geometry
+from robo.labeller import appearance, geometry, pairscore
+from robo.labeller import judge as judge_mod
 
 GATE_MIN_M = 0.30
 GATE_SIGMAS = 2.5
@@ -81,7 +82,11 @@ FEATURE_REACH_M = 1.3         # two crops that match by features (15 or more inl
 MAX_SEPARATION_M = 1.5       # whatever the covariance says, two sightings further apart than this are two things
 MAX_CANDIDATES = 5            # appearance is compared with the nearest this many objects of a compatible name ...
 MAX_OTHER_NAMES = 2           # ... and this many of other names
-CONSOLIDATE_PAIRS = 60        # appearance comparisons of one consolidation pass, at most
+CONSOLIDATE_PAIRS = 60        # the legacy rule: appearance comparisons of one consolidation pass, at most
+CONSOLIDATE_NEW_PAIRS = 200   # pairs newly scored in one pass of the calibrated rule, at most (the rest wait)
+MERGE_P = 0.9           # a pair scored at or over this probability is one thing (fitted: docs/2026-12-11-...)
+JUDGE_BAND = (0.15, 0.5)      # pairs the scorers cannot settle (below MERGE_P, over this) go to the judge
+JUDGE_MAX_M = 1.2             # and only when they are this near (the model is never asked about things 3 m apart)
 
 RANGE_SIGMA_SCALE = 2.0       # the single-view range's sigma as placement states it is too small by this much, measured
                               # on map-20261210-222933 (docs/labeller.md, "Placement error, measured")
@@ -98,6 +103,7 @@ ESTABLISHED_MIN_CONF = 0.5
 DRIVEN_CLEAR_M = 0.20         # an object this near the line the robot drove is contradicted by the driving
 DRIVEN_MAX_STEP_M = 1.2       # two consecutive keyframe poses further apart than this are a jump, not a drive
 SNAP_STEP_M = 0.05
+MAX_OBS = 40
 
 ARTICLES = frozenset({"a", "an", "the"})
 SYNONYMS = {"carton": "box", "crate": "box", "tub": "bin", "bucket": "bin", "basket": "bin", "tote": "bin",
@@ -156,6 +162,9 @@ class Sighting:
     sigma_range_m: float = 0.0
     view: "appearance.View | None" = None
     station: int = -1             # the station the keyframe was taken at (-1: not known)
+    box: tuple | None = None      # the box in the keyframe's pixels (u1, v1, u2, v2), where the sender has it
+    bearing_a: float = 0.0        # the map bearings of the box's left and right columns (with `box`)
+    bearing_b: float = 0.0
 
 
 @dataclass
@@ -187,6 +196,8 @@ class Track:
     stations: set = field(default_factory=set)                # the stations (>= 0) of the keyframes that named it
     contradicted: bool = False                                # the driven line passes through it: not published
     use_stations: bool = False                                # the store has seen more than one station id
+    obs: list = field(default_factory=list)                   # Store._obs of the sightings (at most MAX_OBS)
+    rev: int = 0                                              # rises whenever the object changes (pair verdict cache)
 
     def __post_init__(self) -> None:
         if self.cov is None:
@@ -233,8 +244,19 @@ class Store:
     """The objects of one map."""
 
     def __init__(self, map_id: str = "", *,
-                 pair_check: "Callable[[appearance.View, appearance.View], bool | None] | None" = None) -> None:
+                 pair_check: "Callable[[appearance.View, appearance.View], bool | None] | None" = None,
+                 rule: str = "calibrated", calibrator: "pairscore.Calibrator | None" = None,
+                 judge: "judge_mod.SameItemJudge | None" = None, judge_per_pass: int = 0,
+                 merge_p: float | None = None) -> None:
         self.map_id = map_id
+        self.rule = rule                                   # "calibrated" (consolidation by scores) or "legacy"
+        self.calibrator = calibrator or pairscore.Calibrator()
+        self.judge = judge
+        self.judge_budget = judge_mod.Budget(judge_per_pass)
+        self.merge_p = MERGE_P if merge_p is None else merge_p
+        self.cannot_link: set[frozenset[int]] = set()      # pairs of ids that must stay two (an operator said so)
+        self._verdicts: dict[tuple[int, int], tuple[int, int, float, bool]] = {}   # (a, b) -> revs, p, undecided
+        self.last_pass: dict = {}
         self.tracks: dict[int, Track] = {}
         self._next = 1
         self.reconciled = 0       # sightings merged under a differently written, compatible name
@@ -506,6 +528,19 @@ class Store:
         t.views.append(v)
         t.views = appearance.keep_diverse(t.views, t.x_m, t.y_m)
 
+    @staticmethod
+    def _ray(s: Sighting) -> geometry.Ray:
+        return geometry.Ray(s.cam_x, s.cam_y, s.yaw_rad, max(SIGMA_FLOOR_M, s.sigma_range_m), s.keyframe_id,
+                            r_m=math.hypot(s.x_m - s.cam_x, s.y_m - s.cam_y), depth_m=s.depth_m)
+
+    @staticmethod
+    def _obs(s: Sighting) -> tuple:
+        """What the same-station rule needs of a sighting: (station, keyframe, bearing interval, box rows, box width,
+        camera x, camera y)."""
+        u1, v1, u2, v2 = s.box
+        lo, hi = sorted((s.bearing_a, s.bearing_b))
+        return (s.station, s.keyframe_id, lo, hi, v1, v2, u2 - u1, s.cam_x, s.cam_y)
+
     def _new(self, s: Sighting, words: tuple[str, ...]) -> Track:
         t = Track(id=self._next, x_m=s.x_m, y_m=s.y_m, sigma_m=max(SIGMA_FLOOR_M, s.sigma_m), width_m=s.width_m,
                   depth_m=s.depth_m, height_m=s.height_m, yaw_rad=s.yaw_rad, first_seen_ns=s.t_ns,
@@ -517,7 +552,8 @@ class Store:
             t.cov = self._sighting_cov(s)
             t.fused = (np.array([s.x_m, s.y_m]), t.cov.copy())
             t.sigma_m = max(SIGMA_FLOOR_M, geometry.sigma_of(t.cov))
-            t.rays = [geometry.Ray(s.cam_x, s.cam_y, s.yaw_rad, max(SIGMA_FLOOR_M, s.sigma_range_m), s.keyframe_id)]
+            t.rays = [self._ray(s)]
+            t.obs = [self._obs(s)] if s.box is not None else []
             if s.view is not None:
                 t.views = [s.view]
         self._next += 1
@@ -535,8 +571,9 @@ class Store:
         else:
             p, c = geometry.fuse(t.fused[0], t.fused[1], np.array([s.x_m, s.y_m]), self._sighting_cov(s))
             t.fused = (p, c)
-            t.rays = geometry.thin_rays(t.rays + [geometry.Ray(s.cam_x, s.cam_y, s.yaw_rad,
-                                                                max(SIGMA_FLOOR_M, s.sigma_range_m), s.keyframe_id)])
+            t.rays = geometry.thin_rays(t.rays + [self._ray(s)])
+            if s.box is not None:
+                t.obs = (t.obs + [self._obs(s)])[-MAX_OBS:]
             self._refit(t)
             self._take_view(t, s)
         t.kfs.add(s.keyframe_id)
@@ -559,6 +596,7 @@ class Store:
             t.keyframe_ids.append(s.keyframe_id)
             del t.keyframe_ids[:-MAX_KEYFRAME_IDS]
         t.dirty = True
+        t.rev += 1
 
     # -- consolidating what is there ---------------------------------------------------------------------
     def _pair_verdict(self, a: Track, b: Track) -> appearance.Verdict:
@@ -579,10 +617,118 @@ class Store:
                 return v
         return real[0] if real else appearance.Verdict(appearance.NO_CROP)
 
-    def consolidate(self, max_pairs: int = CONSOLIDATE_PAIRS) -> list[tuple[int, int]]:
-        """Merge pairs of existing objects that match by the rule for sightings (module docstring). The older id
-        survives; returns [(survivor, retired)]. Two objects named by one keyframe are never merged. At most
-        `max_pairs` pairs are compared by appearance in one pass (the nearest first)."""
+    def evidence(self, a: Track, b: Track) -> pairscore.PairEvidence:
+        """Everything the scorers need to know about a pair of objects (not the model's answer)."""
+        d2, dist, chi2 = pairscore.geometry_of(a, b, MAX_SEPARATION_M)
+        both = len(a.kfs & b.kfs)
+        return pairscore.PairEvidence(a, b, self._pair_verdict(a, b), compatible(a.name, b.name), d2, dist, chi2,
+                                      pairscore.stitch_count(a, b), both / max(1, min(len(a.kfs), len(b.kfs))))
+
+    # -- consolidating, the calibrated rule ----------------------------------------------------------------
+    def _candidate_pairs(self) -> list[tuple[float, Track, Track]]:
+        """Pairs of objects of compatible names less than MAX_SEPARATION_M apart (by their positions), found through a
+        grid of that cell size, nearest first: no all-pairs scan."""
+        cell = MAX_SEPARATION_M + 0.5
+        grid: dict[tuple[int, int], list[Track]] = collections.defaultdict(list)
+        for t in self.tracks.values():
+            grid[(math.floor(t.x_m / cell), math.floor(t.y_m / cell))].append(t)
+        out = []
+        for (cx, cy), here in grid.items():
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    there = grid.get((cx + dx, cy + dy))
+                    if not there:
+                        continue
+                    for a in here:
+                        for b in there:
+                            if a.id >= b.id or not compatible(a.name, b.name):
+                                continue
+                            if frozenset((a.id, b.id)) in self.cannot_link:
+                                continue
+                            d = math.hypot(a.x_m - b.x_m, a.y_m - b.y_m)
+                            if d <= MAX_SEPARATION_M + 0.3:
+                                out.append((d, a, b))
+        out.sort(key=lambda c: (c[0], c[1].id, c[2].id))
+        return out
+
+    def pair_probability(self, a: Track, b: Track, ask: bool = True) -> tuple[float, bool, dict]:
+        """(probability that a and b are one thing, undecided, scores): the scorers through the calibrator; a pair
+        that lies in the band `JUDGE_BAND` and is near enough is put to the judge (when there is one and the pass has
+        budget left) and the model's log-odds join the scores. `undecided` is True when the judge was wanted and
+        could not be asked."""
+        e = self.evidence(a, b)
+        sc = pairscore.scores(e)
+        p = self.calibrator.probability(sc)
+        undecided = False
+        if (self.judge is not None and ask and e.names_ok and a.views and b.views and e.dist <= JUDGE_MAX_M
+                and JUDGE_BAND[0] <= p < self.merge_p):
+            j = self.judge.judge_tracks(a.views, b.views, self.judge_budget)
+            if j is None:
+                undecided = True
+            elif j.same is not None:
+                e.vlm = j.logit
+                sc = pairscore.scores(e)
+                p = self.calibrator.probability(sc)
+                self.stats["judge_yes" if j.same else "judge_no"] += 1
+        return p, undecided, sc
+
+    def consolidate(self, max_pairs: int | None = None) -> list[tuple[int, int]]:
+        """One consolidation pass (docs/labeller.md, "Consolidation"): every pair of objects of compatible names within
+        MAX_SEPARATION_M (a grid finds them) whose verdict is not already known for the objects as they are now gets
+        scored (scorers, calibrator, and the judge for pairs in the band); pairs at or over `merge_p` are merged,
+        the most probable first, the older id surviving. At most `max_pairs` (CONSOLIDATE_NEW_PAIRS) pairs are newly
+        scored in one pass, nearest first, and the rest wait for the next: nothing starves, because pairs already
+        scored are skipped until one of the two changes. Returns [(survivor, retired)]."""
+        if self.rule == "legacy":
+            return self._consolidate_legacy(CONSOLIDATE_PAIRS if max_pairs is None else max_pairs)
+        t0 = time.monotonic()
+        self.stats["consolidation_passes"] += 1
+        budget = CONSOLIDATE_NEW_PAIRS if max_pairs is None else max_pairs
+        if self.judge is not None:
+            self.judge_budget.reset()
+        cands = self._candidate_pairs()
+        want = []
+        fresh = deferred = 0
+        for d, a, b in cands:
+            key = (a.id, b.id)
+            ent = self._verdicts.get(key)
+            if ent is not None and ent[0] == a.rev and ent[1] == b.rev and not (ent[3] and self.judge is not None):
+                p = ent[2]
+            else:
+                if fresh >= budget:
+                    deferred += 1
+                    continue
+                fresh += 1
+                p, undecided, _ = self.pair_probability(a, b)
+                self._verdicts[key] = (a.rev, b.rev, p, undecided)
+            if p >= self.merge_p:
+                want.append((-p, a.id, b.id, a.rev, b.rev))
+        want.sort()
+        done: list[tuple[int, int]] = []
+        for _, ia, ib, ra, rb in want:
+            a, b = self.tracks.get(ia), self.tracks.get(ib)
+            if a is None or b is None:
+                continue
+            if (a.rev, b.rev) != (ra, rb):         # one of them took part in a merge earlier in this pass
+                p, _, _ = self.pair_probability(a, b, ask=False)
+                self._verdicts[(ia, ib)] = (a.rev, b.rev, p, False)
+                if p < self.merge_p:
+                    continue
+            if frozenset((ia, ib)) in self.cannot_link:
+                continue
+            self.stats["consolidated_by_score"] += 1
+            self._absorb(a, b)
+            done.append((a.id, b.id))
+        ms = (time.monotonic() - t0) * 1000.0
+        self.last_pass = {"ms": round(ms, 1), "candidates": len(cands), "scored": fresh, "deferred": deferred,
+                          "merged": len(done)}
+        self.stats["consolidation_ms"] += int(ms)
+        self.stats["consolidation_deferred"] += deferred
+        return done
+
+    def _consolidate_legacy(self, max_pairs: int = CONSOLIDATE_PAIRS) -> list[tuple[int, int]]:
+        """The pass of before 2026-12-11: the same decision as for a sighting, over the `max_pairs` nearest of the
+        pairs whose positions agree in sigmas (kept for the replay's 'before' column)."""
         self.stats["consolidation_passes"] += 1
         tracks = sorted(self.tracks.values(), key=lambda t: t.id)
         pairs = []
@@ -637,7 +783,9 @@ class Store:
         a.rays = geometry.thin_rays(a.rays + b.rays)
         self._refit(a)
         a.views = appearance.keep_diverse(a.views + b.views, a.x_m, a.y_m)
+        a.obs = (a.obs + b.obs)[-MAX_OBS:]
         a.dirty = True
+        a.rev += 1
         del self.tracks[b.id]
         self.retired[b.id] = a.id
         self.stats["tracks_consolidated"] += 1

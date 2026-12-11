@@ -1,0 +1,19 @@
+{
+ "bias": 2.1432,
+ "w": {
+  "colour": -1.5415,
+  "colour_agreement": 1.9901,
+  "coseen": -2.5,
+  "dist_rel": -1.047,
+  "distance_m": -0.3736,
+  "features_different": -0.8314,
+  "inliers": 1.6141,
+  "log_d2": -0.5931,
+  "log_d2_missing": 0.1626,
+  "names_exact": -0.6183,
+  "size_ratio": -0.6733,
+  "stitch": 0.4396,
+  "union": -0.1335,
+  "union_missing": -0.3608
+ }
+}
