@@ -583,7 +583,7 @@ Nintendo pads; the pad keeps working when the window is not focused.
 | d-pad up / down | crouch up / down (the biped, whose aim is `crouch`, instead of left / right) |
 | — | no button arms: ARM / DISARM is the safety bar's button only |
 | east face button (B Xbox, A Nintendo, ○ PlayStation) | STOP |
-| start / menu / + | take control |
+| start / menu / + (`take`, shown as "take / release control") | on the press edge: take control while this window does not hold it, release it (motion zeroed, as R and the safety bar's RELEASE do) while it does; a held button does nothing more and a second press within 0.3 s is ignored. While a stop is latched the press takes again (clears the stop, as T does) instead of releasing. A stick out of its deadzone does not stop a release: no intent goes out once control is released, and a later take with the stick still out waits for neutral once. In Setup (pad input inhibited) it does nothing. The Gamepad cell's tooltip names the button (`tests/test_console_pad_toggle.py`) |
 | north face button (Y Xbox, X Nintendo, △ PlayStation) | HOME |
 
 The Setup tab draws the pad in one of two layouts, each with its own outline: Xbox-style, the default

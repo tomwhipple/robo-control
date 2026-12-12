@@ -217,7 +217,7 @@ class PadMapping:
     pan_left: str = "dpleft"
     pan_right: str = "dpright"
     stop: str = "b"
-    take: str = "start"
+    take: str = "start"             # "take / release control": the key stays `take` (saved mappings keep working)
     home: str = "y"
     deadzone: float = 0.12
     pan_rate: float = 90.0          # deg/s (channel units/s) while a pan button is held
@@ -245,7 +245,7 @@ class PadCommand:
     strafe: float = 0.0     # -1..1, + = left; read only for a robot with a sideways channel
     pan_rate: float = 0.0   # degrees per second of a 180-degree pan, + = towards the channel's max
     stop: bool = False      # rising edge
-    take: bool = False      # rising edge
+    take: bool = False      # rising edge: the window takes control, or releases it while it holds it
     home: bool = False      # rising edge
     held: dict[str, bool] = field(default_factory=dict)
 
