@@ -77,37 +77,136 @@ def test_a_robot_without_cameras_shows_no_inset_by_default(qtbot, tab):
     assert not tab.camera_box.isChecked() and not tab.canvas.inset.isVisible()
 
 
-# -- the inset keeps off the robot --------------------------------------------------------------------------------------
+# -- the inset stays where the operator put it (#169) -------------------------------------------------------------------
+def under(c, g: QRect) -> tuple[float, float]:
+    """The map point under the centre of the screen rectangle g."""
+    return c.to_map(QPointF(g.center().x(), g.center().y()))
+
+
 @pytest.mark.parametrize("name", ALL)
 @pytest.mark.parametrize("follow", [False, True])
-def test_the_inset_never_covers_the_robot_or_what_it_sees(qtbot, name, follow):
+def test_the_inset_never_moves_as_the_robot_turns_or_drives_under_any_corner(qtbot, name, follow):
     t, _ = camera_tab(qtbot)
     t.follow_box.setChecked(follow)
     view(t, name, 60.0)
     c = t.canvas
-    for at in ((0.0, 0.0), (1.5, 1.2), (-1.5, 1.2), (1.5, -1.2), (-1.5, -1.2)):    # the robot walks to every corner
-        t.show_pose(pose(at[0], at[1], 0.4))
-        if follow:
-            c.centre = at
-        c.inset.place()
-        g = c.inset.geometry()
-        assert c.rect().contains(g), (name, follow, at)
-        for q in c.inset_avoid():
-            assert not g.contains(q), (name, follow, at, q)
-
-
-def test_the_inset_stays_in_its_corner_while_that_is_clear(qtbot):
-    t, _ = camera_tab(qtbot)
-    view(t, "down", 60.0)
     t.show_pose(pose(0, 0))
-    c = t.canvas
     first = c.inset.geometry()
-    assert first.right() == c.rect().right() - maptab.INSET_MARGIN and first.top() == maptab.INSET_MARGIN
-    t.show_pose(pose(0.2, 0.1))
-    assert c.inset.geometry() == first                      # a small move does not make it hop about
-    x, y = c.to_map(QPointF(first.center().x(), first.center().y()))
-    t.show_pose(pose(x, y))                                  # the robot drives under it
-    assert c.inset.geometry() != first and c.rect().contains(c.inset.geometry())
+    assert first.right() == c.rect().right() - maptab.INSET_MARGIN and first.top() == maptab.INSET_MARGIN   # top right
+    for k in range(25):                                               # a full turn, and the head sweeping with it
+        t.show_pose(pose(0.0, 0.0, k * math.pi / 12))
+        assert c.inset.geometry() == first
+    for corner in maptab.INSET_CORNERS:                               # under each corner, whichever it is
+        g = c.inset_spots(first.width(), first.height())[maptab.INSET_CORNERS.index(corner)]
+        x, y = under(c, g)
+        for yaw in (0.0, 1.0, 2.5):
+            t.show_pose(pose(x, y, yaw))
+            if follow:
+                c.centre = (x, y)
+            c.inset.place()
+            assert c.inset.geometry() == first and c.rect().contains(first), (name, follow, corner)
+    t.show_pose(pose(0, 0))
+    assert c.inset.geometry() == first
+
+
+def test_a_drag_snaps_the_inset_to_the_nearest_corner_and_it_stays(qtbot):
+    t, _ = camera_tab(qtbot)
+    c, inset = t.canvas, t.canvas.inset
+    t.show_pose(pose(0, 0))
+    placed = []
+    t.camera_inset_changed.connect(placed.append)
+    top_right = inset.geometry()
+    # drag it to the lower left of the picture: it lands in the bottom-left corner
+    start = inset.rect().center()
+    by = QPoint(20 - top_right.left(), c.height())                    # far down and left; the inset stays inside the map
+    qtbot.mousePress(inset, Qt.MouseButton.LeftButton, pos=start)
+    qtbot.mouseMove(inset, start + by)
+    assert inset.dragging and inset.geometry() != top_right          # it follows the mouse while held
+    qtbot.mouseRelease(inset, Qt.MouseButton.LeftButton, pos=start + by)
+    assert not inset.dragging
+    assert inset.corner == "bottom_left" and inset.geometry() == c.inset_spots(inset.width(), inset.height())[2]
+    assert placed[-1] == {"shown": True, "camera": "mast", "corner": "bottom_left", "size": "medium"}
+    bottom_left = inset.geometry()
+    for k in range(5):                                                # a redraw and the robot moving about
+        t.show_pose(pose(0.1 * k, 0.0, k))
+        c.update()
+        assert inset.geometry() == bottom_left
+    t.resize(900, 560)                                                # a smaller window: the same corner, re-sized
+    t.resize(1180, 640)
+    t.resize(900, 560)
+    assert inset.corner == "bottom_left"
+    assert inset.geometry() == c.inset_spots(inset.width(), inset.height())[2]
+    assert inset.width() < bottom_left.width() and c.rect().contains(inset.geometry())
+
+
+def test_a_press_without_a_drag_leaves_the_inset_where_it_is(qtbot):
+    t, _ = camera_tab(qtbot)
+    inset = t.canvas.inset
+    g, saved = inset.geometry(), []
+    t.camera_inset_changed.connect(saved.append)
+    qtbot.mouseClick(inset, Qt.MouseButton.LeftButton, pos=inset.rect().center())
+    qtbot.mousePress(inset, Qt.MouseButton.LeftButton, pos=inset.rect().center())
+    qtbot.mouseMove(inset, inset.rect().center() + QPoint(2, 1))      # a jitter under the drag threshold
+    qtbot.mouseRelease(inset, Qt.MouseButton.LeftButton, pos=inset.rect().center() + QPoint(2, 1))
+    assert inset.geometry() == g and saved == []
+
+
+def test_the_menu_sets_the_size_and_the_corner(qtbot):
+    t, _ = camera_tab(qtbot)
+    c, inset = t.canvas, t.canvas.inset
+    widths = {}
+    for name in ("small", "medium", "large"):
+        next(a for a in inset.menu().actions() if a.text() == f"Size: {name}").trigger()
+        assert inset.size_name == name
+        widths[name] = inset.width()
+        assert c.rect().contains(inset.geometry())
+    assert widths["small"] < widths["medium"] < widths["large"]
+    assert inset.geometry().right() == c.rect().right() - maptab.INSET_MARGIN        # still top right
+    next(a for a in inset.menu().actions() if a.text() == "Corner: bottom right").trigger()
+    assert inset.corner == "bottom_right" and inset.geometry() == c.inset_spots(inset.width(), inset.height())[3]
+    checked = [a.text() for a in inset.menu().actions() if a.isChecked()]
+    assert checked == ["Size: large", "Corner: bottom right"]
+
+
+def test_place_and_size_survive_a_new_console_with_the_same_settings(qtbot, tmp_path):
+    cfg = tmp_path / "cfg"
+    settings = Settings("rover", cfg)
+    t, _ = camera_tab(qtbot)
+    t.camera_inset_changed.connect(lambda v: settings.set("map_camera_inset", v))
+    next(a for a in t.canvas.inset.menu().actions() if a.text() == "Size: small").trigger()
+    next(a for a in t.canvas.inset.menu().actions() if a.text() == "Corner: top left").trigger()
+    saved = Settings("rover", cfg).get("map_camera_inset")
+    assert saved == {"shown": True, "camera": "mast", "corner": "top_left", "size": "small"}
+    t2, _ = camera_tab(qtbot, camera_inset=saved)
+    i2 = t2.canvas.inset
+    assert i2.corner == "top_left" and i2.size_name == "small" and i2.isVisible()
+    assert i2.geometry() == t.canvas.inset.geometry()
+    t3, _ = camera_tab(qtbot, camera_inset={"shown": True, "camera": "mast", "corner": "nowhere", "size": "huge"})
+    assert t3.canvas.inset.corner == "top_right" and t3.canvas.inset.size_name == "medium"   # junk falls back
+
+
+def test_the_inset_turns_translucent_under_the_robot_and_opaque_again_without_moving(qtbot):
+    t, _ = camera_tab(qtbot)
+    c, inset = t.canvas, t.canvas.inset
+    t.show_pose(pose(0, 0))
+    g = inset.geometry()
+    assert inset.opacity == 1.0 and inset.graphicsEffect() is None
+    x, y = under(c, g)
+    t.show_pose(pose(x, y))                                           # the robot's marker is under the inset
+    assert inset.opacity == maptab.INSET_FADED == 0.35
+    assert inset.graphicsEffect().opacity() == pytest.approx(0.35) and inset.geometry() == g
+    # just outside the edge, inside the hysteresis band: still translucent
+    edge = c.to_map(QPointF(g.left() - maptab.INSET_HYSTERESIS / 2, g.center().y()))
+    t.show_pose(pose(*edge))
+    assert inset.opacity == 0.35
+    far = c.to_map(QPointF(g.left() - maptab.INSET_HYSTERESIS * 2, g.center().y()))
+    t.show_pose(pose(*far))                                           # clear of it: opaque again
+    assert inset.opacity == 1.0 and inset.graphicsEffect() is None and inset.geometry() == g
+    # and once opaque it needs the marker inside the rectangle itself, not the band, to fade again
+    t.show_pose(pose(*edge))
+    assert inset.opacity == 1.0
+    t.show_pose(pose(x, y))
+    assert inset.opacity == 0.35
 
 
 # -- the inset mirrors, shows its age, survives ------------------------------------------------------------------------

@@ -16,7 +16,7 @@ import time
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QStringListModel, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QBrush, QFont, QFontMetrics, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF,
                          QTransform, QAction, QKeySequence)
-from PyQt6.QtWidgets import (QMenu, QToolTip,QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+from PyQt6.QtWidgets import (QGraphicsOpacityEffect, QMenu, QToolTip,QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
                              QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
@@ -53,6 +53,11 @@ BOX_EDIT_MAX_W = 240        # pixels: the area field holds four numbers
 SIDE_W = 244                # the side panel, with room for its scroll bar
 INSET_W, INSET_H = 0.32, 0.45   # the camera inset's largest share of the picture's width and height
 INSET_MIN_W, INSET_MARGIN = 160, 10
+INSET_CORNERS = ("top_right", "top_left", "bottom_left", "bottom_right")   # the four places, as MapCanvas.inset_spots lists them
+INSET_SIZES = {"small": 0.6, "medium": 1.0, "large": 1.4}   # the share of INSET_W / INSET_H each size takes
+INSET_FADED = 0.35             # how opaque the inset is while the robot's marker is under it
+INSET_HYSTERESIS = 12          # pixels: it turns opaque again only once the marker is this far outside it
+INSET_DRAG_PX = 5              # a press that moves less than this is a click, not a drag
 PEEK_MAX_W, PEEK_MAX_H, PEEK_MIN_W = 280, 200, 180   # the hovered object's picture, at most (pixels)
 MAX_LABELS = 30            # object names written at once at most; fewer when zoomed out; the rest are dots
 ESTABLISHED_CONFIDENCE = 0.5   # the labeller's convention: >= 0.5 is an established object, at most 0.4 is tentative
@@ -149,8 +154,13 @@ def nice_step(target_m: float) -> float:
 
 
 class CameraInset(CameraView):
-    """A camera in the map's top-right corner. It shows another view's frames (`mirror`) and keeps the mouse: a drag
-    or a click on it never pans the map or selects what lies under it."""
+    """A camera in one corner of the map (top right until the operator moves it). It shows another view's frames
+    (`mirror`) and keeps the mouse: a click on it never pans the map or selects what lies under it. It never moves by
+    itself: a drag moves it and, on release, it snaps to the nearest corner; the right-click menu sets its size and
+    corner. While the robot's marker is under it, it is translucent. `placed` carries {"corner", "size"} when the
+    operator changes either."""
+
+    placed = pyqtSignal(object)
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__("camera", parent)
@@ -159,6 +169,53 @@ class CameraInset(CameraView):
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self._aspect = 4 / 3
         self._spot = 0              # which corner (MapCanvas.inset_spots): 0 top right
+        self._size = "medium"       # a key of INSET_SIZES
+        self.opacity = 1.0          # INSET_FADED while the robot's marker is under it
+        self._press: QPoint | None = None      # where a press began (in the canvas), until it is released
+        self._origin = QPoint()                # the inset's top left when that press began
+        self.dragging = False
+
+    @property
+    def corner(self) -> str:
+        return INSET_CORNERS[self._spot]
+
+    @property
+    def size_name(self) -> str:
+        return self._size
+
+    def set_place(self, corner: str | None = None, size: str | None = None, *, operator: bool = False) -> None:
+        """Take a corner and/or a size (unknown names are ignored); `operator`: the choice is announced for saving."""
+        if corner in INSET_CORNERS:
+            self._spot = INSET_CORNERS.index(corner)
+        if size in INSET_SIZES:
+            self._size = size
+        self.place()
+        if operator:
+            self.placed.emit({"corner": self.corner, "size": self._size})
+
+    def update_fade(self) -> None:
+        """Translucent while the robot's marker is inside the inset, opaque once it is clear of it by a few pixels (so
+        it does not flicker at the edge). It never moves."""
+        canvas = self.parentWidget()
+        pose = canvas.model.pose
+        if pose is None or not self.isVisible():
+            under = False
+        else:
+            mp = pose.map_pose
+            c = canvas.to_screen(mp.x_m, mp.y_m)
+            g = QRectF(self.geometry())
+            under = g.contains(c) or (self.opacity < 1.0 and g.adjusted(-INSET_HYSTERESIS, -INSET_HYSTERESIS,
+                                                                       INSET_HYSTERESIS, INSET_HYSTERESIS).contains(c))
+        opacity = INSET_FADED if under else 1.0
+        if opacity == self.opacity:
+            return
+        self.opacity = opacity
+        if under:
+            effect = QGraphicsOpacityEffect(self)
+            effect.setOpacity(opacity)
+            self.setGraphicsEffect(effect)
+        else:
+            self.setGraphicsEffect(None)
 
     def _on_shown(self, img: QImage, cap: float) -> None:
         aspect = img.width() / max(img.height(), 1)
@@ -168,38 +225,66 @@ class CameraInset(CameraView):
         super()._on_shown(img, cap)
 
     def place(self) -> None:
-        """Size the inset for its parent's size and the camera's aspect ratio, and put it in the corner that keeps the
-        robot and the camera's field of view in sight: the top right unless the robot is there, then the top left, the
-        bottom left, the bottom right; the corner it is in stays while it is clear (it does not hop about as the robot
-        moves), and when every corner is in the way, the one farthest from the robot is taken."""
+        """Size the inset for its parent's size, the chosen size and the camera's aspect ratio, and put it in the
+        operator's corner (top right by default). Where the robot is or looks makes no difference: it never moves by
+        itself."""
         canvas = self.parentWidget()
         pw, ph = canvas.width(), canvas.height()
-        w = max(INSET_MIN_W, int(pw * INSET_W))
+        k = INSET_SIZES[self._size]
+        w = max(INSET_MIN_W, int(pw * INSET_W * k))
         h = int(w / self._aspect)
-        if h > ph * INSET_H:
-            h = int(ph * INSET_H)
+        if h > ph * INSET_H * k:
+            h = int(ph * INSET_H * k)
             w = int(h * self._aspect)
-        spots = canvas.inset_spots(w, h)
-        points = canvas.inset_avoid()
-        free = [i for i, r in enumerate(spots) if not any(r.contains(q) for q in points)]
-        if self._spot in free:
-            spot = self._spot
-        elif free:
-            spot = free[0]
-        else:
-            spot = max(range(len(spots)), key=lambda i: min((math.hypot(spots[i].center().x() - q.x(),
-                                                                         spots[i].center().y() - q.y()) for q in points),
-                                                              default=0.0))
-        self._spot = spot
-        self.setGeometry(spots[spot])
+        self.setGeometry(canvas.inset_spots(w, h)[self._spot])
+        self.update_fade()
+
+    def contextMenuEvent(self, ev) -> None:
+        self.menu().exec(ev.globalPos())
+        ev.accept()
+
+    def menu(self) -> QMenu:
+        """Size and corner, as checkable entries."""
+        m = QMenu(self)
+        for name in INSET_SIZES:
+            a = m.addAction(f"Size: {name}")
+            a.setCheckable(True)
+            a.setChecked(name == self._size)
+            a.triggered.connect(lambda _c=False, n=name: self.set_place(size=n, operator=True))
+        m.addSeparator()
+        for name in INSET_CORNERS:
+            a = m.addAction("Corner: " + name.replace("_", " "))
+            a.setCheckable(True)
+            a.setChecked(name == self.corner)
+            a.triggered.connect(lambda _c=False, n=name: self.set_place(corner=n, operator=True))
+        return m
 
     def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._press = self.mapToParent(ev.position().toPoint())
+            self._origin = self.pos()
         ev.accept()
 
     def mouseMoveEvent(self, ev) -> None:
+        if self._press is not None:
+            d = self.mapToParent(ev.position().toPoint()) - self._press
+            if self.dragging or abs(d.x()) + abs(d.y()) >= INSET_DRAG_PX:
+                self.dragging = True
+                canvas = self.parentWidget()
+                self.move(max(0, min(self._origin.x() + d.x(), canvas.width() - self.width())),
+                          max(0, min(self._origin.y() + d.y(), canvas.height() - self.height())))
         ev.accept()
 
     def mouseReleaseEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton and self._press is not None:
+            self._press = None
+            if self.dragging:
+                self.dragging = False
+                spots = self.parentWidget().inset_spots(self.width(), self.height())
+                here = self.geometry().center()
+                self._spot = min(range(len(spots)), key=lambda i: (spots[i].center() - here).manhattanLength())
+                self.place()
+                self.placed.emit({"corner": self.corner, "size": self._size})
         ev.accept()
 
     def wheelEvent(self, ev) -> None:
@@ -412,30 +497,12 @@ class MapCanvas(QWidget):
 
     # -- where the camera inset may sit ------------------------------------------------------------------
     def inset_spots(self, w: int, h: int) -> list[QRect]:
-        """The four places a w x h inset can take, in the order they are preferred: top right, top left (beside the
+        """The four places a w x h inset can take, in the order of INSET_CORNERS: top right, top left (beside the
         compass), bottom left (above the scale bar), bottom right (above the legend)."""
         pw, ph, m = self.width(), self.height(), INSET_MARGIN
         legend_h = int(self._legend_rect().height())
         return [QRect(pw - w - m, m, w, h), QRect(COMPASS_W + 2 * m, m, w, h), QRect(m, ph - h - 40, w, h),
                 QRect(pw - w - m, ph - h - legend_h - 2 * m, w, h)]
-
-    def inset_avoid(self) -> list[QPoint]:
-        """Points on the picture that the inset must not cover: the robot and the camera's field of view, sampled."""
-        if self.model.pose is None:
-            return []
-        mp = self.model.pose.map_pose
-        c = self.to_screen(mp.x_m, mp.y_m)
-        r = max(self.body_radius_m * self.scale, 9.0) + 8
-        pts = [c] + [QPointF(c.x() + r * math.cos(a * math.pi / 4), c.y() + r * math.sin(a * math.pi / 4)) for a in range(8)]
-        w = self.wedge
-        if w is not None:
-            o = self.to_screen(w.x, w.y)
-            for frac in (0.25, 0.5, 0.75, 1.0):
-                for k in (-1.0, -0.5, 0.0, 0.5, 1.0):
-                    pts.append(self.to_screen(w.x + math.cos(w.yaw + k * w.half_angle) * w.reach_m * frac,
-                                              w.y + math.sin(w.yaw + k * w.half_angle) * w.reach_m * frac))
-            pts.append(o)
-        return [p.toPoint() for p in pts]
 
     # -- the view ---------------------------------------------------------------------------------------
     def set_orientation(self, orientation: str) -> None:
@@ -655,6 +722,7 @@ class MapCanvas(QWidget):
 
     # -- painting ---------------------------------------------------------------------------------------
     def paintEvent(self, _ev) -> None:
+        self.inset.update_fade()                # the view may have panned, zoomed or followed the robot since
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), theme.qc("#0f1115"))
@@ -1435,6 +1503,9 @@ class MapTab(QWidget):
         self._trail_requests: dict[str, int] = {}       # map id -> how many times its trail was asked for
         g = description.geometry
         self.canvas = MapCanvas(self.model, float(g.get("body_radius_m", 0.1)))
+        self._inset_place = {"corner": str(inset.get("corner", "")), "size": str(inset.get("size", ""))}
+        self.canvas.inset.set_place(self._inset_place["corner"], self._inset_place["size"])
+        self.canvas.inset.placed.connect(self._inset_placed)
         self.canvas.view_moved_by_user.connect(self._sync_follow)
         self.board = self.canvas.board
         self.canvas.frontiers_on = frontiers_shown is not False
@@ -1869,8 +1940,7 @@ class MapTab(QWidget):
             self._new_map()
         self.canvas.follow_pose()
         self._update_cone()
-        if self.canvas.inset.isVisible():
-            self.canvas.inset.place()            # off the robot, wherever it has moved to
+        self.canvas.inset.update_fade()          # translucent while the robot is under it; it never moves
         self._header()
         self.canvas.update()
         self._available()
@@ -2141,7 +2211,19 @@ class MapTab(QWidget):
         if self.camera_combo.currentText():
             self._inset_camera = self.camera_combo.currentText()
         self._apply_inset()
-        self.camera_inset_changed.emit({"shown": self.camera_box.isChecked(), "camera": self._inset_camera})
+        self._emit_inset()
+
+    def _inset_placed(self, place: dict) -> None:
+        """The operator dragged the inset to a corner or chose its size: remember it with the rest of the choice."""
+        self._inset_saved = True
+        self._inset_place = dict(place)
+        self._emit_inset()
+
+    def _emit_inset(self) -> None:
+        saved = {"shown": self.camera_box.isChecked(), "camera": self._inset_camera or self.camera_combo.currentText()}
+        if self._inset_place["corner"] or self._inset_place["size"]:
+            saved.update(corner=self.canvas.inset.corner, size=self.canvas.inset.size_name)
+        self.camera_inset_changed.emit(saved)
 
     def _apply_inset(self) -> None:
         inset = self.canvas.inset
@@ -2558,8 +2640,6 @@ class MapTab(QWidget):
         if wedge != self.canvas.wedge:
             changed = True
             self.canvas.wedge = wedge
-            if self.canvas.inset.isVisible():
-                self.canvas.inset.place()          # keep clear of the robot and what it sees
         return changed
 
     def _wedge_changed(self, *_args) -> None:
