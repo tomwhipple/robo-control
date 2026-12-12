@@ -122,20 +122,20 @@ def test_separate_splits_an_object_and_it_stays_split(tmp_path):
     kfs = sorted({r[0] for r in t.refs})
     leave = kfs[:1]
     part = {r for r in t.refs if r[0] in leave}
-    top = max(rb.store.tracks)
     lab._handle_edit("rover", edit(K.OBJECT_EDIT_SEPARATE, [t.id], leave, id_=1))
     ack = last_ack(lab)
     assert ack.accepted and ack.detail == "separated" and len(ack.object_ids) == 2
     owners = {rb.store._owner[r] for r in part}
-    assert len(owners) == 1 and owners != {t.id} and next(iter(owners)) > top, "the part is a new object with a new id"
-    assert t.id in rb.store.tracks and not rb.store.tracks[t.id].refs & part
+    rest = rb.store._owner[next(iter(t.refs - part))]       # (the larger of the two keeps the old id: which one that is depends on what each takes)
+    assert len(owners) == 1 and owners != {rest}, "the part and the rest are two objects (the veto and the rebuild may hand the old id to either)"
+    assert {rest} | owners <= set(rb.store.tracks) and not rb.store.tracks[rest].refs & part
     v = [json.loads(line) for line in (rb.history.dir / "verdicts.jsonl").read_text().splitlines()]
     assert v[-1]["verdict"] == "D"
     # a later consolidation does not put them together again
     rb.store.consolidate()
     assert rb.store._owner[next(iter(part))] != rb.store._owner[next(iter(t.refs - part))]
     # and a combine of the two is refused while the separate is in force
-    a, b = rb.store._owner[next(iter(part))], t.id
+    a, b = rb.store._owner[next(iter(part))], rest
     lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [a, b], id_=2))
     assert not last_ack(lab).accepted and "separated" in last_ack(lab).detail
 

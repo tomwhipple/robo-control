@@ -181,7 +181,10 @@ needed), the size ratio, the names, and *named in one keyframe* (a strong hand-s
 say (no crop, no crossing rays) contributes nothing and sets its own `_missing` input. **Appearance is a score, not a veto.**
 Verdicts are cached per pair and the two objects' revisions (`Track.rev`, raised when an object takes a sighting or a
 merge), at most `CONSOLIDATE_NEW_PAIRS` (200) pairs are newly scored per pass (nearest first; the rest wait for the next
-pass, nothing starves), and operator `cannot_link` pairs are never merged. A pass over the largest recorded map takes
+pass, nothing starves), and operator `cannot_link` pairs and the store's own splits (below) are never merged. **Two objects
+named in the same keyframe are two things** (`merge.COSEEN_VETO` = 1): the incremental rule never gives an object two
+sightings of one keyframe, and consolidation holds to the same, so it does not pair them and does not merge them
+through a chain (A with C, then the result with B, when A and B were named together). A pass over the largest recorded map takes
 0.35 s (median, 0.6 s worst) while it grows and 12 ms when nothing changed. A second opinion from the local vision model
 (`judge.py`) exists but is **off**: measured at AUC 0.67 and below, it is not a judge. **A new scorer is a drop-in**:
 `pairscore.add_scorer(name, fn)`, then `python tools/score_pairs.py --module M --scorer NAME` scores it on the fixture
@@ -200,6 +203,70 @@ Status counters added (nothing removed): `merged_by_appearance`, `merged_by_ray`
 `pair_checks_asked`, `retired_ids`, `views`, `view_bytes`, `rays`, `view_ms_median` (making the crops' features, per
 keyframe), `merge_ms_median` (the merge, per keyframe) and in `counts` `views_made`, `views_too_small`. `--no-appearance`
 turns all of this off (the old rule).
+
+**5. Object purity, measured (robo-control#99).** A rule is judged by the *objects* it makes, not by the pairs it scored.
+`robo/labeller/purity.py` derives them from the hand-checked pairs (`tests/data/consolidation`): a **thing** is the sides
+(recorded objects) that S pairs join; two things are **different** only where a D pair joins them (the pairs nobody
+compared are *unchecked*, not assumed different; U pairs are left out); the sightings of one side are not compared with
+each other (that they are one thing is the earlier replay's doing, not a hand check). Over pairs of sightings from different
+sides: **purity** = of the checked pairs that ended in one object, the share that are the same thing; **completeness** = of
+the pairs of sightings of one thing, the share that ended in one object; and the objects holding hand-checked sightings
+against the number of things. `fixture.summarise` still counts the hand-checked *pairs* (missed, merged) as before; both are
+shown. The replay is deterministic (three runs, identical numbers).
+
+| map | purity before / now | completeness before / now | objects holding checked sightings, before / now (things) | objects holding two different things, before / now | hand-checked pairs missed, before / now | hand-checked pairs merged although two, before / now |
+|---|---|---|---|---|---|---|
+| map-20261209-204438 | 0.904 / 0.844 | 0.454 / 0.338 | 44 / 52 (37) | 1 / 1 | 7 of 11 / 7 of 11 | 0 of 24 / 0 of 24 |
+| map-20261209-233059 | 0.635 / 0.788 | 0.231 / 0.231 | 50 / 51 (34) | 3 / 3 | 5 of 12 / 5 of 12 | 0 of 21 / 0 of 21 |
+| map-20261210-001119 | 0.661 / 0.920 | 0.567 / 0.496 | 63 / 70 (37) | 5 / 3 | 8 of 16 / 8 of 16 | 1 of 18 / 1 of 18 |
+| map-20261211-163337 (held out) | 0.892 / 0.920 | 0.167 / 0.116 | 48 / 51 (36) | 1 / 2 | 15 of 18 / 16 of 18 | 1 of 20 / 0 of 20 |
+| **all four** | **0.712 / 0.888** | **0.427 / 0.361** | 205 / 224 (144) | 10 / 9 | 35 of 57 / 36 of 57 | 2 of 83 / 1 of 83 |
+
+"Before" is `main` at 809610c, "now" the rule with the same-keyframe veto. The trade is stated, not hidden: purity rises by
+0.18 over the four maps and completeness falls by 0.07; the objects are 14 more (343 to 357 published). The pairs of
+sightings of one thing that the veto keeps apart are pairs the hand checks call one thing and that one keyframe names
+twice: one object, one box per keyframe, is the invariant the incremental rule has always kept, and the veto makes
+consolidation keep it. Objects are small in number against the pairs
+(a few big objects carry most of the weight of the pairs, so a map's numbers move by tenths when one of them is mixed or
+cut). `tests/test_consolidation_replay.py` holds each map's numbers as a floor with a margin of 0.03.
+
+**Which step makes the impure objects** (an analysis replay of the four maps that logs each merge, not part of the tree): of the 11 events that first
+put two hand-separated things into one object, 10 were a sighting joining an object at the incremental step (7 by ray, 3 by
+appearance) and 1 a consolidation merge. Of the 1183 labelled joins 25 (2.1 %) went to an object of another checked thing
+(by ray 13 of 477, by appearance 12 of 706); in 9 of them the sighting's own thing had no object yet, in 16 it did. At the
+join the position, the distance to the members, the lateral miss of the ray, the colour and the features say nothing that
+separates these 25 from the 1090 joins to an object of the same thing (68 were never compared) (a look-alike next to its twin: position and appearance both agree), and
+consolidation, after the fact, had one pair (0.17 m apart, probability 0.99) that nothing separated either. What *is* wrong
+in the final objects is a plain contradiction: 38 of 761 objects hold two sightings of one keyframe, which only consolidation
+can produce (hand verdicts on those pairs, where there are any: 8 different, 2 same, 24 never compared). That is the cause the
+veto removes, and the step that remains (a join of a look-alike) is left to the operator's separate (and to a better scorer:
+the 25 are look-alikes). The dated record, with every candidate tried and its numbers:
+[2026-12-11-object-purity.md](2026-12-11-object-purity.md).
+
+## Splitting: when later evidence contradicts a merge
+
+`Store.split_contradicted` (after each consolidation pass; `merge.AUTO_SPLIT`) is the purity check of an object's own members.
+The one contradiction it acts on is the same-keyframe one: an object that holds two sightings of one keyframe, which no
+operator's combine holds together, is two things. Each object keeps its member sightings (`Track.members`: the sighting as
+taken, without its view; the views stay with the group whose keyframe they were made from). The first such keyframe's
+sightings start a group each, every other member joins the group of the nearest of them (a combine's sightings move as
+one), a group that still holds a keyframe twice is cut again; the group with most sightings keeps the id and the others get
+new ones (never a reused one), and each is rebuilt from its members (position, rays, views, names, size). With the veto on
+it does not fire in the replays (the veto prevents what it repairs); with the veto off (`coseen_veto=0`) it does: on the four
+maps 52 splits give purity 0.831 and completeness 0.291 over all four (before: 0.712 and 0.427), no hand-checked pair merged
+although two (before 2 of 83), 39 of 57 missed (before 35).
+
+**The constraint is stored as the operator's separate is**: a pair of sets of sighting refs (`Sighting.ref` = keyframe id and
+index, which survive a rebuild; ids do not), the store's `cannot` list (the same tuples also in `Store.auto_cannot`), and on
+disk one line per pair of groups in `<state dir>/<map>/splits.jsonl` beside `edits.jsonl` (`splits.py`): `{"op":"split",
+"split_id", "time_ns", "reason":"same_keyframe", "keyframes", "from", "ids", "a":[refs], "b":[refs]}`; an undo is a line of
+its own, `{"op":"undo","split_id"}`, honoured when the file is read. A rebuild from the history gives the store these pairs
+(`Store.set_constraints(must, operator cannot, splits in force)`) before the first keyframe, so the next pass, a restart and
+an edit's rebuild do not merge the groups again. Compatible with Combine / Separate / Undo: a **combine outranks** a split
+(`SplitLog.cannot` drops a split that a `must` set holds sightings of both sides of, and `EditLog.plan` checks a combine
+against the operator's separates only: `Store._blocked(..., operator_only=True)`); a separate is the same shape; an
+undo of a split needs only a console control and a message in `schemas/` to send it (`SplitLog.undo` writes the line), which
+is the later change. No schema changed here.
 
 ## History: what a restart keeps
 
@@ -382,7 +449,9 @@ objects. Another model or endpoint: `~/.config/robo-control/labeller-robo.env` w
 
 ## Tests
 
-`tests/test_labeller_placement.py`, `_reply.py`, `_merge.py`, `_service.py` run in the gate. The service tests replay the
+`tests/test_labeller_placement.py`, `_reply.py`, `_merge.py`, `_service.py` run in the gate, and `_purity.py` (the measure
+of the objects, the split and its log on small cases; the replay floors for purity and completeness are in
+`test_consolidation_replay.py`). The service tests replay the
 benchmark's recorded replies (`~/rover-data/vision-bench/2026-12-06`, `$ROBO_LABELLER_BENCH`; skipped, saying so, where
 it is absent) through a stub Ollama and the fake map publisher to the console's `MapModel`. `tests/test_labeller_live.py`
 runs the benchmark's 15 frames through the service against the real Ollama and its GPU (`ROBO_LABELLER_LIVE=1`; never in
