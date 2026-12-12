@@ -250,14 +250,19 @@ class CameraInset(CameraView):
             a = m.addAction(f"Size: {name}")
             a.setCheckable(True)
             a.setChecked(name == self._size)
-            a.triggered.connect(lambda _c=False, n=name: self.set_place(size=n, operator=True))
+            a.setData(("size", name))
         m.addSeparator()
         for name in INSET_CORNERS:
             a = m.addAction("Corner: " + name.replace("_", " "))
             a.setCheckable(True)
             a.setChecked(name == self.corner)
-            a.triggered.connect(lambda _c=False, n=name: self.set_place(corner=n, operator=True))
+            a.setData(("corner", name))
+        m.triggered.connect(self._menu_picked)       # a bound method: no lambda over self (tests/test_console_no_self_lambdas.py)
         return m
+
+    def _menu_picked(self, action) -> None:
+        kind, name = action.data()
+        self.set_place(**{kind: name}, operator=True)
 
     def mousePressEvent(self, ev) -> None:
         if ev.button() == Qt.MouseButton.LeftButton:
