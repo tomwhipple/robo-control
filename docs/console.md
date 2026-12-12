@@ -201,8 +201,13 @@ nothing to the robot.
   the map and the camera are seen at once. It is on by default for a robot that announces a camera; once the operator
   has toggled it, the choice saved in the robot's settings (`map_camera_inset`) wins. The inset shows the frames the
   Current state tab's view of that camera already reads (no second connection to the camera), keeps the mouse (a drag
-  on it never pans the map), and sits in the first corner (top right, top left, bottom left, bottom right) that is clear
-  of the robot and of the camera's field of view, staying there while it is clear. *Field of view* draws what the
+  on it never pans the map), and **never moves by itself**: it sits top right until the operator moves it (#169). Drag
+  it (a press that moves a few pixels) and on release it snaps to the nearest of four corners, each clear of the compass,
+  the scale bar and the legend (top right, top left, bottom left, bottom right). Right-click it for the menu: a size
+  (small, medium, large: 0.6, 1.0 and 1.4 times the usual share of the picture) and a corner. Corner and size are saved
+  with the choice in `map_camera_inset` (`corner`, `size`), per robot, and come back at the next start; a new window
+  size keeps the corner and re-sizes. While the robot's marker is under it the inset is translucent (35 % opaque) and
+  opaque again once the marker is 12 pixels outside it; it does not move. *Field of view* draws what the
   camera sees as a wedge from the lens (`mast_x_m` ahead of the robot's origin) along the heading plus the head's pan
   (from the State), out to *the range the camera certifies floor* (1.0 m; the box beside the checkbox; saved as
   `map_view_wedge`), through the same orientation as everything else. Its width is the camera's horizontal field of
@@ -328,7 +333,7 @@ None of it has been driven against the real rover: it was powered off for this a
 | Follow robot, Fit map | centre on the robot; frame everything | `test_pan_zoom_and_follow`, `test_follow_centres_the_robot_and_fit_frames_the_map` (4 orientations) | ok |
 | drag, wheel zoom | pan; zoom about the pointer | `test_pan_zoom_and_follow`, `test_dragging_moves_the_map_with_the_mouse`, `test_zoom_keeps_the_point_under_the_cursor` | ok |
 | orientation selector, north mark | which way map +x points; the mark points north | `tests/test_console_map_orientation.py` (4 orientations) | ok |
-| Camera box and selector | one of the robot's cameras in a corner clear of the robot, with frame age | `test_the_camera_inset_mirrors_a_camera_and_can_be_turned_off_and_on`, `test_the_inset_shows_a_live_stream_without_a_second_connection`, `test_a_drag_or_click_on_the_inset_leaves_the_map_alone`, `tests/test_console_map_viewpoint.py` (default, saved choice, placement in 4 orientations with Follow on and off, mirror, new map, tab switch), render `map-camera-*` | on by default now (#125); the real stream: real rover |
+| Camera box and selector | one of the robot's cameras in a corner (top right until moved), with frame age; drag it to another corner, right-click for size and corner, translucent while the robot is under it | `test_the_camera_inset_mirrors_a_camera_and_can_be_turned_off_and_on`, `test_the_inset_shows_a_live_stream_without_a_second_connection`, `test_a_drag_or_click_on_the_inset_leaves_the_map_alone`, `tests/test_console_map_viewpoint.py` (default, saved choice, never moves in 4 orientations with Follow on and off, drag snaps and survives resize, menu, saved place and size, translucency, mirror, new map, tab switch), render `map-camera-*` | on by default now (#125); the real stream: real rover |
 | Field of view box and range | the camera's wedge from the lens, to the floor-certified reach | `tests/test_console_map_viewpoint.py` (geometry, 4 orientations from the pixels, pan, the setting), render `map-camera-*` | new (#125); the real camera's field of view against the real floor: real rover |
 | click on a station or label | the keyframe picture it came from, the object's box, stepping | `test_a_clicked_label_opens_its_keyframe_with_the_objects_box`, `test_a_clicked_station_opens_its_keyframes`, `test_the_frame_fails_soft_when_the_rover_is_off`, render `map-object-frame-*` | new (#125); real keyframe JPEGs from the rover: real rover |
 | layer boxes (5) | show and hide occupancy, surface gain, stuck here, seen how often, off limits | `test_layer_toggles_change_the_picture`; `test_layers_the_mapper_does_not_publish_are_greyed_with_a_reason`, `test_a_new_map_forgets_which_layers_were_described` | fixed: a layer the mapper never described was an enabled box that drew nothing; now greyed, with the reason beside the boxes and in the tooltip ("published, nothing in it yet" is said too) |
