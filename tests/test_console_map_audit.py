@@ -366,7 +366,7 @@ def test_the_status_says_the_box_in_force(tab):
     assert c.box_text() == ""
     c.apply_status(status(limits=pb.ExploreLimits(has_box=True, box_min_x_m=-3, box_min_y_m=-3, box_max_x_m=10.7,
                                                   box_max_y_m=3)))
-    assert c.box_text() == "explore box (the last run's, or the default): x -3..10.7, y -3..3 m"
+    assert c.box_text() == "explore box (the last run's): x -3..10.7, y -3..3 m"
     c.apply_status(status(explore_state=pb.EXPLORE_EXPLORING,
                           limits=pb.ExploreLimits(has_box=True, box_min_x_m=-3, box_min_y_m=-4, box_max_x_m=10.7,
                                                   box_max_y_m=3)))
