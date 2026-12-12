@@ -172,7 +172,7 @@ def test_a_robot_that_goes_silent_is_lost(wire, mapper):
 
 def test_stop_status_save_and_new_map(wire, mapper):
     code, out = Tool(wire, "status").finish()
-    assert code == 0 and "idle" in out and "explore box (the last run's, or the default): x " in out    # rover-bot#148
+    assert code == 0 and "idle" in out and "explore box (the last run's): x " in out    # rover-bot#148
     code, out = Tool(wire, "stop").finish()
     assert code == 0 and "nothing to stop" in out
     code, out = Tool(wire, "save", "front room").finish()
@@ -250,3 +250,10 @@ def test_home_is_refused_while_a_run_is_on(wire, mapper):
 def test_no_mapper_is_exit_3(wire):
     code, out = Tool(wire, "--hear-s", "1.5", "status").finish()
     assert code == 3 and "no mapper heard" in out
+
+
+def test_explore_without_a_box_says_no_box_and_a_status_without_one_says_so(wire, mapper):
+    code, out = Tool(wire, "explore").finish()
+    assert code == 0 and "accepted:" in out and "no box asked" in out, out
+    code, out = Tool(wire, "explore", "--box", "-3", "-3", "3", "3").finish()
+    assert "no box asked" not in out, out

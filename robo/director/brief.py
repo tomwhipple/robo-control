@@ -109,6 +109,8 @@ def brief_text(msg: pb.ExploreCandidates, objects: Sequence[Obj], past: Sequence
         f"Rover: x {px:.2f}, y {py:.2f}, facing {heading_compass(yaw)}; {math.hypot(px, py):.1f} m from home. "
         f"Run so far: {msg.explore_time_s:.0f} s" + (f" of {lim.time_limit_s:.0f} s ({left:.0f} s left)" if left is not None else "")
         + f", {msg.path_m:.1f} m driven.",
+        *([f"The run has a box, x {lim.box_min_x_m:g}..{lim.box_max_x_m:g}, y {lim.box_min_y_m:g}..{lim.box_max_y_m:g} m: "
+           "candidates outside that box were left out by the robot."] if lim.has_box else []),
         "",
         "Frontiers you may choose (an edge between floor the rover has seen and floor it has not). Direction and distance are "
         "straight-line from the rover; way = the length of the path the planner found; tried = legs already driven at it; "

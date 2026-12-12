@@ -208,3 +208,16 @@ def test_a_new_run_starts_the_history_afresh():
     other = offer(decision_id=2)
     other.map_id = "m2"
     assert h.offer(other, now=4.0) is True and len(h.decisions) == 1, "another map"
+
+
+def test_the_brief_names_the_runs_box_only_when_there_is_one():
+    """robo-control#172: with a box, one sentence says the robot left out candidates outside it; with none, no word of a box."""
+    plain = brief.brief_text(offer(), [], [])
+    assert "box" not in plain.replace("a chair, a box", "")
+    msg = offer()
+    msg.limits.has_box = True
+    msg.limits.box_min_x_m, msg.limits.box_min_y_m, msg.limits.box_max_x_m, msg.limits.box_max_y_m = -1, -2, 3, 4
+    text = brief.brief_text(msg, [], [])
+    sentence = [ln for ln in text.splitlines() if ln.startswith("The run has a box")]
+    assert sentence == ["The run has a box, x -1..3, y -2..4 m: candidates outside that box were left out by the robot."]
+    assert len(text) - len(plain) == len(sentence[0]) + 1

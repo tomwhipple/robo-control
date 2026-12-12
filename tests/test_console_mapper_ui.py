@@ -330,3 +330,37 @@ def test_marking_from_the_window_reaches_the_robot_and_its_layer_comes_back(qtbo
     qtbot.waitUntil(lambda: any(k[0] == "off_limits" and v[1].any() for k, v in t.model.tiles.items()), timeout=5000)
     t.undo_button.click()
     qtbot.waitUntil(lambda: t.canvas.off_limits == [] and mapper.off_limits == [], timeout=5000)
+
+
+def test_the_box_field_is_empty_and_optional_and_nothing_is_sent_or_drawn_for_it(tab):
+    """robo-control#172: no box typed, none sent, none drawn; a box from an earlier run is not typed in again."""
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(idle())
+    assert tab.box_edit.text() == "" and "optional" in tab.box_edit.placeholderText()
+    tab.explore_button.click()
+    assert sent[-1].kind == pb.MAP_COMMAND_EXPLORE and not sent[-1].limits.has_box
+    assert tab.canvas.explore_box is None and tab.canvas.explore_box_draft is None
+    # a run with no box: nothing in force, nothing drawn, and the words say so
+    tab.show_status(pb.MapStatus(explore_state=pb.EXPLORE_EXPLORING, limits=pb.ExploreLimits(time_limit_s=600)))
+    assert tab.canvas.explore_box is None and tab.canvas.explore_box_draft is None
+    assert tab.force_note.text().endswith("no box (the whole map)")
+
+
+def test_a_box_from_an_earlier_run_is_not_filled_in_or_sent_again(tab):
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.set_control_context(True, FREE, False)
+    box = pb.ExploreLimits(time_limit_s=600, has_box=True, box_min_x_m=-1, box_min_y_m=-1, box_max_x_m=2, box_max_y_m=3)
+    tab.show_status(pb.MapStatus(explore_state=pb.EXPLORE_EXPLORING, limits=box))
+    assert tab.canvas.explore_box == (-1, -1, 2, 3)                      # the box in force is drawn while it is on
+    tab.show_status(idle(limits=box))                                    # the run ended; the status still carries its box
+    assert tab.box_edit.text() == "" and tab.canvas.explore_box is None and tab.canvas.explore_box_draft is None
+    tab.explore_button.click()
+    assert not sent[-1].limits.has_box                                   # not re-sent: it is not in the field
+    tab.show_status(idle(limits=box, reply_to=sent[-1].request_id, reply_kind=pb.MAP_COMMAND_EXPLORE, reply_accepted=True))
+    tab.box_edit.setText("-1 -1 2 3")                                    # still typed: sent, and drawn as the draft
+    assert tab.canvas.explore_box_draft == (-1, -1, 2, 3)
+    tab.explore_button.click()
+    assert sent[-1].limits.has_box and sent[-1].limits.box_max_y_m == 3

@@ -171,7 +171,7 @@ def test_the_status_line_says_state_activity_frontiers_and_time():
     m.apply_status(_status(state=pb.EXPLORE_EXPLORING, activity=pb.ACTIVITY_SWEEPING, frontiers_known=True,
                            frontiers_left=5, explore_time_s=42, limits=lim))
     assert m.status_line() == "mapper: exploring, sweeping, 5 frontiers left, 42 s of 600"
-    assert m.limits_in_force() == "in force: 600 s, at most 0.15 m/s, the robot's own area"
+    assert m.limits_in_force() == "in force: 600 s, at most 0.15 m/s, no box (the whole map)"
     lim.has_box, lim.box_min_x_m, lim.box_max_x_m, lim.box_min_y_m, lim.box_max_y_m = True, -1, 2, 0, 3
     lim.speed_cap_mps = 0
     m.apply_status(_status(state=pb.EXPLORE_EXPLORING, limits=lim))
@@ -600,3 +600,18 @@ def test_go_home_availability_needs_a_map_and_no_run():
     assert "stop it first" in ctl.availability(online=True, control=free, holds_control=False).go_home.why
     cmd = ctl.go_home(pb.ExploreLimits(time_limit_s=90, speed_cap_mps=0.2, has_box=True, box_max_x_m=3))
     assert cmd.kind == pb.MAP_COMMAND_GO_HOME and cmd.limits.time_limit_s == 90 and not cmd.limits.has_box
+
+
+def test_a_status_without_a_box_says_no_box_and_one_with_a_box_says_it():
+    """robo-control#172: has_box false is no box, in words, and describe_limits says it too."""
+    m, _, _ = _model()
+    assert m.box_text() == ""                                            # nothing heard yet
+    m.apply_status(_status(limits=pb.ExploreLimits(time_limit_s=600)))
+    assert m.box_text() == "no box (the whole map)"
+    assert "no box (the whole map)" in mapcontrol.describe_limits(pb.ExploreLimits())
+    assert "default area" not in mapcontrol.describe_limits(pb.ExploreLimits())
+    lim = pb.ExploreLimits(time_limit_s=600, has_box=True, box_min_x_m=-1, box_max_x_m=2, box_min_y_m=0, box_max_y_m=3)
+    m.apply_status(_status(limits=lim))
+    assert m.box_text() == "explore box (the last run's): x -1..2, y 0..3 m"
+    m.apply_status(_status(state=pb.EXPLORE_EXPLORING, limits=lim))
+    assert m.box_text() == "explore box in force: x -1..2, y 0..3 m"

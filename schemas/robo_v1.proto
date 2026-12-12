@@ -711,10 +711,10 @@ enum ExploreDirector {
   DIRECTOR_EXTERNAL = 2;          // the robot offers its candidates (ExploreCandidates) and waits a bounded time for an ExploreChoice
 }
 
-// What bounds an exploring run. In a command a field at 0 (has_box false) means "the robot's own default"; in a
-// MapStatus every field is the value in force, never 0 for the time and the speed.
+// What bounds an exploring run. A field at 0 in a command means "the robot's own default"; in a MapStatus every field is
+// the value in force, never 0 for the time and the speed. The box is optional (robo-control#172): has_box false is no box.
 message ExploreLimits {
-  bool has_box = 1;               // false: the robot's default area
+  bool has_box = 1;               // false: no box, the whole map (in a command, and in a MapStatus: the run has none)
   float box_min_x_m = 2;          // the area, in the map frame (docs/interfaces.md section 9): nothing outside is driven
   float box_min_y_m = 3;
   float box_max_x_m = 4;

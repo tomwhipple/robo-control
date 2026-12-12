@@ -1621,11 +1621,11 @@ class MapTab(QWidget):
         self.speed_cap.setSpecialValueText("default")
         self.speed_cap.setSuffix(" m/s")
         self.box_edit = QLineEdit()
-        self.box_edit.setPlaceholderText("x0 y0 x1 y1, m (empty: auto box)")
+        self.box_edit.setPlaceholderText("optional: x0 y0 x1 y1")
         self.box_edit.setToolTip("The explore box: limit the exploring to x0 y0 x1 y1 in metres in the map's frame, "
                                  "the origin where the map began (x ahead, y left); the robot must stand inside it. "
-                                 "Empty: the robot picks one that holds where it stands and the map so far, "
-                                 "with a margin (3 m), the 6 m square around the origin included; at most 40 m a side.")
+                                 "Optional: empty, there is no box and the robot explores the whole map (the house is the limit); "
+                                 "nothing is drawn for it.")
         # The area is four numbers: wide enough for them, never the whole strip (a 2560-pixel window put a field
         # 1500 pixels wide here, with four numbers in its left end).
         self.box_edit.setMinimumWidth(150)

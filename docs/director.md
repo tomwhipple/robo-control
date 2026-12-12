@@ -190,6 +190,8 @@ Frame: the map began at the rover's home, (x 0, y 0), where the rover faced SOUT
 -y). All compass points below follow that frame. The picture is north-up: up is north, right is east, 1 grid line = 1 m.
 
 Rover: x 2.37, y -0.65, facing N; 2.5 m from home. Run so far: 299 s of 600 s (301 s left), 9.0 m driven.
+[only when the run has a box (robo-control#172): "The run has a box, x a..b, y c..d m: candidates outside that box were left out by the robot."
+ A run with no box says nothing of one.]
 
 Frontiers you may choose (an edge between floor the rover has seen and floor it has not). Direction and distance are straight-line
 from the rover; way = the length of the path the planner found; tried = legs already driven at it; stopped = how many of those ended
