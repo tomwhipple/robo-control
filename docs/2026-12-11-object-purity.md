@@ -48,3 +48,38 @@ by pair weight on main, objects named in one keyframe come first in three of the
 and a keyframe names twice: the veto keeps them apart on purpose), then pairs beyond the 1.8 m candidate limit (range error of the camera only: ToF, rover-bot#143), then pairs
 the scorers put at 0.3 to 0.9, then labels that disagree (names). A scorer that sees through look-alikes (the embeddings
 measured on this issue) is the next step for both numbers; it needs the dependency decision and is not part of this change.
+
+## Two sightings in one keyframe: box overlap does not tell one thing from two
+
+The question: the veto keeps apart objects named in one keyframe, and the pairs of one thing that end apart are mostly such
+pairs. Could the overlap of the two boxes (a part and its whole, two names for one thing) tell the cases apart, so the veto
+could depend on it? Measured on all pairs of sightings of one keyframe on the four maps. A pair has a verdict when both
+sightings are in a hand-checked side: *same* when the sides are one thing, *different* when a D pair joins their things,
+*unchecked* when the things were never compared, *unlabelled* when a sighting is in no hand-checked side. IoU is intersection
+over union; containment is intersection over the smaller box.
+
+| IoU band | all pairs | same | different | unchecked | unlabelled | names compatible |
+|---|---|---|---|---|---|---|
+| 0 (boxes apart) | 13871 | 21 | 19 | 685 | 13146 | 3722 |
+| (0, 0.1) | 3013 | 21 | 14 | 282 | 2696 | 244 |
+| [0.1, 0.3) | 1010 | 3 | 3 | 113 | 891 | 121 |
+| [0.3, 0.5) | 191 | 1 | 0 | 28 | 162 | 33 |
+| [0.5, 0.8) | 41 | 0 | 0 | 4 | 37 | 16 |
+| 0.8 and over | 5 | 0 | 0 | 1 | 4 | 3 |
+
+| containment band | all pairs | same | different | unchecked | unlabelled |
+|---|---|---|---|---|---|
+| 0 | 13871 | 21 | 19 | 685 | 13146 |
+| (0, 0.1) | 867 | 13 | 3 | 95 | 756 |
+| [0.1, 0.3) | 1096 | 7 | 11 | 108 | 970 |
+| [0.3, 0.5) | 649 | 1 | 2 | 74 | 572 |
+| [0.5, 0.8) | 550 | 2 | 0 | 75 | 473 |
+| 0.8 and over | 1098 | 2 | 1 | 76 | 1019 |
+
+**Reading.** 46 pairs are the same thing and 36 are different. 42 of the 46 same pairs (91 %) have no overlap or an IoU under
+0.1: they are one thing named in parts, boxes apart, and the different pairs sit in the same bands (19 and 14). Above an IoU of
+0.3 there is one hand-checked pair (a same one) and above 0.5 none, so no overlap threshold can be read off, and a part-and-
+whole rule (join two sightings of one keyframe when one box largely contains the other and the labels agree) would act on
+pairs of which none was checked, while leaving the pairs that matter apart. Containment is no better (its top band: 2 same,
+1 different, of 1098). The veto stays unconditional. What would recover those pairs is a scorer that recognises the same
+thing across views (the embeddings measured earlier on this issue) or the same-item judge, not the geometry of the boxes.
