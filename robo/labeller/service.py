@@ -29,6 +29,7 @@ from robo import bus as robo_bus
 from robo import slam
 from robo.labeller import appearance, history, merge, ollama, placement, reply
 from robo.labeller import edits as edits_mod
+from robo.labeller import splits as splits_mod
 
 NOTE_AUTHOR = "labeller"
 STATUS_LOG_S = 60.0
@@ -107,6 +108,18 @@ class _Robot:
         self.revision = 0
         self.history: history.History | None = None
         self.edits: edits_mod.EditLog | None = None
+        self.splits: splits_mod.SplitLog | None = None
+
+    def constraints(self) -> tuple[list, list, list]:
+        """(must, the operator's cannot, the store's own splits in force): what a store is given before it takes a keyframe."""
+        must, cannot = self.edits.constraints()
+        return must, cannot, self.splits.cannot(must) if self.splits is not None else []
+
+    def persist_splits(self) -> None:
+        """Keep the splits the store made since the last call (it forgets them with the history off)."""
+        for e in self.store.drain_splits():
+            if self.splits is not None:
+                self.splits.record(e)
 
     def occupancy(self) -> placement.OccupancyView | None:
         """The occupancy as placement wants it, rebuilt only when the mirror's revision changed."""
@@ -257,6 +270,7 @@ class Labeller:
             rb.store = merge.Store(map_id, pair_check=self._pair_check)
             rb.history = None
             rb.edits = None
+            rb.splits = None
             if self.s.state_dir is not None and map_id:
                 try:
                     history.prune(self.s.state_dir, keep=map_id, max_maps=self.s.history_max_maps,
@@ -266,10 +280,12 @@ class Labeller:
                 try:
                     rb.history = history.History(self.s.state_dir, map_id)
                     rb.edits = edits_mod.EditLog(rb.history.dir)
-                    rb.store.must, rb.store.cannot = rb.edits.constraints()
+                    rb.splits = splits_mod.SplitLog(rb.history.dir)
+                    rb.store.set_constraints(*rb.constraints())
                     n = rb.history.restore(rb.store) if self.s.appearance else 0
                     if n:
                         retired = len(rb.store.consolidate()) if self.s.appearance else 0
+                        rb.persist_splits()
                         rb.store.mark_edited()
                         self._named[map_id] = n
                         self._stations_named |= {(map_id, st) for st in rb.store.seen_stations}
@@ -375,7 +391,7 @@ class Labeller:
                 inp = _RebuildInputs(
                     old=old, map_id=old.map_id, marker=rb.history.marker(), previous=dict(old._owner), nxt=old._next,
                     old_retired=dict(old.retired), hints=rb.edits.id_hints(),
-                    constraints=rb.edits.constraints(),
+                    constraints=rb.constraints(),
                     combines=[(e.must[0], set(e.object_ids)) for e in rb.edits.in_force()
                               if e.kind == pb.OBJECT_EDIT_COMBINE and e.must])
                 rb.rebuilding = True
@@ -390,6 +406,7 @@ class Labeller:
                     new.retired.update({k: v for k, v in old.retired.items() if k not in new.retired})
                     rb.store = new
                     rb.rebuilding = False
+                    rb.persist_splits()
                     return
         with self._lock:
             rb.rebuilding = False
@@ -398,7 +415,7 @@ class Labeller:
     def _build_store(self, rb: _Robot, inp: "_RebuildInputs") -> merge.Store:
         """The new store, from what `_rebuild` took under the lock. Touches no state the other threads use."""
         new = merge.Store(inp.map_id, pair_check=self._pair_check)
-        new.must, new.cannot = inp.constraints
+        new.set_constraints(*inp.constraints)
         rb.history.restore(new)
         new.consolidate()
         new.adopt_ids(inp.previous, inp.nxt, inp.hints)
@@ -613,6 +630,7 @@ class Labeller:
             for rid, rb in self._robots.items():
                 if not rb.rebuilding:               # the store is being replaced: its pass would be thrown away
                     retired += len(rb.store.consolidate())
+                    rb.persist_splits()
             todo = [(rid, rb.store.map_id, rb.revision, rb.store.snapshot()) for rid, rb in self._robots.items()
                     if rb.store.map_id and rb.store.tracks and rb.store.take_dirty()]
         for rid, map_id, revision, objects in todo:

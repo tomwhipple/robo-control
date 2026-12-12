@@ -80,6 +80,8 @@ FEATURE_REACH_M = 1.3         # two crops that match by features (15 or more inl
                               # if the places are this near, whatever the covariances (which are overconfident
                               # when a pose has drifted)
 MAX_SEPARATION_M = 1.5       # whatever the covariance says, two sightings further apart than this are two things
+COSEEN_VETO = 1               # objects that share this many keyframes (0: no limit) are two things: consolidation never merges them
+AUTO_SPLIT = True            # an object that holds two sightings of one keyframe is split (Store.split_contradicted)
 MAX_CANDIDATES = 5            # appearance is compared with the nearest this many objects of a compatible name ...
 MAX_OTHER_NAMES = 2           # ... and this many of other names
 CONSOLIDATE_PAIRS = 60        # the legacy rule: appearance comparisons of one consolidation pass, at most
@@ -202,6 +204,7 @@ class Track:
     refs: set = field(default_factory=set)                    # the Sighting.ref of every sighting it took
     edited: bool = False                                      # an operator's edit in force touches it
     merged_from: list = field(default_factory=list)           # ids an operator's combine folded into it
+    members: dict = field(default_factory=dict)               # ref -> the sighting as it was taken (no view): what a split rebuilds from
 
     def __post_init__(self) -> None:
         if self.cov is None:
@@ -251,8 +254,16 @@ class Store:
                  pair_check: "Callable[[appearance.View, appearance.View], bool | None] | None" = None,
                  rule: str = "calibrated", calibrator: "pairscore.Calibrator | None" = None,
                  judge: "judge_mod.SameItemJudge | None" = None, judge_per_pass: int = 0,
-                 merge_p: float | None = None) -> None:
+                 merge_p: float | None = None, coseen_veto: int | None = None, auto_split: bool | None = None) -> None:
         self.map_id = map_id
+        self.coseen_veto = COSEEN_VETO if coseen_veto is None else coseen_veto
+        self.auto_split = AUTO_SPLIT if auto_split is None else auto_split
+        # What the store decided itself, kept like an operator's separate (docs/labeller.md, "Splitting"): `cannot` holds
+        # these pairs too (the same tuple objects, so `_blocked` can tell them apart); `split_events` waits for whoever
+        # persists them (`drain_splits`).
+        self.auto_cannot: list[tuple[frozenset, frozenset]] = []
+        self.split_events: list[dict] = []
+        self._split_checked: dict[int, int] = {}          # object id -> the `rev` at which its members were last checked
         self.rule = rule                                   # "calibrated" (consolidation by scores) or "legacy"
         self.calibrator = calibrator or pairscore.Calibrator()
         self.judge = judge
@@ -470,9 +481,13 @@ class Store:
         return None
 
     # -- what an operator said ---------------------------------------------------------------------------
-    def _blocked(self, refs_a, refs_b) -> bool:
-        """Whether a `cannot` pair puts one side's sightings in `refs_a` and the other's in `refs_b`."""
-        for x, y in self.cannot:
+    def _blocked(self, refs_a, refs_b, operator_only: bool = False) -> bool:
+        """Whether a `cannot` pair puts one side's sightings in `refs_a` and the other's in `refs_b`. `operator_only`
+        leaves out the splits the store made itself (`auto_cannot`): an operator's combine outranks them."""
+        for pair in self.cannot:
+            if operator_only and any(pair is p for p in self.auto_cannot):
+                continue
+            x, y = pair
             if (not x.isdisjoint(refs_a) and not y.isdisjoint(refs_b)) or (not y.isdisjoint(refs_a) and not x.isdisjoint(refs_b)):
                 return True
         return False
@@ -486,7 +501,7 @@ class Store:
                 owners = sorted({self._owner[r] for r in g if r in self._owner})
                 for o in owners:
                     t = self.tracks.get(o)
-                    if t is not None and t.id not in taken and s.keyframe_id not in t.kfs and not self._blocked({s.ref}, t.refs):
+                    if t is not None and t.id not in taken and s.keyframe_id not in t.kfs and not self._blocked({s.ref}, t.refs, operator_only=True):
                         return t
         return None
 
@@ -499,7 +514,7 @@ class Store:
                 if len(owners) < 2:
                     break
                 a, b = self.tracks[owners[0]], self.tracks[owners[1]]
-                if self._blocked(a.refs, b.refs):
+                if self._blocked(a.refs, b.refs, operator_only=True):
                     break
                 self.stats["merged_by_operator"] += 1
                 self._absorb(a, b)
@@ -667,6 +682,7 @@ class Store:
         self.tracks[t.id] = t
         if s.ref is not None:
             t.refs.add(s.ref)
+            t.members[s.ref] = dataclasses.replace(s, view=None)
             self._owner[s.ref] = t.id
         return t
 
@@ -709,6 +725,7 @@ class Store:
         t.rev += 1
         if s.ref is not None:
             t.refs.add(s.ref)
+            t.members[s.ref] = dataclasses.replace(s, view=None)
             self._owner[s.ref] = t.id
 
     # -- consolidating what is there ---------------------------------------------------------------------
@@ -754,7 +771,7 @@ class Store:
                         continue
                     for a in here:
                         for b in there:
-                            if a.id >= b.id or not compatible(a.name, b.name):
+                            if a.id >= b.id or not compatible(a.name, b.name) or self._coseen_vetoed(a, b):
                                 continue
                             if self.cannot and self._blocked(a.refs, b.refs):
                                 continue
@@ -828,7 +845,7 @@ class Store:
                 self._verdicts[(ia, ib)] = (a.rev, b.rev, p, False)
                 if p < self.merge_p:
                     continue
-            if self.cannot and self._blocked(a.refs, b.refs):
+            if (self.cannot and self._blocked(a.refs, b.refs)) or self._coseen_vetoed(a, b):
                 continue
             self.stats["consolidated_by_score"] += 1
             self._absorb(a, b)
@@ -838,7 +855,144 @@ class Store:
                           "merged": len(done)}
         self.stats["consolidation_ms"] += int(ms)
         self.stats["consolidation_deferred"] += deferred
+        if self.auto_split:
+            self.split_contradicted()
         return done
+
+    # -- splitting what the evidence contradicts -------------------------------------------------------------
+    def _coseen_vetoed(self, a: Track, b: Track) -> bool:
+        """Two objects named in `coseen_veto` or more of the same keyframes are two things: a keyframe names a thing once,
+        and the incremental rule never gives an object two sightings of one keyframe. (A veto of 0 is off.)"""
+        return bool(self.coseen_veto) and len(a.kfs & b.kfs) >= self.coseen_veto
+
+    def _held_together(self, refs) -> bool:
+        """Whether one `must` set (an operator's combine) holds all of `refs`."""
+        return any(all(r in g for r in refs) for g in self.must)
+
+    def split_contradicted(self) -> list[tuple[int, list[int]]]:
+        """The purity check of an object's own members: an object that holds two sightings of one keyframe is two things
+        (the same contradiction `_best_track` refuses at the incremental step, which a consolidation chain A~C, C~B can
+        still produce when A and B were named together), unless an operator's combine says otherwise. It is split into one
+        object per group; the group with most sightings keeps the id, the others get new ones. Each pair of groups becomes
+        a `cannot` pair (kept in `auto_cannot`, and as an event for `drain_splits`), so no later pass merges them again.
+        Returns [(old id, [the ids it became])]."""
+        out = []
+        for t in list(self.tracks.values()):
+            if self._split_checked.get(t.id) == t.rev:
+                continue
+            self._split_checked[t.id] = t.rev
+            groups = self._contradiction_groups(t)
+            if len(groups) > 1:
+                out.append((t.id, self._split(t, groups)))
+        return out
+
+    def _contradiction_groups(self, t: Track) -> list[list[tuple]]:
+        """[refs of each group] when `t` holds two sightings of one keyframe that no combine holds together, else [t's refs].
+        The sightings of the first such keyframe start a group each; every other member joins the group whose first
+        sighting is nearest (a combine's sightings stay together); a group that still holds two sightings of one keyframe
+        is split again."""
+        by_kf: dict[int, list[tuple]] = collections.defaultdict(list)
+        for r in t.members:
+            by_kf[r[0]].append(r)
+        for kf in sorted(by_kf):
+            seeds = sorted(by_kf[kf])
+            if len(seeds) > 1 and not self._held_together(seeds):
+                break
+        else:
+            return [sorted(t.members)]
+        # a combine's sightings move as one
+        atom: dict[tuple, int] = {}
+        for g in self.must:
+            inside = [r for r in g if r in t.members]
+            if len(inside) > 1:
+                key = min(atom.get(r, id(g)) for r in inside)
+                for r in inside:
+                    atom[r] = key
+        groups: list[list[tuple]] = [[s] for s in seeds]
+        seed_xy = [(t.members[s].x_m, t.members[s].y_m) for s in seeds]
+        placed = set(seeds)
+        by_atom: dict[int, int] = {atom[s]: i for i, s in enumerate(seeds) if s in atom}
+        for r in sorted(t.members):
+            if r in placed:
+                continue
+            m = t.members[r]
+            if r in atom and atom[r] in by_atom:
+                i = by_atom[atom[r]]
+            else:
+                i = min(range(len(seeds)), key=lambda k: (math.hypot(m.x_m - seed_xy[k][0], m.y_m - seed_xy[k][1]), k))
+                if r in atom:
+                    by_atom[atom[r]] = i
+            groups[i].append(r)
+        out: list[list[tuple]] = []
+        for g in groups:
+            out.extend(self._regroup(t, g))
+        return out
+
+    def _regroup(self, t: Track, refs: list[tuple]) -> list[list[tuple]]:
+        """`refs` again through `_contradiction_groups` (a smaller object each time, so it ends)."""
+        probe = Track(id=-1, x_m=0.0, y_m=0.0, sigma_m=1.0, width_m=0.0, depth_m=0.0, height_m=0.0, yaw_rad=0.0,
+                      first_seen_ns=0, last_seen_ns=0)
+        probe.members = {r: t.members[r] for r in refs}
+        return self._contradiction_groups(probe)
+
+    def _split(self, t: Track, groups: list[list[tuple]]) -> list[int]:
+        """Replace `t` by one object per group (rebuilt from the members; the views stay with the group whose sighting
+        they were made from) and remember that the groups are never merged."""
+        groups = sorted(groups, key=lambda g: (-len(g), g[0]))
+        old_views = list(t.views)
+        old_id, old_misses, old_edited = t.id, t.misses, t.edited
+        del self.tracks[old_id]
+        ids, made = [], []
+        first_next = self._next
+        for n, g in enumerate(groups):
+            members = sorted(g, key=lambda r: (t.members[r].t_ns, r))
+            nt = None
+            for r in members:
+                s = t.members[r]
+                words = normalise(s.label)
+                if nt is None:
+                    nt = self._new(s, words)
+                else:
+                    self._merge(nt, s, words)
+            kfs = {r[0] for r in g}
+            nt.views = [v for v in old_views if v.kf in kfs]
+            nt.misses = old_misses
+            nt.edited = old_edited
+            nt.dirty = True
+            if n == 0:                                    # the largest group keeps the id (and the id after it is free again)
+                del self.tracks[nt.id]
+                self._next = first_next
+                nt.id = old_id
+                self.tracks[old_id] = nt
+                for r in nt.refs:
+                    self._owner[r] = old_id
+            ids.append(nt.id)
+            made.append(nt)
+        sets = [frozenset(g) for g in groups]
+        for i in range(len(sets)):
+            for j in range(i + 1, len(sets)):
+                pair = (sets[i], sets[j])
+                self.auto_cannot.append(pair)
+                self.cannot.append(pair)
+        kfs = sorted({r[0] for r in t.members if sum(1 for q in t.members if q[0] == r[0]) > 1})
+        self.split_events.append({"reason": "same_keyframe", "keyframes": kfs, "from": old_id, "ids": ids,
+                                  "groups": [sorted(g) for g in groups]})
+        self.stats["tracks_split"] += 1
+        for nt in made:
+            self._split_checked[nt.id] = nt.rev
+        self._verdicts = {k: v for k, v in self._verdicts.items() if old_id not in k and not set(k) & set(ids)}
+        return ids
+
+    def drain_splits(self) -> list[dict]:
+        """The splits made since the last call (the service writes them to the map's `splits.jsonl`)."""
+        out, self.split_events = self.split_events, []
+        return out
+
+    def set_constraints(self, must: list, cannot: list, auto_cannot: list | None = None) -> None:
+        """An operator's constraints (edits.EditLog.constraints) and the splits already made (splits.SplitLog.cannot)."""
+        self.must = list(must)
+        self.auto_cannot = list(auto_cannot or [])
+        self.cannot = list(cannot) + self.auto_cannot
 
     def _consolidate_legacy(self, max_pairs: int = CONSOLIDATE_PAIRS) -> list[tuple[int, int]]:
         """The pass of before 2026-12-11: the same decision as for a sighting, over the `max_pairs` nearest of the
@@ -901,6 +1055,7 @@ class Store:
         a.dirty = True
         a.rev += 1
         a.refs |= b.refs
+        a.members.update(b.members)
         for r in b.refs:
             self._owner[r] = a.id
         a.merged_from = sorted(set(a.merged_from) | set(b.merged_from))

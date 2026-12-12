@@ -183,14 +183,8 @@ def _copy(s: merge.Sighting) -> merge.Sighting:
 
 
 def _owner(fm: FixtureMap, st: ReplayStore) -> dict[tuple[int, int], int]:
-    ref = {(kid, s.box): (kid, i) for kid, ss in fm.sightings.items() for i, s in enumerate(ss)}
-    out = {}
-    for tid, took in st.took.items():
-        for s in took:
-            r = ref.get((s.keyframe_id, s.box))
-            if r is not None:
-                out[r] = tid
-    return out
+    """ref -> the id of the object that holds the sighting now (an object a rule split holds only its own)."""
+    return {r: t.id for t in st.tracks.values() for r in t.refs}
 
 
 def side_track(owner: dict, refs) -> int | None:

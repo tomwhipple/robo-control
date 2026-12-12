@@ -150,7 +150,7 @@ class EditLog:
                 return Refusal(R.OBJECT_EDIT_REFUSAL_UNKNOWN_OBJECT, f"no object {missing[0]} on the map")
             for i in ids:
                 for j in ids:
-                    if i < j and store._blocked(store.tracks[i].refs, store.tracks[j].refs):
+                    if i < j and store._blocked(store.tracks[i].refs, store.tracks[j].refs, operator_only=True):
                         return Refusal(R.OBJECT_EDIT_REFUSAL_BAD_REQUEST,
                                        f"objects {i} and {j} were separated by an edit still in force; undo it first")
             e.must = [sorted(set().union(*(store.tracks[i].refs for i in ids)))]
