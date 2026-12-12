@@ -288,7 +288,7 @@ class MapRun:
         if not reply[0]:
             self.say("refused: " + reply[1])
             return REFUSED
-        self.say("accepted: " + reply[1])
+        self.say("accepted: " + reply[1] + ("" if limits.has_box else " (no box asked: the whole map)"))
         return self.follow() if wait else OK
 
     def go_home(self, limits: pb.ExploreLimits, wait: bool) -> int:
@@ -370,7 +370,8 @@ def _parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
     ex = sub.add_parser("explore", help="start exploring")
     ex.add_argument("--box", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"),
-                    help="the area, in the map frame, metres (at least 0.5 on a side); default the robot's own")
+                    help="optional: limit the run to this area, in the map frame, metres (at least 0.5 on a side); "
+                         "default none (the whole map)")
     ex.add_argument("--time-limit", type=float, metavar="S", help="seconds, at most 3600 (default the robot's)")
     ex.add_argument("--speed", type=float, metavar="MPS", help="speed cap, 0.03 to 0.5 m/s (default the robot's)")
     ex.add_argument("--director", choices=sorted(DIRECTORS), metavar="onboard|external",

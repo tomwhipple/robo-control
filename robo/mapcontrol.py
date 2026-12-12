@@ -176,9 +176,12 @@ def describe_rect(r: Rect) -> str:
     return f"x {r[0]:g}..{r[2]:g}, y {r[1]:g}..{r[3]:g} m"
 
 
+NO_BOX_TEXT = "no box (the whole map)"
+
+
 def describe_limits(limits: pb.ExploreLimits) -> str:
     box = (f"box x {limits.box_min_x_m:g}..{limits.box_max_x_m:g}, y {limits.box_min_y_m:g}..{limits.box_max_y_m:g} m"
-           if limits.has_box else "default area (around the robot and the map)")
+           if limits.has_box else NO_BOX_TEXT)
     out = f"{box}; {limits.time_limit_s:g} s; {limits.speed_cap_mps:g} m/s"
     return out + ("; external director" if limits.director == pb.DIRECTOR_EXTERNAL else "")
 
@@ -454,20 +457,22 @@ class MapControl:
             return ""
         lim = s.limits
         box = describe_rect((lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m)) if lim.has_box \
-            else "the robot's own area"
+            else NO_BOX_TEXT
         return (f"in force: {lim.time_limit_s:g} s, " + (f"at most {lim.speed_cap_mps:g} m/s, " if lim.speed_cap_mps
                                                           else "its own speed, ") + box)
 
     def box_text(self) -> str:
         """The explore box the status carries, in words: "explore box in force: x a..b, y c..d m" while a run is on, else
-        "explore box (the last run's, or the default): ..."; "" when the status names none."""
+        "explore box (the last run's): ..."; with none "no box (the whole map)" (robo-control#172); "" before any status."""
         s = self.status
-        if s is None or not s.limits.has_box:
+        if s is None:
             return ""
+        if not s.limits.has_box:
+            return NO_BOX_TEXT
         lim = s.limits
         r = describe_rect((lim.box_min_x_m, lim.box_min_y_m, lim.box_max_x_m, lim.box_max_y_m))
         return ("explore box in force: " if s.explore_state == pb.EXPLORE_EXPLORING
-                else "explore box (the last run's, or the default): ") + r
+                else "explore box (the last run's): ") + r
 
     # -- words for the status line --------------------------------------------------------------------
     def status_line(self) -> str:
