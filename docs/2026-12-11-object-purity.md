@@ -83,3 +83,49 @@ whole rule (join two sightings of one keyframe when one box largely contains the
 pairs of which none was checked, while leaving the pairs that matter apart. Containment is no better (its top band: 2 same,
 1 different, of 1098). The veto stays unconditional. What would recover those pairs is a scorer that recognises the same
 thing across views (the embeddings measured earlier on this issue) or the same-item judge, not the geometry of the boxes.
+
+## Scoring a join against representative views instead of the best view
+
+The question: a sighting joining an object, and a pair in consolidation, are scored against the *best* of the object's kept
+views (most inliers, smallest colour distance), so an object that has absorbed a wrong sighting only gets easier to join.
+Would the second best, the median, or a larger-object condition refuse the wrong joins without refusing the right ones? The
+present cues only (SIFT inliers, colour, geometry); no model, no dependency. Candidate (c), views kept representative, is
+already the rule: `appearance.keep_diverse` keeps at most 6 views that differ in viewpoint. Each candidate alone, replayed on
+the four maps (apart: hand-checked same pairs left in two objects; merged: hand-checked different pairs in one object):
+
+| candidate | purity | completeness | impure | apart (of 57) | merged (of 83) | objects | held-out purity / completeness |
+|---|---|---|---|---|---|---|---|
+| main (best view) | 0.888 | 0.361 | 9 | 36 | 1 | 357 | 0.920 / 0.116 |
+| join: second-best inliers | 0.775 | 0.334 | 9 | 38 | 3 | 370 | 0.946 / 0.177 |
+| join: second-best colour | 0.848 | 0.368 | 14 | 39 | 1 | 363 | 0.895 / 0.086 |
+| join: second best of both | 0.868 | 0.348 | 15 | 38 | 2 | 374 | 0.934 / 0.144 |
+| join: median of both | 0.892 | 0.338 | 15 | 36 | 0 | 388 | 0.972 / 0.174 |
+| consolidation: second-best inliers | 0.857 | 0.241 | 8 | 46 | 0 | 371 | 0.920 / 0.116 |
+| consolidation: second-best colour | 0.864 | 0.345 | 10 | 37 | 1 | 360 | 0.920 / 0.116 |
+| consolidation: median of both | 0.829 | 0.195 | 8 | 46 | 0 | 377 | 0.862 / 0.063 |
+| join and consolidation: second-best inliers | 0.751 | 0.312 | 8 | 40 | 1 | 383 | 0.942 / 0.165 |
+| join into an object of 6+ sightings only inside the ray gate | 0.751 | 0.301 | 10 | 43 | 1 | 365 | 0.920 / 0.116 |
+| the same, 10+ | 0.769 | 0.310 | 12 | 42 | 1 | 369 | 0.920 / 0.116 |
+| the same, 20+ | 0.768 | 0.306 | 12 | 39 | 1 | 364 | 0.920 / 0.116 |
+
+Of the joins on main's own trajectory (1113 to an object of the same thing, 18 to an object of another checked thing, 65 never
+compared) each candidate would have refused:
+
+| candidate | wrong joins refused (of 18) | correct joins refused (of 1113) |
+|---|---|---|
+| second-best inliers | 3 | 36 |
+| second-best colour | 2 | 28 |
+| second best of both | 5 | 72 |
+| median of both | 10 | 180 |
+| object of 6+ sightings only inside the ray gate | 3 | 94 |
+| the same, 10+ | 1 | 80 |
+| the same, 20+ | 0 | 37 |
+
+**Reading.** No candidate is at least as good as main on pooled purity (0.888), pooled completeness (0.361) and the hand pairs
+(36 apart, 1 merged) together, so none was adopted and no behaviour changed. The closest is the median of both at the join:
+purity 0.892, 0 pairs merged, and the held-out map better on both numbers, but completeness 0.338 and 31 more objects (388), because it refuses
+180 correct joins to catch 10 wrong ones (a refused join starts a new object and consolidation, which has the same-keyframe
+veto, does not always put them together again); second-best colour is the only one above main's completeness (0.368) and
+costs 0.04 purity with 5 more impure objects. The bigger-object ray condition refuses almost no wrong join (the wrong joins are
+inside the gate: the look-alike is where the object is) and many right ones. The wrong joins are look-alikes next to their twin:
+their second-best and median views agree as well as the best, which is what a scorer on the cues present cannot repair.
