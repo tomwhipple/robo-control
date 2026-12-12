@@ -253,7 +253,9 @@ class SetupTab(QWidget):
         form.addRow(f"{aim} {ends[0]}", combo("pan_left", BUTTONS, bl_))
         form.addRow(f"{aim} {ends[1]}", combo("pan_right", BUTTONS, bl_))
         form.addRow("STOP", combo("stop", BUTTONS, bl_))
-        form.addRow("Take control", combo("take", BUTTONS, bl_))
+        take_combo = combo("take", BUTTONS, bl_)
+        take_combo.setToolTip("One button: press it to take control, press it again to release control")
+        form.addRow("Take / release control", take_combo)
         form.addRow("Home", combo("home", BUTTONS, bl_))
         dz = QHBoxLayout()
         self.deadzone = QSlider(Qt.Orientation.Horizontal)
@@ -403,7 +405,7 @@ class SetupTab(QWidget):
         m = self.mapping
         v = self.pad_view
         v.highlight = {m.stop: theme.BAD, m.take: theme.INFO}
-        v.role_names = {m.stop: "STOP", m.take: "take control"}
+        v.role_names = {m.stop: "STOP", m.take: "take / release control"}
         v.highlight.update({m.pan_left: theme.COMMANDED, m.pan_right: theme.COMMANDED, m.home: theme.HOME})
         aim = self.roles.aim or "pan"
         v.role_names.update({m.pan_left: aim, m.pan_right: aim, m.home: "home"})

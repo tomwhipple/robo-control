@@ -20,7 +20,7 @@ from robo import bus as busmod
 from robo import cli_relay
 from robo.console import camera_overlay, camera_why, cameras, theme
 from robo.console.bridge import BusBridge
-from robo.console.gamepad import PadBackend, PadMapping, PadReader, open_backend
+from robo.console.gamepad import DEFAULT_LABELS, PadBackend, PadMapping, PadReader, button_labels, open_backend
 from robo.console.inputs import ChannelRoles, InputMixer, KeyboardState
 from robo.console.new_connection import FAILED, OPEN, NewConnectionDialog, Opening
 from robo.console.pad_binding import PadBinding
@@ -41,6 +41,7 @@ NO_DATA_S = 1.0
 NO_LOGGER_S = 3.0
 CONTROL_STALE_S = 1.5
 UI_REFRESH_MS = 100
+PAD_TOGGLE_DEBOUNCE_S = 0.3   # a second press of the pad's take / release button within this is ignored (robo-control#171)
 RESTART_NOTICE_S = 60  # how long a FIRMWARE_RESTART notice stays up unless dismissed
 
 K = Qt.Key
@@ -111,6 +112,8 @@ class ConsoleWindow(QMainWindow):
         self._last_control: tuple | None = None
         self._last_stop: tuple[str, str, float] | None = None
         self._last_tick = time.monotonic()
+        self._pad_toggle_at: float | None = None     # when the pad's take / release button last acted
+        self._pad_tip = ""
         self._closed = False
         self.ticks = 0
         self.tick_stats = TickStats(1.0 / INTENT_HZ)
@@ -322,6 +325,21 @@ class ConsoleWindow(QMainWindow):
     def take_control(self) -> None:
         self.controller.take()
 
+    def pad_toggle_control(self, now: float) -> bool:
+        """The pad's take / release button, on its press edge: take control while this window does not hold it,
+        release it (motion zeroed, as R and the bar's button do) while it does. While a stop is latched the window
+        still holds control but cannot drive: the press takes again (clears the stop, as T does), never releases.
+        A second press within PAD_TOGGLE_DEBOUNCE_S of the one that acted is ignored, so a bounce cannot take and
+        release. Whether it acted."""
+        if self._pad_toggle_at is not None and now - self._pad_toggle_at < PAD_TOGGLE_DEBOUNCE_S:
+            return False
+        self._pad_toggle_at = now
+        if self.controller.holds_control and not self.controller.stopped:
+            self.release_control()
+        else:
+            self.take_control()
+        return True
+
     def home(self) -> None:
         self.controller.home()
 
@@ -334,6 +352,12 @@ class ConsoleWindow(QMainWindow):
 
     def release_control(self) -> None:
         self.controller.release()
+
+    def _pad_tooltip(self) -> str:
+        """What the Gamepad cell says on hover: the button that takes and releases control, in the chosen label set."""
+        button = button_labels(self.settings.get("pad_labels", DEFAULT_LABELS)).get(self.pad_reader.mapping.take,
+                                                                                     self.pad_reader.mapping.take)
+        return f"{button}: press to take control, press again to release it"
 
     # -- new connection ----------------------------------------------------------------------------
     def _build_menu(self) -> None:
@@ -492,7 +516,7 @@ class ConsoleWindow(QMainWindow):
         if cmd and cmd.stop:
             self.stop("game controller STOP")
         if cmd and cmd.take:
-            self.take_control()
+            self.pad_toggle_control(now)
         if cmd and cmd.home:
             self.home()
         self.mixer.apply(self.keyboard, self.keyboard_active(), cmd, dt_s)
@@ -689,6 +713,10 @@ class ConsoleWindow(QMainWindow):
         bound = self.binding.bound
         if bound is not None:
             live = self.pad_engaged
+            tip = self._pad_tooltip()
+            if tip != self._pad_tip:
+                self._pad_tip = tip
+                self.bar.pad_cell.setToolTip(tip)
             name = bound.name if len(bound.name) <= 26 else bound.name[:25] + "…"
             if self.input_inhibited:
                 self.bar.set_pad(name, "testing — not driving", theme.INFO)
