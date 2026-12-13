@@ -233,6 +233,8 @@ class ConsoleWindow(QMainWindow):
         self.bridge.map_candidates.connect(self.map_tab.show_candidates)
         self.bridge.map_choice.connect(self.map_tab.show_choice)
         self.map_tab.instruction_requested.connect(self.bridge.send_instruction)
+        self.map_tab.question_requested.connect(self.bridge.ask_director)
+        self.bridge.director_answer.connect(self.map_tab.show_answer)
         self.map_tab.director.sender = self.controller.label     # who the director logs an instruction against
         self.map_tab.edit_requested.connect(self.bridge.send_object_edit)
         self.bridge.object_edit_ack.connect(self.map_tab.show_edit_ack)

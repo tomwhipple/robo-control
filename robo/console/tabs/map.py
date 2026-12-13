@@ -17,10 +17,11 @@ from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QStringListMode
 from PyQt6.QtGui import (QBrush, QFont, QFontMetrics, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF,
                          QTransform, QAction, QKeySequence)
 from PyQt6.QtWidgets import (QGraphicsOpacityEffect, QMenu, QToolTip,QCheckBox, QComboBox, QCompleter, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-                             QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
+                             QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
 from robo import directorcontrol, mapcontrol
+from robo.director import questions
 from robo.frontiers import Frontier, FrontierBoard
 from robo.console import theme
 from robo.console.camera import CameraView
@@ -78,6 +79,10 @@ HOME_TIP_NONE = ("The home marker is drawn only for a map whose mapper says its 
 FRONTIER_TIP_OFFLINE = ("Frontiers: the edges of the known floor still to look at, with the numbers the director's reasons use. "
                         "Heard at each decision of a run: always with an external director; in an on-board run only when the "
                         "rover's mapper offers them for information (rover-bot#148).")
+QUESTION_VIEWS = (("all", []), ("robot camera", [pb.ASK_VIEW_ROBOT]), ("lab cameras", [pb.ASK_VIEW_LAB]),
+                  ("map", [pb.ASK_VIEW_MAP]), ("keyframes", [pb.ASK_VIEW_KEYFRAMES]))   # [] = the director's default views
+ANSWER_LINES = 5          # the answers box under the question row shows this many lines (it scrolls)
+ANSWERS_KEPT = 8          # answers listed, newest first
 LABELLER_SILENT_S = 100.0  # the labeller publishes every 30 s: this long without MapObjects is a labeller that is down
 ECHO_RECENT_S = 20.0      # the range sensor's cone is drawn while it has had a real echo this lately
 PEEK_PAD = 0.35           # the crop around an object's box, as a share of the box's size on each side
@@ -1461,6 +1466,7 @@ class MapTab(QWidget):
     trail_requested = pyqtSignal()      # no path history held for this map: ask the robot for its MapTrail
     command_requested = pyqtSignal(object)   # a MapCommand for the robot's mapper (the window sends it on the bus)
     instruction_requested = pyqtSignal(object)  # a DirectorInstruction for the explore director (the window sends it)
+    question_requested = pyqtSignal(object)     # a DirectorQuestion for the director (the window asks it on the bus)
     orientation_changed = pyqtSignal(str)      # where map +x points on the screen: the window keeps it in the settings
     camera_inset_changed = pyqtSignal(object)  # {"shown": bool, "camera": name}: the window keeps it in the settings
     view_wedge_changed = pyqtSignal(object)    # {"shown": bool, "range_m": float}: the same, for the field of view
@@ -1699,6 +1705,41 @@ class MapTab(QWidget):
         self.instruction_note.setStyleSheet(f"color:{theme.WARN};")
         self._instruction_sent = ""                              # what was sent and not yet seen in the director's state
         self._sent_marker = ""                                   # the director's last_instruction when it was sent
+        # A question to the director about what the robot and the lab cameras see now (robo-control#173, docs/director.md
+        # "Questions"), and the answers under it, newest first (any asker's: this console's, maprun's, another console's).
+        qrow = QHBoxLayout()
+        qrow.setSpacing(4)
+        self.question_edit = QLineEdit()
+        self.question_edit.setPlaceholderText("Question to the director about what the robot and the lab cameras see now")
+        self.question_edit.setMinimumWidth(120)
+        self.question_edit.setClearButtonEnabled(True)
+        self.question_view = QComboBox()
+        for label, views in QUESTION_VIEWS:
+            self.question_view.addItem(label, views)
+        self.question_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.question_view.setToolTip("Which pictures the director's model is shown with the question")
+        self.ask_button = QPushButton("Ask")
+        self.ask_button.clicked.connect(self._ask_clicked)
+        qrow.addWidget(QLabel("ask"))
+        qrow.addWidget(self.question_view)
+        qrow.addSpacing(8)
+        qrow.addWidget(self.question_edit, 1)
+        qrow.addWidget(self.ask_button)
+        ml.addLayout(qrow)
+        self.answers_view = QPlainTextEdit()
+        self.answers_view.setReadOnly(True)
+        self.answers_view.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.answers_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.answers_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.answers_view.setFixedHeight(QFontMetrics(self.answers_view.font()).lineSpacing() * ANSWER_LINES + 10)
+        self.answers_view.setStyleSheet(f"color:{theme.MUTED};")
+        self.answers_view.setToolTip(questions.NOT_A_MEASUREMENT)
+        self.answers_view.hide()
+        ml.addWidget(self.answers_view)
+        self._asked: dict[tuple[str, int], str] = {}             # this console's questions with no answer yet
+        self._answers: list[pb.DirectorAnswer] = []              # newest first, at most ANSWERS_KEPT
+        self._answer_keys: set[tuple[str, int]] = set()          # each answer is shown once (the reply and its published copy)
+        self._question_id = 0
         self.box_note = QLabel("")             # what is wrong with the area typed above, in words
         self.box_note.setStyleSheet(f"color:{theme.WARN};")
         self.box_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -1713,10 +1754,13 @@ class MapTab(QWidget):
         self.mapper_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.mapper_note.setStyleSheet(f"color:{theme.MUTED};")
         buttons.addWidget(self.mapper_note, 1)
-        for w in (self.time_limit, self.speed_cap, self.box_edit, self.map_name, self.instruction_edit):
+        for w in (self.time_limit, self.speed_cap, self.box_edit, self.map_name, self.instruction_edit, self.question_edit):
             w.setFocusPolicy(Qt.FocusPolicy.ClickFocus)       # keys drive the robot unless a field was clicked
         self.instruction_edit.textChanged.connect(self._instruction_text_changed)
         self.instruction_edit.returnPressed.connect(self._enter_instruction)
+        self.question_edit.textChanged.connect(self._question_text_changed)
+        self.question_edit.returnPressed.connect(self._ask_clicked)
+        self._refresh_question()
         self._director_choice = pb.DIRECTOR_ONBOARD               # the free choice for the next Explore
         self.director_combo.currentIndexChanged.connect(self._director_picked)
         self.box_edit.textChanged.connect(self._mapper_inputs_changed)
@@ -2473,6 +2517,63 @@ class MapTab(QWidget):
         note = note or self._instruction_sent
         self.instruction_note.setText(note)
         self.instruction_note.setVisible(bool(note))
+        self._refresh_question()
+
+    # -- a question to the director (robo-control#173, docs/director.md "Questions") -----------------------------
+    def _question_text_changed(self, _text: str) -> None:
+        self._refresh_question()
+
+    def _refresh_question(self) -> None:
+        """The question row works when a director is heard (whichever director the run uses: a question is not part of it)."""
+        heard = self.director.heard()
+        why = "" if heard else "no director heard: python -m robo.director is not running, or not on this bus"
+        text = directorcontrol.normalised(self.question_edit.text())
+        self.ask_button.setEnabled(not why and bool(text))
+        self.ask_button.setToolTip(f"Not now: {why}" if why else
+                                   "Ask the director's local model about what the pictures show now. Its answer is an opinion "
+                                   "from pictures, not a measurement; the robot's measured values are listed beside it.")
+        self.question_edit.setEnabled(not why)
+        self.question_edit.setToolTip(f"Not now: {why}" if why else
+                                      f"Enter asks; at most {questions.QUESTION_MAX} characters are asked")
+
+    def _ask_clicked(self) -> None:
+        """Ask the field's text, with the pictures the selector says. The text is kept unless it is sent."""
+        text = directorcontrol.normalised(self.question_edit.text())
+        if not self.ask_button.isEnabled() or not text:
+            return
+        self._question_id = max(self._question_id + 1, time.time_ns() // 1000)
+        q = pb.DirectorQuestion(sender=self.director.sender, question_id=self._question_id, text=text,
+                                views=self.question_view.currentData() or [])
+        self._asked[(q.sender, q.question_id)] = questions.clean_question(text)
+        self.question_edit.clear()
+        self.question_requested.emit(q)
+        self._show_answers()
+
+    def show_answer(self, a: pb.DirectorAnswer) -> None:
+        """A director's answer, this console's or anyone's: listed once, newest first."""
+        key = (a.sender, a.question_id)
+        if key in self._answer_keys:
+            return
+        self._answer_keys.add(key)
+        self._asked.pop(key, None)
+        self._answers.insert(0, a)
+        del self._answers[ANSWERS_KEPT:]
+        self._show_answers()
+
+    def answers_text(self) -> str:
+        """What the answers box holds: this console's questions waiting, then each answer, newest first."""
+        lines = [f"Q: {q}  (asking the director...)" for q in reversed(list(self._asked.values()))]
+        for a in self._answers:
+            who = "" if a.sender == self.director.sender else f" [{a.sender}]"
+            lines.append(f"Q{who}: {a.question}")
+            lines += ["  " + line for line in questions.answer_lines(a)]
+        return "\n".join(lines)
+
+    def _show_answers(self) -> None:
+        text = self.answers_text()
+        if text != self.answers_view.toPlainText():
+            self.answers_view.setPlainText(text)
+        self.answers_view.setVisible(bool(text))
 
     def _send_instruction(self, kind: int) -> bool:
         """The field's text as a goal or a hint, or a clear. The text is kept until it is sent: a button that cannot work

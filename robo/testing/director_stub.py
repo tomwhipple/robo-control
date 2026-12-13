@@ -9,8 +9,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 
+QUESTION_ANSWER = "stub: the rover stands about a metre from the crate, facing it; the pictures show no person."
+
+
 def pick_last(body: dict) -> str:
-    """The default answer: the last offered id (the schema's enum), with a reason."""
+    """The default answer: the last offered id (the schema's enum), with a reason; to a question (no schema,
+    robo/director/questions.py), a sentence."""
+    if "format" not in body:
+        return QUESTION_ANSWER
     ids = body["format"]["properties"]["candidate"]["enum"]
     return json.dumps({"candidate": ids[-1], "reason": "stub: the last one offered"})
 

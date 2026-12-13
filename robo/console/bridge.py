@@ -7,6 +7,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
+from robo.director import questions
 
 ROBOT_TOPICS = ("state", "info", "event", "control/state", "control/request", "cmd/stop")
 # A robot's own pose and map (docs/interfaces.md section 9); the Map tab shows once any of them arrives.
@@ -34,6 +35,7 @@ class BusBridge(QObject):
     map_status = pyqtSignal(object)
     map_trail = pyqtSignal(object)           # the robot's own path history (MapTrail), pushed or answered
     director_state = pyqtSignal(object)
+    director_answer = pyqtSignal(object)     # a director's answer to a question, any asker's (the Map tab lists them)
     map_candidates = pyqtSignal(object)      # the frontiers the mapper offers before a choice (the Map tab draws them)
     map_choice = pyqtSignal(object)          # the director's answer to one
     map_camera_view = pyqtSignal(object)
@@ -59,6 +61,7 @@ class BusBridge(QObject):
         bus.subscribe(busmod.map_status_key(robot_id), self._forward(self.map_status))
         bus.subscribe(busmod.map_trail_key(robot_id), self._forward(self.map_trail))
         bus.subscribe(busmod.map_director_key(robot_id), self._forward(self.director_state))   # the explore director's view
+        bus.subscribe(busmod.map_answer_key(robot_id), self._forward(self.director_answer))
         bus.subscribe(busmod.map_candidates_key(robot_id), self._forward(self.map_candidates))
         bus.subscribe(busmod.map_choice_key(robot_id), self._forward(self.map_choice))
         bus.subscribe(busmod.map_camera_view_key(robot_id), self._forward(self.map_camera_view))
@@ -76,6 +79,27 @@ class BusBridge(QObject):
         """An operator's goal, hint or clear for the explore director (docs/director.md). Not for the robot."""
         if not self._closed:
             self._bus.publish(busmod.map_instruction_key(self._robot_id), msg)
+
+    def ask_director(self, q: pb.DirectorQuestion) -> None:
+        """A question for the director (docs/director.md "Questions"): a query, on a thread of its own. The answer comes
+        back through `director_answer` (the reply, and the copy the director publishes, which the tab takes once); no reply at
+        all comes back as an answer that says so."""
+        if self._closed:
+            return
+        key = busmod.map_ask_key(self._robot_id)
+
+        def run() -> None:
+            try:
+                ans = self._bus.request(key, q, pb.DirectorAnswer, questions.ASK_TIMEOUT_S)
+            except Exception:
+                ans = None                 # the bus closed under it
+            if ans is None:
+                ans = pb.DirectorAnswer(question_id=q.question_id, sender=q.sender, question=q.text, ok=False,
+                                        error=f"no director answered within {questions.ASK_TIMEOUT_S:g} s: python -m "
+                                              "robo.director is not running, not on this bus, or not serving this robot")
+            self._forward(self.director_answer)(key, ans)
+
+        threading.Thread(target=run, name="director-ask", daemon=True).start()
 
     def send_map_command(self, cmd: pb.MapCommand) -> None:
         """A command to the robot's mapper (explore, stop exploring, new map, save). Publishing is quick and the

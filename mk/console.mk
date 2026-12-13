@@ -126,6 +126,15 @@ console-shots-director: proto ## screenshots of the Map tab's instruction to the
 	    --press map_tab.explore_button:14 --fill 'map_tab.instruction_edit=a half-typed hint:15' \
 	    --screenshot $(CONSOLE_SHOTS)/director-instruction-$$size.png --screenshot-after 21 --exit-after 22 || exit 1; \
 	done
+	# A question to the director (robo-control#173) during a run: asked of the fake rover's simulated cameras and the map, the
+	# stand-in model's answer listed under the row with the pictures' times and the measured pose; a second one being typed.
+	for size in 1220x760 2560x1440; do \
+	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	  $(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 --director -- --tab map --size $$size \
+	    --press map_tab.explore_button:5 --fill 'map_tab.question_edit=Is the rover facing the crate, and how far from it?:9' \
+	    --press map_tab.ask_button:10 --fill 'map_tab.question_edit=What is behind the rover?:14' \
+	    --screenshot $(CONSOLE_SHOTS)/director-question-$$size.png --screenshot-after 16 --exit-after 17 || exit 1; \
+	done
 
 tick-probe: proto ## measure the console's 20 Hz tick with its window active, in the background, minimised and hidden (ARGS="--phases ...")
 	$(PY) -m robo.testing.tick_probe $(ARGS)

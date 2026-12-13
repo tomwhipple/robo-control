@@ -227,7 +227,10 @@ the measured values are in the session's recording. The director logs each quest
 other questions (a fifth is answered "busy" at once); the Mac is never asked two things at once. The frames are read side by side,
 3 s at most each; the whole question has `--ask-timeout` (30 s); the answer at most `--ask-num-predict` (300) tokens, with thinking
 off and the same context window as a decision (a different `num_ctx` would make Ollama load the model again). The aim is an answer
-within about 10 s: the one live check (2026-12-12, one lab frame, the Mac's qwen4, outside the service) took 6 s. A question can make a
+within about 10 s. Measured against the Mac's qwen4 with this module's prompt and client, with simulated pictures only (the fake
+camera's test pattern and the fake room's map; 2026-12-13): 10.0 s with the model not loaded (8.1 s of it loading), 0.9 s loaded, about
+750 prompt tokens for the two pictures and 40 to 50 tokens of answer. An earlier check with one real lab frame, outside the service
+(2026-12-12), took 6 s. A question can make a
 decision that arrives while it is with the model late, which costs that decision the robot's own choice, never a run.
 
 **Failures** are answers too: `ok` false and an `error` in words (the egress refusal, "no picture could be had" with each picture's
@@ -235,7 +238,8 @@ reason, the model's error, "busy"). A picture that could not be had is listed wi
 `maprun ask` exits 0 for an answer, 1 when the director could not answer, 3 when no director answered (none running, or none serving
 the robot), 64 for unusable arguments.
 
-**Not built yet:** the console's question box in the Map tab (#173).
+**The console.** The Map tab has the same as a row under the instruction to the director: a picture selector, the question and
+*Ask*, and under it the answers heard for the robot, newest first, whoever asked ([console.md](console.md)).
 
 ## The time budget
 
@@ -332,7 +336,7 @@ views, the prompt, the measured lines, the pictures sent and their times, the an
 reply, a cloud model or an endpoint off the local network refused before any camera is read, a failing model, one request at a
 time beside decisions, `maprun ask`; every picture is a simulated one drawn by the test); the instructions (`test_director_instructions.py`: bounds,
 repeats, precedence, restart, a new map, the published state, a hostile text, over a real bus), `maprun goal|hint|clear-goal|status|
-explore --goal` (`test_maprun_instructions.py`) and the Map tab's row (`test_console_director.py`). `tests/test_director_live.py` (`ROBO_DIRECTOR_LIVE=1`,
+explore --goal` (`test_maprun_instructions.py`) and the Map tab's row (`test_console_director.py`) and its question row (`test_console_questions.py`). `tests/test_director_live.py` (`ROBO_DIRECTOR_LIVE=1`,
 never in the gate) runs the staged decisions against the real model.
 
 ## Evidence: qwen4 on the Mac, 2026-12-09
