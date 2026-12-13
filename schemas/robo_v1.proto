@@ -1102,3 +1102,58 @@ message CameraView {
   uint32 model_protos = 29;
   float exposure_gain = 30;       // 1.0 = none
 }
+
+// ---- Questions to the director (robo-control#173, docs/interfaces.md section 11, docs/director.md "Questions") ----
+// Anyone on the lab bus asks the explore director a question about what a robot and the lab cameras see now. The director
+// puts the pictures asked for, with the question, to its local model and answers in words. Pictures go only to a model that
+// robo.egress approves as local; nothing but text comes back. An answer is a model's opinion from pictures, not a measurement:
+// the robot's own measured values that bear on it are sent beside it. Added after CameraView; additive, nothing above changed.
+
+// Which pictures a question is asked about.
+enum AskView {
+  ASK_VIEW_UNSPECIFIED = 0;
+  ASK_VIEW_ROBOT = 1;             // a fresh frame of each of the robot's own cameras (its Info.cameras)
+  ASK_VIEW_LAB = 2;               // a fresh frame of each lab camera (cameras.json where the director runs, and its --camera)
+  ASK_VIEW_MAP = 3;               // the picture of the robot's map the director draws for its decisions (no candidates)
+  ASK_VIEW_KEYFRAMES = 4;         // the robot's newest keyframes (DirectorQuestion.keyframes of them)
+}
+
+// robot/<id>/map/ask: a query (one request, one reply) from a console or `maprun ask` to the director. Not published.
+message DirectorQuestion {
+  Header header = 1;
+  string sender = 2;              // who asks, for the log and the record: "console tw@mac", "<user>@<host> maprun"
+  uint64 question_id = 3;         // the sender's own, rising (the time in microseconds)
+  string text = 4;                // the question, at most 400 characters (the director cuts more)
+  repeated AskView views = 5;     // none: ROBOT, LAB and MAP
+  uint32 keyframes = 6;           // with ASK_VIEW_KEYFRAMES: how many of the newest (0 = 3; at most 6)
+}
+
+// One picture a question was about: what it was and when it was taken, so the frame can be found in the recording.
+message DirectorFrame {
+  AskView view = 1;
+  string name = 2;                // the camera ("mast", "lab-emeet-1"), "map <map_id> revision <n>", "keyframe <id>"
+  uint64 time_ns = 3;             // UTC: a camera frame's capture time (else its receipt), a keyframe's capture, the map's drawing
+  string time_source = 4;         // "camera", "receipt", "keyframe" or "drawn"
+  bool sent = 5;                  // false: not sent to the model; `note` says why
+  string note = 6;                // "no frame within 3 s", "no map heard", ...
+}
+
+// The reply to a DirectorQuestion, and the same message on robot/<id>/map/answer (from the director, reliable, never dropped),
+// so the exchange is in the session's recording.
+message DirectorAnswer {
+  Header header = 1;
+  uint64 question_id = 2;         // DirectorQuestion.question_id
+  string sender = 3;              // DirectorQuestion.sender
+  string question = 4;            // the question as the model was asked it (cleaned, cut)
+  bool ok = 5;                    // the model answered; false: `error` says why, and `text` is empty
+  string text = 6;                // the model's answer in words: an opinion from pictures, not a measurement
+  string error = 7;
+  string director = 8;            // who answered, as ExploreChoice.director: "qwen4:35b-a3b-nvfp4@100.122.143.78"
+  string model = 9;
+  float seconds = 10;             // from the question's arrival at the director to this answer
+  float model_s = 11;             // of that, the model's request
+  repeated DirectorFrame frames = 12;
+  repeated string measured = 13;  // the robot's own measured values that bear on a question about where it is (its pose,
+                                  // the home marker, the lab cameras' tag pose), each a line in words with its source and age
+  string map_id = 14;             // the robot's map at the time ("" when none was heard)
+}

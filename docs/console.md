@@ -127,7 +127,10 @@ nothing to the robot.
   `stop`, `new-map`, `save NAME`, `load NAME`, `off-limits [X0 Y0 X1 Y1 ...]` (the whole list; none clears it),
   `goal "TEXT"`, `hint "TEXT"`, `clear-goal` (to the explore director; each waits for the director's state to say it holds the
   instruction, exit 3 when no director is heard) or `status`, which also says the director's goal and hints when one is heard;
-  `explore --goal "TEXT"` sends the goal first, uses the external director and does not start if none takes the goal). With `--wait` it follows `MapStatus` and prints one line for each
+  `explore --goal "TEXT"` sends the goal first, uses the external director and does not start if none takes the goal;
+  `ask "TEXT" [--view rover|lab|map|keyframes|all] [--keyframes N]` asks the director's local model about what the robot and the lab
+  cameras see and prints the answer in words, the pictures by time and the robot's measured values beside it, exit 3 when no director
+  answers, 1 when it could not, [director.md](director.md#questions)). With `--wait` it follows `MapStatus` and prints one line for each
   change (state and activity, the pose, the path so far, the stations, how the run ended, a refusal's words) until
   the run ends. Exit status: 0 for a run that finished, was stopped or reached a limit it was given; 1 for any other
   end (blocked, pose lost, a person took over); 2 when the robot refused; 3 when the mapper is not heard from or goes

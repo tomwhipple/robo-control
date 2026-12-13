@@ -7,7 +7,7 @@ import sys
 import threading
 
 from robo import bus as robo_bus
-from robo.director import goal, instructions, ollama
+from robo.director import goal, instructions, ollama, questions
 from robo.director.service import Director, Settings
 
 
@@ -37,7 +37,21 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--margin", type=float, default=0.6, metavar="S", help="seconds kept back from the offer's wait_s")
     ap.add_argument("--robot", action="append", default=[], metavar="ID",
                     help="direct only this robot (repeatable; default: every robot that offers candidates)")
+    qa = ap.add_argument_group("questions", "questions about what a robot and the lab cameras see now (maprun ask, the Map tab)")
+    qa.add_argument("--camera", action="append", default=[], type=_camera_arg, metavar="NAME=URL",
+                    help="a lab camera a question may be asked about, besides those of cameras.json (repeatable)")
+    qa.add_argument("--no-lab-cameras", action="store_true",
+                    help="do not read cameras.json in the settings directory for the lab cameras (only --camera)")
+    qa.add_argument("--ask-timeout", type=float, default=30.0, metavar="S",
+                    help="a question's whole work, pictures and model, at most (default %(default)s)")
+    qa.add_argument("--ask-num-predict", type=int, default=questions.NUM_PREDICT, metavar="N",
+                    help="most tokens in an answer (default %(default)s)")
     return ap
+
+
+def _camera_arg(text: str) -> tuple[str, str]:
+    from robo.console.cameras import parse_camera
+    return parse_camera(text)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -53,7 +67,9 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings(host=args.host, model=args.model, num_ctx=args.num_ctx, num_predict=args.num_predict,
                         think={"off": False, "on": True}.get(args.think, args.think), keep_alive=args.keep_alive,
                         picture=not args.no_picture, allow_end=args.allow_end, show_own=args.show_own,
-                        goal=args.goal, goal_file=args.goal_file, state_file=args.state_file or None, margin_s=args.margin, robots=frozenset(args.robot) or None)
+                        goal=args.goal, goal_file=args.goal_file, state_file=args.state_file or None, margin_s=args.margin, robots=frozenset(args.robot) or None,
+                        ask_timeout_s=args.ask_timeout, ask_num_predict=args.ask_num_predict, lab_cameras=dict(args.camera),
+                        lab_cameras_file=not args.no_lab_cameras)
     bus = robo_bus.Bus()
     director = Director(bus, settings).start()
     stop.wait()

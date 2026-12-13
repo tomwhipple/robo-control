@@ -92,8 +92,25 @@ class Ollama:
 
     def ask(self, system: str, prompt: str, schema: dict, png: bytes | None, timeout_s: float) -> Answer:
         """One request, one reply, over within `timeout_s`."""
+        return self._chat(self.request_body(system, prompt, schema, png), timeout_s)
+
+    def question_body(self, system: str, prompt: str, images: list[bytes], num_predict: int) -> dict:
+        """A question about pictures (questions.py): free text back (no schema), the pictures in order, the same context
+        window and keep-alive as a decision (a different `num_ctx` would make Ollama load the model again)."""
+        body = self.request_body(system, prompt, {}, None)
+        del body["format"]
+        body["options"]["num_predict"] = num_predict
+        if images:
+            body["messages"][1]["images"] = [base64.b64encode(i).decode() for i in images]
+        return body
+
+    def question(self, system: str, prompt: str, images: list[bytes], timeout_s: float, num_predict: int) -> Answer:
+        """One question, one reply in words, over within `timeout_s`. The pictures pass the egress checks first (_post)."""
+        return self._chat(self.question_body(system, prompt, images, num_predict), timeout_s)
+
+    def _chat(self, body: dict, timeout_s: float) -> Answer:
         t0 = time.monotonic()
-        r = self._post("/api/chat", self.request_body(system, prompt, schema, png), timeout_s)
+        r = self._post("/api/chat", body, timeout_s)
         wall = time.monotonic() - t0
         msg = r.get("message") if isinstance(r, dict) else None
         if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):

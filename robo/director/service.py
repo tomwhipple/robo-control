@@ -6,13 +6,14 @@ Follows `<ns>/robot/<id>/map/candidates` (the offer a robot's mapper makes befor
 external), and `map/tiles`, `pose`, `map/objects`, `map/status` of the same robot, and keeps the run's history. For each
 offer it asks the local model (ask.py), validates the answer against the offered ids and publishes an `ExploreChoice`
 on `<ns>/robot/<id>/map/choice` before the offer's `wait_s` runs out. It also follows `map/instruction` (an operator's goal
-and hints, instructions.py) and publishes what it holds as `DirectorState` on `map/director`. It publishes nothing else, and
-no command.
+and hints, instructions.py) and publishes what it holds as `DirectorState` on `map/director`. It answers questions about
+what a robot and the lab cameras see (`map/ask`, questions.py), and publishes each answer on `map/answer` for the record. It
+publishes nothing else, and no command.
 
 The rule that matters: a choice is sent only when it is valid and in time. A model that fails, answers late or answers
 something that is not one of the offered ids is counted, and nothing is sent: the robot then takes its own choice
 (docs/interfaces.md section 11). Never a late answer, never a made-up one. One request is in flight at a time, and only the
-newest offer is worked on.
+newest offer is worked on; a question waits for the worker too, behind any offer.
 """
 from __future__ import annotations
 
@@ -22,13 +23,13 @@ import sys
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
-from robo import slam
-from robo.director import ask, brief, goal, history, instructions, ollama
+from robo import egress, slam
+from robo.director import ask, brief, goal, history, instructions, ollama, questions, render
 
 NOTE_AUTHOR = "director"
 STATUS_LOG_S = 60.0
@@ -61,6 +62,21 @@ class Settings:
     goal: str = ""                  # the operator's goal text (--goal); the goal file, if it has text, wins
     goal_file: str | None = None    # re-read when it changes (goal.py)
     state_file: str | None = None   # the console's goal and hints, kept across restarts (instructions.py); None: not kept
+    # Questions (questions.py)
+    ask_timeout_s: float = 30.0     # a question's whole work: the pictures, the model, the reply
+    ask_num_predict: int = questions.NUM_PREDICT
+    lab_cameras: dict[str, str] = field(default_factory=dict)   # --camera NAME=URL
+    lab_cameras_file: bool = True   # also the cameras of cameras.json in the settings directory, read at each question
+    questions_max: int = 4          # questions waiting at once; more are answered "busy" at once
+
+
+@dataclass
+class _Question:
+    rid: str
+    msg: pb.DirectorQuestion
+    arrived: float
+    done: threading.Event = field(default_factory=threading.Event)
+    answer: pb.DirectorAnswer | None = None
 
 
 class _Robot:
@@ -76,6 +92,13 @@ class _Robot:
         self.history = history.History()
         self.pending: tuple[pb.ExploreCandidates, float] | None = None
         self.asked_map_at = 0.0
+        # for questions: the robot's cameras (Info), its newest keyframes, what it measures
+        self.cameras: dict[str, str] = {}
+        self.keyframes: collections.deque[pb.Keyframe] = collections.deque(maxlen=questions.KEYFRAMES_MAX)
+        self.pose_at = 0.0                                  # monotonic receipt of `pose`
+        self.status: pb.MapStatus | None = None
+        self.lab_pose: pb.LabPose | None = None
+        self.lab_pose_at = 0.0
 
 
 class Director:
@@ -104,6 +127,7 @@ class Director:
         self._counts: dict[str, int] = collections.Counter()
         self._seconds: list[float] = []
         self._recent: collections.deque[dict[str, Any]] = collections.deque(maxlen=RECENT)
+        self._questions: collections.deque[_Question] = collections.deque()
 
     # -- bus ---------------------------------------------------------------------------------------------
     def start(self) -> "Director":
@@ -114,6 +138,10 @@ class Director:
         self.bus.subscribe(key("*", "map/objects"), self._on_objects, pb.MapObjects)
         self.bus.subscribe(key("*", "map/status"), self._on_status, pb.MapStatus)
         self.bus.subscribe(key("*", "map/instruction"), self._on_instruction, pb.DirectorInstruction)
+        self.bus.subscribe(key("*", "info"), self._on_info, pb.Info)
+        self.bus.subscribe(key("*", "map/keyframe"), self._on_keyframe, pb.Keyframe)
+        self.bus.subscribe(robo_bus.lab_key("pose/*"), self._on_lab_pose, pb.LabPose)
+        self.bus.serve(key("*", "map/ask"), self._on_question, pb.DirectorQuestion, keyed=True)
         self._thread = threading.Thread(target=self._work_loop, name="director-worker", daemon=True)
         self._thread.start()
         self._state_thread = threading.Thread(target=self._state_loop, name="director-state", daemon=True)
@@ -162,6 +190,7 @@ class Director:
             with self._lock:
                 rb = self._robot(rid)
                 rb.pose = msg
+                rb.pose_at = time.monotonic()
                 p = msg.map_pose
                 if not rb.trail or (p.x_m - rb.trail[-1][0]) ** 2 + (p.y_m - rb.trail[-1][1]) ** 2 >= TRAIL_STEP_M ** 2:
                     rb.trail.append((p.x_m, p.y_m))
@@ -183,8 +212,31 @@ class Director:
             with self._lock:
                 rb = self._robot(rid)
                 rb.known = True
+                rb.status = msg
                 rb.history.status(msg)
             self.book.note_map(rid, msg.map_id)
+
+    def _on_info(self, key: str, msg: pb.Info) -> None:
+        rid = self._robot_of(key)
+        if rid and rid != "lab":                # "lab" is the lab's own cameras' id, not a robot (interfaces.md section 6)
+            with self._lock:
+                self._robot(rid).cameras = dict(msg.cameras)
+
+    def _on_keyframe(self, key: str, msg: pb.Keyframe) -> None:
+        rid = self._robot_of(key)
+        if rid:
+            with self._lock:
+                rb = self._robot(rid)
+                if rb.keyframes and rb.keyframes[-1].map_id != msg.map_id:
+                    rb.keyframes.clear()
+                rb.keyframes.append(msg)
+
+    def _on_lab_pose(self, key: str, msg: pb.LabPose) -> None:
+        rid = msg.robot_id or key.rsplit("/", 1)[-1]
+        if rid and (self.s.robots is None or rid in self.s.robots):
+            with self._lock:
+                rb = self._robot(rid)
+                rb.lab_pose, rb.lab_pose_at = msg, time.monotonic()
 
     def _on_instruction(self, key: str, msg: pb.DirectorInstruction) -> None:
         """An operator's goal, hint or clear (docs/director.md). Taken at once: the next decision's brief has it."""
@@ -216,33 +268,68 @@ class Director:
             rb.pending = (msg, now)
             self._lock.notify_all()
 
+    def _on_question(self, key: str, msg: pb.DirectorQuestion) -> list[pb.DirectorAnswer]:
+        """A question (a query on `map/ask`): queued for the worker, answered when it is done. A robot this director does
+        not serve (`--robot`) gets no reply from it."""
+        rid = self._robot_of(key)
+        if not rid:
+            return []
+        job = _Question(rid, msg, time.monotonic())
+        with self._lock:
+            self._counts["questions"] += 1
+            full = len(self._questions) >= self.s.questions_max
+            if not full:
+                self._questions.append(job)
+                self._lock.notify_all()
+        if full:
+            ans = self._answer_base(job)
+            ans.error = f"busy: {self.s.questions_max} questions are waiting already; ask again in a moment"
+            return [self._finish_question(job, ans)]
+        if not job.done.wait(self.s.ask_timeout_s + 60.0):        # the worker is stuck behind something: say so
+            ans = self._answer_base(job)
+            ans.error = "the director did not get to the question in time"
+            return [ans]
+        return [job.answer] if job.answer is not None else []
+
     def idle(self) -> bool:
         with self._lock:
-            return not self._busy and all(rb.pending is None for rb in self._robots.values())
+            return not self._busy and not self._questions and all(rb.pending is None for rb in self._robots.values())
 
     # -- the worker --------------------------------------------------------------------------------------
     def _work_loop(self) -> None:
         while not self._stop.is_set():
             with self._lock:
-                job = None
+                job: Any = None
                 while job is None and not self._stop.is_set():
-                    for rid, rb in self._robots.items():
+                    for rid, rb in self._robots.items():        # an offer first: a robot is waiting for it
                         if rb.pending is not None:
                             job = (rid, rb.pending[0], rb.pending[1])
                             rb.pending = None
                             break
                     else:
-                        self._lock.wait(timeout=1.0)
+                        if self._questions:
+                            job = self._questions.popleft()
+                        else:
+                            self._lock.wait(timeout=1.0)
                 if job is None:
                     return
                 self._busy = True
             try:
-                self.decide(*job)
+                if isinstance(job, _Question):
+                    self.answer_question(job)
+                else:
+                    self.decide(*job)
             except Exception as e:     # a bug in one decision must not end the service
                 with self._lock:
                     self._counts["errors"] += 1
                     self._last_error = f"{type(e).__name__}: {e}"
-                self.log(f"decision {job[1].decision_id} of {job[0]}: unexpected {type(e).__name__}: {e}")
+                if isinstance(job, _Question):
+                    self.log(f"question {job.msg.question_id} from {job.msg.sender!r}: unexpected {type(e).__name__}: {e}")
+                    ans = self._answer_base(job)
+                    ans.error = f"the director failed: {type(e).__name__}: {e}"[:300]
+                    self._finish_question(job, ans)
+                else:
+                    self.log(f"decision {job[1].decision_id} of {job[0]}: unexpected {type(e).__name__}: {e}")
             finally:
                 with self._lock:
                     self._busy = False
@@ -331,6 +418,142 @@ class Director:
                     rb.mirror.apply(m)
         except Exception as e:
             self.log(f"map query of {rid}: {type(e).__name__}: {e}")
+
+    # -- questions (questions.py, docs/director.md "Questions") -----------------------------------------------
+    def _answer_base(self, job: _Question) -> pb.DirectorAnswer:
+        return pb.DirectorAnswer(question_id=job.msg.question_id, sender=goal.clean(job.msg.sender, None, 80),
+                                 question=questions.clean_question(job.msg.text), director=self.who, model=self.model.model,
+                                 seconds=time.monotonic() - job.arrived)
+
+    def _finish_question(self, job: _Question, ans: pb.DirectorAnswer) -> pb.DirectorAnswer:
+        """Count it, log it in words, publish it on `map/answer` (the record) and hand it to the waiting query."""
+        ans.seconds = time.monotonic() - job.arrived
+        with self._lock:
+            self._counts["answered" if ans.ok else "question_failed"] += 1
+        said = f"{ans.text[:160]!r}" if ans.ok else f"no answer: {ans.error[:160]}"
+        self.log(f"question {ans.question_id} from {ans.sender!r} about {job.rid} answered in {ans.seconds:.1f} s: {said}")
+        try:
+            self.bus.publish(robo_bus.map_answer_key(job.rid), ans)
+        except Exception as e:
+            self.log(f"answer not published: {type(e).__name__}: {e}")
+        job.answer = ans
+        job.done.set()
+        return ans
+
+    def _lab_cameras(self) -> dict[str, str]:
+        cams: dict[str, str] = {}
+        if self.s.lab_cameras_file:
+            try:
+                from robo.console.cameras import load_cameras      # cameras.json; no Qt in that module's import
+                cams.update(load_cameras())
+            except Exception as e:
+                self.log(f"lab cameras not read: {type(e).__name__}: {e}")
+        cams.update(self.s.lab_cameras)
+        return cams
+
+    def _map_picture(self, rid: str, rb: _Robot, budget_s: float) -> questions.Picture:
+        with self._lock:
+            have = bool(rb.mirror.revision)
+        if not have and time.monotonic() - rb.asked_map_at > 10.0:
+            rb.asked_map_at = time.monotonic()
+            self._fetch_map(rid, rb, min(self.s.map_query_s, budget_s))
+        with self._lock:
+            if not rb.mirror.revision:
+                return questions.Picture(pb.ASK_VIEW_MAP, "map", note="no map heard from the robot")
+            occ = rb.mirror.array("occupancy")
+            cell_m, map_id, rev = rb.mirror.cell_m, rb.mirror.map_id, rb.mirror.revision
+            pose = pb.Pose2D()
+            if rb.pose is not None and rb.pose.map_id == map_id:
+                pose.CopyFrom(rb.pose.map_pose)
+            trail = list(rb.trail)
+            objects = list(rb.objects) if rb.objects_map == map_id else []
+        png = render.render_png(occ, cell_m, pose, [], trail, objects)
+        return questions.Picture(pb.ASK_VIEW_MAP, f"map {map_id} revision {rev}", png, time.time_ns(), "drawn")
+
+    def answer_question(self, job: _Question) -> pb.DirectorAnswer:
+        """One question, whole path: the egress check, the pictures, the model, the reply and the record. Public for the
+        tests; the worker calls it. Never sends a picture anywhere but the model, and only one that is local."""
+        q, rid = job.msg, job.rid
+        ans = self._answer_base(job)
+        deadline = job.arrived + self.s.ask_timeout_s
+        if not ans.question:
+            ans.error = "no question: the text is empty"
+            return self._finish_question(job, ans)
+        views = questions.views_of(q)
+        self.log(f"question {q.question_id} from {ans.sender!r} about {rid} "
+                 f"({', '.join(questions.VIEW_TEXT[v] for v in views)}): {ans.question!r}")
+        # Pictures go to the model only: it must be local (robo.egress) before a single frame is even fetched.
+        try:
+            egress.require_pictures_ok(self.model.host, self.model.model, "pictures", timeout_s=3.0)
+        except egress.ImageEgressRefused as e:
+            ans.error = str(e)[:300]
+            return self._finish_question(job, ans)
+        except egress.VerdictUnavailable as e:
+            ans.error = f"the model's endpoint did not say whether the model is local, so no picture is sent: {e}"[:300]
+            self._failed(str(e))
+            return self._finish_question(job, ans)
+        with self._lock:
+            rb = self._robot(rid)
+            robot_cams = sorted(rb.cameras.items())[:questions.ROBOT_CAMERAS_MAX]
+            kfs = list(rb.keyframes)[-questions.keyframes_of(q):]
+            ans.map_id = rb.status.map_id if rb.status is not None else (rb.pose.map_id if rb.pose is not None else "")
+        jobs: list = []
+        if pb.ASK_VIEW_ROBOT in views:
+            jobs += [lambda n=n, u=u: questions.camera_frame(pb.ASK_VIEW_ROBOT, n, u) for n, u in robot_cams]
+        if pb.ASK_VIEW_LAB in views:
+            jobs += [lambda n=n, u=u: questions.camera_frame(pb.ASK_VIEW_LAB, n, u)
+                     for n, u in sorted(self._lab_cameras().items())[:questions.LAB_CAMERAS_MAX]]
+        if pb.ASK_VIEW_KEYFRAMES in views:
+            jobs += [lambda k=k: questions.keyframe_picture(k) for k in reversed(kfs)]
+        pics = questions.fetch_all(jobs, questions.FRAME_TIMEOUT_S) if jobs else []
+        if pb.ASK_VIEW_ROBOT in views and not robot_cams:
+            pics.insert(0, questions.Picture(pb.ASK_VIEW_ROBOT, "camera", note="the robot announces no camera (Info.cameras)"))
+        if pb.ASK_VIEW_LAB in views and not any(p.view == pb.ASK_VIEW_LAB for p in pics):
+            pics.append(questions.Picture(pb.ASK_VIEW_LAB, "cameras", note="no lab camera configured (cameras.json, --camera)"))
+        if pb.ASK_VIEW_KEYFRAMES in views and not kfs:
+            pics.append(questions.Picture(pb.ASK_VIEW_KEYFRAMES, "keyframes", note="no keyframe heard on this map"))
+        if pb.ASK_VIEW_MAP in views:
+            pics.append(self._map_picture(rid, rb, max(0.2, deadline - time.monotonic())))
+        sent: list[questions.Picture] = []
+        images: list[bytes] = []
+        for p in pics:
+            if p.data is not None:
+                try:
+                    images.append(questions.shrink(p.data))
+                    sent.append(p)
+                except Exception as e:
+                    p.data, p.note = None, f"not a picture: {type(e).__name__}"
+        ans.frames.extend(p.frame(any(p is s for s in sent)) for p in pics)
+        with self._lock:
+            now = time.monotonic()
+            ans.measured.extend(questions.measured_lines(
+                rb.pose, now - rb.pose_at if rb.pose is not None else None, rb.status,
+                rb.lab_pose, now - rb.lab_pose_at if rb.lab_pose is not None else None))
+        if not sent:
+            ans.error = "no picture could be had: " + "; ".join(f"{p.name}: {p.note}" for p in pics)[:280]
+            return self._finish_question(job, ans)
+        left = deadline - time.monotonic()
+        if left < 1.0:
+            ans.error = f"no time left for the model after the pictures ({self.s.ask_timeout_s:g} s)"
+            return self._finish_question(job, ans)
+        prompt = questions.prompt_text(ans.question, rid, sent, time.time_ns())
+        t0 = time.monotonic()
+        try:
+            reply = self.model.question(questions.system_text(), prompt, images, left, self.s.ask_num_predict)
+        except ollama.ModelError as e:
+            ans.model_s = time.monotonic() - t0
+            ans.error = str(e)[:300]
+            if not isinstance(e, ollama.PicturesRefused):
+                self._failed(str(e))
+            return self._finish_question(job, ans)
+        self._recovered()
+        ans.model_s = time.monotonic() - t0
+        text = " ".join(reply.content.split())[:1200]
+        if not text:
+            ans.error = f"the model gave no words (done_reason {reply.done_reason or '?'})"
+        else:
+            ans.ok, ans.text = True, text
+        return self._finish_question(job, ans)
 
     # -- status ------------------------------------------------------------------------------------------
     def _failed(self, error: str) -> None:

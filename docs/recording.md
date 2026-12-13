@@ -68,7 +68,7 @@ Activity: an `Intent` whose channel values changed (a held setpoint is not activ
 a resting one (`IDLE`, `NO_LINK`, `LOW_PACK`), or in which an actuator's commanded or applied value changed
 since that robot's previous `State` (an actuator's `active` flag alone is not motion: roverd sets it on the pan servo
 whenever the link is up); any `Stop`, `ControlRequest`, `Event` or `Note` (not the
-logger's own). A robot's flight records (`FlightRecord`, [interfaces.md](interfaces.md) §13) are recorded like any
+logger's own), or `DirectorAnswer` (a question someone asked the director about the robot, [director.md](director.md#questions)). A robot's flight records (`FlightRecord`, [interfaces.md](interfaces.md) §13) are recorded like any
 message but are not activity: a benched robot's recorder sends idle samples for hours. While idle nothing is written, but the last `--preroll-s` (5 s) of all messages are held
 in memory and written ahead of the first activity. `--idle-s` (180 s) without activity closes the
 segment and flushes; the next activity opens a new segment in the same session. While paused, `Info`

@@ -6,6 +6,8 @@
     python -m robo.maprun stop | new-map | save NAME | load NAME [--at-home] | confirm-pose [--at-home] | off-limits [X0 Y0 X1 Y1 ...] | status
     python -m robo.maprun goal "TEXT" | hint "TEXT" | clear-goal      (to the explore director; docs/director.md)
     python -m robo.maprun explore --goal "TEXT" ...                    (the goal first, then the run, with the external director)
+    python -m robo.maprun ask "TEXT" [--view rover|lab|map|keyframes|all] [--keyframes N]
+                                                                       (a question about what the robot and the lab cameras see)
 
 The commands are `robo.mapcontrol.MapControl`'s: this file only puts them on a bus, follows `MapStatus` and says what it
 sees. `explore --wait` prints one line for each change of state (state, activity, pose, path so far, stations, how it
@@ -35,6 +37,7 @@ from typing import Callable, TextIO
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import directorcontrol, mapcontrol
+from robo.director import questions
 from robo.frontiers import FrontierBoard
 from robo.endpoints import robot_endpoint
 
@@ -222,6 +225,41 @@ class MapRun:
             self.say("director: none heard")
         return OK
 
+    # -- a question to the director (docs/director.md "Questions") ------------------------------------
+    def question(self, text: str, views: list[int], keyframes: int = 0, timeout_s: float = questions.ASK_TIMEOUT_S) -> int:
+        """Asks the director about what the robot and the lab cameras see, and prints its answer: words, who answered and
+        how long it took, the pictures by time, the robot's measured values beside it. Nothing but text comes back.
+        Exit status: 0 answered; 1 the director could not answer (it says why); 3 no director answered; 64 no text."""
+        text = directorcontrol.normalised(text)
+        if not text:
+            self.say("nothing to ask: the text is empty")
+            return USAGE
+        if len(text) > questions.QUESTION_MAX:
+            self.say(f"the question is long: the first {questions.QUESTION_MAX} of {len(text)} characters will be asked")
+        q = pb.DirectorQuestion(sender=self.director.sender, question_id=time.time_ns() // 1000, text=text, views=views,
+                                keyframes=keyframes)
+        shown = [questions.VIEW_TEXT[v] + ("s" if v == pb.ASK_VIEW_KEYFRAMES else "")
+                 for v in sorted(set(views or questions.DEFAULT_VIEWS))]
+        self.say(f"asking the director about {self.robot} ({', '.join(shown)}): {text}")
+        box: "queue.Queue[pb.DirectorAnswer | None]" = queue.Queue()
+        threading.Thread(target=lambda: box.put(self.bus.request(robo_bus.map_ask_key(self.robot), q, pb.DirectorAnswer,
+                                                                 timeout_s)), name="maprun-ask", daemon=True).start()
+        while True:
+            if self.interrupt.is_set():
+                raise Interrupted()
+            try:
+                ans = box.get(timeout=0.1)
+                break
+            except queue.Empty:
+                continue
+        if ans is None:
+            self.say(f"no director answered on robot {self.robot} (namespace {robo_bus.namespace()}) within {timeout_s:g} s: "
+                     "is python -m robo.director running, and does it serve this robot?")
+            return LOST
+        for line in questions.answer_lines(ans):
+            self.emit(line)
+        return OK if ans.ok else ENDED_BADLY
+
     # -- instructions to the explore director (docs/director.md) -------------------------------------
     def hear_director(self) -> bool:
         return self._until(self.director.heard, self.hear_s)
@@ -387,6 +425,16 @@ def _parser() -> argparse.ArgumentParser:
     hn.add_argument("text")
     sub.add_parser("clear-goal", help="drop the goal and the hints sent from a console or here (the director's goal file or "
                    "--goal applies again)")
+    ak = sub.add_parser("ask", help="ask the explore director's local model a question about what the robot and the lab cameras "
+                        "see now, and print its answer (words only; a model's opinion, with the robot's measured values beside it)")
+    ak.add_argument("text")
+    ak.add_argument("--view", action="append", default=[], metavar="rover|lab|map|keyframes|all",
+                    help="which pictures the model is shown (repeatable, or comma-separated; default all: rover, lab and map)")
+    ak.add_argument("--keyframes", type=int, default=0, metavar="N",
+                    help=f"with --view keyframes: how many of the newest (default {questions.KEYFRAMES_DEFAULT}, at most "
+                         f"{questions.KEYFRAMES_MAX})")
+    ak.add_argument("--timeout", type=float, default=questions.ASK_TIMEOUT_S, metavar="S",
+                    help="how long to wait for the answer (default %(default)s)")
     gh =sub.add_parser("home", help="go to the map's origin (the home marker) and park on it")
     gh.add_argument("--time-limit", type=float, metavar="S", help="seconds, at most 3600 (default the robot's)")
     gh.add_argument("--speed", type=float, metavar="MPS", help="speed cap, 0.03 to 0.5 m/s (default the robot's)")
@@ -441,6 +489,18 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
     elif args.cmd in ("save", "load") and mapcontrol.name_problem(args.name):
         print(f"maprun: {mapcontrol.name_problem(args.name)}", file=sys.stderr)
         return USAGE
+    views: list[int] = []
+    if args.cmd == "ask":
+        try:
+            views = questions.parse_views(args.view)
+        except ValueError as err:
+            print(f"maprun: --view: {err}", file=sys.stderr)
+            return USAGE
+        if not 0 <= args.keyframes <= questions.KEYFRAMES_MAX:
+            print(f"maprun: --keyframes: 0 to {questions.KEYFRAMES_MAX}", file=sys.stderr)
+            return USAGE
+        if args.keyframes and pb.ASK_VIEW_KEYFRAMES not in views:
+            views = sorted(set(views or questions.DEFAULT_VIEWS) | {pb.ASK_VIEW_KEYFRAMES})
     rects: list[mapcontrol.Rect] = []
     if args.cmd == "off-limits":
         c = args.coords
@@ -476,6 +536,8 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
             if args.cmd in ("goal", "hint", "clear-goal"):          # for the director, not the mapper: no mapper needed
                 return run.instruct({"goal": pb.INSTRUCTION_GOAL, "hint": pb.INSTRUCTION_HINT,
                                      "clear-goal": pb.INSTRUCTION_CLEAR}[args.cmd], getattr(args, "text", ""))
+            if args.cmd == "ask":                                    # for the director too
+                return run.question(args.text, views, args.keyframes, args.timeout)
             if not run.hear():
                 emit(f"no mapper heard from on robot {args.robot} (namespace {robo_bus.namespace()}) within {args.hear_s:g} s")
                 return LOST

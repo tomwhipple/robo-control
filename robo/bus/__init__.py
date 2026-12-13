@@ -46,6 +46,8 @@ MESSAGE_TYPES: dict[str, type] = {
     "map/object_edit": pb.ObjectEdit,
     "map/object_edit_ack": pb.ObjectEditAck,
     "map/object_edits": pb.ObjectEditLog,
+    "map/ask": pb.DirectorQuestion,
+    "map/answer": pb.DirectorAnswer,
 }
 # Published best effort (a lost message is replaced by the next) and dropped on congestion.
 BEST_EFFORT = {"state", "cmd/intent", "pose"}
@@ -159,6 +161,16 @@ def map_instruction_key(robot_id: str) -> str:
 def map_director_key(robot_id: str) -> str:
     """`<ns>/robot/<id>/map/director`: `DirectorState`, what the explore director holds for the robot (§11)."""
     return robot_key(robot_id, "map/director")
+
+
+def map_ask_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/ask`: a query carrying a `DirectorQuestion`; the director replies with a `DirectorAnswer` (§11)."""
+    return robot_key(robot_id, "map/ask")
+
+
+def map_answer_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/map/answer`: `DirectorAnswer`, each answer the director gave, for the record (§11)."""
+    return robot_key(robot_id, "map/answer")
 
 
 def cli_in_key(robot_id: str) -> str:
@@ -348,14 +360,15 @@ class Bus:
         with self._lock:
             self._handles.append(handle)
 
-    def serve(self, key: str, handler: Callable[[M], object], cls: Type[M]) -> None:
+    def serve(self, key: str, handler: Callable[..., object], cls: Type[M], *, keyed: bool = False) -> None:
         """Answer the Zenoh queries on key: handler(request) runs on a thread of its own per query and returns
         the reply message, which is sent once (its header stamped), or a list of reply messages, each sent in turn
-        (a whole map in parts: `request_all` collects them). A request that does not parse is not answered."""
+        (a whole map in parts: `request_all` collects them; an empty list: no reply). A request that does not parse is
+        not answered. `keyed`: handler(key asked, request), for a key expression with a wildcard (`robot/*/map/ask`)."""
 
         def run(query: zenoh.Query, req: M) -> None:
             try:
-                result = handler(req)
+                result = handler(str(query.key_expr), req) if keyed else handler(req)
                 for reply in (result if isinstance(result, (list, tuple)) else [result]):
                     if not reply.header.source_time_ns:
                         reply.header.CopyFrom(self.header(key))

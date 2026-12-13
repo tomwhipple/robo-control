@@ -12,7 +12,8 @@ request fails and the run goes on on the robot's own rule ([privacy.md](privacy.
 This is the first part of #122: the contract, the service, `maprun --director`, the tests and the measurements. The rover's side
 (offering candidates, taking a choice, the fallbacks) is rover-bot#148; the console's director selector and its instruction row are in
 the Map tab ([console.md](console.md)).
-Nothing here is installed or started by this change.
+Nothing here is installed or started by this change. The same service also answers questions about what a robot and the lab
+cameras see now, in words, from the same local model ("Questions" below, #173).
 
 `python -m robo.director` (`make director`; the unit `robo-director@robo`, [lab-server.md](lab-server.md)) follows
 `<ns>/robot/<id>/map/candidates` of every robot (`--robot ID` limits it), and for each `ExploreCandidates`
@@ -47,6 +48,10 @@ places, and `python -m robo.maprun status --frontiers` lists them (docs/console.
 | `--state-file`, `$ROBO_DIRECTOR_STATE_FILE` | `$XDG_STATE_HOME/robo-control/director-<ns>.json` (`~/.local/state/...`) | where the goal and hints sent from a console are kept across restarts; empty: not kept; see "Instructions from a console" |
 | `--margin` | 0.6 s | kept back from `wait_s` for the transport and the publish |
 | `--robot` | every robot | |
+| `--camera NAME=URL` | none | a lab camera a question may be about, besides `cameras.json` (repeatable); see "Questions" |
+| `--no-lab-cameras` | off | do not read `cameras.json` in the settings directory for the lab cameras |
+| `--ask-timeout` | 30 s | a question's whole work, pictures and model |
+| `--ask-num-predict` | 300 | the most tokens of an answer to a question |
 
 The service is one process with one worker: one request at a time, so the Mac (shared) is never asked two things at once.
 `robo-director@.service` is the labeller's unit with its own port (7452) and `~/.config/robo-control/director-<ns>.env`.
@@ -167,6 +172,71 @@ brief to what it was.
 told the director and when; today the instructions are in the director's log and, when a logger is recording, in the session
 (`map/instruction` and `map/director` are recorded like any bus topic, and are not activity).
 
+## Questions
+
+The same service answers questions about what a robot and the lab cameras see now (robo-control#173; Tom, 2026-12-12, on where the
+rover had parked: "You should be able to ask the director these kind of questions, correct?"): "is the rover on the home triangle,
+and how far off?", "what is the rover stuck against?", "is the door ahead open?". The question and the pictures go to the director's
+local model; the answer comes back in words.
+
+```
+$ python -m robo.maprun ask "Is the rover on the home triangle, and how far off?"
+[   0.0 s] asking the director about rover (the robot's camera, lab camera, the map): Is the rover on the home triangle, and how far off?
+answer (qwen4:35b-a3b-nvfp4@100.122.143.78, 6.3 s): The rover sits on the yellow triangle, its nose about 10 cm past the tip.
+pictures: camera mast 03:12:07.412 (capture); lab emeet 03:12:07.530 (received); map map-20261212-201144 revision 41 03:12:07.611 (drawn)
+measured: pose (the robot's own estimate, 0.1 s old): x 0.07 m, y -0.02 m in map map-20261212-201144, facing S; 0.07 m from the home marker (the map's origin); tracking, camera+imu
+measured: home marker: parked at home, marker seen, about 6 cm from its centre (its own estimate)
+A model's opinion from pictures, not a measurement: distances in it are rough. The measured lines are the robot's own.
+```
+
+(The lines are the tool's; the answer's words and numbers here are an illustration, not a measured exchange.)
+
+**What it is.** A vision model's reading of a few pictures, taken at the moment of the question: one fresh frame of each of the
+robot's cameras (`--view rover`), of each lab camera (`lab`: `cameras.json` in the director's settings directory and its `--camera
+NAME=URL`), the map picture the director draws for its decisions, without candidates (`map`), and the robot's newest keyframes
+(`keyframes`, `--keyframes N`, at most 6). The default is rover, lab and map. Each picture's time is in the answer (the camera's
+capture time where it stamps its frames, else when the director received the frame; a keyframe's capture; when the map was
+drawn), so the frame can be found in the session's video afterwards.
+
+**What it is not.** Not a measurement. A distance or an angle in an answer is the model's estimate from a picture: rough, and it can
+be wrong with full confidence. Where the robot measures the thing asked about, the answer carries that value beside the model's
+words, with its source and age, and the measured value is the one to act on:
+
+| measured line | from | when given |
+|---|---|---|
+| `pose` | the robot's own `PoseEstimate`: x, y, heading, the distance from the map's origin (the home marker when `MapStatus.home_map`), its state and sources | a pose under 10 s old |
+| `home marker` | the robot's go-home result (`MapStatus`: parked, marker seen or not, its own estimate of the park error) | the last run parked at home |
+| `home marker fixes` | how many home-marker fixes the map's frame has had, the last one's age and shift | the map has had one |
+| `lab cameras' tag pose` | the lab's tag service (`lab/pose/<robot>`, [lab-tags.md](lab-tags.md)): the robot's place in the lab frame from its tags | a lab pose under 10 s old |
+
+The model is not given these numbers: its answer is from the pictures alone, so the two can be compared. Nor is an answer a
+command: nothing the director hears in a question reaches the robot, and its answers go only to the asker and the record.
+
+**Privacy.** The pictures go to the director's model and nowhere else: before a single frame is fetched, `robo.egress` must say the
+endpoint is on the local network and Ollama serves the model itself (not a `:cloud` forwarder); otherwise the answer is the refusal
+and no camera is read. The request is checked again as it goes out (`guard_pictures`). The frames are held in memory for the
+request only; the reply and the record carry text and the frames' names and times, never picture bytes
+([privacy.md](privacy.md)). A frame is made at most 768 px on its longer side before it is sent (fewer tokens, a quicker answer).
+
+**The exchange on the bus** ([interfaces.md §11](interfaces.md#11-the-explore-director-who-chooses-the-next-frontier)): a
+`DirectorQuestion` is a query on `<ns>/robot/<id>/map/ask`; the director replies with one `DirectorAnswer` and publishes the same on
+`<ns>/robot/<id>/map/answer`, which the logger records, and counts as activity, so the question, its answer, the frames' times and
+the measured values are in the session's recording. The director logs each question with its sender and the answer's first words.
+
+**Time.** A question waits for the one worker behind any offer (a robot waiting for a choice comes first) and behind at most three
+other questions (a fifth is answered "busy" at once); the Mac is never asked two things at once. The frames are read side by side,
+3 s at most each; the whole question has `--ask-timeout` (30 s); the answer at most `--ask-num-predict` (300) tokens, with thinking
+off and the same context window as a decision (a different `num_ctx` would make Ollama load the model again). The aim is an answer
+within about 10 s: the one live check (2026-12-12, one lab frame, the Mac's qwen4, outside the service) took 6 s. A question can make a
+decision that arrives while it is with the model late, which costs that decision the robot's own choice, never a run.
+
+**Failures** are answers too: `ok` false and an `error` in words (the egress refusal, "no picture could be had" with each picture's
+reason, the model's error, "busy"). A picture that could not be had is listed with its note and the question goes on with the rest.
+`maprun ask` exits 0 for an answer, 1 when the director could not answer, 3 when no director answered (none running, or none serving
+the robot), 64 for unusable arguments.
+
+**Not built yet:** the console's question box in the Map tab (#173).
+
 ## The time budget
 
 A decision has until `wait_s` less `--margin` after the offer arrives. The model call gets exactly what is left of that: 2 s at most
@@ -257,7 +327,10 @@ candidate (the mapper's status shows `CHOICE_DIRECTOR` and the reason); a slow m
 unreachable one, not JSON, no id) and a refusing connection each send nothing, the run goes on at the robot's own choices, and the
 status says `failing` with "refused"; a late reply is counted and not sent; the model coming back is noted; the history is kept and
 reaches the next brief; `end` only when allowed; the status JSON; no cloud model or endpoint; the unit; `maprun explore --director` and
-`status`; the brief, the schema, the validation, the picture's orientation; the instructions (`test_director_instructions.py`: bounds,
+`status`; the brief, the schema, the validation, the picture's orientation; the questions (`test_director_questions.py`: the
+views, the prompt, the measured lines, the pictures sent and their times, the answer published for the record, no picture bytes in a
+reply, a cloud model or an endpoint off the local network refused before any camera is read, a failing model, one request at a
+time beside decisions, `maprun ask`; every picture is a simulated one drawn by the test); the instructions (`test_director_instructions.py`: bounds,
 repeats, precedence, restart, a new map, the published state, a hostile text, over a real bus), `maprun goal|hint|clear-goal|status|
 explore --goal` (`test_maprun_instructions.py`) and the Map tab's row (`test_console_director.py`). `tests/test_director_live.py` (`ROBO_DIRECTOR_LIVE=1`,
 never in the gate) runs the staged decisions against the real model.

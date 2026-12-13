@@ -937,7 +937,26 @@ drops the hints and keeps the goal); the newest decision's id, `last_candidate_i
 words; `offers`, `sent`, `not_sent` (for the whole director) and `last_error`. The precedence, the bounds, the persistence and an
 example session are in [director.md](director.md).
 
-**The director's side.** One request to the model at a time, only the newest offer is worked on, an answer is sent only if it is
+**Questions to the director** (`robot/<id>/map/ask` and `robot/<id>/map/answer`; added for robo-control#173 after `CameraView`,
+additive; keys `bus.map_ask_key`, `bus.map_answer_key`). Anyone on the lab bus asks what the robot and the lab cameras see now and
+gets words back: a model's opinion from pictures, never a measurement, with the robot's measured values beside it.
+
+**`DirectorQuestion`** (a Zenoh query on `robot/<id>/map/ask`, `Bus.request`; not published): `sender`, `question_id` (the sender's
+own, rising), `text` (at most 400 characters; the director cuts more), `views` (`AskView`: `ASK_VIEW_ROBOT`, a fresh frame of each
+of the robot's `Info.cameras`; `ASK_VIEW_LAB`, of each lab camera the director knows, its `cameras.json` and `--camera`;
+`ASK_VIEW_MAP`, the map picture it draws for decisions, without candidates; `ASK_VIEW_KEYFRAMES`, the newest `keyframes` keyframes,
+default 3, at most 6; none = robot, lab and map).
+
+**`DirectorAnswer`** (the one reply, and the same message published on `robot/<id>/map/answer`, from the director, reliable, never
+dropped, so a recording session has the exchange; the recorder takes it as activity): `question_id`, `sender` and `question` as
+asked; `ok` with `text`, the model's words, or `error` (the egress check refused, no picture could be had, the model failed, busy);
+`director` and `model`; `seconds` from the question's arrival to the answer, `model_s` the model's part; `frames`, each picture
+(`DirectorFrame`: `view`, `name`, `time_ns` UTC with `time_source` "camera" (capture), "receipt", "keyframe" or "drawn", `sent`, and
+a `note` for one not had); `measured`, lines in words of the robot's own measured values with their source and age (its pose and
+distance from the map's origin, a parked go-home run's marker result, home-marker fixes, the lab cameras' tag pose); `map_id`. No
+picture bytes are ever in it. A director that does not serve the robot (`--robot`) does not reply.
+
+**The director's side.** One request to the model at a time, only the newest offer is worked on (a question waits behind any offer), an answer is sent only if it is
 valid and in time (`wait_s` less a margin for the transport), and otherwise nothing is sent: never a late answer, never a
 made-up one. [director.md](director.md) has what the model is given, the settings, and the measurements.
 
