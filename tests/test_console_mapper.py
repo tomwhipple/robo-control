@@ -185,6 +185,22 @@ def test_the_status_line_says_state_activity_frontiers_and_time():
     assert m.status_line() == "mapper: ended, stopped by a person, control lost: pad, after 9 s"
 
 
+def test_an_idle_status_line_carries_how_the_mapper_started():
+    m, _, _ = _model()
+    m.apply_status(_status(end_text=""))
+    assert m.status_line() == "mapper: idle"                           # nothing to say: unchanged
+    start = "continuing map m1 after a power cut (it was not closed cleanly), pose verified (view matches)"
+    m.apply_status(_status(end_text=start))
+    assert m.status_line() == "mapper: idle, " + start
+    m.apply_status(_status(end_text="NEW map: the view differs"))
+    assert m.status_line() == "mapper: idle, NEW map: the view differs"
+    m.apply_status(_status(end_text="mapping (driven by hand): 3 stations"))
+    assert m.status_line() == "mapper: idle"                           # the hand-drive note is not a start line
+    m.apply_status(_status(state=pb.EXPLORE_EXPLORING, activity=pb.ACTIVITY_SWEEPING, end_text=start,
+                           limits=pb.ExploreLimits(time_limit_s=600)))
+    assert m.status_line() == "mapper: exploring, sweeping, 0 s of 600"   # a run: unchanged
+
+
 def test_limits_and_names_are_checked_the_same_way_everywhere():
     assert mapcontrol.limits_problem(pb.ExploreLimits()) == ""
     assert mapcontrol.limits_problem(pb.ExploreLimits(time_limit_s=-1))

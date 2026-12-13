@@ -513,4 +513,6 @@ class MapControl:
                     and s.end_text not in why:
                 bits.append(s.end_text)           # (a refusal's own words too: "the robot is at ..., outside the explore box ...")
             bits.append(f"after {s.explore_time_s:.0f} s")
+        elif s.explore_state == pb.EXPLORE_IDLE and s.end_text and "driven by hand" not in s.end_text:
+            bits.append(s.end_text)               # how the mapper started: "continuing map X ...", "NEW map: why" (rover-bot#198)
         return "mapper: " + ", ".join(bits)
