@@ -350,18 +350,31 @@ and UTC start its list of "things the mapper could publish" asks for, and they r
 
 ### The reader: a run from a lab session
 
-`python -m robo.logger.runs` (robo-control#137 Next 3) gives the rover's tools a run in the shape they read today:
+`python -m robo.logger.runs` (`robo/logger/runs.py`) gives the rover's tools a run in the shape they read today:
 
-- `list SESSION...`: the runs in the sessions, each with its id, kind, map, start, length, end reason and holes.
-- `extract SESSION... --run ID --out DIR` writes DIR as the rover's run directory: `frames.bin` and `frames.idx` from
-  `rec/frames` in the run's span, each JPEG taken from the session's video by `camera_stream` and `seq` and checked by
-  size and CRC; `events.bin`, the `rec/events` records in the span concatenated; `meta.txt` and `run.txt` from
-  `RunRecord`; and one `<table>.csv` per `rec/table/<name>`, its header and the rows tagged with the run's id. It
-  also writes `lab-record.txt` (the sessions, the holes in the run's span, the recovered counts), prints the holes and
-  exits 2 when there are any.
+- `list SESSION...`: the runs in the sessions, each with its id, kind, map, start, length, end reason, span and holes.
+- `extract SESSION... --run ID|last --out DIR` (or `extract SESSION ID --out DIR`; `last` is the default) writes DIR,
+  new or empty, as the rover's run directory. The span is `RUN_START - pre_ns` to `RUN_END + tail_ns` on the rover's
+  boot clock; an open run ends at its last event record. `frames.bin` and `frames.idx` (32 bytes a frame: exposure,
+  arrival, offset, size, flags 0) come from the `rec/frames` rows whose exposure is in the span, each JPEG taken from
+  the session's video by `camera_stream` and `seq` and checked by size and CRC; `events.bin` is the `rec/events`
+  records in the span, in the recorder's order, unchanged; `run.txt` is the `RUN_END`'s run lines (the start's for an
+  open run); `meta.txt` is `format=1`, the start's meta lines and the end's (so the writer's own `started_*`,
+  `stopped_boot_ns`, `duration_s` and counts are not in it); and one `<table>.csv` per `rec/table/<name>`, its header
+  and the rows tagged with the run's id. It also writes `lab-record.txt` (the sessions, the stream, the span, the
+  counts, the holes in the span, the recovered counts).
+- **Holes.** A hole is what the span lacks: one the logger or the video recorder marked (the manifest's `holes`, a
+  video entry's `holes`), a gap in a topic's `seq` between messages around the span, a frame missing from the video or
+  not the one the fusion took (size or CRC). `list` prints each, and `extract` refuses a run with any: it prints them
+  (topic, seq range, time span, reason), writes nothing and exits 2. `--allow-holes` writes what there is and lists
+  them in `lab-record.txt`.
 - It reads a session on the lab server (`~/lab-sessions/robo/`) or one fetched to another machine with
   `labsessions fetch ID --video` ([interfaces.md §8](interfaces.md#8-lab-sessions)). That copy comes from the lab, not
   the robot, so the Mac reads runs the same way with the rover off.
+- `tests/test_logger_runs.py` records a session from the fake robot's record (`robo/testing/record_fake.py`, whose
+  `write_run_dir` writes the run directory the robot itself would) and the fake camera's numbered frames, and checks
+  that `extract` gives back `events.bin`, `frames.bin` and `frames.idx` byte for byte and the text files line for line,
+  for a closed run and an open one, and that holes are refused by name.
 
 rover-bot's `make slam-run REC=<id|last>` finds the session holding the run (the map archive's `sessions.jsonl` has the
 `lab_session` per run) and extracts it into `~/rover-data/recordings/<id>/`, which is where `slam-fetch` puts a run.

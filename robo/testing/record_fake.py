@@ -36,6 +36,17 @@ PRE_NS = 4_000_000_000                  # a run's record begins this long before
 TAIL_NS = 4_000_000_000
 
 
+_FILL = bytes(range(251))               # a frame's filler: never 0xFF, so no JPEG marker inside it
+
+
+def frame_jpeg(seq: int) -> bytes:
+    """The fake camera's frame `seq`: JPEG start and end markers around filler, 19 to 23 KB (the rover's average)."""
+    n = 19_000 + (seq * 37) % 4000 - 4
+    k = seq % len(_FILL)
+    pat = _FILL[k:] + _FILL[:k]
+    return b"\xff\xd8" + (pat * (n // len(pat) + 1))[:n] + b"\xff\xd9"
+
+
 def encode_records(records: list[tuple[int, int, bytes]]) -> bytes:
     """(boot_ns, kind, payload) records back to back, in the rover's events.bin layout."""
     return b"".join(_REC_HEAD.pack(t, k, 0, len(p)) + p for t, k, p in records)
@@ -134,6 +145,13 @@ class FakeRecord:
         self.pacer = pacer or Pacer()
         self.run = run
         self.map_id = map_id
+        # What the robot itself would write (rover-bot's run directory), the reader's reference: every event record in
+        # the recorder's order (boot_ns, kind, payload), every frame (seq, sensor_boot_ns, arrival_boot_ns), each
+        # table's (columns, run_id, row) in order, and each run's RunRecords by phase.
+        self.source_records: list[tuple[int, int, bytes]] = []
+        self.source_frames: list[tuple[int, int, int]] = []
+        self.source_rows: dict[str, list[tuple[str, str, str]]] = {}
+        self.source_runs: dict[str, dict[int, pb.RunRecord]] = {}
         self.seq: dict[str, int] = {}
         self.replies = 0
         self.run_id = ""
@@ -177,6 +195,7 @@ class FakeRecord:
                 self._frame_seq += 1
                 fb = boot - step_ns + (k + 1) * step_ns // 2
                 frames.append((self._frame_seq, fb))
+                self.source_frames.append((self._frame_seq, fb, fb + 45_000_000))
                 odom.append(f"{self._frame_seq},{fb},{0.01 * i:.3f},{0.002 * i:.3f},0.100,0.200,0.000,0.001,1,"
                             f"{k + 3},0.0001,0.0001,0.0002")
             if on:
@@ -184,11 +203,10 @@ class FakeRecord:
                              f"{900 - i % 400},cam")
             if i % 10 == 0:
                 yield t_ns, "rec/frames", self._frames(frames)
-                yield t_ns, "rec/table/odom", pb.RecordRows(table="odom", columns=ODOM_COLUMNS, rows=odom,
-                                                             run_id=self.run_id if on else "")
+                yield t_ns, "rec/table/odom", self._rows("odom", ODOM_COLUMNS, odom, self.run_id if on else "")
                 if trace:
-                    yield t_ns, "rec/table/explore-trace", pb.RecordRows(
-                        table="explore-trace", columns=TRACE_COLUMNS, rows=trace, run_id=self.run_id)
+                    yield t_ns, "rec/table/explore-trace", self._rows("explore-trace", TRACE_COLUMNS, trace,
+                                                                      self.run_id)
                 frames, odom, trace = [], [], []
                 yield t_ns, "rec/status", self.status(boot, t_ns)
             if run_end is not None and abs(t_s - run_end) < EVENTS_PERIOD_S / 2:
@@ -232,26 +250,35 @@ class FakeRecord:
             it = pb.Intent(channels={"forward": 0.3, "turn": 0.0})
             recs.append((b0 + (k + 1) * (b1 - b0) // 2 - 2, KIND_INTENT, it.SerializeToString()))
         recs.sort(key=lambda r: r[0])
+        self.source_records += recs
         return pb.RecordEvents(format=RECORD_FORMAT, count=len(recs), records=encode_records(recs),
                                first_boot_ns=recs[0][0], last_boot_ns=recs[-1][0])
 
     def _frames(self, frames: list[tuple[int, int]]) -> pb.FrameIndex:
         return pb.FrameIndex(camera="mast", camera_stream=self.stream + 1, seq=[s for s, _ in frames],
                              sensor_boot_ns=[b for _, b in frames], arrival_boot_ns=[b + 45_000_000 for _, b in frames],
-                             size=[19_000 + (s * 37) % 4000 for s, _ in frames],
-                             crc32=[zlib.crc32(s.to_bytes(8, "little")) for s, _ in frames],
+                             size=[len(frame_jpeg(s)) for s, _ in frames],
+                             crc32=[zlib.crc32(frame_jpeg(s)) for s, _ in frames],
                              pan_mrad=[(s * 53) % 1600 - 800 for s, _ in frames], flags=[0 for _ in frames])
+
+    def _rows(self, table: str, columns: str, rows: list[str], run_id: str) -> pb.RecordRows:
+        self.source_rows.setdefault(table, []).extend((columns, run_id, r) for r in rows)
+        return pb.RecordRows(table=table, columns=columns, rows=rows, run_id=run_id)
 
     def _run_start(self, t_ns: int, boot: int) -> pb.RunRecord:
         self.run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime(t_ns / 1e9))
         with self._lock:
             self._run_first = {t: self.ring.first_since(t, t_ns - PRE_NS) for t in self.ring.topics()}
-        return pb.RunRecord(phase=pb.RUN_START, run_id=self.run_id, kind="explore", map_id=self.map_id, request_id=7,
-                            start_boot_ns=boot, start_utc_ns=t_ns, pre_ns=PRE_NS, tail_ns=TAIL_NS,
-                            run=[pb.KeyValue(key="run_id", value=self.run_id), pb.KeyValue(key="map", value=self.map_id),
-                                 pb.KeyValue(key="time_limit_s", value="300")],
-                            meta=[pb.KeyValue(key="format", value=RECORD_FORMAT),
-                                  pb.KeyValue(key="preroll_s", value="4")])
+        m = pb.RunRecord(phase=pb.RUN_START, run_id=self.run_id, kind="explore", map_id=self.map_id, request_id=7,
+                         start_boot_ns=boot, start_utc_ns=t_ns, pre_ns=PRE_NS, tail_ns=TAIL_NS,
+                         run=[pb.KeyValue(key="run_id", value=self.run_id), pb.KeyValue(key="map", value=self.map_id),
+                              pb.KeyValue(key="time_limit_s", value="300"), pb.KeyValue(key="state", value="running")],
+                         meta=[pb.KeyValue(key="roverslam", value="fake"), pb.KeyValue(key="events_format",
+                                                                                      value=RECORD_FORMAT),
+                               pb.KeyValue(key="run_map", value=self.map_id),
+                               pb.KeyValue(key="preroll_window_ms", value=str(PRE_NS // 1_000_000))])
+        self.source_runs.setdefault(self.run_id, {})[pb.RUN_START] = m
+        return m
 
     def _run_end(self, t_ns: int, boot: int) -> pb.RunRecord:
         assert self.run is not None
@@ -260,12 +287,44 @@ class FakeRecord:
                          start_boot_ns=start_boot, start_utc_ns=t_ns - (boot - start_boot), pre_ns=PRE_NS,
                          end_boot_ns=boot, tail_ns=TAIL_NS, end_reason=pb.END_DONE, end_text="nothing left to see",
                          run=[pb.KeyValue(key="run_id", value=self.run_id), pb.KeyValue(key="map", value=self.map_id),
-                              pb.KeyValue(key="time_limit_s", value="300"), pb.KeyValue(key="end", value="done")],
-                         meta=[pb.KeyValue(key="format", value=RECORD_FORMAT), pb.KeyValue(key="preroll_s", value="4"),
-                               pb.KeyValue(key="run_end", value="done")])
+                              pb.KeyValue(key="time_limit_s", value="300"), pb.KeyValue(key="state", value="ended"),
+                              pb.KeyValue(key="end_reason", value="DONE")],
+                         meta=[pb.KeyValue(key="run_end_reason", value="DONE")])
+        self.source_runs.setdefault(self.run_id, {})[pb.RUN_END] = m
         self.run_id = ""
         self._run_first = {}
         return m
+
+    def write_run_dir(self, out, run_id: str) -> None:
+        """Write the run's directory as the robot itself would have (rover-bot pi/slam/run_recording.hpp): the event
+        records and the frames from its start less PRE_NS to its end plus TAIL_NS (boot clock), frames.idx rows of
+        (sensor_boot_ns, arrival_ns, offset, size, 0), meta.txt (format=1, the start's lines, the closing ones),
+        run.txt (all its lines at the end) and each table's rows of the run under its header. For the reader's
+        tests: what `robo.logger.runs extract` must give back from a lab session."""
+        from pathlib import Path
+        out = Path(out)
+        out.mkdir(parents=True, exist_ok=True)
+        runs = self.source_runs[run_id]
+        start, end = runs[pb.RUN_START], runs.get(pb.RUN_END)
+        lo = start.start_boot_ns - start.pre_ns
+        hi = end.end_boot_ns + end.tail_ns if end is not None else max(r[0] for r in self.source_records)
+        (out / "events.bin").write_bytes(encode_records([r for r in self.source_records if lo <= r[0] <= hi]))
+        off, idx, jpegs = 0, [], []
+        for seq, sensor, arrival in self.source_frames:
+            if lo <= sensor <= hi:
+                j = frame_jpeg(seq)
+                idx.append(struct.pack("<qqQII", sensor, arrival, off, len(j), 0))
+                jpegs.append(j)
+                off += len(j)
+        (out / "frames.bin").write_bytes(b"".join(jpegs))
+        (out / "frames.idx").write_bytes(b"".join(idx))
+        kv = lambda lines: "".join(f"{x.key}={x.value}\n" for x in lines)   # noqa: E731
+        (out / "meta.txt").write_text("format=1\n" + kv(start.meta) + (kv(end.meta) if end is not None else ""))
+        (out / "run.txt").write_text(kv((end or start).run))
+        for table, rows in self.source_rows.items():
+            mine = [(c, r) for c, rid, r in rows if rid == run_id]
+            if mine:
+                (out / f"{table}.csv").write_text(mine[0][0] + "\n" + "".join(r + "\n" for _, r in mine))
 
     def status(self, boot: int, t_ns: int) -> pb.RecordStatus:
         """What the ring holds now (rec/status)."""
