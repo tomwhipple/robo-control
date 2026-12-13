@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
 
 import numpy as np
 import pytest
@@ -372,7 +373,7 @@ def test_without_cameras_the_inset_cannot_be_turned_on(tab):
 
 
 def test_the_inset_shows_a_live_stream_without_a_second_connection(qtbot, tab):
-    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=20).start()
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=20, path=f"/mast-{uuid.uuid4().hex}").start()
     view = CameraView("mast")
     qtbot.addWidget(view)
     try:
@@ -382,7 +383,8 @@ def test_the_inset_shows_a_live_stream_without_a_second_connection(qtbot, tab):
         qtbot.waitUntil(lambda: tab.canvas.inset.image is not None, timeout=10000)
         first = tab.canvas.inset.image
         qtbot.waitUntil(lambda: tab.canvas.inset.image is not first, timeout=5000)
-        assert tab.canvas.inset.status == "live" and src.connections == 1
+        assert tab.canvas.inset.status == "live"
+        assert src.connections == 1, f"other requests to the camera's port: {src.strays}"
     finally:
         view.close_stream()
         src.close()
@@ -558,7 +560,7 @@ def test_the_tab_does_not_raise_the_windows_minimum_size(qtbot, console):
 
 
 def test_the_robots_cameras_reach_the_inset_and_the_choice_is_kept(qtbot, wire, tmp_path, monkeypatch):
-    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("overview"), fps=20).start()
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("overview"), fps=20, path=f"/overview-{uuid.uuid4().hex}").start()
     monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
     settings = Settings("rover", tmp_path / "cfg")
     settings.set("map_camera_inset", {"shown": True, "camera": "overview"})
@@ -575,7 +577,8 @@ def test_the_robots_cameras_reach_the_inset_and_the_choice_is_kept(qtbot, wire, 
         qtbot.waitUntil(lambda: tab.canvas.inset.image is not None, timeout=10000)
         assert tab.canvas.inset.isVisible() and tab.canvas.inset.name == "overview"
         assert tab.canvas.inset.source is win.state_tab.perception.views["overview"]
-        assert src.connections == 1                                 # the State tab's stream, shown twice
+        # the State tab's stream, shown twice
+        assert src.connections == 1, f"other requests to the camera's port: {src.strays}"
         tab.camera_combo.setCurrentText("mast")
         tab.camera_box.setChecked(False)
         assert Settings("rover", tmp_path / "cfg").get("map_camera_inset") == {"shown": False, "camera": "mast"}

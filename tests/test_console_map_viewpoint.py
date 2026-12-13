@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import time
+import uuid
 
 import numpy as np
 import pytest
@@ -247,7 +248,7 @@ def test_the_inset_survives_a_new_map_and_a_tab_switch(qtbot):
 def test_the_inset_survives_the_mappers_restart_in_the_window(qtbot, wire, tmp_path, monkeypatch):
     monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
     from robo.testing import mjpeg_source
-    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=20).start()
+    src = mjpeg_source.MjpegSource(mjpeg_source.test_pattern("mast"), fps=20, path=f"/mast-{uuid.uuid4().hex}").start()
     wire.adapter.cameras = {"mast": src.url}
     win = ConsoleWindow(wire.description, wire.bus(), label="test console", pad_backend=FakePadBackend(),
                         settings=Settings("rover", tmp_path / "cfg"), usb_scanner=UsbScanner(enabled=False))
@@ -257,14 +258,15 @@ def test_the_inset_survives_the_mappers_restart_in_the_window(qtbot, wire, tmp_p
         win.tabs.setCurrentWidget(win.map_tab)
         tab = win.map_tab
         qtbot.waitUntil(lambda: tab.canvas.inset.isVisible() and tab.canvas.inset.image is not None, timeout=10000)
-        assert tab.canvas.inset.source is win.state_tab.perception.views["mast"] and src.connections == 1
+        assert tab.canvas.inset.source is win.state_tab.perception.views["mast"]
+        assert src.connections == 1, f"other requests to the camera's port: {src.strays}"
         tab.show_pose(pose(map_id="a"))
         tab.show_pose(pose(map_id="b"))                      # the mapper came back on another map
         tab._header()
         win.tabs.setCurrentWidget(win.state_tab)
         win.tabs.setCurrentWidget(win.map_tab)
         assert tab.canvas.inset.isVisible() and tab.canvas.inset.source is win.state_tab.perception.views["mast"]
-        assert src.connections == 1
+        assert src.connections == 1, f"other requests to the camera's port: {src.strays}"
     finally:
         win.shutdown()
         win.deleteLater()

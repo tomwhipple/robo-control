@@ -11,6 +11,7 @@ import math
 import os
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -300,7 +301,7 @@ def test_service_publishes_each_pose_at_its_frame_time_and_the_logger_records_it
     (tmp_path / "settings" / "lab-cameras").mkdir(parents=True)
     (tmp_path / "settings" / "lab-cameras" / "bench.json").write_text(json.dumps(calibration()))
     path = arc(10)
-    src = JpegListSource(render(rover_scenes(path), tmp_path), fps=8)
+    src = JpegListSource(render(rover_scenes(path), tmp_path), fps=8, path=f"/lab-{uuid.uuid4().hex}")
     poses: list[pb.LabPose] = []
     tags: list[pb.LabTags] = []
     states: list[pb.SessionState] = []
@@ -314,7 +315,8 @@ def test_service_publishes_each_pose_at_its_frame_time_and_the_logger_records_it
     try:
         assert wait_for(lambda: states), "the logger never linked"
         time.sleep(1.5)
-        assert not poses and src.connections == 0, "nothing is read while the logger is not recording"
+        assert not poses and src.connections == 0, \
+            f"nothing is read while the logger is not recording (other requests to its port: {src.strays})"
         # A note is activity: the logger starts recording (sent until it says so, as a first message on a new key
         # may go before the link has learnt of its subscriber).
         assert wait_for(lambda: (net.pub.publish(bus.session_key("note"), pb.Note(author="test", text="go")),

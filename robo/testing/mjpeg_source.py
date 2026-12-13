@@ -140,8 +140,11 @@ class JpegListSource:
     `X-Timestamp-Ns` with the time it is sent (or no stamp, as the bench relay). `sent` maps each stamp (or, without
     stamps, nothing) to the index of the JPEG it went with, so a test knows which frame a time belongs to."""
 
-    def __init__(self, jpegs: list[bytes], fps: float = 10.0, stamps: bool = True) -> None:
+    def __init__(self, jpegs: list[bytes], fps: float = 10.0, stamps: bool = True, path: str = "") -> None:
+        """`path`: as for MjpegSource, the stream is served and counted only there; any other path is a 404 in `strays`."""
         self.jpegs, self.fps, self.stamps = jpegs, fps, stamps
+        self.path = path
+        self.strays: list[str] = []
         self.sent: dict[int, int] = {}
         self.clients = 0
         self.connections = 0
@@ -154,6 +157,11 @@ class JpegListSource:
                 pass
 
             def do_GET(self) -> None:
+                if source.path and urllib.parse.urlsplit(self.path).path != source.path:
+                    with source._lock:
+                        source.strays.append(f"GET {self.path[:80]} ({self.headers.get('User-Agent', 'no User-Agent')})")
+                    self.send_error(404)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={BOUNDARY}")
                 self.end_headers()
@@ -182,7 +190,7 @@ class JpegListSource:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/stream"
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}{path or '/stream'}"
         threading.Thread(target=self.server.serve_forever, daemon=True, name="jpeg-list-http").start()
 
     def close(self) -> None:
