@@ -45,7 +45,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/rec/frames` | `FrameIndex` | the same | designed (§15): 1 a second; as `rec/events` |
 | `<ns>/robot/<id>/rec/table/<name>` | `RecordRows` | the same | designed (§15): 1 a second while the table grows; as `rec/events` |
 | `<ns>/robot/<id>/rec/run` | `RunRecord` | the same | designed (§15): at a run's start and end; as `rec/events` |
-| `<ns>/robot/<id>/rec/status` | `RecordStatus` | the same | designed (§15): 1 Hz; reliable, dropped on congestion |
+| `<ns>/robot/<id>/rec/status` | `RecordStatus` | the same | designed (§15): 1 Hz; as `rec/events` |
 | `<ns>/robot/<id>/rec/replay` | `RecordRequest` → `RecordReply` | a logger (a Zenoh query) | designed (§15): on demand, for messages it missed |
 | `<ns>/session/hole` | `RecordHole` | logger | designed (§15): one per hole it could not fill; reliable |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
@@ -1108,8 +1108,9 @@ exposure), or over frames taken while the pan has not moved (the same picture of
 
 ## 15. A run's record: the robot's streams, its ring, catching up
 
-*Designed for robo-control#137 and rover-bot#163; not yet in `schemas/robo_v1.proto`. It is additive: nothing above
-changes. [recording.md](recording.md#a-runs-record-from-the-robot) has the reasons, the measured rates, what the logger
+*Designed for robo-control#137 and rover-bot#163. The messages are in `schemas/robo_v1.proto`, additive: nothing above
+changes. `robo/testing/record_fake.py` publishes them with a ring and answers `rec/replay`; `robo/record.py` holds the
+ring's and the replies' limits and what of a request a reply leaves unfilled. [recording.md](recording.md#a-runs-record-from-the-robot) has the reasons, the measured rates, what the logger
 does with a gap, how a session is cut into runs and the order of work.*
 
 A robot whose fusion must be replayable (the rover's `roverslam`) publishes what it would otherwise write to a
@@ -1119,8 +1120,8 @@ also goes into a ring of the last 180 s. A subscriber that joins late or loses t
 sequence number. Camera frames stay off the bus: their ring is the camera server's (§6, "Frame numbers and catching
 up"). The robot publishes only an index of the frames its fusion took. The keys are built by `bus.rec_events_key`,
 `rec_frames_key`, `rec_table_key(id, name)`, `rec_run_key`, `rec_status_key`, `rec_replay_key` and
-`session_hole_key`; in C++ they are `TOPIC_REC_*`. `rec/table/<name>` is matched by `bus.message_type` the way
-`camera/<name>/video` is.
+`session_hole_key`; in C++ (`core/include/robo/bus_env.hpp`) they are `TOPIC_REC_*`, `rec_table_topic(name)` and
+`TOPIC_SESSION_HOLE`. `rec/table/<name>` is matched by `bus.message_type` the way `camera/<name>/video` is.
 
 **Sequence numbers.** `Header` gains `stream` (field 5): the publishing process's instance, which is its start time in
 microseconds (UTC). It is the same on every topic that process publishes, and 0 on a topic that no ring keeps.
@@ -1147,7 +1148,7 @@ and every open batch is closed at a run's start and end. The rover publishes the
 idle rover adds the same 24 KB/s), so the logger's pre-roll holds the seconds before a run. None of them is activity
 for the recorder except `rec/run`.
 
-**Messages** (sketches; field numbers are settled when the schema changes):
+**Messages** (as in the schema, comments shortened there and here):
 
 ```proto
 // robot/<id>/rec/events: a run of the robot's own event records, exactly as its recording format holds them.
@@ -1225,22 +1226,25 @@ message RecordStatus {
   uint64 replies = 8;            // catch-up replies sent since the start
 }
 
-// robot/<id>/rec/replay: a Zenoh query for messages missed, answered with one RecordReply.
+// robot/<id>/rec/replay: a Zenoh query for messages missed, answered with one RecordReply. Each carries a Header,
+// as every query on the bus does (Bus.request and Bus.serve stamp it).
 message RecordRequest {
-  string topic = 1;              // the topic the messages were published on: "rec/events", "map/keyframe", ...
-  uint64 stream = 2;             // their Header.stream
-  uint64 from_seq = 3;           // the first wanted
-  uint64 to_seq = 4;             // the last wanted, inclusive; 0 = up to the newest
-  string requester = 5;          // for the robot's log: "mira logger 12345"
+  Header header = 1;
+  string topic = 2;              // the topic the messages were published on: "rec/events", "map/keyframe", ...
+  uint64 stream = 3;             // their Header.stream
+  uint64 from_seq = 4;           // the first wanted
+  uint64 to_seq = 5;             // the last wanted, inclusive; 0 = up to the newest
+  string requester = 6;          // for the robot's log: "mira logger 12345"
 }
 message RecordReply {
-  string topic = 1;
-  uint64 stream = 2;
-  bool known_stream = 3;         // false: the publisher has restarted since; nothing of that stream is held
-  uint64 oldest_seq = 4;         // what the ring holds of the topic now
-  uint64 newest_seq = 5;
-  repeated bytes messages = 6;   // each wanted message the ring holds, exactly as published (its own Header), seq rising
-  bool more = 7;                 // cut at the reply's size limit: ask again from the seq after the last one sent
+  Header header = 1;
+  string topic = 2;
+  uint64 stream = 3;
+  bool known_stream = 4;         // false: the publisher has restarted since; nothing of that stream is held
+  uint64 oldest_seq = 5;         // what the ring holds of the topic now
+  uint64 newest_seq = 6;
+  repeated bytes messages = 7;   // each wanted message the ring holds, exactly as published (its own Header), seq rising
+  bool more = 8;                 // cut at the reply's size limit: ask again from the seq after the last one sent
 }
 
 // session/hole: a gap in a session's record the logger could not fill.
@@ -1285,10 +1289,10 @@ so a catch-up never delays its live messages or its control loop. Answering only
 nothing on the robot, and anyone on the bus may ask. A subscriber puts each message of `messages` through the same
 path as one that arrived live. A message it already has (the same `stream` and `seq`) is dropped.
 
-**Delivery.** Every `rec/` key except `rec/replay` is reliable but dropped on congestion (`bus.DROP_ON_CONGESTION`;
-C++ `drop_on_congestion()`), like `map/`: the robot never waits for a subscriber, and what is dropped is in the ring.
+**Delivery.** Every `rec/` key except `rec/replay` is reliable but dropped on congestion (`bus.drop_on_congestion()`,
+which adds `rec/table/<name>` to `bus.DROP_ON_CONGESTION`; C++ `drop_on_congestion()`), like `map/`: the robot never waits for a subscriber, and what is dropped is in the ring.
 `session/hole` is the logger's, reliable.
 
 **Also added** with these messages: `SessionState.recovering` (holes being asked for now) and `SessionState.holes`
 (the session's holes that could not be filled); `VideoRecording.holes` (frames of the file the camera's ring could no
-longer give, as `[from_seq, to_seq]` pairs) and `VideoRecording.camera_stream`.
+longer give, as `SeqRange` pairs of `from_seq` and `to_seq`) and `VideoRecording.camera_stream`.

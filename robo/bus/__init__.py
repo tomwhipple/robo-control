@@ -48,7 +48,15 @@ MESSAGE_TYPES: dict[str, type] = {
     "map/object_edits": pb.ObjectEditLog,
     "map/ask": pb.DirectorQuestion,
     "map/answer": pb.DirectorAnswer,
+    # A run's record (docs/interfaces.md §15); rec/table/<name> is RecordRows (message_type).
+    "rec/events": pb.RecordEvents,
+    "rec/frames": pb.FrameIndex,
+    "rec/run": pb.RunRecord,
+    "rec/status": pb.RecordStatus,
+    "rec/replay": pb.RecordRequest,
+    "session/hole": pb.RecordHole,
 }
+REC_TABLE_PREFIX = "rec/table/"
 # Published best effort (a lost message is replaced by the next) and dropped on congestion.
 BEST_EFFORT = {"state", "cmd/intent", "pose"}
 # Reliable, but dropped rather than blocking the publisher when the link is congested: a robot's map messages
@@ -57,7 +65,14 @@ BEST_EFFORT = {"state", "cmd/intent", "pose"}
 # stall its adapter.
 DROP_ON_CONGESTION = BEST_EFFORT | {"map/tiles", "map/stations", "map/keyframe", "map/objects", "map/trail", "map/status",
                                     "map/candidates", "map/director", "cli/out", "flight", "map/camera_view",
-                                    "map/object_edits"}
+                                    "map/object_edits",
+                                    # A run's record (§15): what is dropped stays in the robot's ring.
+                                    "rec/events", "rec/frames", "rec/run", "rec/status"}
+
+
+def drop_on_congestion(topic: str) -> bool:
+    """True for a topic whose publisher never blocks: DROP_ON_CONGESTION, and every `rec/table/<name>` (§15)."""
+    return topic in DROP_ON_CONGESTION or topic.startswith(REC_TABLE_PREFIX)
 
 
 def namespace() -> str:
@@ -193,6 +208,43 @@ def flight_key(robot_id: str) -> str:
     return robot_key(robot_id, "flight")
 
 
+def rec_events_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/rec/events`: `RecordEvents`, the robot's own event records in its recorder's order (§15)."""
+    return robot_key(robot_id, "rec/events")
+
+
+def rec_frames_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/rec/frames`: `FrameIndex`, the camera frames the robot's fusion took (§15)."""
+    return robot_key(robot_id, "rec/frames")
+
+
+def rec_table_key(robot_id: str, name: str) -> str:
+    """`<ns>/robot/<id>/rec/table/<name>`: `RecordRows`, rows of one of the robot's tables as CSV text (§15)."""
+    if not name or "/" in name or name in ("*", "**"):
+        raise ValueError(f"not a table name: {name!r}")
+    return robot_key(robot_id, REC_TABLE_PREFIX + name)
+
+
+def rec_run_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/rec/run`: `RunRecord`, a run's start and end (§15)."""
+    return robot_key(robot_id, "rec/run")
+
+
+def rec_status_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/rec/status`: `RecordStatus`, what the robot's ring holds, every second (§15)."""
+    return robot_key(robot_id, "rec/status")
+
+
+def rec_replay_key(robot_id: str) -> str:
+    """`<ns>/robot/<id>/rec/replay`: a query carrying a `RecordRequest`; the robot replies with a `RecordReply` (§15)."""
+    return robot_key(robot_id, "rec/replay")
+
+
+def session_hole_key() -> str:
+    """`<ns>/session/hole`: `RecordHole`, a gap in the session's record the logger could not fill (§15)."""
+    return session_key("hole")
+
+
 def lab_pose_key(robot_id: str) -> str:
     """`<ns>/lab/pose/<robot>`: the robot's pose in the lab frame from the lab cameras (docs/lab-tags.md)."""
     return lab_key(f"pose/{robot_id}")
@@ -217,6 +269,8 @@ def message_type(key: str) -> type | None:
     topic = topic_of(key)[1]
     if topic.startswith("camera/") and topic.endswith("/video"):
         return pb.VideoRecording
+    if topic.startswith(REC_TABLE_PREFIX) and len(topic) > len(REC_TABLE_PREFIX):
+        return pb.RecordRows
     if host_of_clock_topic(topic):
         return pb.HostClock
     if topic.startswith("lab/pose/"):
@@ -332,7 +386,7 @@ class Bus:
             pub = self._session.declare_publisher(
                 key,
                 reliability=zenoh.Reliability.BEST_EFFORT if topic in BEST_EFFORT else zenoh.Reliability.RELIABLE,
-                congestion_control=(zenoh.CongestionControl.DROP if topic in DROP_ON_CONGESTION
+                congestion_control=(zenoh.CongestionControl.DROP if drop_on_congestion(topic)
                                     else zenoh.CongestionControl.BLOCK),
             )
             with self._lock:

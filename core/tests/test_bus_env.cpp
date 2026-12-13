@@ -63,6 +63,21 @@ int main() {
     CHECK(robot_key("rover", TOPIC_MAP_CAMERA_VIEW) == "robo/robot/rover/map/camera_view");
     CHECK(drop_on_congestion(TOPIC_MAP_CAMERA_VIEW));  // a view of one frame is replaced by the next, never blocks the mapper
     CHECK(!best_effort(TOPIC_MAP_CAMERA_VIEW));
+    CHECK(robot_key("rover", TOPIC_REC_EVENTS) == "robo/robot/rover/rec/events");
+    CHECK(robot_key("rover", TOPIC_REC_FRAMES) == "robo/robot/rover/rec/frames");
+    CHECK(robot_key("rover", rec_table_topic("odom")) == "robo/robot/rover/rec/table/odom");
+    CHECK(robot_key("rover", TOPIC_REC_RUN) == "robo/robot/rover/rec/run");
+    CHECK(robot_key("rover", TOPIC_REC_STATUS) == "robo/robot/rover/rec/status");
+    CHECK(robot_key("rover", TOPIC_REC_REPLAY) == "robo/robot/rover/rec/replay");
+    CHECK(session_key(TOPIC_SESSION_HOLE) == "robo/session/hole");
+    for (const char* t : {TOPIC_REC_EVENTS, TOPIC_REC_FRAMES, TOPIC_REC_RUN, TOPIC_REC_STATUS}) {
+        CHECK(drop_on_congestion(t));  // the record never stalls the robot: what is dropped is in its ring
+        CHECK(!best_effort(t));
+    }
+    CHECK(drop_on_congestion(rec_table_topic("odom")));
+    CHECK(drop_on_congestion(rec_table_topic("explore-trace")));
+    CHECK(!drop_on_congestion("rec/tablex"));
+    CHECK(!drop_on_congestion(TOPIC_REC_REPLAY));
     CHECK(!drop_on_congestion("event"));
     CHECK(!drop_on_congestion("cmd/stop"));
     CHECK(!best_effort("event"));

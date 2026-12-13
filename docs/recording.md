@@ -365,7 +365,7 @@ the rover reads them, to continue a map, and no tool here compares them.
 
 The order of the work, and what lands on its own:
 
-1. **Schema** (robo-control#137 Next 2, first): the messages of interfaces.md §15, `Header.stream`, the fields added
+1. **Schema** (robo-control#137 Next 1, first): the messages of interfaces.md §15, `Header.stream`, the fields added
    to `SessionState` and `VideoRecording`, the keys and `bus.message_type`, `DROP_ON_CONGESTION` for `rec/`, and a fake publisher with a ring in `robo/testing` (beside
    `slam_fake.py`). It lands alone: nothing publishes the new messages yet.
 2. **`rovercam`** (rover-bot#163 Next 2): `X-Frame-Seq`, `X-Stream-Id`, the 180 s ring and `?from=`. It lands alone,

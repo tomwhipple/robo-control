@@ -51,7 +51,10 @@ inline bool drop_on_congestion(const std::string& topic) {
     return best_effort(topic) || topic == "map/tiles" || topic == "map/stations" ||
            topic == "map/keyframe" || topic == "map/objects" || topic == "map/trail" || topic == "map/status" ||
            topic == "map/candidates" ||
-           topic == "cli/out" || topic == "flight" || topic == "map/camera_view";
+           topic == "cli/out" || topic == "flight" || topic == "map/camera_view" ||
+           // a run's record (docs/interfaces.md section 15): what is dropped stays in the robot's ring
+           topic == "rec/events" || topic == "rec/frames" || topic == "rec/run" || topic == "rec/status" ||
+           topic.rfind("rec/table/", 0) == 0;
 }
 
 // Topics of a robot's own pose and map (docs/interfaces.md section 9); a key is robot_key(id, topic).
@@ -80,6 +83,20 @@ inline constexpr const char* TOPIC_FLIGHT = "flight";
 // What a robot believes it sees in a camera frame (docs/interfaces.md section 14): about 4 a second (reliable, dropped on
 // congestion: the next one replaces it).
 inline constexpr const char* TOPIC_MAP_CAMERA_VIEW = "map/camera_view";
+// A run's record (docs/interfaces.md section 15): the robot's event records, the frames its fusion took, its tables
+// (rec_table_topic), its runs' start and end, what its ring holds (all reliable, dropped on congestion: what is
+// dropped stays in the ring), and the query a subscriber asks the ring with (RecordRequest -> RecordReply).
+inline constexpr const char* TOPIC_REC_EVENTS = "rec/events";
+inline constexpr const char* TOPIC_REC_FRAMES = "rec/frames";
+inline constexpr const char* TOPIC_REC_TABLE_PREFIX = "rec/table/";
+inline constexpr const char* TOPIC_REC_RUN = "rec/run";
+inline constexpr const char* TOPIC_REC_STATUS = "rec/status";
+inline constexpr const char* TOPIC_REC_REPLAY = "rec/replay";
+// The logger's: a gap in the session's record it could not fill (RecordHole); a key is session_key(topic).
+inline constexpr const char* TOPIC_SESSION_HOLE = "hole";
+
+// rec/table/<name>: rows of one of the robot's tables ("odom", "explore-trace").
+inline std::string rec_table_topic(const std::string& name) { return std::string(TOPIC_REC_TABLE_PREFIX) + name; }
 
 // True only when this host's clock is known to be synchronised. Linux: the kernel's NTP flag, which
 // chrony and systemd-timesyncd both keep (adjtimex with no modes only reads it; cheap enough to call per
