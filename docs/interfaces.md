@@ -41,6 +41,13 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/cli/in` | `CliLine` | the human holding control | on demand, reliable, never dropped (§12) |
 | `<ns>/robot/<id>/cli/out` | `CliOutput` | adapter | every line of the robot's command line and each line relayed to it; reliable, dropped on congestion (§12) |
 | `<ns>/robot/<id>/flight` | `FlightRecord` | adapter (the biped's `bipedd`) | each flight-recorder datagram the robot sends, as it arrives (the biped: 50 Hz armed); reliable, dropped on congestion (§13) |
+| `<ns>/robot/<id>/rec/events` | `RecordEvents` | the robot's recorder (the rover's `roverslam`) | designed (§15): 10 a second, always; reliable, dropped on congestion, kept in the robot's ring |
+| `<ns>/robot/<id>/rec/frames` | `FrameIndex` | the same | designed (§15): 1 a second; as `rec/events` |
+| `<ns>/robot/<id>/rec/table/<name>` | `RecordRows` | the same | designed (§15): 1 a second while the table grows; as `rec/events` |
+| `<ns>/robot/<id>/rec/run` | `RunRecord` | the same | designed (§15): at a run's start and end; as `rec/events` |
+| `<ns>/robot/<id>/rec/status` | `RecordStatus` | the same | designed (§15): 1 Hz; reliable, dropped on congestion |
+| `<ns>/robot/<id>/rec/replay` | `RecordRequest` → `RecordReply` | a logger (a Zenoh query) | designed (§15): on demand, for messages it missed |
+| `<ns>/session/hole` | `RecordHole` | logger | designed (§15): one per hole it could not fill; reliable |
 | `<ns>/session/state` | `SessionState` | logger | 1 Hz |
 | `<ns>/session/note` | `Note` | anyone | on demand, reliable |
 | `<ns>/lab/simulators` | `LabSimulators` | the lab simulator service | every 1 s and on each change; reliable (§7) |
@@ -456,6 +463,20 @@ A camera is an MJPEG-over-HTTP stream (`multipart/x-mixed-replace`), announced b
 The lab's own cameras, which belong to no robot, report under the robot id `lab` (`<ns>/robot/lab/camera/<name>/video`);
 no robot may use that id ([recording.md](recording.md#bench-cameras-lab-server)). What the lab cameras see of the
 robots' tags is published under `<ns>/lab/pose/…` and `<ns>/lab/camera/…` ([lab-tags.md](lab-tags.md)).
+
+**Frame numbers and catching up** (designed for robo-control#137 with §15; the rover's `rovercam`). Each part carries
+`X-Frame-Seq`, the server's count of frames from 1, and `X-Stream-Id`, the server's start in microseconds (UTC), so a
+restarted server is a new stream. The server keeps the last 180 s of frames in a ring allocated once (the rover: at most
+96 MiB). Two ways to read:
+
+- `GET /<camera>.mjpg`: the newest frame each time, skipping frames for a reader slower than the camera. This is what a
+  console's camera pane reads.
+- `GET /<camera>.mjpg?from=<seq>&stream=<id>`: every frame from `seq` on, in order, out of the ring and then live. A
+  reader that falls behind (a Wi-Fi stall) is late but has every frame, until it is more than the ring behind; then
+  it jumps to the oldest frame held, and the jump in `X-Frame-Seq` is the hole. A `seq` older than the ring starts at
+  the oldest frame held. A `stream` that is not the current one starts at the current stream's oldest frame. The
+  response's `X-Ring-Oldest` gives the oldest seq held when it began. This is what the recorder reads
+  ([recording.md](recording.md#a-runs-record-from-the-robot)).
 
 ## 7. Lab simulators
 
@@ -1084,3 +1105,190 @@ at each stop decision. The rover's publisher is hand-written and byte-identical 
 **Matching.** The head sweeps, so a message is drawn only over the frame it describes (`frame_ns` within 70 ms of the frame's
 exposure), or over frames taken while the pan has not moved (the same picture of the same floor), fading after 0.15 s and hidden after
 0.5 s. A viewer with no exposure time for its frame draws nothing.
+
+## 15. A run's record: the robot's streams, its ring, catching up
+
+*Designed for robo-control#137 and rover-bot#163; not yet in `schemas/robo_v1.proto`. It is additive: nothing above
+changes. [recording.md](recording.md#a-runs-record-from-the-robot) has the reasons, the measured rates, what the logger
+does with a gap, how a session is cut into runs and the order of work.*
+
+A robot whose fusion must be replayable (the rover's `roverslam`) publishes what it would otherwise write to a
+recording on its own disk. That covers its inputs, as it took them, and the rows its filter and explorer write. The
+lab's logger records them like any message, and the robot writes no record file. Everything such a robot publishes
+also goes into a ring of the last 180 s. A subscriber that joins late or loses the link asks for what it missed by
+sequence number. Camera frames stay off the bus: their ring is the camera server's (§6, "Frame numbers and catching
+up"). The robot publishes only an index of the frames its fusion took. The keys are built by `bus.rec_events_key`,
+`rec_frames_key`, `rec_table_key(id, name)`, `rec_run_key`, `rec_status_key`, `rec_replay_key` and
+`session_hole_key`; in C++ they are `TOPIC_REC_*`. `rec/table/<name>` is matched by `bus.message_type` the way
+`camera/<name>/video` is.
+
+**Sequence numbers.** `Header` gains `stream` (field 5): the publishing process's instance, which is its start time in
+microseconds (UTC). It is the same on every topic that process publishes, and 0 on a topic that no ring keeps.
+`Header.seq` already counts from 1 per publisher and topic. So `(key, stream, seq)` names one message, and a gap in
+`seq` within a stream is a missed message. A publisher that restarts is a new stream with `seq` from 1 again; what was
+not received of the old stream is gone. A robot with a ring sets `stream` and `seq` on every topic it publishes: the
+`rec/` keys, and also `pose`, its `map/` keys (§9 to §11) and `map/camera_view` (§14). The ring holds all of them.
+
+**The streams** (the rover's rates, measured on three runs of 2026-12-12; sizes as serialised):
+
+| Key | Carries | Rate, size | Bytes/s |
+|---|---|---|---|
+| `rec/events` | the robot's own event records in its recorder's order: IMU reports at full rate (the rover: game rotation vector, gyroscope and accelerometer at 100 Hz each, 324 a second), and the `State`, `Intent`, `Event` and `ControlState` its fusion took, with its arrival times; also IMU restarts, camera-stream notes and, once fitted, time-of-flight frames | a batch every 100 ms, about 1.7 KB (32 IMU reports, 2 States, 2 Intents) | 17 KB/s (24 KB/s with an 8x8 time-of-flight sensor at 15 Hz) |
+| `rec/frames` | one row per camera frame the fusion took: the server's frame seq, exposure and arrival times, size, CRC and the pan at exposure | a batch every second, 15 rows | 0.5 KB/s |
+| `rec/table/odom` | the filter's row per frame (rover-bot `odom_csv.hpp`, 34 columns) | a batch every second, 15 rows of about 226 B, with the header line | 3.8 KB/s |
+| `rec/table/explore-trace` | the explorer's row every 100 ms while a run is on (37 columns) | a batch every second, 10 rows of about 168 B | 2.0 KB/s |
+| `rec/table/home`, `home-fixes`, `corrections`, `explore-decisions` | the home marker's finds and fixes, the corrector's matches, the director's decisions: one row per occurrence | a batch at most every second while rows come | under 0.2 KB/s together |
+| `rec/run` | a run's start and end: its id, map, limits, the lines of the rover's `run.txt` and `meta.txt` | 2 a run, 3 to 7 KB each | (none) |
+| `rec/status` | what the ring holds | 1 Hz, about 400 B | 0.4 KB/s |
+
+Together that is about 24 KB/s (0.2 Mbit/s), beside about 300 KB/s for one reader of the camera stream. Every batch
+stays under 32 KiB (`slam.MAX_MESSAGE_BYTES`): a batch is closed at its period or at 16 KiB, whichever comes first,
+and every open batch is closed at a run's start and end. The rover publishes these always, not only during runs (an
+idle rover adds the same 24 KB/s), so the logger's pre-roll holds the seconds before a run. None of them is activity
+for the recorder except `rec/run`.
+
+**Messages** (sketches; field numbers are settled when the schema changes):
+
+```proto
+// robot/<id>/rec/events: a run of the robot's own event records, exactly as its recording format holds them.
+message RecordEvents {
+  Header header = 1;             // stream and seq set; source_time_ns when the batch was published
+  string format = 2;             // the robot's record format: "rover-events-1" (rover-bot pi/vision/recording.hpp, events.bin)
+  uint32 count = 3;              // records in `records`
+  bytes records = 4;             // `count` records back to back (the rover: int64 boot_ns, u16 kind, u16 0, u32 len, payload)
+  int64 first_boot_ns = 5;       // the first and last record's time on the robot's boot clock, to cut by time without decoding
+  int64 last_boot_ns = 6;
+}
+
+// robot/<id>/rec/frames: the frames the robot's fusion took from one camera, in order.
+message FrameIndex {
+  Header header = 1;
+  string camera = 2;                    // "mast", as Info.cameras
+  uint64 camera_stream = 3;             // the camera server's X-Stream-Id: `seq` below counts in it
+  repeated uint64 seq = 4;              // X-Frame-Seq of each frame
+  repeated int64 sensor_boot_ns = 5;    // exposure start, boot clock (X-Sensor-Boot-Ns; the arrival time when the frame had none)
+  repeated int64 arrival_boot_ns = 6;   // when the fusion had the whole frame, boot clock
+  repeated uint32 size = 7;             // JPEG bytes
+  repeated fixed32 crc32 = 8;           // of the JPEG (zlib's), so a reader knows the frame it holds is this one
+  repeated sint32 pan_mrad = 9;         // the head's pan at the exposure, milliradians, counter-clockwise, 0 ahead
+  repeated uint32 flags = 10;           // bit 0: the stream gave no sensor time for this frame
+}
+
+// robot/<id>/rec/table/<name>: rows of one of the robot's tables, as CSV text.
+message RecordRows {
+  Header header = 1;
+  string table = 2;              // <name>, the file the rows belong in without ".csv": "odom", "explore-trace", ...
+  string columns = 3;            // the header line, without its line end; in every message, so a late joiner can read the rows
+  repeated string rows = 4;      // each row without its line end, exactly as the robot's file would hold it
+  string run_id = 5;             // the run the rows belong to (RunRecord.run_id); "" outside a run
+}
+
+enum RunPhase { RUN_PHASE_UNSPECIFIED = 0; RUN_START = 1; RUN_END = 2; }
+message KeyValue { string key = 1; string value = 2; }
+
+// robot/<id>/rec/run: a run begins or ends (an exploring run, a go-home run, or driving by hand while mapping).
+message RunRecord {
+  Header header = 1;
+  RunPhase phase = 2;
+  string run_id = 3;             // the run's UTC start, "20261212-212816": the name the robot's tools know a run by
+  string kind = 4;               // "explore", "go_home", "hand"
+  string map_id = 5;
+  uint64 request_id = 6;         // the MapCommand that started it; 0 for none
+  int64 start_boot_ns = 7;       // the start on the robot's boot clock, and the same moment in UTC: the pair that puts
+  uint64 start_utc_ns = 8;       //   the record's boot times on the wall clock
+  int64 pre_ns = 9;              // the run's record begins this long before the start (the rover: 4 s)
+  int64 end_boot_ns = 10;        // RUN_END only
+  int64 tail_ns = 11;            // the run's record ends this long after the end (the rover: 4 s)
+  ExploreEnd end_reason = 12;    // RUN_END only, with end_text
+  string end_text = 13;
+  repeated KeyValue run = 14;    // run.txt's lines in order: at the start the opening ones, at the end all of them
+  repeated KeyValue meta = 15;   // meta.txt's lines: at the start the recording's own, at the end the closing run_ lines
+}
+
+message RecordTopic {
+  string topic = 1;              // "rec/events", "pose", "map/tiles", ...
+  uint64 newest_seq = 2;         // the newest published
+  uint64 oldest_seq = 3;         // the oldest the ring still holds, and its time (UTC)
+  uint64 oldest_ns = 4;
+  uint64 run_first_seq = 5;      // the first message of the current run's record, its pre-roll included; 0 = no run on
+}
+
+// robot/<id>/rec/status: what one publisher's ring holds. Every second.
+message RecordStatus {
+  Header header = 1;             // header.stream: the publisher
+  int64 boot_ns = 2;             // the publisher's boot clock at header.source_time_ns (a boot-to-UTC pair every second)
+  string run_id = 3;             // the run on; "" for none
+  repeated RecordTopic topics = 4;
+  uint64 ring_bytes = 5;         // used, of ring_capacity; ring_seconds: how far back the oldest message is
+  uint64 ring_capacity = 6;
+  float ring_seconds = 7;
+  uint64 replies = 8;            // catch-up replies sent since the start
+}
+
+// robot/<id>/rec/replay: a Zenoh query for messages missed, answered with one RecordReply.
+message RecordRequest {
+  string topic = 1;              // the topic the messages were published on: "rec/events", "map/keyframe", ...
+  uint64 stream = 2;             // their Header.stream
+  uint64 from_seq = 3;           // the first wanted
+  uint64 to_seq = 4;             // the last wanted, inclusive; 0 = up to the newest
+  string requester = 5;          // for the robot's log: "mira logger 12345"
+}
+message RecordReply {
+  string topic = 1;
+  uint64 stream = 2;
+  bool known_stream = 3;         // false: the publisher has restarted since; nothing of that stream is held
+  uint64 oldest_seq = 4;         // what the ring holds of the topic now
+  uint64 newest_seq = 5;
+  repeated bytes messages = 6;   // each wanted message the ring holds, exactly as published (its own Header), seq rising
+  bool more = 7;                 // cut at the reply's size limit: ask again from the seq after the last one sent
+}
+
+// session/hole: a gap in a session's record the logger could not fill.
+message RecordHole {
+  Header header = 1;
+  string session_id = 2;
+  string key = 3;                // the full key, or the camera's: "robo/robot/rover/camera/mast"
+  uint64 stream = 4;
+  uint64 from_seq = 5;           // the missing messages (or frames), inclusive
+  uint64 to_seq = 6;
+  uint64 from_ns = 7;            // the span, UTC, between the messages had on either side
+  uint64 to_ns = 8;
+  string reason = 9;             // "out of the ring", "publisher restarted", "no answer"
+}
+```
+
+**`RecordEvents`** carries the robot's records unparsed, as `FlightRecord` (§13) does: the robot's own tools decode
+them, and the lab writes them back as the robot's file byte for byte. The order is the robot's recorder's, which is the
+order its replay takes them in. That is why the IMU travels inside it and not in a message of its own: a separate stream
+merged by time could reorder samples against the `State`s around them, and the replay would then differ from the run.
+`format` names the layout; a robot that changes it changes the name.
+
+**`FrameIndex`** joins the camera stream to the fusion: a reader takes each frame's JPEG from the video the recorder
+wrote, by `camera_stream` and `seq`, and checks `size` and `crc32`. The pan at exposure is the fusion's own (the
+rover's `pan_mount`, the value `CameraView.pan_rad` carries).
+
+**`RecordRows`**: a table travels as its header line and its rows, so a column the robot adds reaches the tools that
+read the columns by name with no schema change. This is the rule of `LayerSpec` (§9) applied to tables.
+
+**`RunRecord`** bounds a run in a session (recording.md, "Runs in a session"). It is also the exact run id and UTC
+start the map archive estimates today from `MapStatus`.
+
+**The ring.** The publisher keeps every message it publishes on a ringed topic, serialised as sent, for 180 s, in a
+buffer allocated once at start (the rover: 16 MiB; about 6 MB used at its rates). The oldest message goes first, when
+it is older than 180 s or when the buffer is full. `rec/status` says what is held. A ring covers a robot's whole
+process: its existing pre-roll (the last 4 s held for a run's recording) is the head of this ring.
+
+**`rec/replay`.** A Zenoh query (`Bus.request`) with a `RecordRequest`, answered with one `RecordReply` holding the
+wanted messages the ring still has, from `max(from_seq, oldest_seq)`. A reply holds at most 256 KiB of messages
+(`more` then says to ask again). The robot answers on a thread of its own, one query at a time and at most 2 MB/s,
+so a catch-up never delays its live messages or its control loop. Answering only reads the ring: a request changes
+nothing on the robot, and anyone on the bus may ask. A subscriber puts each message of `messages` through the same
+path as one that arrived live. A message it already has (the same `stream` and `seq`) is dropped.
+
+**Delivery.** Every `rec/` key except `rec/replay` is reliable but dropped on congestion (`bus.DROP_ON_CONGESTION`;
+C++ `drop_on_congestion()`), like `map/`: the robot never waits for a subscriber, and what is dropped is in the ring.
+`session/hole` is the logger's, reliable.
+
+**Also added** with these messages: `SessionState.recovering` (holes being asked for now) and `SessionState.holes`
+(the session's holes that could not be filled); `VideoRecording.holes` (frames of the file the camera's ring could no
+longer give, as `[from_seq, to_seq]` pairs) and `VideoRecording.camera_stream`.

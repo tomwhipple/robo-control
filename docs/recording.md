@@ -158,9 +158,247 @@ the recorder's machine must reach it. Each recorder takes at most `--max-fps` (5
 sends. What Wi-Fi loses is lost: frames dropped on the way leave gaps in the frames file, and a broken connection is
 reconnected into the same file and counted in `drops`. Recording on the robot and copying the files into the session
 afterwards would survive a Wi-Fi gap, but needs a recorder and disk space on the Pi, a copy step at session end and
-manifest paths on another host, and gains nothing on the clock.
+manifest paths on another host, and gains nothing on the clock. The design that records every frame and fills the gaps
+from a ring on the robot, still without copying anything off it, is
+[A run's record from the robot](#a-runs-record-from-the-robot) below.
 
 Not yet run against the real rover (rover-bot#6).
+
+## A run's record from the robot
+
+*Designed for robo-control#137 and rover-bot#163 and being built in the order at the end of this section. The messages
+are [interfaces.md §15](interfaces.md#15-a-runs-record-the-robots-streams-its-ring-catching-up) and the camera's side
+is [§6](interfaces.md#6-cameras).*
+
+The lab's session is the record of a run: the run report, a replay and the truth tables read it, and nothing is copied
+off the robot. Today the rover's `roverslam` writes each run into `/var/lib/rover/recordings/<stamp>/` on the Pi, and
+`make slam-fetch` (rover-bot) copies it to `~/rover-data/recordings/` before any tool can read it; `make pull-maps` does
+the same for saved maps. In this design every byte of that directory travels on a stream the lab records. A ring on the
+rover covers a subscriber that joins late or loses the Wi-Fi: it asks for what it missed, and a gap is filled, not
+accepted.
+
+### What a replay needs, and the stream that carries it
+
+| Today's file in the run directory | What it holds | Carried by |
+|---|---|---|
+| `frames.bin`, `frames.idx` | every frame the fusion took, 15 a second (19 to 21 KB on average, 31 KB at most), with its exposure and arrival times on the Pi's boot clock | the JPEGs: the camera stream, every frame, written by the video recorder (below); the index, with the pan at exposure: `rec/frames` (`FrameIndex`) |
+| `events.bin` | the IMU at full rate (324 reports a second); the `State`, `Intent`, `Event` and `ControlState` the fusion took, at the times they reached it; IMU restarts and camera-stream notes; time-of-flight frames once the sensor is fitted | `rec/events` (`RecordEvents`), the records unchanged and in the same order |
+| `odom.csv` | the filter's row per frame | `rec/table/odom` (`RecordRows`) |
+| `explore-trace.csv` | the explorer's row every 100 ms | `rec/table/explore-trace` |
+| `explore-decisions.csv` | each choice of frontier: who chose, why, how long the rover waited | `rec/table/explore-decisions`; the offers and choices are on the bus already (`map/candidates`, `map/choice`, `map/director`) |
+| `home.csv`, `home-fixes.csv` | the home marker's finds and the fixes made from them | `rec/table/home`, `rec/table/home-fixes` |
+| `corrections.csv` | the corrector's matches between stations | `rec/table/corrections` |
+| `run.txt`, `meta.txt` | the run's limits, map and start; how it ended, with its counters; the recorder's settings | `rec/run` (`RunRecord`): the lines of both files, at the start and at the end |
+| a saved map (`pull-maps`) | tiles, stations, keyframes with their pictures | `map/tiles`, `map/stations`, `map/keyframe`, `map/objects`, `map/trail`; the keyframe mirror and the map archive keep them (below) |
+
+Decisions, with the reason for each:
+
+- **`roverslam` is the robot's one recorder.** It already takes every input its fusion uses and writes every row. It
+  publishes them, and the files it writes today go. The record is published always, not only during a run (about
+  24 KB/s), so the logger's 5 s pre-roll holds the 4 s before a run, as the rover's own pre-roll does today.
+- **The fusion's own copies of `State`, `Intent`, `Event` and `ControlState` are in the record**, though `roverd`
+  publishes them too. A replay needs the times they reached the fusion on the Pi, not the times they reached the lab.
+  Also, `state` and `cmd/intent` are best effort, so a Wi-Fi gap loses them for good. They cost 5 KB/s.
+- **The IMU travels in `rec/events`, not in a message of its own.** The replay takes events in the recorder's order.
+  A separate stream merged by time could put samples on the other side of a `State`, and the replay would then differ
+  from the run. Sent unparsed, the records also rebuild `events.bin` byte for byte.
+- **The tables travel as CSV text with their header.** The tools read them by column name, and the rover added
+  columns this month (`gap_src`, the `cam_*` and `stop_*` columns). With the header on the wire, a new column needs no
+  schema change in this repository.
+- **Frames stay off the bus, on the camera's MJPEG stream** ([Video](#video)). The ring for frames is in `rovercam`,
+  which serves every reader (the lab's recorder, a console). It is not in `roverslam`, which restarts for a new map
+  and would lose its frames.
+
+### Bandwidth on the rover's Wi-Fi
+
+| | Rate | Bytes/s |
+|---|---|---|
+| the camera stream, per reader (the lab's recorder; each console showing the camera) | 15 frames a second, 19 to 21 KB on average | 286 to 310 KB/s measured (2.3 to 2.5 Mbit/s) |
+| the bus today: `pose`, `state`, `map/camera_view`, the map | [interfaces.md §9](interfaces.md#9-a-robots-own-pose-and-map), §14 | about 12 KB/s |
+| the record, `rec/` (interfaces.md §15) | `rec/events` 17, the tables 6, `rec/frames` 0.5, `rec/status` 0.4 | about 24 KB/s (30 with an 8x8 time-of-flight sensor at 15 Hz) |
+
+The rates are measured from the rover's own recordings of three runs on 2026-12-12 (80 to 285 s; frame index, event
+records and file sizes): 15.0 frames a second; 324 IMU reports a second; `State` 20 a second, 147 B with its record
+header; `Intent` 19, 113 B; `odom.csv` 15 rows a second, 226 B a row; `explore-trace.csv` 10 rows a second, 168 B a
+row. A run with the lab's recorder and one console showing the camera puts about 640 KB/s (5.1 Mbit/s) on the Wi-Fi,
+and the record is 4 % of it. Catching up after a 10 s gap moves about 3.3 MB on top of the live load: 150 frames
+(3.0 MB), the record (0.24 MB) and the other topics the ring keeps (0.06 MB).
+
+The video recorder takes every frame of a real robot's camera (`robo-robot-video` with `--max-fps 0`), because the
+replay runs the fusion on every frame. The Wi-Fi carries all 15 frames a second to it already: the recorder reads
+every frame and today keeps 5. On the lab server that is 300 KB/s while a session records, about 1.1 GB an hour.
+
+### The ring on the robot
+
+| Ring | Holds | Size |
+|---|---|---|
+| `rovercam` | the last 180 s of frames | about 2700 frames, 54 MB at the average frame; capped at 96 MiB (2700 of the largest, 31 KB, is 84 MB) |
+| `roverslam` | the last 180 s of every message it publishes: the record, `pose`, `map/*`, `map/camera_view` | about 31 KB/s, so 6 MB; capped at 16 MiB (room for the time-of-flight frames and full maps) |
+
+The Pi is a Raspberry Pi 4 Model B with 8 GB (rover-bot `docs/2026-12-04-slam-measurements.md`). The rings get at most
+128 MiB of it (1.6 %). Each ring is allocated once, when its program starts, as the 6 MiB pre-roll is today, so neither
+grows while the rover runs. rover-bot#163 measures what they cost on the Pi.
+
+**Why 180 s.** "A few minutes" was decided on 2026-12-12. The ring has to cover the Done-when's 10 s gap, Zenoh's link
+lease (10 s) and the time to find the peer again, and a restart of the lab's logger service (it rebuilds its message
+classes before it starts: tens of seconds). It also has to cover the catch-up itself. 180 s fits all of these with
+room, and a longer ring would cost only memory. A 10 s gap uses 6 % of it.
+
+### The logger with a gap
+
+Every topic a ring keeps has `Header.stream` set ([interfaces.md §15](interfaces.md#15-a-runs-record-the-robots-streams-its-ring-catching-up)),
+which is how the logger tells it from the rest. For each key and stream it keeps the highest sequence number it has
+without a gap, and the holes above it.
+
+1. **Seeing a gap.** A message whose `seq` is past the next one expected opens a hole for the ones between. So does a
+   `rec/status` whose `newest_seq` for a topic is past what has arrived, with nothing new for 1 s: that is a gap at
+   the tail, which the next message would only show later.
+2. **Asking.** The logger sends `rec/replay` for each hole, oldest first, with one query in flight per robot. A reply
+   cut short (`more`) is asked again from where it stopped. A query with no answer in 3 s is asked again 1, 2, 4 and
+   then every 10 s.
+3. **Recording what comes back.** Each message of a reply is written as if it had arrived live: on its topic's channel,
+   with `log_time` the time it came and `publish_time` its own `Header` time, so readers that order by publish time put
+   it in place. A message the logger already has is dropped. The manifest counts the recovered messages per robot
+   (`record.recovered`).
+4. **Marking what cannot be had.** A part of a hole below the ring's `oldest_seq` is "out of the ring". A hole in a
+   stream the robot no longer knows (`known_stream` false: the publisher restarted) is "publisher restarted". A hole
+   still unanswered after 180 s is "no answer". Each one is published as a `RecordHole` on `<ns>/session/hole`,
+   recorded with the session, and listed in the manifest's `holes` (`key`, `stream`, `from_seq`, `to_seq`, `from_ns`,
+   `to_ns`, `reason`). An unfilled hole is always written down this way; nothing is left silently missing.
+5. **Joining late.** For the first message of a key and stream in a segment, the logger looks at `rec/status`. If a run
+   is on and its `run_first_seq` for the topic is earlier, it asks from there, so a logger that starts (or restarts)
+   inside a run gets the run from its pre-roll, when that is still in the ring. Otherwise the logger starts where its
+   pre-roll starts.
+6. **Gating.** Holes are holes only while the logger records. What a paused logger did not record is the activity
+   gate, not a gap. A hole found before a segment closes is still chased for up to 180 s, and the session is
+   finalised only after that, or with the hole marked.
+
+`SessionState` gains `recovering` (holes being asked for) and `holes` (unrecoverable, this session), so the console's
+safety bar can say "recording, 2 holes" as it says "not recording".
+
+### The camera's video with a gap
+
+The recorder reads a camera that numbers its frames (`X-Frame-Seq`, `X-Stream-Id`: rovercam) with
+`?from=<seq>&stream=<id>` ([interfaces.md §6](interfaces.md#6-cameras)). It gets every frame in order and never the
+newest-only stream a console reads.
+
+- The first connection of a segment asks from the frame taken `--preroll-s` (5 s) before the segment began; the camera's
+  ring still has it. So the video has the pre-roll the bus has, which it lacks today.
+- A connection that drops, or that sends nothing for `READ_TIMEOUT_S` (3 s), is reopened with `from` = the last frame
+  held + 1, with the same growing delay as now (1 s up to 10 s).
+- A jump in `X-Frame-Seq`, or a new `X-Stream-Id`, is a hole in the video. It goes into `VideoRecording.holes` and the
+  manifest entry's `holes`, and is published as a `RecordHole` with the camera's key.
+- `frames.csv` gains `seq` and `sensor_boot_ns` (the camera's `X-Frame-Seq` and `X-Sensor-Boot-Ns`) after its present
+  columns, and the manifest entry gains `camera_stream`. Rows stay in capture order, since `from` delivers frames in
+  order.
+
+### A 10 s Wi-Fi gap
+
+The case in robo-control#137's Done-when: the rover is exploring, and its Wi-Fi is gone from t = 0 to t = 10 s.
+
+- **On the rover**, nothing waits. `roverslam`'s publications that cannot go out are dropped (reliable, dropped on
+  congestion) and stay in its ring. `rovercam`'s sender to the lab's recorder blocks on its own thread. That reader's
+  place in the ring stops moving, and the camera and the other readers go on.
+- **In the lab**, the logger hears nothing from the rover. If the gap outlasts Zenoh's lease, the link is closed and
+  found again when the Wi-Fi returns. The video recorder's read times out at 3 s and it retries, with growing delays,
+  from the last frame it holds + 1.
+- **When the Wi-Fi returns**, the first `rec/` message or `rec/status` shows the holes, about 10 s of each topic. The
+  logger asks `rec/replay` for them (about 0.3 MB in all, in a few 256 KiB replies). The recorder's connection
+  continues, or reconnects, from its last frame, and `rovercam` sends the 150 frames it missed (3.0 MB) and then goes
+  on live. At 2 MB/s of spare Wi-Fi the record is whole again about 2 s after the link is back; at 0.5 MB/s, 7 s.
+  rover-bot#163 measures the rover's throughput: S2 (plan.md) measured latency and loss, not throughput.
+- **Result**: no `RecordHole`, and a manifest with `record.recovered` about 10 s worth. The `state` and `pose` the lab
+  heard live have a 10 s gap, as any best-effort stream does. The record has no gap: `rec/events` holds the `State`s,
+  and the ring refilled `pose`.
+
+The test is the same in simulation: a proxy between the simulated rover's processes and the logger holds every
+packet for 10 s. A session recorded through it must equal one recorded without it, apart from receipt times. The real
+check is one floor session with the rover's Wi-Fi interface taken down for 10 s (the owner's session, under the
+hardware rules).
+
+### Runs in a session
+
+A run is the span between `rec/run`'s `RUN_START` and `RUN_END` for the same `run_id`, widened by `pre_ns` before and
+`tail_ns` after (4 s each, the rover's pre-roll and tail today). The `run_id` is the run's UTC start, the same name its
+directory has today (`20261212-212816`), so the rover's tools keep their `REC=` names. `RUN_START` is activity, so a
+run opens a segment, with the logger's pre-roll. A `RUN_START` with no `RUN_END` in the session (the rover lost power,
+or the session ended) is an open run, cut at the last message from the robot. A session holds any number of runs,
+and a run that spans two sessions (a logger restart) is read from both.
+
+The map archive takes the run's id, its exact start and its `run.txt` counters from `RunRecord`. These are the run id
+and UTC start its list of "things the mapper could publish" asks for, and they replace its estimate from `MapStatus`.
+
+### The reader: a run from a lab session
+
+`python -m robo.logger.runs` (robo-control#137 Next 3) gives the rover's tools a run in the shape they read today:
+
+- `list SESSION...`: the runs in the sessions, each with its id, kind, map, start, length, end reason and holes.
+- `extract SESSION... --run ID --out DIR` writes DIR as the rover's run directory: `frames.bin` and `frames.idx` from
+  `rec/frames` in the run's span, each JPEG taken from the session's video by `camera_stream` and `seq` and checked by
+  size and CRC; `events.bin`, the `rec/events` records in the span concatenated; `meta.txt` and `run.txt` from
+  `RunRecord`; and one `<table>.csv` per `rec/table/<name>`, its header and the rows tagged with the run's id. It
+  also writes `lab-record.txt` (the sessions, the holes in the run's span, the recovered counts), prints the holes and
+  exits 2 when there are any.
+- It reads a session on the lab server (`~/lab-sessions/robo/`) or one fetched to another machine with
+  `labsessions fetch ID --video` ([interfaces.md §8](interfaces.md#8-lab-sessions)). That copy comes from the lab, not
+  the robot, so the Mac reads runs the same way with the rover off.
+
+rover-bot's `make slam-run REC=<id|last>` finds the session holding the run (the map archive's `sessions.jsonl` has the
+`lab_session` per run) and extracts it into `~/rover-data/recordings/<id>/`, which is where `slam-fetch` puts a run.
+`tools/run_report.py`, `slam-replay`, `slam-live`, `slam-home-fix`, the landmark truth tables and
+`tools/camera_tilt.py` then read it unchanged; only the step that filled the directory is different. While the rover
+still writes its own recordings, the two copies of a run are compared. A run with no holes must give the same
+`frames.idx` and `frames.bin`, the same event records and the same table rows (`run.txt` and `meta.txt` key for key);
+the events are compared within the run's span, because the pre-roll's first record is cut by age and can differ by
+one.
+
+**Saved maps** (robo-control#137 Next 4). The lab keeps what `pull-maps` brings and any tool here reads: tiles,
+stations, objects and the trail in the map archive; each map's `Keyframe` messages (the archive keeps them with the
+map); and the keyframe pictures in the mirror. With `map/keyframe` in the ring, an announcement lost in a gap is asked
+for again. The mirror keeps trying a picture for the ring's 180 s instead of 7 s, while the rover still serves it from
+its map store. The archive also writes a snapshot of kind `saved` at each new `MapStatus.saved_revision`.
+`tools/labeller_replay.py` then reads a map from the archive and the mirror instead of the rover's `objects/kf-*.rvkf`
+files: the fields it uses are the ones `Keyframe` carries. The keyframes' features and sweeps stay on the rover. Only
+the rover reads them, to continue a map, and no tool here compares them.
+
+### Building it
+
+The order of the work, and what lands on its own:
+
+1. **Schema** (robo-control#137 Next 2, first): the messages of interfaces.md §15, `Header.stream`, the fields added
+   to `SessionState` and `VideoRecording`, the keys and `bus.message_type`, `DROP_ON_CONGESTION` for `rec/`, and a fake publisher with a ring in `robo/testing` (beside
+   `slam_fake.py`). It lands alone: nothing publishes the new messages yet.
+2. **`rovercam`** (rover-bot#163 Next 2): `X-Frame-Seq`, `X-Stream-Id`, the 180 s ring and `?from=`. It lands alone,
+   at any time: today's recorder ignores the headers and reads the newest-only stream as before.
+3. **The logger and the video recorder** (robo-control#137 Next 2, after 1): holes, `rec/replay`, `session/hole`, the
+   manifest's `holes` and `record`, `SessionState.recovering` and `holes`; and the recorder at every frame with
+   `?from=` and the new columns (it falls back to the newest-only stream for a camera without `X-Frame-Seq`). Tested
+   against the fake and through the 10 s proxy.
+4. **`roverslam` publishes the record** (rover-bot#163 Next 1, after 1): `rec/events`, `rec/frames`, the tables and
+   `rec/run`, still writing its files beside them, so the comparison of the reader step is possible. Measure the cost on
+   the Pi and on the Wi-Fi.
+5. **`roverslam`'s ring** (rover-bot#163 Next 3, after 4): `Header.stream` on everything it publishes, the 180 s ring
+   (its pre-roll becomes the head of it), `rec/status` and `rec/replay`.
+6. **The reader** (robo-control#137 Next 3, after 1; its acceptance after 4): `robo.logger.runs`, written and tested
+   on the fake and the twin first, then compared with `slam-fetch`'s copy of real runs.
+7. **The rover's tools read from the lab** (rover-bot#163 Next 4, after 6): `make slam-run`, with every `REC=` target
+   on it.
+8. **The map store** (robo-control#137 Next 4): independent of 2 to 7 except for the keyframe ring, which follows 5.
+9. **The console's and the agent's views** (robo-control#137 Next 5, after 6): the run report and the frames at a
+   stop come from the lab's session over the bus or the lab's HTTP.
+10. **Retiring the copies** (rover-bot#163 Next 5, robo-control#137 Next 6): `slam-fetch`, `slam-runs`, `pull-maps` and
+   the rover's recording directory go once the lab's record has carried two floor sessions without a hole.
+
+1 and 2 can start at once. 3, 4 and 6 can go side by side once 1 has landed.
+
+### Open
+
+- **The lab down for longer than the ring.** If the lab server, or its logger service, is away for more than 180 s
+  during a run (a reboot, an update that rebuilds the venv), the run's record has a hole there, marked as one. The
+  ring could spill to the Pi's disk (221 GB free) behind the same `rec/replay`, and cover hours. But the rover would
+  then hold the record again for that case, which this issue removes. The recommendation is the memory ring alone,
+  with the hole marked, and a disk tier added behind the same request only if such an outage ever costs a run. This
+  is the owner's choice, because it weighs "holes are not accepted" against "nothing exists only on the robot".
 
 ## Bench cameras (lab server)
 
