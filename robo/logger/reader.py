@@ -135,6 +135,8 @@ class Frame:
     rx_ns: int        # when the recorder received it
     offset: int       # byte offset of the JPEG in the video file
     length: int
+    seq: int = 0              # the camera's X-Frame-Seq (0: the camera numbers no frames)
+    sensor_boot_ns: int = 0   # its X-Sensor-Boot-Ns (0: not sent)
 
 
 @dataclass
@@ -165,7 +167,8 @@ class Video:
                 for row in csv.DictReader(lines):
                     try:
                         fr = Frame(int(row["index"]), int(row["capture_ns"]), int(row["rx_ns"]),
-                                   int(row["offset"]), int(row["length"]))
+                                   int(row["offset"]), int(row["length"]), int(row.get("seq") or 0),
+                                   int(row.get("sensor_boot_ns") or 0))
                     except (KeyError, ValueError, TypeError):
                         break
                     if fr.offset < 0 or fr.length <= 0 or fr.offset + fr.length > size:

@@ -59,7 +59,7 @@ flushed every second, so a crashed logger leaves a file that reads up to the las
 | `clock` | `logger_host_synced_at_start`/`_now`; `logger_host` (`host`, and its full clock state `at_start` and `now`); `hosts`: per host, its latest `HostClock` (`synced`, `method`, `server`, `stratum`, `offset_ms`, `error_ms`, `detail`, `checked_ns`) from 30 s before the start to the end; `robots_synced`: each robot's last `Header.synced` |
 | `segments` | `[{start_utc, end_utc, start_ns, end_ns}]` recorded intervals |
 | `messages`, `bytes`, `topics`, `dropped_messages` | counts (drops = logger queue overflow) |
-| `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path, end_ns, frames, format, timestamp_source, drops, active}` (empty until a camera reports; see Video; `robot` is `lab` for a bench camera) |
+| `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path, end_ns, frames, format, timestamp_source, drops, active, camera_stream, holes}` (empty until a camera reports; see Video; `robot` is `lab` for a bench camera; `camera_stream` and `holes`, `[{from_seq, to_seq}]`, for a camera that numbers its frames) |
 | `runs` | a robot's runs in the session, from `rec/run`: `[{robot, run_id, kind, map_id, start_ns, pre_ns, end_ns, tail_ns, end_reason, end_text, open}]` (`open` until its `RUN_END`; see Runs in a session) |
 | `holes` | the gaps in a robot's record the logger could not fill, each also a `RecordHole` on `session/hole`: `[{key, stream, from_seq, to_seq, from_ns, to_ns, reason}]` (The logger with a gap) |
 | `record` | `{recovered: {robot: messages written from rec/replay replies}, recovering: holes still being asked for}` |
@@ -119,10 +119,11 @@ video.
 
 - `<robot>-<camera>-<n>.mjpg`: the camera's JPEGs exactly as received, back to back (no new dependency; any
   tool that splits on JPEG start/end markers reads it, or use the offsets below).
-- `<robot>-<camera>-<n>.frames.csv`: `index,capture_ns,rx_ns,offset,length`, one row per frame. `capture_ns` is the
-  camera's `X-Timestamp-Ns` (UTC ns, the telemetry clock; a bare `X-Timestamp`, such as rovercam's time of the frame's
-  arrival there, is not a capture time and counts as none), `rx_ns` when the
-  recorder received it, `offset`/`length` locate the JPEG in the `.mjpg`. Rows are flushed per frame, so a crash
+- `<robot>-<camera>-<n>.frames.csv`: `index,capture_ns,rx_ns,offset,length,seq,sensor_boot_ns`, one row per frame.
+  `capture_ns` is the camera's `X-Timestamp-Ns` (UTC ns, the telemetry clock; a bare `X-Timestamp`, such as rovercam's
+  time of the frame's arrival there, is not a capture time and counts as none), `rx_ns` when the
+  recorder received it, `offset`/`length` locate the JPEG in the `.mjpg`, `seq` and `sensor_boot_ns` are the camera's
+  `X-Frame-Seq` and `X-Sensor-Boot-Ns` (empty when it sends none). Rows are flushed per frame, so a crash
   loses at most the last one. Capture times strictly increase (a repeated or reordered frame is dropped).
 
 **Reporting.** For each file the recorder publishes `VideoRecording` on `<ns>/robot/<id>/camera/<name>/video` (on
@@ -158,13 +159,14 @@ stamp arrives without the header and is recorded at receipt like any unstamped f
 | a launch for a robot on the network that starts its own logger (no service on its bus) | the launcher starts `python -m robo.logger.video --real-only` beside that logger |
 
 The camera URL is the one in the robot's `Info.cameras` (`mast=http://<pi>.local:8080/mast.mjpg` for the rover), so
-the recorder's machine must reach it. Each recorder takes at most `--max-fps` (5) frames a second of the 15 the rover
-sends. What Wi-Fi loses is lost: frames dropped on the way leave gaps in the frames file, and a broken connection is
-reconnected into the same file and counted in `drops`. Recording on the robot and copying the files into the session
-afterwards would survive a Wi-Fi gap, but needs a recorder and disk space on the Pi, a copy step at session end and
-manifest paths on another host, and gains nothing on the clock. The design that records every frame and fills the gaps
-from a ring on the robot, still without copying anything off it, is
-[A run's record from the robot](#a-runs-record-from-the-robot) below.
+the recorder's machine must reach it. A camera that numbers its frames (`X-Frame-Seq`, `X-Stream-Id`: rovercam) is
+read with `?from=` and every frame is kept, whatever `--max-fps` says; a Wi-Fi gap is filled from the camera's ring,
+and what the ring no longer holds is a hole in the entry's `holes` (The camera's video with a gap, below). A camera
+that numbers no frames is read newest-only, at most `--max-fps` (5) frames a second: what Wi-Fi loses there is lost,
+and a broken connection is reconnected into the same file and counted in `drops`. Recording on the robot and copying
+the files into the session afterwards would survive a Wi-Fi gap, but needs a recorder and disk space on the Pi, a copy
+step at session end and manifest paths on another host, and gains nothing on the clock
+([A run's record from the robot](#a-runs-record-from-the-robot) below).
 
 Not yet run against the real rover (rover-bot#6).
 
@@ -228,7 +230,8 @@ row. A run with the lab's recorder and one console showing the camera puts about
 and the record is 4 % of it. Catching up after a 10 s gap moves about 3.3 MB on top of the live load: 150 frames
 (3.0 MB), the record (0.24 MB) and the other topics the ring keeps (0.06 MB).
 
-The video recorder takes every frame of a real robot's camera (`robo-robot-video` with `--max-fps 0`), because the
+The video recorder takes every frame of a real robot's camera that numbers its frames (`robo-robot-video`, whatever
+`--max-fps` says), because the
 replay runs the fusion on every frame. The Wi-Fi carries all 15 frames a second to it already: the recorder reads
 every frame and today keeps 5. On the lab server that is 300 KB/s while a session records, about 1.1 GB an hour.
 
@@ -300,6 +303,14 @@ newest-only stream a console reads.
 - `frames.csv` gains `seq` and `sensor_boot_ns` (the camera's `X-Frame-Seq` and `X-Sensor-Boot-Ns`) after its present
   columns, and the manifest entry gains `camera_stream`. Rows stay in capture order, since `from` delivers frames in
   order.
+
+In `robo/logger/video.py`, for the cameras of robots that are not simulated (a simulated robot's camera is read as in
+Video): the first read of a segment is the newest-only stream, whose first frame gives the camera's seq and stream; the
+recorder then asks from `--preroll-s` × 30 frames before it and skips the frames captured before the pre-roll, which
+are not a hole. A new `X-Stream-Id` closes the file and goes on in the next one (`-2`, ...) with that stream's
+`camera_stream`; frames missing at the start of the new stream are a hole of it, and the old stream's frames after the
+last one held cannot be named, so the restart is printed. `tests/test_video_from.py` tests it against
+`robo/testing/ring_camera.py` (a camera with rovercam's ring and `?from=`), directly and through the 10 s gap proxy.
 
 ### A 10 s Wi-Fi gap
 

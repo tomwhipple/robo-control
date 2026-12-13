@@ -231,7 +231,8 @@ class Recorder:
         s["video"][v.path] = {
             "robot": rid, "camera": v.camera, "path": v.path, "start_ns": v.start_ns, "frames_path": v.frames_path,
             "end_ns": v.end_ns, "frames": v.frames, "format": v.format, "timestamp_source": v.timestamp_source,
-            "drops": v.drops, "active": v.active}
+            "drops": v.drops, "active": v.active, "camera_stream": v.camera_stream,
+            "holes": [{"from_seq": h.from_seq, "to_seq": h.to_seq} for h in v.holes]}
         s["end_ns"] = max(s["end_ns"], v.end_ns)  # the session's span covers its video
 
     def _handle(self, key: str, msg: Any, t: int) -> None:
@@ -541,7 +542,7 @@ class Recorder:
                     f.seek(max(0, size - 4096))
                     rows = f.read().decode("ascii", "replace").split("\n")[:-1]  # complete rows only
                 last = rows[-1].split(",") if rows else []
-                if len(last) == 5 and last[0].isdigit() and last[1].isdigit():
+                if len(last) >= 5 and last[0].isdigit() and last[1].isdigit():
                     v["frames"] = int(last[0]) + 1
                     v["end_ns"] = max(v["end_ns"], int(last[1]))
                     s["end_ns"] = max(s["end_ns"], v["end_ns"])

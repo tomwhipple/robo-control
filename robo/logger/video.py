@@ -17,6 +17,13 @@ files are created at a camera's first frame. Only cameras of simulated robots ar
 `--real-only` records only those of robots that are not simulated (a real robot's camera stream, stamped with its capture
 times: the rover's `rovercam`).
 
+A real robot's camera that numbers its frames (`X-Frame-Seq`, `X-Stream-Id`: the rover's rovercam) is read with
+`?from=<seq>&stream=<id>` and every frame is kept, whatever `--max-fps`: from the pre-roll (`--preroll-s`, 5 s) before
+the recording began, and after a drop from the last frame held + 1. A jump in `X-Frame-Seq` is a hole: it goes into
+`VideoRecording.holes` and is published as a `RecordHole` on `session/hole`. A new `X-Stream-Id` (the camera restarted)
+starts a new file. `frames.csv` gives each frame's `seq` and `sensor_boot_ns` (docs/recording.md, "The camera's video
+with a gap"). A camera that numbers no frames is read as before.
+
 Lab cameras (the bench cameras, which belong to no robot) are recorded under the robot id `lab`: `--camera NAME=URL`
 names one, `--lab-cameras` takes the list in `cameras.json` (the external-cameras window's list, re-read at each new
 session), and `--no-robots` records only these. The lab server runs that as a service (docs/recording.md, "Bench
@@ -37,10 +44,13 @@ from typing import Any, Callable
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
+from robo import record
 from robo.mjpeg import boundary_of, capture_ns, parse_parts
 
 FORMAT = "mjpeg-concat"
-FRAMES_HEADER = "index,capture_ns,rx_ns,offset,length\n"
+FRAMES_HEADER = "index,capture_ns,rx_ns,offset,length,seq,sensor_boot_ns\n"
+DEFAULT_PREROLL_S = 5.0
+PREROLL_ASK_FPS = 30   # a numbered camera is asked back this many frames a second of pre-roll; earlier ones are skipped
 REPORT_PERIOD_S = 2.0
 DEFAULT_MAX_FPS = 5.0
 DEFAULT_MIN_FREE_GB = 2.0
@@ -76,13 +86,21 @@ class CameraRecording:
 
     def __init__(self, bus: robo_bus.Bus, session_id: str, session_dir: Path, robot: str, camera: str,
                  url: str, n: int, max_fps: float = DEFAULT_MAX_FPS,
-                 min_free_bytes: int = int(DEFAULT_MIN_FREE_GB * 1e9)) -> None:
+                 min_free_bytes: int = int(DEFAULT_MIN_FREE_GB * 1e9), numbered: bool = False,
+                 preroll_s: float = DEFAULT_PREROLL_S) -> None:
+        """numbered: read the camera with `?from=` and keep every frame when it numbers its frames (a real robot's)."""
         self.bus, self.session_id, self.robot, self.camera, self.url = bus, session_id, robot, camera, url
         self.session_dir = session_dir
-        stem = f"{_safe(robot)}-{_safe(camera)}-{n}"
-        self.rel = f"video/{stem}.mjpg"
-        self.frames_rel = f"video/{stem}.frames.csv"
+        self.n = n
+        self._paths(n)
         self.min_interval_ns = int(1e9 / max_fps) if max_fps > 0 else 0
+        self.numbered = numbered
+        self.camera_stream = 0          # X-Stream-Id of the frames in this file; 0 until a numbered frame comes
+        self.last_seq = 0               # the last X-Frame-Seq taken: a reconnect asks from the next one
+        self.holes: list[tuple[int, int]] = []
+        self._head = True               # nothing of the stream taken yet: frames before the first are not a hole
+        self._head_from_ns = time.time_ns() - int(preroll_s * 1e9)
+        self._preroll_frames = int(preroll_s * PREROLL_ASK_FPS)
         self.min_free_bytes = min_free_bytes
         self._video: Any = None
         self._frames: Any = None
@@ -101,6 +119,18 @@ class CameraRecording:
         self._last_disk = 0.0
         self._thread = threading.Thread(target=self._run, name=f"video {robot}/{camera}", daemon=True)
         self._thread.start()
+
+    def _paths(self, n: int) -> None:
+        stem = f"{_safe(self.robot)}-{_safe(self.camera)}-{n}"
+        self.rel = f"video/{stem}.mjpg"
+        self.frames_rel = f"video/{stem}.frames.csv"
+
+    def _url(self) -> str:
+        """The camera's URL; for a numbered camera already read, every frame from the last one held + 1."""
+        if not self.camera_stream:
+            return self.url
+        sep = "&" if "?" in self.url else "?"
+        return f"{self.url}{sep}from={self.last_seq + 1}&stream={self.camera_stream}"
 
     def close(self) -> None:
         self._stop.set()
@@ -127,7 +157,8 @@ class CameraRecording:
             self.bus.publish(robo_bus.camera_video_key(self.robot, self.camera), pb.VideoRecording(
                 session_id=self.session_id, camera=self.camera, path=self.rel, frames_path=self.frames_rel,
                 start_ns=self.start_ns, end_ns=self.end_ns, frames=self.frames, active=active, format=FORMAT,
-                timestamp_source=self.source, drops=self.drops))
+                timestamp_source=self.source, drops=self.drops, camera_stream=self.camera_stream,
+                holes=[pb.SeqRange(from_seq=a, to_seq=b) for a, b in self.holes]))
         except Exception as exc:
             _log_once(self._errors, "report failed", exc)
 
@@ -136,8 +167,13 @@ class CameraRecording:
         while not self._stop.is_set() and not self.halted:
             got = self.frames
             parts = 0
+            again = False
             try:
-                self._resp = urllib.request.urlopen(self.url, timeout=READ_TIMEOUT_S)
+                self._resp = urllib.request.urlopen(self._url(), timeout=READ_TIMEOUT_S)
+                status = self._resp.headers.get("X-From-Status", "")
+                if status not in ("", "asked", "future"):
+                    _log(f"{self.robot}/{self.camera}: asked from frame {self.last_seq + 1}, the camera starts at "
+                         f"{self._resp.headers.get('X-First-Seq', '?')} ({status})")
                 boundary = boundary_of(self._resp.headers.get("Content-Type", ""))
                 for jpeg, headers, rx in parse_parts(self._resp, boundary, self._stop):
                     parts += 1
@@ -145,7 +181,12 @@ class CameraRecording:
                         _log(f"{self.robot}/{self.camera}: stream back after {time.monotonic() - self._lost_at:.1f} s,"
                              f" recording on into {self.rel}")
                         self._lost_at = 0.0
-                    self._write(jpeg, capture_ns(headers), rx)
+                    if self.numbered and "x-frame-seq" in headers:
+                        again = self._numbered(jpeg, headers, rx)
+                        if again:
+                            break
+                    else:
+                        self._write(jpeg, capture_ns(headers), rx)
                     if self.halted:
                         break
             except Exception as exc:
@@ -168,8 +209,74 @@ class CameraRecording:
                     except Exception:
                         pass
                     self._resp = None
+            if again:
+                continue
             delay = RECONNECT_S if self.frames > got else min(delay * 2, RECONNECT_MAX_S)
             self._stop.wait(delay)
+
+    def _numbered(self, jpeg: bytes, headers: dict[str, str], rx: int) -> bool:
+        """A frame of a camera that numbers its frames: kept in seq order, every one; a jump is a hole. True to
+        reconnect at once (the first frame, from the newest-only stream, says where to ask from)."""
+        try:
+            seq, sid = int(headers["x-frame-seq"]), int(headers.get("x-stream-id") or 0)
+        except ValueError:
+            self._write(jpeg, capture_ns(headers), rx)
+            return False
+        if not self.camera_stream:
+            # The newest frame: ask again from about the pre-roll before the recording began.
+            self.camera_stream, self.last_seq = sid, max(0, seq - self._preroll_frames - 1)
+            return True
+        if sid != self.camera_stream:
+            self._new_stream(sid)
+        if seq <= self.last_seq:
+            return False                                  # one already held
+        cap = capture_ns(headers)
+        if self._head:
+            if cap is not None and cap < self._head_from_ns:
+                self.last_seq = seq                       # before the pre-roll: not wanted
+                return False
+            self._head = False
+        elif seq > self.last_seq + 1:
+            self._hole(self.last_seq + 1, seq - 1, cap or rx)
+        self.last_seq = seq
+        try:
+            boot = int(headers.get("x-sensor-boot-ns") or 0)
+        except ValueError:
+            boot = 0
+        self._write(jpeg, cap, rx, seq=seq, boot_ns=boot)
+        return False
+
+    def _hole(self, a: int, b: int, to_ns: int) -> None:
+        """Frames the camera's ring could no longer give: in VideoRecording.holes and a RecordHole on session/hole."""
+        self.holes.append((a, b))
+        _log(f"{self.robot}/{self.camera}: frames {a} to {b} of stream {self.camera_stream} are lost (hole)")
+        try:
+            self.bus.publish(robo_bus.session_hole_key(), record.hole(
+                robo_bus.robot_key(self.robot, f"camera/{self.camera}"), self.camera_stream, a, b, record.OUT_OF_THE_RING,
+                session_id=self.session_id, from_ns=self.end_ns, to_ns=to_ns))
+        except Exception as exc:
+            _log_once(self._errors, "hole report failed", exc)
+        if self._video is not None:
+            self._report(True)
+
+    def _new_stream(self, sid: int) -> None:
+        """The camera restarted (a new X-Stream-Id): its frames go into a new file, counted from its own first."""
+        _log(f"{self.robot}/{self.camera}: the camera restarted (stream {self.camera_stream} -> {sid}) after frame "
+             f"{self.last_seq}; a new file follows")
+        if self._video is not None:
+            for f in (self._video, self._frames):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+            self._report(False)
+            self._video = self._frames = None
+            video_dir = self.session_dir / "video"
+            self.n = len(list(video_dir.glob(f"{_safe(self.robot)}-{_safe(self.camera)}-*.mjpg"))) + 1
+            self._paths(self.n)
+            self.frames = self._offset = self.start_ns = self.drops = 0
+            self.holes = []
+        self.camera_stream, self.last_seq, self._head = sid, 0, False
 
     def _open(self) -> None:
         (self.session_dir / "video").mkdir(exist_ok=True)
@@ -185,12 +292,14 @@ class CameraRecording:
         self._last_disk = now
         return shutil.disk_usage(self.session_dir).free < self.min_free_bytes
 
-    def _write(self, jpeg: bytes, cap: int | None, rx: int) -> None:
+    def _write(self, jpeg: bytes, cap: int | None, rx: int, seq: int = 0, boot_ns: int = 0) -> None:
         if cap is None:
             # No capture time from the camera: recorded at receipt, and the entry says so.
             cap, self.source = rx, "receipt"
-        if cap <= self.end_ns or cap - self.end_ns < self.min_interval_ns:
-            return  # frame-rate cap; capture times only go forward (a repeated or reordered frame is dropped)
+        if cap <= self.end_ns or (not seq and cap - self.end_ns < self.min_interval_ns):
+            # Frame-rate cap (not for a numbered camera's frames: every one is kept); capture times only go forward
+            # (a repeated or reordered frame is dropped).
+            return
         if self._disk_low():
             self.halted = True
             print(f"video: {self.robot}/{self.camera}: free disk space below "
@@ -202,7 +311,7 @@ class CameraRecording:
             _log(f"{self.robot}/{self.camera}: recording {self.rel} in session {self.session_id}")
         self._video.write(jpeg)
         self._video.flush()
-        self._frames.write(f"{self.frames},{cap},{rx},{self._offset},{len(jpeg)}\n")
+        self._frames.write(f"{self.frames},{cap},{rx},{self._offset},{len(jpeg)},{seq or ''},{boot_ns or ''}\n")
         self._frames.flush()
         self._offset += len(jpeg)
         self.frames += 1
@@ -219,8 +328,10 @@ class VideoRecorder:
     def __init__(self, bus: robo_bus.Bus, include_real: bool = False, max_fps: float = DEFAULT_MAX_FPS,
                  min_free_gb: float = DEFAULT_MIN_FREE_GB, robots: bool = True,
                  lab_cameras: dict[str, str] | Callable[[], dict[str, str]] | None = None,
-                 real_only: bool = False) -> None:
+                 real_only: bool = False, preroll_s: float = DEFAULT_PREROLL_S) -> None:
         self.bus = bus
+        self.preroll_s = preroll_s
+        self._real: set[tuple[str, str]] = set()      # cameras of robots that are not simulated: read with ?from=
         self.include_real = include_real or real_only
         self.real_only = real_only
         self.robots = robots
@@ -256,8 +367,11 @@ class VideoRecorder:
         with self._lock:
             for k in [k for k in self._cameras if k[0] == rid]:
                 del self._cameras[k]
+                self._real.discard(k)
             for name, url in msg.cameras.items():
                 self._cameras[(rid, name)] = url
+                if not msg.simulated:
+                    self._real.add((rid, name))
 
     def _on_state(self, key: str, msg: Any) -> None:
         with self._lock:
@@ -308,6 +422,7 @@ class VideoRecorder:
                 del self._states[k]
             states = {k: s for k, (_, s) in self._states.items()}
             cameras = dict(self._cameras)
+            real = set(self._real)
         chosen = self._choose(states)
         self._note_others(states, chosen[0] if chosen else None)
         if chosen is None:
@@ -336,7 +451,8 @@ class VideoRecorder:
                 n = len(list((session_dir / "video").glob(f"{_safe(rid)}-{_safe(name)}-*.mjpg"))) + 1 \
                     if (session_dir / "video").is_dir() else 1
                 self._active[(rid, name)] = CameraRecording(self.bus, s.session_id, session_dir, rid, name, url, n,
-                                                        self.max_fps, self.min_free_bytes)
+                                                        self.max_fps, self.min_free_bytes,
+                                                        numbered=(rid, name) in real, preroll_s=self.preroll_s)
 
 
 def _logger_of(s: pb.SessionState) -> tuple:
@@ -365,7 +481,11 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--lab-cameras", action="store_true",
                     help="also record the cameras in cameras.json in the settings directory (re-read at each session)")
     ap.add_argument("--no-robots", action="store_true", help="record only lab cameras, not the robots' own")
-    ap.add_argument("--max-fps", type=float, default=DEFAULT_MAX_FPS, help="most frames per second recorded per camera")
+    ap.add_argument("--max-fps", type=float, default=DEFAULT_MAX_FPS,
+                    help="most frames per second recorded per camera (a real robot's camera that numbers its frames: "
+                         "every frame, whatever this says)")
+    ap.add_argument("--preroll-s", type=float, default=DEFAULT_PREROLL_S,
+                    help="a real robot's numbered camera is recorded from about this long before the recording began")
     ap.add_argument("--min-free-gb", type=float, default=DEFAULT_MIN_FREE_GB,
                     help="stop recording when the session's disk has less free space than this")
     return ap
@@ -392,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     bus = robo_bus.Bus()
     rec = VideoRecorder(bus, include_real=args.include_real, max_fps=args.max_fps,
                         min_free_gb=args.min_free_gb, robots=not args.no_robots, lab_cameras=lab_cameras,
-                        real_only=args.real_only)
+                        real_only=args.real_only, preroll_s=args.preroll_s)
     rec.start()
     lab = ", ".join(f"{n}={u}" for n, u in lab_cameras().items()) or "none"
     robots = "no" if args.no_robots else "real only" if args.real_only else "simulated and real" \
