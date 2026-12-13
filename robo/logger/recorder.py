@@ -23,6 +23,7 @@ from mcap_protobuf.schema import register_schema
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import clock
+from robo.logger.catchup import REQUEST_TIMEOUT_S, Ask, CatchUp, hole_dict
 
 MANIFEST_VERSION = 1
 CONTEXT_PERIOD_S = 10.0
@@ -40,6 +41,7 @@ CONTEXT_TOPICS = {"info", "control/state"}
 HOST_CLOCK_FRESH_S = 30
 LOGGER_AUTHOR = "logger"
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPLY = object()          # a queue item carrying a rec/replay reply: (_REPLY, (ask, reply), receipt ns)
 
 
 def default_sessions_dir() -> str:
@@ -72,6 +74,7 @@ class _Entry:
     msg: Any
     recv_ns: int
     written: bool = False
+    recovered: bool = False     # from a rec/replay reply, not live
 
 
 def header_time(msg: Any) -> int:
@@ -124,6 +127,9 @@ class Recorder:
         self._last_manifest = 0.0
         self._last_state = 0.0
         self._dirty = False
+        # A robot's record: holes per key and stream, asked for with rec/replay (docs/recording.md, "The logger with
+        # a gap").
+        self.catchup = CatchUp(requester=f"{self.host} logger {os.getpid()}")
 
     def start(self) -> None:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -154,7 +160,10 @@ class Recorder:
                 item = None
             if item is not None:
                 try:
-                    self._handle(*item)
+                    if item[0] is _REPLY:
+                        self._on_reply(*item[1], item[2])
+                    else:
+                        self._handle(*item)
                 except Exception as exc:
                     self._fail(exc)
             elif self._stop.is_set():
@@ -192,7 +201,9 @@ class Recorder:
         if topic == "session/note":
             return msg.author != LOGGER_AUTHOR
         # A director's answer (map/answer) is someone's question about the robot: recorded, like a note (robo-control#173).
-        return topic in ("cmd/stop", "cmd/home", "control/request", "event", "cli/in", "map/answer")
+        # A run's start or end (rec/run) opens a segment, so the run has the logger's pre-roll (recording.md, "Runs
+        # in a session"); the rest of the record is not activity.
+        return topic in ("cmd/stop", "cmd/home", "control/request", "event", "cli/in", "map/answer", "rec/run")
 
     def _observe(self, e: _Entry) -> None:
         rid, topic = robo_bus.topic_of(e.key)
@@ -242,6 +253,8 @@ class Recorder:
         elif self._sess is not None and robo_bus.topic_of(key)[1] in CONTEXT_TOPICS:
             if t - self._ctx_written_ns.get(key, 0) >= CONTEXT_PERIOD_S * 1e9:
                 self._write(e)
+        elif self._sess is not None and key == robo_bus.session_hole_key():
+            self._write(e)              # a hole marked while paused belongs to the session all the same
 
     def _maybe_pause(self, now_ns: int) -> None:
         if self._recording and now_ns - self._last_activity_ns > self.idle_ns:
@@ -253,6 +266,8 @@ class Recorder:
         self._maybe_pause(now)
         if self._sess is not None and not self._recording and now - self._last_activity_ns > self.gap_ns:
             self._close_session()
+        if self._sess is not None:
+            self._chase(now)
         if self._sess is not None and mono - self._last_flush >= FLUSH_PERIOD_S:
             self._last_flush = mono
             if self._dirty:
@@ -275,7 +290,52 @@ class Recorder:
             idle_s=max(0.0, (now - last) / 1e9),
             messages=s["messages"] if s else 0,
             bytes=s["bytes"] if s else 0,
-            service=self.service, host=self.host, pid=os.getpid(), sessions_dir=str(self.sessions_dir)))
+            service=self.service, host=self.host, pid=os.getpid(), sessions_dir=str(self.sessions_dir),
+            recovering=self.catchup.recovering if s else 0, holes=len(self.catchup.marked) if s else 0))
+
+    # -- a robot's record: holes and rec/replay ------------------------------------------------------------------
+    def _chase(self, now: int) -> None:
+        """Turn tail gaps into holes, give up on holes unanswered too long, and send the queries that are due."""
+        self.catchup.check_tails(now)
+        self._announce(self.catchup.expire(now))
+        for ask in self.catchup.due(now):
+            threading.Thread(target=self._ask, args=(ask,), name=f"replay:{ask.robot}", daemon=True).start()
+
+    def _ask(self, ask: Ask) -> None:
+        try:
+            reply = self.bus.request(robo_bus.rec_replay_key(ask.robot), ask.request, pb.RecordReply,
+                                     REQUEST_TIMEOUT_S)
+        except Exception as exc:
+            self._warn(f"rec/replay to {ask.robot} failed: {exc!r}")
+            reply = None
+        try:
+            self._q.put((_REPLY, (ask, reply), time.time_ns()), timeout=5)
+        except queue.Full:
+            self.catchup.in_flight.discard(ask.robot)
+
+    def _on_reply(self, ask: Ask, reply: pb.RecordReply | None, t: int) -> None:
+        """Each message of a reply goes through the same path as one that arrived live; what the ring cannot give
+        is marked."""
+        if reply is not None and reply.known_stream and self._sess is not None:
+            typ = robo_bus.message_type(ask.key)
+            for data in reply.messages:
+                if typ is None:
+                    break
+                try:
+                    msg = typ.FromString(data)
+                except Exception:
+                    continue
+                self._write(_Entry(ask.key, msg, t, recovered=True))
+        self._announce(self.catchup.on_reply(ask, reply, t))
+
+    def _announce(self, holes: list[pb.RecordHole]) -> None:
+        """Holes that cannot be filled: each is published on session/hole (and so recorded) and listed in the
+        manifest."""
+        for h in holes:
+            self._warn(f"hole in {h.key} stream {h.stream} seq {h.from_seq}..{h.to_seq}: {h.reason}")
+            self.bus.publish(robo_bus.session_hole_key(), h)
+        if holes:
+            self._write_manifest()
 
     def _begin_segment(self, now: int) -> None:
         pending = [e for e in self._ring if not e.written]
@@ -287,6 +347,7 @@ class Recorder:
             ctx = [e for e in self._ctx_latest.values() if id(e) not in ids]
             pending = sorted(ctx, key=lambda e: e.recv_ns) + pending
             self._open_session(pending, now)
+        self.catchup.new_segment()
         self._recording = True
         self._sess["segments"].append({"start_ns": pending[0].recv_ns if pending else now,
                                        "end_ns": pending[0].recv_ns if pending else now})
@@ -321,12 +382,13 @@ class Recorder:
         w.start(profile="", library="robo-logger")
         self._sess = {"id": name, "dir": d, "file": f, "writer": w, "channels": {}, "schemas": {},
                       "start_ns": entries[0].recv_ns if entries else now, "end_ns": 0,
-                      "segments": [], "video": {}, "messages": 0, "bytes": 0, "topics": {}, "notes": [],
+                      "segments": [], "video": {}, "messages": 0, "bytes": 0, "topics": {}, "notes": [], "runs": {},
                       "robots": set(), "clock_start": robo_bus.clock_synced(), "dropped_at_start": self.dropped,
                       "logger_clock": clock.current().as_dict(),
                       # Hosts heard from shortly before the start: a publishing host reports every 10 s.
                       "hosts": {h: d for h, (t, d) in self._hosts.items() if now - t <= HOST_CLOCK_FRESH_S * 1e9}}
         self._ctx_written_ns.clear()
+        self.catchup.reset(name)
         self.error = None
 
     def _channel(self, key: str, msg: Any) -> int:
@@ -349,6 +411,11 @@ class Recorder:
     def _write(self, e: _Entry) -> None:
         s = self._sess
         raw = isinstance(e.msg, (bytes, bytearray))
+        header = None if raw else getattr(e.msg, "header", None)
+        if header is not None and header.stream and not self.catchup.accept(e.key, header, e.recv_ns,
+                                                                             recovered=e.recovered):
+            e.written = True            # one already had (the same stream and seq): dropped
+            return
         data = bytes(e.msg) if raw else e.msg.SerializeToString()
         ch = self._channel(e.key, e.msg)
         pub = header_time(e.msg) or e.recv_ns
@@ -369,6 +436,27 @@ class Recorder:
             s["segments"][-1]["end_ns"] = max(s["segments"][-1]["end_ns"], e.recv_ns)
         if topic == "session/note" and not raw and e.msg.author != LOGGER_AUTHOR:
             s["notes"].append({"time_utc": utc_iso(pub), "author": e.msg.author, "text": e.msg.text})
+        if rid and isinstance(e.msg, pb.RecordStatus) and not e.recovered:
+            self.catchup.on_status(rid, e.msg, e.recv_ns)
+        if rid and isinstance(e.msg, pb.RunRecord) and e.msg.run_id:
+            self._note_run(rid, e.msg)
+
+    def _note_run(self, rid: str, m: pb.RunRecord) -> None:
+        """A run in the session (recording.md, "Runs in a session"): from RUN_START to RUN_END, with its pre-roll and
+        tail. A run with no RUN_END yet is open."""
+        run = self._sess["runs"].setdefault((rid, m.run_id), {
+            "robot": rid, "run_id": m.run_id, "kind": m.kind, "map_id": m.map_id, "start_ns": 0, "end_ns": 0,
+            "pre_ns": 0, "tail_ns": 0, "end_reason": "", "end_text": "", "open": True})
+        if m.start_utc_ns:
+            run["start_ns"], run["pre_ns"] = int(m.start_utc_ns), int(m.pre_ns)
+        if m.phase == pb.RUN_END:
+            end = int(m.start_utc_ns) + (int(m.end_boot_ns) - int(m.start_boot_ns)) if m.start_utc_ns else \
+                header_time(m)
+            try:
+                reason = pb.ExploreEnd.Name(m.end_reason)
+            except ValueError:                       # a value newer than this schema
+                reason = str(m.end_reason)
+            run.update(end_ns=end, tail_ns=int(m.tail_ns), end_reason=reason, end_text=m.end_text, open=False)
 
     def _manifest(self, final: bool) -> dict[str, Any]:
         s = self._sess
@@ -405,6 +493,10 @@ class Recorder:
             "dropped_messages": self.dropped - s["dropped_at_start"],
             "topics": dict(sorted(s["topics"].items())),
             "video": sorted(s["video"].values(), key=lambda v: (v["start_ns"], v["path"])),
+            "runs": sorted(s["runs"].values(), key=lambda r: (r["start_ns"], r["robot"], r["run_id"])),
+            "holes": [hole_dict(h) for h in self.catchup.marked],
+            "record": {"recovered": dict(sorted(self.catchup.recovered.items())),
+                       "recovering": self.catchup.recovering},
             "error": self.error,
         }
 
@@ -424,6 +516,10 @@ class Recorder:
         if s is None:
             return
         self._recording = False
+        try:
+            self._announce(self.catchup.give_up())        # none left silently missing
+        except Exception as exc:
+            self._warn(f"marking the open holes failed: {exc!r}")
         self._finish_video(s)
         try:
             s["writer"].finish()

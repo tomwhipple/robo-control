@@ -60,6 +60,9 @@ flushed every second, so a crashed logger leaves a file that reads up to the las
 | `segments` | `[{start_utc, end_utc, start_ns, end_ns}]` recorded intervals |
 | `messages`, `bytes`, `topics`, `dropped_messages` | counts (drops = logger queue overflow) |
 | `video` | cameras record themselves; one entry per file `{robot, camera, path, start_ns, frames_path, end_ns, frames, format, timestamp_source, drops, active}` (empty until a camera reports; see Video; `robot` is `lab` for a bench camera) |
+| `runs` | a robot's runs in the session, from `rec/run`: `[{robot, run_id, kind, map_id, start_ns, pre_ns, end_ns, tail_ns, end_reason, end_text, open}]` (`open` until its `RUN_END`; see Runs in a session) |
+| `holes` | the gaps in a robot's record the logger could not fill, each also a `RecordHole` on `session/hole`: `[{key, stream, from_seq, to_seq, from_ns, to_ns, reason}]` (The logger with a gap) |
+| `record` | `{recovered: {robot: messages written from rec/replay replies}, recovering: holes still being asked for}` |
 | `error` | set when writing failed |
 
 ## Gating
@@ -68,7 +71,8 @@ Activity: an `Intent` whose channel values changed (a held setpoint is not activ
 a resting one (`IDLE`, `NO_LINK`, `LOW_PACK`), or in which an actuator's commanded or applied value changed
 since that robot's previous `State` (an actuator's `active` flag alone is not motion: roverd sets it on the pan servo
 whenever the link is up); any `Stop`, `ControlRequest`, `Event` or `Note` (not the
-logger's own), or `DirectorAnswer` (a question someone asked the director about the robot, [director.md](director.md#questions)). A robot's flight records (`FlightRecord`, [interfaces.md](interfaces.md) §13) are recorded like any
+logger's own), or `DirectorAnswer` (a question someone asked the director about the robot, [director.md](director.md#questions)), or
+`RunRecord` (`rec/run`: a run's start or end, [interfaces.md](interfaces.md) §15). A robot's flight records (`FlightRecord`, [interfaces.md](interfaces.md) §13) are recorded like any
 message but are not activity: a benched robot's recorder sends idle samples for hours. While idle nothing is written, but the last `--preroll-s` (5 s) of all messages are held
 in memory and written ahead of the first activity. `--idle-s` (180 s) without activity closes the
 segment and flushes; the next activity opens a new segment in the same session. While paused, `Info`
@@ -275,6 +279,11 @@ without a gap, and the holes above it.
 
 `SessionState` gains `recovering` (holes being asked for) and `holes` (unrecoverable, this session), so the console's
 safety bar can say "recording, 2 holes" as it says "not recording".
+
+The bookkeeping is `robo/logger/catchup.py`; the recorder feeds it what it writes, each robot's `rec/status` and the
+replies, and sends its queries from a thread per query. A logger stopped with holes still open marks them "no answer".
+`tests/test_logger_catchup.py` tests it against the fake robot's ring, and through `robo/testing/gap_proxy.py`, which
+cuts the link and holds every packet of a new connection for 10 s.
 
 ### The camera's video with a gap
 

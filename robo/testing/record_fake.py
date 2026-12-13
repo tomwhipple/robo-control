@@ -154,6 +154,8 @@ class FakeRecord:
             seq = self.seq[topic] = self.seq.get(topic, 0) + 1
             msg.header.CopyFrom(pb.Header(source_time_ns=t_ns, synced=True, seq=seq, stream=self.stream))
             self.ring.add(topic, seq, t_ns, msg.SerializeToString())
+            if self.run_id and not self._run_first.get(topic):
+                self._run_first[topic] = seq       # a topic's first message in the run (its RUN_START, a new table)
         return self.key(topic), msg
 
     def timeline(self, seconds: float, t0_ns: int) -> Iterator[tuple[int, str, object]]:
