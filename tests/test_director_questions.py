@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 
 import pytest
 from PIL import Image
@@ -128,6 +129,20 @@ def test_a_camera_that_does_not_answer_is_a_note_not_an_error():
     assert p.data is None and "only http and https" in p.note
 
 
+def test_only_a_read_of_the_cameras_own_path_is_counted():
+    """The rig's cameras count their readers; a request for another path (a client of an earlier server on the same port)
+    is turned away and noted, not counted (robo-control#176)."""
+    src = MjpegSource(pattern("lab (simulated)"), fps=10, stamps=False, path=f"/lab-{uuid.uuid4().hex}").start()
+    try:
+        stray = questions.camera_frame(pb.ASK_VIEW_LAB, "stale", f"http://127.0.0.1:{src.port}/stream", timeout_s=2.0)
+        assert stray.data is None and "404" in stray.note
+        assert src.connections == 0 and len(src.strays) == 1 and src.strays[0].startswith("GET /stream (")
+        read = questions.camera_frame(pb.ASK_VIEW_LAB, "lab", src.url, timeout_s=2.0)
+        assert read.data is not None and src.connections == 1
+    finally:
+        src.close()
+
+
 def test_an_answer_is_activity_for_the_recorder(tmp_path):
     rec = Recorder.__new__(Recorder)
     rec._last_intent, rec._last_actuators = {}, {}
@@ -145,8 +160,10 @@ class Rig:
         monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "config"))           # no cameras.json of the machine's
         monkeypatch.setenv(egress.APPROVED_ENV, str(tmp_path / "approved"))     # no operator approvals
         egress.forget_verdicts()
-        self.cam = MjpegSource(pattern("mast (simulated)"), fps=10).start()
-        self.lab = MjpegSource(pattern("lab (simulated)"), fps=10, stamps=False).start()
+        # Each camera serves (and counts) only a path of its own: its port is one the kernel handed out before, and a client
+        # of that earlier server, still retrying, is not this director reading the camera (robo-control#176).
+        self.cam = MjpegSource(pattern("mast (simulated)"), fps=10, path=f"/mast-{uuid.uuid4().hex}").start()
+        self.lab = MjpegSource(pattern("lab (simulated)"), fps=10, stamps=False, path=f"/lab-{uuid.uuid4().hex}").start()
         self.keyframes = KeyframeServer().start()
         self.wire = Wire(monkeypatch, cameras={"mast": self.cam.url}).start()
         self.rid = self.wire.description.id
@@ -253,7 +270,8 @@ def test_the_views_asked_for_are_the_pictures_sent(rig):
     r.drive_a_while()
     a = r.ask("What is in front of the rover?", views=[pb.ASK_VIEW_MAP])
     assert a.ok and [f.view for f in a.frames] == [pb.ASK_VIEW_MAP]
-    assert len(images_of(r.stub.chats[-1])) == 1 and r.lab.connections == 0, "no lab camera was even read"
+    assert len(images_of(r.stub.chats[-1])) == 1
+    assert r.lab.connections == 0, f"no lab camera was even read (other requests to its port: {r.lab.strays})"
     a = r.ask("What did the rover see at its last stops?", views=[pb.ASK_VIEW_KEYFRAMES], keyframes=2)
     assert a.ok and [f.view for f in a.frames] == [pb.ASK_VIEW_KEYFRAMES] * 2
     kfs = list(r.director._robot(r.rid).keyframes)

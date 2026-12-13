@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
@@ -33,12 +34,17 @@ class MjpegSource:
     """Serves frames from paint(draw, w, h, frame_no) at `fps` on 127.0.0.1:<port>/stream."""
 
     def __init__(self, paint: Painter, port: int = 0, fps: float = 15.0, size: tuple[int, int] = (640, 480),
-                 quality: int = 80, stamps: bool = True, capture_lag_s: float = 0.0) -> None:
+                 quality: int = 80, stamps: bool = True, capture_lag_s: float = 0.0, path: str = "") -> None:
         """`stamps=False` sends no X-Timestamp headers, as the bench camera relay (tools/cam_relay.py) does.
         `capture_lag_s` puts the capture time (X-Timestamp-Ns) that much before the frame's X-Timestamp, as the rover's
-        rovercam does: its X-Timestamp is when the frame reached it, its X-Timestamp-Ns the exposure."""
+        rovercam does: its X-Timestamp is when the frame reached it, its X-Timestamp-Ns the exposure.
+        `path` (e.g. a unique one): the stream is served, and counted in `connections`, only there (the URL's path); any
+        other path gets a 404 and is noted in `strays`. For a test that counts its readers: the port is one the kernel
+        handed out before, and a client of that earlier server, still retrying, is not a reader of this one."""
         self.paint, self.fps, self.size, self.quality = paint, fps, size, quality
         self.capture_lag_s = capture_lag_s
+        self.path = path
+        self.strays: list[str] = []
         self._frame: bytes = b""
         self._cond = threading.Condition()
         self._n = 0
@@ -52,6 +58,11 @@ class MjpegSource:
                 pass
 
             def do_GET(self) -> None:
+                if source.path and urllib.parse.urlsplit(self.path).path != source.path:
+                    with source._cond:
+                        source.strays.append(f"GET {self.path[:80]} ({self.headers.get('User-Agent', 'no User-Agent')})")
+                    self.send_error(404)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={BOUNDARY}")
                 self.send_header("Cache-Control", "no-cache")
@@ -82,7 +93,7 @@ class MjpegSource:
         self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
-        self.url = f"http://127.0.0.1:{self.port}/stream"
+        self.url = f"http://127.0.0.1:{self.port}{path or '/stream'}"
         self._threads = [threading.Thread(target=self.server.serve_forever, daemon=True, name="mjpeg-http"),
                          threading.Thread(target=self._render, daemon=True, name="mjpeg-render")]
 
