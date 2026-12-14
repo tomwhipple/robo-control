@@ -123,7 +123,7 @@ class Sim:
 class Service:
     def __init__(self, bus: robo_bus.Bus, robots: dict[str, Path], *, max_running: int = DEFAULT_MAX,
                  listen_all: bool = True, build: bool = True, logger: bool = True, core: bool = False,
-                 extra: list[str] | None = None, run_root: Path | None = None, sessions_root: Path | None = None,
+                 labeller: bool = False, extra: list[str] | None = None, run_root: Path | None = None, sessions_root: Path | None = None,
                  start_timeout_s: float = labsim.START_TIMEOUT_S - 20, python: str = sys.executable) -> None:
         self.bus = bus
         self.ns = robo_bus.namespace()
@@ -134,6 +134,7 @@ class Service:
         self.build = build
         self.logger = logger
         self.core = core
+        self.labeller = labeller
         self.extra = list(extra or [])
         # A twin told not to render makes no camera pictures: every simulator says so (LabSimulator.no_render)
         self.no_render = any(name == "twin" and "--no-render" in shlex.split(rest)
@@ -278,6 +279,7 @@ class Service:
             cmd.append("--no-logger")
         if self.core:
             cmd.append("--core")
+        cmd.append("--labeller" if self.labeller else "--no-labeller")
         for e in self.extra:
             cmd += ["--extra", e]
         out = open(sim.run_dir / "launch.log", "wb")
@@ -442,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-logger", action="store_true", help="simulators record nothing")
     ap.add_argument("--core", action="store_true",
                     help="start each robot's `launch.sim_core` (the twin and the adapter, no mapper) where it has one (tests)")
+    ap.add_argument("--labeller", action="store_true",
+                    help="each simulator starts a labeller of its own on its bus (robo.launch --labeller: the objects its "
+                         "keyframes show, on its map), with the Ollama and model of this service's environment (docs/labeller.md)")
     ap.add_argument("--sessions-root", type=Path, default=None,
                     help="a simulator's logger records into ROOT/<its namespace> (default ~/lab-sessions)")
     ap.add_argument("--run-root", type=Path, default=None, help="where run directories go (default: the temp dir)")
@@ -460,7 +465,8 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(sig, lambda *_: stop.set())
     bus = robo_bus.Bus()
     svc = Service(bus, known_robots(args.robot), max_running=args.max, listen_all=not args.loopback,
-                  build=not args.no_build, logger=not args.no_logger, core=args.core, extra=args.extra,
+                  build=not args.no_build, logger=not args.no_logger, core=args.core, labeller=args.labeller,
+                  extra=args.extra,
                   run_root=args.run_root,
                   sessions_root=args.sessions_root, start_timeout_s=args.start_timeout).start()
     try:

@@ -32,6 +32,7 @@ from robo.console.camera_why import left_out_env, no_render_env
 
 CHECKOUT = Path(__file__).resolve().parent.parent
 STOP_GRACE_S = 10.0     # after SIGTERM to the stack, before what is left is killed (the lab service's own grace is longer)
+LABELLER_ENV = "ROBO_SIM_LABELLER"   # 1: a simulated run starts its own labeller (--labeller)
 
 
 def main_checkout() -> Path:
@@ -72,6 +73,8 @@ class Run:
         self.ports: dict[str, int] = {}
         # the recipe's `optional` processes left out because their program is not built on this machine: {name: why}
         self.left_out: dict[str, str] = {}
+        # processes the run goes on without when they end (the simulator's labeller)
+        self.helpers: set[str] = set()
 
     def port(self, name: str) -> int:
         if name not in self.ports:
@@ -110,8 +113,14 @@ class Run:
             return ""
 
     def check_alive(self) -> None:
-        for name, proc in self.procs:
+        """Raise when a process of the run has ended; one the run can do without (`helpers`) is said and dropped."""
+        for name, proc in list(self.procs):
             if proc.poll() is not None:
+                if name in self.helpers:
+                    print(f"warning: {name} exited with code {proc.returncode}; the run goes on without it:\n"
+                          f"{self.log_tail(name)}", file=sys.stderr, flush=True)
+                    self.procs.remove((name, proc))
+                    continue
                 raise RuntimeError(f"{name} exited with code {proc.returncode}:\n{self.log_tail(name)}")
 
     def wait_for(self, what: str, ready, timeout: float = 30.0) -> None:
@@ -254,6 +263,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--core", action="store_true",
                     help="with --sim: only the robot's `launch.sim_core` (the twin and the adapter: no mapper, the simplest room) "
                          "when its description has one, for tests of the bus and the control")
+    ap.add_argument("--labeller", action=argparse.BooleanOptionalAction,
+                    default=os.environ.get(LABELLER_ENV, "").strip().lower() in ("1", "true", "yes"),
+                    help="with --sim: start a labeller (robo.labeller) on the simulator's bus, so what its mapper's keyframes "
+                         "show appears on its map as objects; Ollama and the model as the labeller's own settings say "
+                         f"(docs/labeller.md); the simulator runs on if it ends (default ${LABELLER_ENV}, else off)")
     ap.add_argument("--no-console", action="store_true", help="run everything but the window, until interrupted")
     ap.add_argument("--bus-port", type=int, help="TCP port of a simulated run's adapter (default: a free one)")
     ap.add_argument("--listen-all", action="store_true",
@@ -277,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--listen-all needs --sim")
     if args.core and not args.sim:
         ap.error("--core needs --sim")
+    labeller = args.labeller and args.sim and not args.core
     if not args.robot:
         if args.sim or args.no_console:
             ap.error("--sim and --no-console need --robot")
@@ -329,6 +344,13 @@ def main(argv: list[str] | None = None) -> int:
                 namespace=env.get("ROBO_NS", "robo"), endpoint=env["ROBO_ZENOH_CONNECT"], pid=os.getpid(),
                 run_dir=str(run.run_dir), started=time.time(), description=str(description_path),
                 no_render=no_render, left_out=dict(run.left_out)))
+            if labeller and "mapper" not in run.left_out:
+                # The lab's labeller service follows the lab bus only; a simulator's bus is its own, so it gets a labeller
+                # of its own, which keeps nothing after the run (--no-history).
+                run.start("labeller", [python, "-m", "robo.labeller", "--robot", description["id"], "--no-history"]
+                          + extra.get("labeller", []), env, CHECKOUT)
+                run.helpers.add("labeller")
+                print(f"labeller: on the simulator's bus, logs in {run.run_dir / 'labeller.log'}", flush=True)
         if not args.no_logger:
             service = None if args.sim else find_logger_service(python, env, args.service_wait)
             if service:

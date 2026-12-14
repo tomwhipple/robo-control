@@ -24,8 +24,9 @@ EnvironmentFile=-%h/.config/robo-control/labsim-%i.env
 ExecStartPre=/usr/bin/make -C @MAIN@ --no-print-directory proto
 # The twins render (on the CPU: Mesa llvmpipe) the mast camera, which the rover's mapper reads, and the overview camera while
 # a console watches it; their MJPEG streams listen on every interface, as the simulators' buses do. Each simulator costs about
-# what docs/lab-server.md ("Simulator service", Cost) says, which is what --max is set from.
-ExecStart=@PY@ -m robo.labsim.service --max 3
+# what docs/lab-server.md ("Simulator service", Cost) says, which is what --max is set from. Each simulator has a labeller of its
+# own (--labeller), which asks the lab server's Ollama (the lab labeller's model) about the mapper's keyframes.
+ExecStart=@PY@ -m robo.labsim.service --max 3 --labeller
 Restart=always
 RestartSec=5
 # Every simulator is a child of the service, so these bound all of them together.

@@ -427,6 +427,21 @@ shows floor to the horizon, since the distance of an object comes from where it 
 The occupancy layer of `map/tiles` (as `MapMirror` reads it) lets the labeller check distances and place what does not
 touch the floor; without tiles placement is from the floor alone.
 
+## Simulators
+
+A simulated rover's mapper keeps keyframes like the real one (rover-bot `robo/robot.json`, `launch.sim`: `roverslam
+--http-port {port:keyframes} --keyframe-host 127.0.0.1`), and its bus is its own (a namespace of its own, scouting off), so
+the labeller service, which follows the lab bus, never sees them. `robo.launch --sim --labeller` (or
+`ROBO_SIM_LABELLER=1` in its environment) starts a labeller of its own on the simulator's bus, after the stack, with
+`--robot <id> --no-history` (nothing kept after the run) and this module's settings from the environment (`OLLAMA_HOST`,
+`ROBO_LABELLER_MODEL`, ...; `--extra labeller=ARGS` adds more). It is a helper: when it ends (a refused endpoint, say)
+the launcher says so and the simulator runs on. The lab simulator service gives every simulator one (`--labeller` in
+its unit, the lab server's own Ollama and model); a console's local simulator has one only when asked, since a machine
+without the model (the Mac) would only log failures; to label a Mac's local simulator with the lab server's model,
+`ROBO_SIM_LABELLER=1 OLLAMA_HOST=http://mira:11434`. The pictures are renders of the simulated room, not camera pictures.
+`tests/test_sim_parity.py` checks the whole path on a lab simulator against a fake Ollama: a keyframe arrives, its picture
+is fetched at the simulator's host, and the object the fake names is on the simulated map.
+
 ## Installing the unit
 
 On the lab server as `claw`, in the main checkout, once this has landed:

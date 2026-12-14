@@ -127,7 +127,8 @@ ones it runs; the contract is [interfaces.md §7](interfaces.md#7-lab-simulators
 |---|---|
 | command | `.venv/bin/python -m robo.labsim.service --max 3` |
 | bus | `ROBO_NS=robo`, peer mode, multicast scouting on, listening on `tcp/[::]:7449`; answers `robo/lab/simulators/request`, publishes `robo/lab/simulators` |
-| simulators | each in namespace `robo_labsim<k>`, scouting off, its adapter and its twin's camera streams on free ports of every interface; at most 3; the whole robot (the rover's: twin in the lab room with the home triangle, `roverd`, `roverslam`), and the twin renders its cameras (see Cost) |
+| simulators | each in namespace `robo_labsim<k>`, scouting off, its adapter and its twin's camera streams on free ports of every interface; at most 3; the whole robot (the rover's: twin in the lab room with the home triangle, `roverd`, `roverslam` with its keyframes), and the twin renders its cameras (see Cost) |
+| labeller | `--labeller` (the unit has it): each simulator has a labeller of its own on its bus (`robo.launch --labeller`), which asks the lab server's Ollama, with the lab labeller's model, about the simulated mapper's keyframes and puts the objects on the simulated map ([labeller.md](labeller.md#simulators)); the lab labeller service follows the lab bus only |
 | limits | the unit's `MemoryMax=8G`, `TasksMax=1024`, `CPUWeight=50`, `Nice=5` bound the service and all its simulators together |
 | sessions | a simulator's own logger records into `~/lab-sessions/robo_labsim<k>` |
 | check | `python -m robo.labsim list` (from any machine on the bus): exit 0 and the list when it answers, exit 3 when not |
@@ -152,6 +153,12 @@ for 90 s, other work (gates, other builders' simulators) running beside it:
 |---|---|---|---|---|---|
 | 1 | 0.17 | 0.12 / 0.04 / 0.00 | 14.9 | 1.00 (lowest second 0.99) | 22.5 |
 | 2 | 0.33 | 0.12 / 0.04 / 0.00 | 14.9 | 1.00 (lowest second 0.97) | 8.8 |
+
+The mapper's keyframes (robo-control#153) cost little: on 2026-12-14, one simulator exploring for 90 s (machine load 14 to 16)
+had `roverslam` at 0.07 cores with keyframes and 0.06 without (`tools/sim_cost.py --sims 1 --seconds 90`, and
+`--extra mapper=--no-keyframes`), the whole simulator at 0.21 and 0.17 cores (the twin's share varies by that much between
+runs), and both cameras at 14.9 frames a second. A simulator's labeller is one more Python process that waits on the bus;
+the model's work is on the lab server's Ollama, as for the lab labeller ([labeller.md](labeller.md#the-gpu)).
 
 The memory of one is about 0.3 GB (twin 216 MB, `roverslam` 53 MB, `roverd` 15 MB, the launcher 30 MB, from `top`). So the cost
 is linear and small, and every simulator ran in real time while the machine was busy with other work. The service stays at

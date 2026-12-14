@@ -1,7 +1,7 @@
 """What rendering simulators cost the lab server: CPU, frame rate and simulation speed of one, two, ... rover simulators
 that have a console attached and their mapper running (docs/lab-server.md, "Simulator service").
 
-    python -m tools.sim_cost [--sims 1 2] [--seconds 60] [--out FILE.json]
+    python -m tools.sim_cost [--sims 1 2] [--seconds 60] [--out FILE.json] [--extra mapper=--no-keyframes]
 
 Starts a lab simulator service of its own (a private bus namespace, loopback, the unit's defaults: it renders), then for
 each count N starts N rover simulators at once and, for `--seconds`, plays the console's part on each: reads both camera
@@ -198,6 +198,9 @@ def main() -> int:
     ap.add_argument("--sims", type=int, nargs="+", default=[1, 2], help="the counts to measure, one after the other")
     ap.add_argument("--seconds", type=float, default=60)
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--extra", action="append", default=[], metavar="NAME=ARGS",
+                    help="for a process of every simulator, as the service's --extra (mapper=--no-keyframes: the mapper "
+                         "without keyframes, to compare)")
     args = ap.parse_args()
     port = free_port()
     ns = f"cost_{uuid.uuid4().hex[:8]}"
@@ -207,7 +210,8 @@ def main() -> int:
     env.pop("ROBO_ZENOH_CONNECT", None)
     os.environ.pop("ROBO_ZENOH_LISTEN", None)
     proc = procs.popen([sys.executable, "-m", "robo.labsim.service", "--loopback", "--no-build", "--no-logger",
-                        "--max", str(max(args.sims)), "--start-timeout", "300"], env=env, cwd=REPO)
+                        "--max", str(max(args.sims)), "--start-timeout", "300",
+                        *[a for e in args.extra for a in ("--extra", e)]], env=env, cwd=REPO)
     lab_bus = bus.Bus(connect=[f"tcp/127.0.0.1:{port}"], listen=["tcp/127.0.0.1:0"])
     client = labsim.Client(lab_bus, requester="sim_cost")
     results = []

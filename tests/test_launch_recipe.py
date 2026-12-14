@@ -142,3 +142,53 @@ def test_the_camera_url_of_a_simulator_on_another_host_is_on_that_host():
     assert reachable_url(url, ["tcp/127.0.0.1:7449"]) == url
     assert reachable_url(url, []) == url
     assert reachable_url("http://rover.local:8080/mast.mjpg", ["tcp/192.168.2.5:7449"]) == "http://rover.local:8080/mast.mjpg"
+
+
+def test_a_helper_that_ends_is_said_and_dropped_and_any_other_process_that_ends_stops_the_run(tmp_path, capsys):
+    """The simulator's labeller is a helper: the simulator runs on without it (its model may be missing on that machine)."""
+    run = launch.Run(tmp_path)
+    try:
+        run.start("labeller", [sys.executable, "-c", "print('no model'); raise SystemExit(2)"], {}, tmp_path)
+        run.start("twin", [sys.executable, "-c", "import time; time.sleep(60)"], {}, tmp_path)
+        run.helpers.add("labeller")
+        run.procs[0][1].wait(10)
+        run.check_alive()
+        assert [n for n, _ in run.procs] == ["twin"]
+        assert "labeller exited with code 2; the run goes on without it" in capsys.readouterr().err
+        run.procs[0][1].kill()
+        run.procs[0][1].wait(10)
+        with pytest.raises(RuntimeError, match="twin exited"):
+            run.check_alive()
+    finally:
+        run.stop_all()
+
+
+def test_the_simulators_labeller_is_asked_for_by_flag_or_environment(monkeypatch):
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_robot_repo(robot_id):
+        seen["labeller"] = parsed["args"].labeller
+        raise Stop
+
+    parsed = {}
+    real_parse = launch.argparse.ArgumentParser.parse_args
+
+    def parse_args(self, argv=None, namespace=None):
+        parsed["args"] = real_parse(self, argv, namespace)
+        return parsed["args"]
+
+    monkeypatch.setattr(launch.argparse.ArgumentParser, "parse_args", parse_args)
+    monkeypatch.setattr(launch, "robot_repo", fake_robot_repo)
+    monkeypatch.delenv(launch.LABELLER_ENV, raising=False)
+    for argv, env, want in ((["--robot", "rover", "--sim"], None, False), (["--robot", "rover", "--sim", "--labeller"], None, True),
+                            (["--robot", "rover", "--sim"], "1", True), (["--robot", "rover", "--sim", "--no-labeller"], "1", False)):
+        if env is None:
+            monkeypatch.delenv(launch.LABELLER_ENV, raising=False)
+        else:
+            monkeypatch.setenv(launch.LABELLER_ENV, env)
+        with pytest.raises(Stop):
+            launch.main(argv)
+        assert seen["labeller"] is want, (argv, env)

@@ -204,3 +204,25 @@ def test_the_map_tab_says_the_rover_is_off_and_the_lab_server_has_no_copy(qtbot,
     note = tab.frame_note.text().replace("\n", " ")
     assert f"the rover is off and the lab server has no copy of keyframe {kid} of map {tab.model.map_id}" in note
     assert tab.frame_panel.image is None
+
+
+def test_a_keyframe_a_simulator_on_another_machine_announced_on_loopback_is_fetched_at_that_machine(qtbot, monkeypatch):
+    """A lab simulator's mapper announces its keyframes at 127.0.0.1 (its own machine); a console that reached the simulator's
+    adapter at the lab server fetches them there, as it does the camera streams (robo-control#153)."""
+    asked = []
+
+    def get(url, who):
+        asked.append(url)
+        raise ki._Fail("off", "test")
+
+    monkeypatch.setattr(ki, "_get", get)
+    im = images(qtbot, "")
+    im.connect = ["tcp/192.0.2.7:7449"]
+    url = "http://127.0.0.1:41234/keyframes/3.jpg"
+    assert fetch(qtbot, im, url, ("rover", "map-1", 3)) is None
+    assert asked == ["http://192.0.2.7:41234/keyframes/3.jpg"]
+    im2 = images(qtbot, "")                       # a console on the simulator's own machine: the URL as announced
+    im2.connect = ["tcp/127.0.0.1:7449"]
+    asked.clear()
+    fetch(qtbot, im2, url, ("rover", "map-1", 3))
+    assert asked == [url]

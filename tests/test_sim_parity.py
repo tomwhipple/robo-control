@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -49,6 +50,65 @@ def _recipe_has_mapper() -> bool:
     except (OSError, ValueError, KeyError):
         return False
     return any(p.get("name") == "mapper" for p in sim)
+
+
+def _recipe_keeps_keyframes() -> bool:
+    """The recipe's mapper keeps keyframes (no `--no-keyframes`): then the simulator's labeller has pictures to name."""
+    try:
+        sim = json.loads(DESCRIPTION.read_text())["launch"]["sim"]
+    except (OSError, ValueError, KeyError):
+        return False
+    return any(p.get("name") == "mapper" and "--no-keyframes" not in p.get("cmd", []) for p in sim)
+
+
+# Keyframes and labels turn strict by themselves once the rover's recipe keeps keyframes (robo-control#153, Next 3).
+RECIPE_KEYFRAMES = _recipe_keeps_keyframes()
+
+
+class FakeOllama:
+    """A stand-in for the lab server's Ollama, for the simulator's labeller: the model is served here (`/api/show`, so the
+    picture may be sent, robo.egress) and every picture shows one chair standing on the floor in front of the rover. No GPU,
+    no model: what is tested is the path keyframe -> labeller -> objects on the simulator's bus."""
+
+    REPLY = json.dumps({"objects": [{"label": "chair", "box": [420, 560, 580, 900]}]})
+
+    def __init__(self) -> None:
+        self.chats = 0
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, body: dict) -> None:
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._send({"models": []})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if self.path == "/api/show":
+                    return self._send({"details": {}})
+                if self.path == "/api/generate":
+                    return self._send({"done": True})
+                fake.chats += 1
+                self._send({"model": body.get("model", ""), "done_reason": "stop",
+                            "message": {"role": "assistant", "content": FakeOllama.REPLY},
+                            "total_duration": 10**8, "load_duration": 0, "prompt_eval_count": 1000, "eval_count": 30})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
 
 
 def _skip_reason() -> str:
@@ -152,6 +212,8 @@ class Watcher:
         self.poses: list[tuple[float, float]] = []
         self.pose_flags: set[str] = set()
         self.trail: pb.MapTrail | None = None
+        self.keyframes: list[pb.Keyframe] = []
+        self.objects: pb.MapObjects | None = None
         self.model = MapModel()
         self.control = mapcontrol.MapControl(lambda c: b.publish(bus.map_command_key(robot_id), c), requester="sim_parity")
         self.holder = ""
@@ -162,6 +224,8 @@ class Watcher:
         b.subscribe(bus.map_trail_key(robot_id), self._trail, pb.MapTrail)
         b.subscribe(bus.map_status_key(robot_id), self._status, pb.MapStatus)
         b.subscribe(bus.robot_key(robot_id, "control/state"), self._control, pb.ControlState)
+        b.subscribe(bus.map_keyframe_key(robot_id), self._keyframe, pb.Keyframe)
+        b.subscribe(bus.map_objects_key(robot_id), self._objects, pb.MapObjects)
 
     def _info(self, _k, m) -> None:
         self.info = m
@@ -177,6 +241,13 @@ class Watcher:
 
     def _trail(self, _k, m) -> None:
         self.trail = m
+
+    def _keyframe(self, _k, m) -> None:
+        with self.lock:
+            self.keyframes.append(m)
+
+    def _objects(self, _k, m) -> None:
+        self.objects = m
 
     def fetch_trail(self) -> bool:
         """The whole path as the console asks for it (a query on map/trail, bridge.fetch_trail); True once it has points."""
@@ -289,8 +360,16 @@ def turn_left(pad: Gamepad, twin: Twin, degrees: float) -> float:
 
 
 @pytest.fixture
-def lab(monkeypatch, tmp_path):
-    """The lab simulator service as a process on a private bus, started as the unit starts it (its defaults: renders)."""
+def ollama():
+    fake = FakeOllama()
+    yield fake
+    fake.close()
+
+
+@pytest.fixture
+def lab(monkeypatch, tmp_path, ollama):
+    """The lab simulator service as a process on a private bus, started as the unit starts it (its defaults: renders; a
+    labeller with each simulator, here asking a fake Ollama)."""
     port = free_port()
     ns = f"t_parity_{uuid.uuid4().hex[:8]}"
     monkeypatch.setenv("ROBO_NS", ns)
@@ -299,13 +378,14 @@ def lab(monkeypatch, tmp_path):
     monkeypatch.delenv("ROBO_ZENOH_CONNECT", raising=False)
     env = {**os.environ, "ROBO_ZENOH_LISTEN": f"tcp/127.0.0.1:{port}", "PYTHONPATH": f"{REPO}:{REPO}/build/gen/py",
            "ROBO_ROBOT_PATH_ROVER": str(ROVER), "MUJOCO_GL": os.environ.get("MUJOCO_GL", "egl"),
-           "PYOPENGL_PLATFORM": os.environ.get("PYOPENGL_PLATFORM", "egl")}
+           "PYOPENGL_PLATFORM": os.environ.get("PYOPENGL_PLATFORM", "egl"), "OLLAMA_HOST": ollama.url,
+           "ROBO_LABELLER_MODEL": "fake-vision:1"}
     runs = tmp_path / "runs"
     runs.mkdir()
     log = open(tmp_path / "service.log", "wb")
     proc = procs.popen(
         [sys.executable, "-m", "robo.labsim.service", "--robot", f"rover={ROVER}", "--loopback", "--no-build",
-         "--no-logger", "--run-root", str(runs), "--start-timeout", "200"],
+         "--no-logger", "--labeller", "--run-root", str(runs), "--start-timeout", "200"],
         env=env, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
     lab_bus = bus.Bus(connect=[f"tcp/127.0.0.1:{port}"], listen=["tcp/127.0.0.1:0"])
     client = labsim.Client(lab_bus, requester="pytest sim parity")
@@ -319,7 +399,7 @@ def lab(monkeypatch, tmp_path):
         log.close()
 
 
-def test_a_new_rover_simulator_is_driven_seen_and_mapped_like_the_real_one(lab, monkeypatch):
+def test_a_new_rover_simulator_is_driven_seen_and_mapped_like_the_real_one(lab, monkeypatch, ollama):
     lab_ns = os.environ["ROBO_NS"]
     sim = lab.start("rover", timeout_s=300)
     namespace = sim.namespace
@@ -379,6 +459,16 @@ def test_a_new_rover_simulator_is_driven_seen_and_mapped_like_the_real_one(lab, 
             if have_trail:
                 xs, ys = list(watch.trail.x_mm), list(watch.trail.y_mm)
                 assert max(xs) - min(xs) >= 300 and max(ys) - min(ys) >= 300, "the trail does not draw a square"
+
+            # keyframes, whose pictures a console on another machine can fetch, and the objects the labeller names in them
+            if RECIPE_KEYFRAMES:
+                wait_until(lambda: watch.keyframes, SLOW, "a keyframe from the mapper")
+                kf = watch.keyframes[0]
+                with urlopen(reachable_url(kf.image_url, connect), timeout=10) as r:
+                    assert r.read(2) == b"\xff\xd8", f"the keyframe at {kf.image_url} is not a JPEG"
+                wait_until(lambda: watch.objects is not None and len(watch.objects.objects) > 0, SLOW,
+                           f"the simulator's labeller to put an object on the map ({ollama.chats} pictures asked about)")
+                assert watch.objects.objects[0].label == "chair"
 
             # Explore starts, the rover moves by itself, and Stop ends it
             pad.release()

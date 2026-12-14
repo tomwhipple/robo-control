@@ -23,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QImage
 
+from robo.endpoints import reachable_url
+
 TIMEOUT_S = 3.0
 KEEP = 64                  # pictures kept, the least recently asked for dropped first
 RETRY_S = 10.0             # a picture that could not be had is asked for again after this
@@ -94,6 +96,9 @@ class KeyframeImages(QObject):
         self._down: dict[str, float] = {}          # rover host -> asked again after this time
         self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="keyframe-image")
         self._done.connect(self._finish)
+        # The bus endpoints the console connected to: a keyframe announced on loopback (a simulator's mapper on another
+        # machine, the lab server's) is fetched at that machine, like a camera (robo.endpoints.reachable_url).
+        self.connect: list[str] = []
 
     def get(self, url: str, ref: Ref | None = None) -> QImage | None:
         img = self._images.get(url)
@@ -154,6 +159,7 @@ class KeyframeImages(QObject):
             pass
 
     def _fetch_either(self, url: str, ref: Ref | None) -> tuple[QImage | None, str, str]:
+        url = reachable_url(url, self.connect)
         host = urllib.parse.urlsplit(url).netloc
         rover: _Fail | None = None
         if self._rover_to_ask(host):

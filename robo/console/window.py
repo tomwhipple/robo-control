@@ -171,6 +171,7 @@ class ConsoleWindow(QMainWindow):
         self.map_tab.orientation_changed.connect(self._remember_map_orientation)
         self.map_tab.first_data.connect(self._on_map_first_data)
         self.map_tab.camera_inset_changed.connect(self._remember_map_camera_inset)
+        self.map_tab.images.connect = list(self.bus.connect)
         # A robot that has a mapper has its Map tab from the start; the tab says what it waits for (docs/interfaces.md §3).
         self.show_map_tab(description.has_mapper)
         # The Command line tab joins the others once the robot's Info offers a `cli` topic (the biped's adapter).
