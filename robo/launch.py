@@ -310,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
     build = robot_lock.build_dir(args.robot)
     lock = None if robot_lock.held(build) else robot_lock.RobotLock(repo, args.robot, CHECKOUT, "robo.launch")
     if lock and not args.no_build and not lock.build(python):
-        sys.exit(f"`make robo-control` failed in {repo}")
+        sys.exit(robot_lock.build_failed(repo))
     description_path = repo / "robo" / "robot.json"
     description = json.loads(description_path.read_text())
     from robo.controller import RobotDescription
