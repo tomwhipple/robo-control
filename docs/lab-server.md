@@ -30,6 +30,13 @@ cd ~/code/robo-control && git pull --ff-only && make lab-services
 before it starts (`make proto`), so after a pull `systemctl --user restart <unit>` is enough unless
 `requirements.txt` changed (`make venv`). Logs: `journalctl --user -u <unit>`.
 
+**Native libraries off the default path.** The simulator service builds a robot's programs on a simulator's first
+start (`make robo-control`). They link zenoh-c, zenoh-cpp, protobuf and OpenCV. Where those are not on the default
+path, `~/.config/robo-control/lab.env` (read by every unit) must set `CMAKE_PREFIX_PATH` to the prefix that holds
+them. On mira it is `CMAKE_PREFIX_PATH=/home/claw/.local/opt/robo-native`. Without it the build fails, and the
+service's error says `make robo-control` failed, that `CMAKE_PREFIX_PATH` is not set (or which prefix it is), and
+that `lab.env` is where it goes. Restart the unit after editing the file.
+
 ## Keyframe mirror
 
 The rover serves a keyframe's JPEG from its own HTTP server, and the rover is on only during floor sessions. The

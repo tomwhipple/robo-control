@@ -158,3 +158,19 @@ def test_the_launcher_names_the_checkouts_build_to_the_stack(tmp_path):
         assert not built(repo)
     finally:
         procs.stop(launcher)
+
+
+def test_a_failed_build_names_the_prefix_and_where_it_is_set(tmp_path):
+    msg = robot_lock.build_failed(tmp_path, {})
+    assert f"`make robo-control` failed in {tmp_path}" in msg
+    assert "CMAKE_PREFIX_PATH is not set" in msg
+    assert "~/.config/robo-control/lab.env" in msg and ".local/opt/robo-native" in msg
+    msg = robot_lock.build_failed(tmp_path, {"CMAKE_PREFIX_PATH": "/opt/nowhere"})
+    assert "CMAKE_PREFIX_PATH is /opt/nowhere" in msg and "lab.env" in msg
+
+
+def test_the_cli_says_it_when_the_build_fails(tmp_path):
+    repo = fake_robot(tmp_path, fail=True)
+    p = cli(repo, tmp_path / "c", "--build", log=tmp_path / "log", env={"CMAKE_PREFIX_PATH": "/opt/nowhere"})
+    out, _ = p.communicate()
+    assert p.returncode == 2 and "CMAKE_PREFIX_PATH is /opt/nowhere" in out and "lab.env" in out

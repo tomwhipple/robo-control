@@ -47,6 +47,22 @@ def build_dir(robot_id: str, checkout: Path = CHECKOUT) -> Path:
     return Path(checkout).resolve() / "build" / "robots" / robot_id
 
 
+def build_failed(repo: Path, env: dict[str, str] | None = None) -> str:
+    """What to say when `make robo-control` fails in `repo`: the build links native libraries (zenoh-c,
+    zenoh-cpp, protobuf, OpenCV), and where they are off the default path it finds them through
+    CMAKE_PREFIX_PATH, which the lab services read from ~/.config/robo-control/lab.env."""
+    prefix = (os.environ if env is None else env).get("CMAKE_PREFIX_PATH", "")
+    if prefix:
+        where = (f"CMAKE_PREFIX_PATH is {prefix}; if the build says a library was not found, it is not under "
+                 "that prefix: fix the prefix")
+    else:
+        where = ("CMAKE_PREFIX_PATH is not set here; if the build says a library was not found, set it to the "
+                 "prefix that holds them")
+    return (f"`make robo-control` failed in {repo}\n{where} (on the lab server "
+            "CMAKE_PREFIX_PATH=$HOME/.local/opt/robo-native in ~/.config/robo-control/lab.env, docs/lab-server.md), "
+            "then restart the service")
+
+
 def held(build: Path) -> bool:
     """True if a parent process already holds the lock on `build` (and built it)."""
     return os.environ.get(LOCK_ENV) == str(Path(build).resolve())
@@ -139,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     if not lock.is_robot():
         return _run(cmd, dict(os.environ)) if cmd else 0
     if args.build and not lock.build():
-        print(f"robot-lock: `make robo-control` failed in {lock.repo}", file=sys.stderr)
+        print(f"robot-lock: {build_failed(lock.repo)}", file=sys.stderr)
         return 2
     if not cmd:
         return 0
