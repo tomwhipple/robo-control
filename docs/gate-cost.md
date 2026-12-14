@@ -42,6 +42,31 @@ because that run used 6 workers (half the CPUs; the default is now one per CPU).
 CPUs and 7.5 GB at 16 workers, 7 busy and 5 GB at 8 (average 2 busy CPUs over the run). Not measured: two gates pinned side by side, a gate beside rover-bot's
 sim tests on 8 workers.
 
+## Alone and beside a second gate, on a quiet machine (2026-12-14, 04:31 to 05:06, main 23a1cf8)
+
+`robo-gate` on a fresh worktree; the second gate was a rover-bot gate (`rover-gate`) started the same second. Load average before
+a run: 4 to 7. One gate is about 2 minutes: pytest 112 to 137 s, wander-test 124 to 126 s, playback-test 42 to 43 s and parity-test
+49 to 51 s (89 s once, beside) run side by side.
+
+| run | wall (s) | result |
+|---|---|---|
+| alone 1 (first run: cold builds) | 191 | passed |
+| alone 2 | 125 | failed: wander-test `test_wander_in_the_twin[centre]`, `slow_zone_ahead_entries == 0` was 1 |
+| alone 3 | 125 | passed |
+| alone, re-run 1 | 126 | passed |
+| alone, re-run 2 | 124 | passed |
+| beside 1 | 126 | failed: pytest `test_console_cli.py::test_input_off_while_stopped_or_an_agent_holds_control` (a 30 s `waitUntil` in `take`) |
+| beside 2 | 130 | passed |
+| beside 3 | 138 | failed: pytest `test_history_labsessions.py::test_one_lab_server_endpoint_reaches_both_services_only_when_they_are_linked` ("No lab session service answers at tcp/127.0.0.1:22070") |
+| beside 4 | 125 | passed |
+
+Time: met. A warm gate alone is 124 to 126 s (under the 3 minute target), and beside a second gate it is 125 to 138 s: the second
+gate costs under 15 s. Answer: not yet the same every time. 3 of the 9 runs failed (1 alone, 2 beside), each in a different test, none
+reproduced in a re-run (every failed test passed in the next whole gate). The wander failure is on `centre`, not the
+`facing-wall-1m` case of the Next list, and has the same assertion (`slow_zone_ahead_entries`) the pose pairing was meant to
+steady. The two pytest failures are waits on a Qt widget and on a lab server endpoint in a network namespace that timed out at
+30 s while the machine had load 4 to 7.
+
 ## Which gates a push runs (tools/gate_plan.py)
 
 Before the gates, `common-rules`, `image-guard`, `generated` and the robots' builds always run. Then the plan:
