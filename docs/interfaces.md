@@ -307,6 +307,13 @@ interpreter, `{run_dir}` a per-run scratch directory, and `{port:<name>}` a free
 a process that serves more than the bus listens on (`0.0.0.0` when the launcher runs with `--listen-all`, so a console on
 another machine can connect; else `127.0.0.1`).
 
+`geometry` may place a time-of-flight range sensor that rides on the pan head beside a camera (the console draws its
+zones over that camera's video and on the map, docs/console.md "The range sensor's zones"): `tof_fov_deg` (its field,
+each way; 45 when absent), `tof_x_m` and `tof_y_m` (its face ahead of the pan axis and to the left of it; absent: at the
+lens), `tof_height_m` (above the floor; absent: the height of the camera in the mapper's keyframes), `tof_camera` (the
+camera it sits beside; absent: `mast`) and `mast_lens_x_m` (that camera's lens ahead of the pan axis; absent: 0). Any of
+these keys says the robot has the sensor. Its frames are in the run's record (§15).
+
 `launch.sim` lists the processes of the whole simulated robot, in the order they start (the rover's: the twin, `roverd
 --simulated`, and its mapper `roverslam`). A process may have, besides `name` and `cmd`: `bus` (`"listen"` for the one the
 others connect to; the default connects), `env` (more environment variables, expanded like `cmd`; a fixed one for the
@@ -1152,6 +1159,14 @@ stays under 32 KiB (`slam.MAX_MESSAGE_BYTES`): a batch is closed at its period o
 and every open batch is closed at a run's start and end. The rover publishes these always, not only during runs (an
 idle rover adds the same 24 KB/s), so the logger's pre-roll holds the seconds before a run. None of them is activity
 for the recorder except `rec/run`.
+
+**Time-of-flight frames in `rec/events`.** In the format `rover-events-1` a record is `int64 boot_ns`, `u16 kind`,
+`u16 0`, `u32 len`, then `len` bytes. A depth frame of the rover's range sensor is a record of kind 19 whose `boot_ns` is
+the end of the sensor's read and whose payload is (rover-bot `pi/slam/tof_record.hpp`): `u8 side` (4 or 8), 7 zero bytes,
+then for the `side * side` zones in row order `u16 range_mm[n]` (0: no target), `u16 sigma_mm[n]`, `u8 status[n]` (the
+sensor's own code) and `u8 valid[n]` (1: a range the sensor vouches for), little endian: 392 bytes for 8 x 8. Row 0 is
+the top row of the sensor's view and column 0 its left column, seen from behind the sensor. The console reads these
+records for its display (`robo/console/tof.py`); no other key carries the frames.
 
 **Messages** (as in the schema, comments shortened there and here):
 

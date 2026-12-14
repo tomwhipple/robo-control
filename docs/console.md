@@ -77,7 +77,8 @@ nothing to the robot.
   own command tick (mean and worst interval over the last 5 s; amber when a tick ran late, red when one
   took three periods). Right: the robot's
   cameras from `Info.cameras` (MJPEG), one large and one inset, stacked or single, with frame age and the
-  range overlaid. Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
+  range overlaid. Under the tables, for a robot with a time-of-flight range sensor, its status line (*The range
+  sensor's zones* below). Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
   one bar per actuator. **The biped** (`biped`): a front view (the robot's right on the left) of its joints
   grouped as the body from the description's actuator names (the neck on top, then right and left arm,
   right and left leg, hip to ankle), each a bar of its measured angle against its limits with the angle in
@@ -297,6 +298,42 @@ nothing to the robot.
   matching, offscreen paints at three sizes over a real frame of the lab floor).
 
   ![The overlay on the rover's video: the far rule stopping on a foot at 0.56 m](img/camera-view-overlay.png)
+- **The range sensor's zones** (robo-control#190, `robo/console/tof.py`). A robot with a time-of-flight range sensor on its
+  pan head (the rover's VL53L8CX, 8 x 8 zones beside the camera) is shown in three places, from the frames in its run's
+  record (`rec/events`, records of kind 19: docs/interfaces.md §15) and nothing else.
+  **Over the video** of the camera the sensor sits beside (the Current state tab's views and the Map tab's inset): every
+  zone as a four-cornered cell where it falls in the picture, filled and outlined in its range's colour (red at 0.2 m,
+  amber at 0.7 m, green at 1.5 m, blue from 3 m) and labelled with the range in metres (no labels in the small inset). A
+  zone the sensor gives no vouched-for range for is a dotted grey outline, with a cross when the sensor did give a
+  range it does not vouch for. A zone is placed by projecting the point at its range through a pinhole camera: the
+  camera's model is the newest keyframe's (`CameraModel`), else the description's `mast_fov_deg`, else 54 degrees; the
+  sensor's offset from the lens is the description's (§3 `tof_*`), so a near zone is drawn a little to the side of where a
+  far one in the same direction is (20.8 mm to the left is 45 px at 0.3 m and 3 px at 4 m); a zone without a range is
+  drawn where its direction falls at 4 m. The sensor and the camera turn together, so the pan does not enter. Lens
+  distortion and any tilt between the two are not applied. The zones are the newest frame's, not matched to the
+  picture's exposure: they are drawn while that frame is younger than 0.6 s here, and not at all after.
+  **In the status line** under the Current state tab's tables, *TIME OF FLIGHT*: the frame's size, the rate the robot
+  takes frames at (on its own clock, over 2 s), the nearest vouched-for range, how many zones have one, and how many
+  have no target or a status the sensor does not vouch for ("8x8 · 15.0 Hz · nearest 0.42 m · 60 of 64 zones valid · 3
+  no target, 1 not vouched for"); amber when no zone has a range; red "STALE: the last frame came 3.6 s ago" when the
+  frames stop; "no frames heard" for a robot whose description has the sensor and that sends none. Its tooltip says what
+  the zones are placed with and what was assumed. The line is absent for a robot without the sensor.
+  **On the map**, a ray a column from the sensor (at the robot's pose, the pan, and the mount) to what that column sees:
+  the nearest return above the floor ends the ray in a dot of its range's colour, a return from below the floor's level
+  (a step down) in a magenta ring, and a column that sees only floor is a faint green line as far as the floor was seen;
+  two dotted lines mark the field's edges, and the legend names the nearest thing standing. A return is above, at or
+  below the floor by its height, from the sensor's height (the description's `tof_height_m`, else the keyframe camera's)
+  with a tolerance of 3 cm or 6 % of its distance; with no height known only the level and rising zones are placed.
+  This is the console's reading of one frame for a person to look at, not the mapper's classification, which is what the
+  occupancy layer shows. **Toggle.** *Range zones* (beside *Rover's view* on the Current state tab and in the Map tab's
+  View panel; one switch for the videos and the map; on by default; shown once the description has the sensor or a
+  frame is heard) is remembered in the console's settings (`tof_overlay`). Tests: `tests/test_tof.py` (the record's bytes,
+  staleness and rate, the projection and the map's rays, offscreen paints of the three places with made-up frames;
+  `ROBO_TOF_SHOTS=docs/img` rewrites the two pictures here).
+
+  ![The zones over a flat grey picture: a wall at 2.1 m, a box at 0.42 m, the floor below](img/tof-zones-over-video.png)
+
+  ![The same frame on the map, the head panned 30 degrees left](img/tof-fan-on-map.png)
 - **Command line.** Shown, before History, while the robot's Info offers a command line (`limits` `cli`, the
   biped's `bipedd`; docs/interfaces.md §12; never for the rover): the robot's own lines (`cli/out`) scroll in a
   monospace transcript of the newest 2000 lines, whoever holds control, with each relayed line as `> line`. A line

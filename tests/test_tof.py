@@ -341,18 +341,28 @@ def _px(img, x, y):
     return c.red(), c.green(), c.blue()
 
 
-def scene() -> tof.TofFrame:
-    """A wall 2 m away, a box at 0.4 m in the lower left, no target in the top right corner, a zone not vouched for."""
-    zones = {(r, c): 400 for r in (4, 5, 6) for c in (0, 1, 2)}
-    zones.update({(0, 7): 0, (0, 6): 0})
-    return frame(zones=zones, status={(1, 5): 13})
+def scene(boot_ns=1_000_000_000) -> tof.TofFrame:
+    """A wall 2.1 m away above the open floor, a box at 0.42 m in the lower left, no target in the top right corner, and
+    one zone the sensor does not vouch for."""
+    zones = open_floor()
+    zones.update({(r, c): 2100 + 15 * c for r in range(5) for c in range(8)})
+    zones.update({(r, c): 420 for r in (3, 4, 5, 6) for c in (0, 1, 2)})
+    zones.update({(0, 7): 0, (0, 6): 0, (1, 7): 0})
+    return frame(boot_ns, zones=zones, status={(1, 5): 13})
+
+
+def _save(image, name: str) -> None:
+    """ROBO_TOF_SHOTS=docs/img keeps the pictures the documents show."""
+    shots = os.environ.get("ROBO_TOF_SHOTS")
+    if shots:
+        os.makedirs(shots, exist_ok=True)
+        image.save(os.path.join(shots, name))
 
 
 def test_zones_are_drawn_over_the_sensors_camera_and_scale_with_the_widget(qtbot, tmp_path):
     clock = Clock()
     state = tof.TofState(GEOM, True, clock)
     state.add_events(events(scene()))
-    shots = os.environ.get("ROBO_TOF_SHOTS")
     for w, h in ((W, H), (W // 2, H // 2), (1000, 750)):
         shot = _view(qtbot, state, w, h).grab().toImage()
         plain = _view(qtbot, tof.TofState(GEOM, True, clock), w, h).grab().toImage()
@@ -369,9 +379,8 @@ def test_zones_are_drawn_over_the_sensors_camera_and_scale_with_the_widget(qtbot
         gone = tof.zone_quad(lens, m, scene(), 0, 7)            # no target: only an outline, the middle is the picture's
         gu, gv = sum(q[0] for q in gone) / 4 * w, max(4.0, (gone[2][1] - 0.03) * h)
         assert _px(shot, gu, gv) == _px(plain, gu, gv), f"a zone with no target was filled at {w}x{h}"
-        if shots and (w, h) == (W, H):
-            os.makedirs(shots, exist_ok=True)
-            shot.save(os.path.join(shots, "tof-zones-over-video.png"))
+        if (w, h) == (W, H):
+            _save(shot, "tof-zones-over-video.png")
 
 
 def test_switch_off_stale_and_another_camera_draw_nothing(qtbot):
@@ -448,6 +457,10 @@ def test_the_map_draws_the_fan_from_the_pose_and_the_switch_hides_it(qtbot):
     after = t.canvas.grab().toImage()
     end = t.canvas.to_screen(fan.rays[4].x, fan.rays[4].y)
     assert isinstance(end, QPointF) and _px(after, end.x(), end.y()) != _px(before, end.x(), end.y())
+    t.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D(x_m=1.0, y_m=0.5, yaw_rad=math.pi), state=pb.POSE_TRACKING))
+    st.add_events(events(scene(2_000_000_000)))                 # the documents' picture: the rover facing up the screen
+    assert t.canvas.tof_fan.yaw == pytest.approx(math.pi + math.radians(30))
+    _save(t.canvas.grab().toImage(), "tof-fan-on-map.png")
     t.tof_box.setChecked(False)
     assert not st.enabled and t.canvas.tof_fan is None
     assert not any(words.startswith("range sensor") for _, words in t.canvas.legend_rows())
