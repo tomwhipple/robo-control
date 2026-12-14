@@ -2,39 +2,87 @@
 calibrated consolidation rule: the numbers of 2026-12-11 are a floor (docs/2026-12-11-object-consolidation.md). A change
 that merges more different things, or fewer of the same thing, or leaves more objects, fails here; a better scorer
 lowers these numbers and the floor is moved down with it, in the same commit."""
+import platform
+
 import pytest
 
 from robo.labeller import fixture, merge, pairscore, purity
+
+MAPS = ["map-20261209-204438", "map-20261209-233059", "map-20261210-001119", "map-20261211-163337"]
+
+# The floors are stated per CPU architecture (robo-control#191). The replay is deterministic on one machine, but its
+# numbers are not the same on every machine: OpenCV's SIFT and its BGR-to-HSV conversion are floating-point code built
+# with other vector instructions on x86-64 (SSE/AVX, IPP) than on arm64 (NEON, KleidiCV), and they return other
+# keypoints, descriptors and colours for the same decoded pixels (same opencv-python-headless 5.1.0.95, same numpy, same
+# crops: of the fixture's 5125 crops every one decodes and turns grey to the same bytes on both, 5097 get other
+# keypoints, 3594 other descriptors, 4362 another HSV picture; turning OpenCV's optimised paths off does not make them
+# agree). A pair whose inlier count or colour distance lies at a threshold then falls on the other side, and a map's
+# counts move by one. Each table below is what the replay of 72b8265 measures on that architecture: "x86_64" on the lab
+# server (Linux), "arm64" on the Mac (macOS, measured twice). On an architecture nobody has measured the floor tests
+# skip and say so.
+MACHINE = platform.machine()
 
 # map -> (missed same-thing pairs, merged different-thing pairs, objects published) of the calibrated rule at MERGE_P
 # (with the same-keyframe veto of 2026-12-11, robo-control#99: it merges fewer things that are two: the objects are a few
 # more than before, and one more of the hand-checked pairs is missed on the held-out map)
 CALIBRATED = {
-    "map-20261209-204438": (7, 0, 79),
-    "map-20261209-233059": (5, 0, 89),
-    "map-20261210-001119": (8, 1, 84),
-    "map-20261211-163337": (16, 0, 105),
+    "x86_64": {
+        "map-20261209-204438": (7, 0, 79),
+        "map-20261209-233059": (5, 0, 89),
+        "map-20261210-001119": (8, 1, 84),
+        "map-20261211-163337": (16, 0, 105),
+    },
+    "arm64": {
+        "map-20261209-204438": (7, 0, 79),
+        "map-20261209-233059": (6, 0, 89),
+        "map-20261210-001119": (8, 0, 85),
+        "map-20261211-163337": (16, 0, 105),
+    },
 }
 # map -> (purity, completeness of the objects, objects that hold two things a hand check separates), measured by
-# purity.measure on the same replay (docs/labeller.md, "Object purity"). The replay is deterministic (three runs gave
-# identical numbers), so the margin is not for noise but for a library or platform that orders a tie differently
+# purity.measure on the same replay (docs/labeller.md, "Object purity"). The replay is deterministic on one machine
+# (repeated runs give identical numbers), so the margin is not for noise but for a library that orders a tie differently
 # or a scorer that is later improved; it is MARGIN below the measured values, chosen as about the weight of two sightings
 # moving between objects on the smallest map (map-20261211-163337: 148 pairs of sightings checked as same or different:
 # 2 / 148 = 0.014, doubled and rounded up): not tuned to pass.
 MARGIN = 0.03
 PURITY = {
-    "map-20261209-204438": (0.844, 0.338, 1),
-    "map-20261209-233059": (0.788, 0.231, 3),
-    "map-20261210-001119": (0.920, 0.496, 3),
-    "map-20261211-163337": (0.920, 0.116, 2),
+    "x86_64": {
+        "map-20261209-204438": (0.844, 0.338, 1),
+        "map-20261209-233059": (0.788, 0.231, 3),
+        "map-20261210-001119": (0.920, 0.496, 3),
+        "map-20261211-163337": (0.920, 0.116, 2),
+    },
+    "arm64": {
+        "map-20261209-204438": (0.837, 0.338, 1),
+        "map-20261209-233059": (0.864, 0.204, 3),
+        "map-20261210-001119": (0.922, 0.496, 2),
+        "map-20261211-163337": (0.920, 0.116, 2),
+    },
 }
 # and of the rule before 2026-12-11 (what the replay's 'before' column is)
 LEGACY = {
-    "map-20261209-204438": (10, 0, 86),
-    "map-20261209-233059": (9, 0, 94),
-    "map-20261210-001119": (14, 0, 105),
-    "map-20261211-163337": (17, 0, 109),
+    "x86_64": {
+        "map-20261209-204438": (10, 0, 86),
+        "map-20261209-233059": (9, 0, 94),
+        "map-20261210-001119": (14, 0, 105),
+        "map-20261211-163337": (17, 0, 109),
+    },
+    "arm64": {
+        "map-20261209-204438": (9, 0, 85),
+        "map-20261209-233059": (9, 0, 94),
+        "map-20261210-001119": (14, 0, 104),
+        "map-20261211-163337": (17, 0, 109),
+    },
 }
+
+
+def floor(table: dict, name: str) -> tuple:
+    """The map's measured numbers on this machine's architecture."""
+    if MACHINE not in table:
+        pytest.skip(f"no consolidation floors measured on {MACHINE} (measured: {', '.join(sorted(table))}); "
+                    "OpenCV's features differ by architecture (robo-control#191)")
+    return table[MACHINE][name]
 
 
 # Loading a map decodes its crops, and a replay runs every keyframe through the rule: seconds of CPU each, and
@@ -73,7 +121,7 @@ def measure(fm: fixture.FixtureMap, st) -> purity.Measure:
 
 def test_the_fixture_is_whole():
     ms = [loaded(n) for n in fixture.names()]
-    assert [m.name for m in ms] == sorted(CALIBRATED)
+    assert [m.name for m in ms] == MAPS
     assert sum(1 for m in ms for p in m.pairs if p.verdict == "S") == 57
     assert sum(1 for m in ms for p in m.pairs if p.verdict == "D") == 83
     assert any(p.verdict == "U" for m in ms for p in m.pairs)
@@ -84,22 +132,22 @@ def test_the_fixture_is_whole():
 
 
 @pytest.fixture(scope="module", params=[pytest.param(n, marks=pytest.mark.xdist_group(f"consolidation-{n}"))
-                                        for n in sorted(CALIBRATED)])
+                                        for n in MAPS])
 def fm(request):
     return loaded(request.param)
 
 
 def test_calibrated_rule_is_not_worse_than_the_floor(fm):
+    missed, false, objects = floor(CALIBRATED, fm.name)
     s = summary(fm, "calibrated")
-    missed, false, objects = CALIBRATED[fm.name]
     assert s["false_merges"] <= false, s
     assert s["missed"] <= missed, s
     assert s["objects"] <= objects, s
 
 
 def test_the_objects_are_as_pure_and_as_complete_as_measured(fm):
+    pur, comp, impure = floor(PURITY, fm.name)
     m = measure(fm, store(fm, "calibrated"))
-    pur, comp, impure = PURITY[fm.name]
     assert m.purity >= pur - MARGIN, m.row()
     assert m.completeness >= comp - MARGIN, m.row()
     assert m.impure <= impure, m.row()
@@ -126,8 +174,8 @@ def test_the_split_alone_repairs_the_objects_the_veto_would_have_prevented():
 
 
 def test_the_legacy_rule_is_the_baseline(fm):
+    missed, false, objects = floor(LEGACY, fm.name)
     s = summary(fm, "legacy")
-    missed, false, objects = LEGACY[fm.name]
     assert (s["missed"], s["false_merges"]) == (missed, false), s
     assert abs(s["objects"] - objects) <= 2, s
 

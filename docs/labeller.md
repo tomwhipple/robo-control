@@ -212,7 +212,9 @@ each other (that they are one thing is the earlier replay's doing, not a hand ch
 sides: **purity** = of the checked pairs that ended in one object, the share that are the same thing; **completeness** = of
 the pairs of sightings of one thing, the share that ended in one object; and the objects holding hand-checked sightings
 against the number of things. `fixture.summarise` still counts the hand-checked *pairs* (missed, merged) as before; both are
-shown. The replay is deterministic (three runs, identical numbers).
+shown. The replay is deterministic on one machine (repeated runs, identical numbers). Its numbers are those of the
+machine's CPU architecture: OpenCV's SIFT and colour conversion return other values on arm64 than on x86-64 for the same
+pixels, and a map's counts move by one where a pair lies at a threshold. The table is the lab server's (x86-64).
 
 | map | purity before / now | completeness before / now | objects holding checked sightings, before / now (things) | objects holding two different things, before / now | hand-checked pairs missed, before / now | hand-checked pairs merged although two, before / now |
 |---|---|---|---|---|---|---|
@@ -228,7 +230,8 @@ sightings of one thing that the veto keeps apart are pairs the hand checks call 
 twice: one object, one box per keyframe, is the invariant the incremental rule has always kept, and the veto makes
 consolidation keep it. Objects are small in number against the pairs
 (a few big objects carry most of the weight of the pairs, so a map's numbers move by tenths when one of them is mixed or
-cut). `tests/test_consolidation_replay.py` holds each map's numbers as a floor with a margin of 0.03.
+cut). `tests/test_consolidation_replay.py` holds each map's numbers as a floor with a margin of 0.03, one table per
+architecture measured (x86-64, arm64).
 
 **Which step makes the impure objects** (an analysis replay of the four maps that logs each merge, not part of the tree): of the 11 events that first
 put two hand-separated things into one object, 10 were a sighting joining an object at the incremental step (7 by ray, 3 by

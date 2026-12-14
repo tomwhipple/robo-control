@@ -438,11 +438,14 @@ def test_load_at_home_says_so_and_the_map_is_verified(mapper):
     assert _answered(c, c.control.save_map("kitchen")).reply_accepted
     cmd = c.control.load_map(" kitchen ", at_home=True)
     assert cmd.kind == pb.MAP_COMMAND_LOAD_MAP and cmd.name == "kitchen" and cmd.at_home
-    assert not c.control.load_map("kitchen").at_home                                  # a plain load carries no such word
     loaded = _answered(c, cmd)
     assert loaded.reply_accepted and "home marker" in loaded.reply_text and not loaded.map_unverified
     assert not m.map_unverified
-    plain = _answered(c, c.control.load_map("kitchen"))
+    # the plain load is sent only now: sent before, the mapper may have applied it (and set map_unverified) by the time
+    # the line above reads the mapper's state (robo-control#191)
+    plain_cmd = c.control.load_map("kitchen")
+    assert not plain_cmd.at_home                                                      # a plain load carries no such word
+    plain = _answered(c, plain_cmd)
     assert plain.reply_accepted and plain.map_unverified and "unverified" in plain.reply_text
 
 
@@ -568,7 +571,10 @@ def test_go_home_drives_in_phases_and_parks_with_what_it_saw(mapper):
     assert end.end_reason == pb.END_DONE and end.home_phase == "parked" and end.home_seen
     assert 0 < end.home_park_error_m < 0.1 and "parked" in end.end_text
     assert "parked at home, marker seen" in c.control.status_line()
-    assert c.poses[-1].map_pose.x_m == pytest.approx(0, abs=0.01)
+    # The mapper sets the parked pose as it ends the run and publishes it on its next pose tick: ENDED can be heard
+    # before that pose (robo-control#191), so the pose is waited for, not read as of the status.
+    c.wait(lambda: abs(c.poses[-1].map_pose.x_m) <= 0.01 and abs(c.poses[-1].map_pose.y_m) <= 0.01
+           and abs(c.poses[-1].map_pose.yaw_rad) <= 0.01, what="the pose is the parked one, on the marker")
     c.wait(lambda: c.person.control_state.holder_id == "", what="control is released")
 
 
