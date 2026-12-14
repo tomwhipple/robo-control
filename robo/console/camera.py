@@ -166,6 +166,8 @@ class CameraView(QWidget):
         self.source: CameraView | None = None
         # What the robot believes it sees, drawn over this video (camera_overlay.py); None: nothing to draw
         self.overlay_state = None
+        # The range sensor's zones, drawn over this video (tof.TofState); None: nothing to draw
+        self.tof_state = None
         self.exposure_t: float | None = None      # the shown frame's exposure start (UTC s), when the stream says
         self._next_exposure = 0.0
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -253,6 +255,7 @@ class CameraView(QWidget):
             box = QRectF(r.x() + (r.width() - iw * s) / 2, y, iw * s, ih * s)
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self.compact)
             p.drawImage(box, self.image)
+            self._paint_tof(p, box)
             self._paint_rover_view(p, box)
         else:
             f.setPixelSize(13)
@@ -276,6 +279,18 @@ class CameraView(QWidget):
             p.setFont(f)
             h = p.fontMetrics().height() + 6
             self._tag(p, box.x() + 8, box.bottom() - 8 - h, self.overlay, self.overlay_colour, left=True)
+
+    def _paint_tof(self, p: QPainter, box: QRectF) -> None:
+        """The range sensor's zones (tof.py): only over the camera it sits beside, only when switched on, and only a
+        frame young enough. It is the newest frame, not one matched to this picture: both ride the head, so a pan does
+        not misplace the zones."""
+        state = self.tof_state
+        if state is None or not state.applies_to(self.name):
+            return
+        frame = state.store.fresh()
+        if frame is not None and box.height() > 0:
+            from robo.console import tof
+            tof.paint_zones(p, box, frame, state.mount(), state.lens(box.width() / box.height()), self.compact)
 
     def _paint_rover_view(self, p: QPainter, box: QRectF) -> None:
         """What the robot believes it sees, over the frame it describes (camera_overlay.py): only over this camera, only when

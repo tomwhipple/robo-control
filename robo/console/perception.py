@@ -94,6 +94,16 @@ class PerceptionPane(QWidget):
                                     "the distances it estimates and the line it will stop at")
         self.overlay_box.toggled.connect(self._overlay_toggled)
         head.addWidget(self.overlay_box)
+        # The range sensor's zones over the same video (tof.py); the box is there once the robot is known to have the sensor
+        self.tof_state = None
+        self.tof_box = QCheckBox("Range zones")
+        self.tof_box.setChecked(True)
+        self.tof_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tof_box.setToolTip("draw the time-of-flight sensor's zones over the video and on the map: each where it falls in "
+                                "the picture, coloured and labelled by its range; grey where the sensor has no range")
+        self.tof_box.toggled.connect(self._tof_toggled)
+        self.tof_box.hide()
+        head.addWidget(self.tof_box)
         head.addWidget(QLabel("Main"))
         self.main_combo = QComboBox()
         self.main_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -131,6 +141,33 @@ class PerceptionPane(QWidget):
         for view in self.views.values():
             view.overlay_state = state
 
+    def set_tof_state(self, state) -> None:
+        """Share `state` (tof.TofState) with every view here; the box follows it and sets it."""
+        self.tof_state = state
+        self.tof_box.blockSignals(True)
+        self.tof_box.setChecked(state.enabled)
+        self.tof_box.blockSignals(False)
+        self.tof_box.setVisible(state.present())
+        state.on_change(self._tof_changed)
+        state.on_frames(self._tof_frames)
+        for view in self.views.values():
+            view.tof_state = state
+
+    def _tof_toggled(self, on: bool) -> None:
+        if self.tof_state is not None:
+            self.tof_state.set_enabled(on)
+
+    def _tof_changed(self, on: bool) -> None:
+        self.tof_box.blockSignals(True)
+        self.tof_box.setChecked(on)
+        self.tof_box.blockSignals(False)
+        for view in self.views.values():
+            view.update()
+
+    def _tof_frames(self) -> None:
+        if self.tof_box.isHidden():
+            self.tof_box.show()
+
     def _overlay_toggled(self, on: bool) -> None:
         if self.overlay_state is not None:
             self.overlay_state.set_enabled(on)
@@ -151,6 +188,7 @@ class PerceptionPane(QWidget):
             if view is None:
                 view = self.views[name] = CameraView(name, self.stage)
                 view.overlay_state = self.overlay_state
+                view.tof_state = self.tof_state
             view.set_url(url)
         names = sorted(cameras, key=lambda n: (n != "mast", n))
         current = self.main_combo.currentText()

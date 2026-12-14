@@ -543,14 +543,21 @@ class MapModel:
         return "\n".join(lines)
 
     # -- the camera's view ------------------------------------------------------------------------------
+    def camera_model(self) -> pb.CameraModel | None:
+        """The newest Keyframe's CameraModel that says its focal length (the mapper's own calibration), or None."""
+        for kid in sorted(self.keyframes, reverse=True):
+            cam = self.keyframes[kid].camera
+            if cam.fx > 0 and cam.width > 0:
+                return cam
+        return None
+
     def camera_fov(self, geometry: dict) -> tuple[float, str]:
         """The camera's horizontal field of view in degrees and where it came from: the newest Keyframe's CameraModel
         (the mapper's own calibration: 2 atan(width / 2 fx)), else the description's `mast_fov_deg`, else the default
         of 54 degrees for this rover's camera (DEFAULT_CAMERA_FOV_DEG)."""
-        for kid in sorted(self.keyframes, reverse=True):
-            cam = self.keyframes[kid].camera
-            if cam.fx > 0 and cam.width > 0:
-                return math.degrees(2 * math.atan(cam.width / (2 * cam.fx))), "the keyframe's camera model"
+        cam = self.camera_model()
+        if cam is not None:
+            return math.degrees(2 * math.atan(cam.width / (2 * cam.fx))), "the keyframe's camera model"
         if float(geometry.get("mast_fov_deg") or 0) > 0:
             return float(geometry["mast_fov_deg"]), "the description's mast_fov_deg"
         return DEFAULT_CAMERA_FOV_DEG, f"the default for this rover's camera ({DEFAULT_CAMERA_FOV_DEG:g} degrees)"

@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
 from robo import cli_relay
-from robo.console import camera_overlay, camera_why, cameras, theme
+from robo.console import camera_overlay, camera_why, cameras, theme, tof
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import DEFAULT_LABELS, PadBackend, PadMapping, PadReader, button_labels, open_backend
 from robo.console.inputs import ChannelRoles, InputMixer, KeyboardState
@@ -229,6 +229,13 @@ class ConsoleWindow(QMainWindow):
         self.state_tab.perception.set_overlay_state(self.rover_view)
         self.map_tab.set_overlay_state(self.rover_view)
         self.bridge.map_camera_view.connect(self.rover_view.add)
+        # The range sensor's zones (tof.py): over the same video, in the Current state tab's line, on the map; one switch
+        self.tof_state = tof.TofState(description.geometry, bool(self.settings.get("tof_overlay", True)))
+        self.tof_state.camera_model = self.map_tab.model.camera_model
+        self.tof_state.on_change(lambda on: self.settings.set("tof_overlay", on))
+        self.state_tab.perception.set_tof_state(self.tof_state)
+        self.map_tab.set_tof_state(self.tof_state)
+        self.bridge.rec_events.connect(self.tof_state.add_events)
         self.map_tab.command_requested.connect(self.bridge.send_map_command)
         self.bridge.director_state.connect(self.map_tab.show_director)
         self.bridge.map_candidates.connect(self.map_tab.show_candidates)
@@ -672,6 +679,7 @@ class ConsoleWindow(QMainWindow):
             self.state_tab.schematic.show_state(None)
         self.bar.set_link(st_age)
         self.state_tab.show_tick(self.tick_stats.summary(now), 1000.0 / INTENT_HZ)
+        self.state_tab.show_tof(self.tof_state.store.status(), self.tof_state.present(), self.tof_state.basis())
         lo, hi = float(self.d.power.get("min_v", 0)), float(self.d.power.get("max_v", 0))
         self.bar.set_pack(st.pack_v if st and fresh else None, lo, hi, self.d.power.get("nominal_v"))
         self.bar.set_flags(list(st.flags) if st and fresh else [])

@@ -39,6 +39,7 @@ class BusBridge(QObject):
     map_candidates = pyqtSignal(object)      # the frontiers the mapper offers before a choice (the Map tab draws them)
     map_choice = pyqtSignal(object)          # the director's answer to one
     map_camera_view = pyqtSignal(object)
+    rec_events = pyqtSignal(object)          # the run's record: the time-of-flight frames are in it (tof.py)
     object_edit_ack = pyqtSignal(object)     # the labeller's answer to an ObjectEdit (any console's: the tab matches its own)
     object_edit_log = pyqtSignal(object)     # the labeller's list of the edits of this map
     lab_pose = pyqtSignal(object)
@@ -65,6 +66,7 @@ class BusBridge(QObject):
         bus.subscribe(busmod.map_candidates_key(robot_id), self._forward(self.map_candidates))
         bus.subscribe(busmod.map_choice_key(robot_id), self._forward(self.map_choice))
         bus.subscribe(busmod.map_camera_view_key(robot_id), self._forward(self.map_camera_view))
+        bus.subscribe(busmod.rec_events_key(robot_id), self._forward(self.rec_events))
         bus.subscribe(busmod.lab_pose_key(robot_id), self._forward(self.lab_pose))
         bus.subscribe(busmod.map_object_edit_ack_key(robot_id), self._forward(self.object_edit_ack))
         bus.subscribe(busmod.robot_key(robot_id, "map/object_edits"), self._forward(self.object_edit_log))

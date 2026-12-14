@@ -24,7 +24,7 @@ import robo_v1_pb2 as pb
 from robo import directorcontrol, mapcontrol
 from robo.director import questions
 from robo.frontiers import Frontier, FrontierBoard
-from robo.console import camera_why, theme
+from robo.console import camera_why, theme, tof
 from robo.console.camera import CameraView
 from robo.console.keyframe_images import KeyframeImages, mirror_address
 from robo.console.objectedits import EditClient, EditsPanel, SeparateDialog
@@ -47,6 +47,7 @@ SELECTION_COLOUR = "#38bdf8"      # the objects of the selection (Ctrl+click, Sh
 LAB_COLOUR = theme.HOME
 EXPLORE_BOX_COLOUR = "#38bdf8"
 WEDGE_COLOUR = "#a3e635"       # the camera's field of view
+TOF_DROP_COLOUR = "#e879f9"    # a range sensor's return from below the floor's level
 FRAME_H = 150                  # the selected frame's picture in the side panel (pixels high)
 COMPASS_W = 48                # the compass mark's width: the inset keeps clear of it
 OFF_LIMITS_COLOUR = "#%02x%02x%02x" % OFF_LIMITS_RGB
@@ -480,6 +481,7 @@ class MapCanvas(QWidget):
         self.follow = False
         self.cone = None
         self.wedge: Wedge | None = None        # the camera's field of view
+        self.tof_fan: tof.Fan | None = None    # what the range sensor's newest frame sees
         self.selected_station = 0
         self.selected = 0                      # the object last clicked (its picture and text are shown)
         self.selection: set[int] = set()       # every selected object: Ctrl+click adds or removes, Shift+drag a rubber band
@@ -1008,6 +1010,8 @@ class MapCanvas(QWidget):
             self._wedge(p, self.wedge)
         if self.cone is not None:
             self._cone(p, self.cone)
+        if self.tof_fan is not None:
+            self._tof(p, self.tof_fan)
         ell = m.uncertainty()
         r = max(self.body_radius_m * self.scale, 9.0)
         lost = "LOST" in m.pose.flags or m.pose.state == pb.POSE_LOST
@@ -1051,6 +1055,34 @@ class MapCanvas(QWidget):
         p.setBrush(fade)
         p.setPen(QPen(theme.qc(WEDGE_COLOUR, 210), 1.5))
         p.drawPath(path)
+
+    def _tof(self, p: QPainter, fan: tof.Fan) -> None:
+        """The range sensor's newest frame: the field's two edges, and a ray a column from the sensor to what it sees
+        there. A return that stands above the floor ends its ray in a dot of its range's colour; one below the floor's
+        level in a ring; a column that sees only floor is a faint line as far as the floor was seen."""
+        o = self.to_screen(fan.x, fan.y)
+        reach = max([r.dist_m for r in fan.rays] + [0.5])
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(theme.qc(tof.INVALID_COLOUR, 130), 1, Qt.PenStyle.DotLine))
+        for side in (-1, 1):
+            a = fan.yaw + side * fan.half_angle
+            p.drawLine(o, self.to_screen(fan.x + math.cos(a) * reach, fan.y + math.sin(a) * reach))
+        for r in fan.rays:
+            if r.kind == tof.NOTHING:
+                continue
+            end = self.to_screen(r.x, r.y)
+            if r.kind == tof.FLOOR:
+                p.setPen(QPen(theme.qc(theme.OK, 90), 1))
+                p.drawLine(o, end)
+                continue
+            colour = TOF_DROP_COLOUR if r.kind == tof.DROP else tof.range_colour(r.dist_m * 1000)
+            p.setPen(QPen(theme.qc(colour, 150), 1.2))
+            p.drawLine(o, end)
+            p.setPen(QPen(theme.qc(colour), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush if r.kind == tof.DROP else theme.qc(colour))
+            p.drawEllipse(end, 3.5, 3.5)
+        p.restore()
 
     def _cone(self, p: QPainter, cone) -> None:
         o = self.to_screen(cone.x, cone.y)
@@ -1365,6 +1397,12 @@ class MapCanvas(QWidget):
             rows.append((WEDGE_COLOUR, f"camera view, {self.wedge.fov_deg:.0f} deg, {self.wedge.reach_m:g} m"))
         if self.cone is not None:
             rows.append((theme.COMMANDED, "sonar cone"))
+        if self.tof_fan is not None:
+            near = self.tof_fan.nearest_standing_m()
+            rows.append((tof.range_colour(1000 * near if near is not None else 1e9),
+                         "range sensor" + (f", nearest {near:.2f} m" if near is not None else ", nothing standing")))
+            if any(r.kind == tof.DROP for r in self.tof_fan.rays):
+                rows.append((TOF_DROP_COLOUR, "range sensor: below the floor"))
         rows += [(PATH_COLOUR, "path driven"), (PATH_COLOUR, "station")]
         if any(s.hand for s in self.model.trail):
             rows.append((PATH_COLOUR, "path driven by hand (dashed)"))
@@ -1819,6 +1857,14 @@ class MapTab(QWidget):
         self.overlay_box.toggled.connect(self._overlay_toggled)
         cl.addWidget(self.overlay_box)
         vv.addLayout(cl)
+        self.tof_box = QCheckBox("Range zones")          # the same switch as the Current state tab's (tof.py)
+        self.tof_box.setChecked(True)
+        self.tof_box.setToolTip("draw what the time-of-flight sensor sees: a ray a column on the map, from the sensor to the "
+                                "nearest thing standing there, and its zones over the camera inset")
+        self.tof_state = None
+        self.tof_box.toggled.connect(self._tof_toggled)
+        self.tof_box.hide()
+        vv.addWidget(self.tof_box)
         wl = QHBoxLayout()
         self.view_box = QCheckBox("Field of view")
         self.view_box.setChecked(self._wedge_shown)
@@ -2244,6 +2290,35 @@ class MapTab(QWidget):
         self._apply_inset()
         if self._update_cone():
             self.canvas.update()
+
+    def set_tof_state(self, state) -> None:
+        """Share the range sensor's switch and store (tof.TofState) with the inset and the map."""
+        self.tof_state = state
+        self.canvas.inset.tof_state = state
+        self.tof_box.blockSignals(True)
+        self.tof_box.setChecked(state.enabled)
+        self.tof_box.blockSignals(False)
+        self.tof_box.setVisible(state.present())
+
+        def changed(on: bool) -> None:
+            self.tof_box.blockSignals(True)
+            self.tof_box.setChecked(on)
+            self.tof_box.blockSignals(False)
+            self._update_cone()
+            self.canvas.inset.update()
+            self.canvas.update()
+
+        def frames() -> None:
+            if self.tof_box.isHidden():
+                self.tof_box.show()
+            if self.canvas.isVisible() and self._update_cone():
+                self.canvas.update()
+        state.on_change(changed)
+        state.on_frames(frames)
+
+    def _tof_toggled(self, on: bool) -> None:
+        if self.tof_state is not None:
+            self.tof_state.set_enabled(on)
 
     def set_overlay_state(self, state) -> None:
         """Share the rover's-view switch and store (camera_overlay.OverlayState) with the inset."""
@@ -2758,6 +2833,14 @@ class MapTab(QWidget):
         if wedge != self.canvas.wedge:
             changed = True
             self.canvas.wedge = wedge
+        fan = None
+        if self.tof_state is not None and self.model.pose is not None:
+            mp = self.model.pose.map_pose
+            fan = self.tof_state.fan(mp.x_m, mp.y_m, mp.yaw_rad,
+                                     MapModel.pan_rad(g, self._state, self.d.actuator("pan") is not None))
+        if fan != self.canvas.tof_fan:
+            changed = True
+            self.canvas.tof_fan = fan
         return changed
 
     def _wedge_changed(self, *_args) -> None:

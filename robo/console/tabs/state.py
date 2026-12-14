@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QLabel
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
-from robo.console import schematic, theme
+from robo.console import schematic, theme, tof
 from robo.console.perception import PerceptionPane
 from robo.controller import RobotDescription
 
@@ -113,6 +113,21 @@ class StateTab(QWidget):
         tables.addWidget(self.actuators, 3, Qt.AlignmentFlag.AlignTop)
         tables.addWidget(self.sensors, 2, Qt.AlignmentFlag.AlignTop)
         ll.addLayout(tables)
+        # The time-of-flight range sensor in one line (tof.status_line); shown once the robot is known to have the sensor
+        self.tof_row = QWidget()
+        tl = QHBoxLayout(self.tof_row)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(10)
+        caption = QLabel("TIME OF FLIGHT")
+        caption.setObjectName("caption")
+        self.tof_text = QLabel(DASH)
+        self.tof_tip = ("the range sensor on the pan head: its frame size, the rate the robot takes frames at, the nearest "
+                        "range the sensor vouches for, and how many zones have one")
+        self.tof_text.setToolTip(self.tof_tip)
+        tl.addWidget(caption)
+        tl.addWidget(self.tof_text, 1)
+        self.tof_row.hide()
+        ll.addWidget(self.tof_row)
 
         self.perception = PerceptionPane(layout_mode=layout_mode)
         split.addWidget(left)
@@ -132,6 +147,22 @@ class StateTab(QWidget):
         _set(self.sensors, self.extra_rows["console tick"], 1, f"{tick.mean_ms:.1f}",
              theme.WARN if abs(tick.mean_ms - nominal_ms) > 0.2 * nominal_ms else theme.TEXT)
         _set(self.sensors, self.extra_rows["console tick, worst"], 1, f"{tick.worst_ms:.0f}", colour)
+
+    def show_tof(self, status: tof.TofStatus, present: bool, basis: str = "") -> None:
+        """The range sensor's line: hidden for a robot that has none. `basis`: what its zones are placed with."""
+        self.tof_row.setVisible(present)
+        if not present:
+            return
+        tip = self.tof_tip + ("\n" + basis if basis else "")
+        if tip != self.tof_text.toolTip():
+            self.tof_text.setToolTip(tip)
+        text, how = tof.status_line(status)
+        colour = {"ok": theme.TEXT, "warn": theme.WARN, "bad": theme.BAD, "muted": theme.MUTED}[how]
+        if text != self.tof_text.text():
+            self.tof_text.setText(text)
+        if self.tof_text.property("how") != how:
+            self.tof_text.setProperty("how", how)
+            self.tof_text.setStyleSheet(f"color:{colour};")
 
     def show_info(self, info: pb.Info | None) -> None:
         show = getattr(self.schematic, "show_info", None)    # optional on a schematic
