@@ -436,3 +436,49 @@ a bigger room. (3) Any use of real labelled objects (the saved maps hold none; r
 mira's own Ollama did not answer in the time of this run (`qwen2.5vl:latest` timed out at 60 s twice while another model held the GPU), so no
 numbers for a model other than the Mac's qwen4; the host and the model are settings (`--host`, `--model`) and the service and the tests
 exercise them against a stub. (5) The effect of the `wait_s` the rover will use and of Tailscale latency on a Mac that has been asleep.
+
+## Twin comparison, eight seeds (2026-12-14)
+
+The first comparison (rover-bot `docs/2026-12-09-explore-director-rover.md`, five seeds) again, on eight seeds, two arms, and with the offer carrying
+`unknown_m2` (#130), so the brief tells the model "would show about N m2 of unseen floor" for each candidate. Camera-only rover on the simulated lab
+(`lab_norange`, `slam_range_sensor=none`, `slam_body_half_mm=100`), 420 s of simulated time in real time, seeds 1 to 8, the same seed and world for
+each arm, two runs at a time, sessions under `/tmp/day122` (not kept). robo-control `93f378c`, rover-bot `542481b` (both `origin/main` that morning).
+Arm (i) is the on-board pick (`slam_explore_rank = nearest`, default). Arm (ii) is `--explore-director external` with `python -m robo.director` on
+`qwen4:35b-a3b-nvfp4` at the Mac's Ollama (`http://100.122.143.78:11434`; defaults: thinking off, picture on, `--keep-alive 45m`), one director process
+per run on that run's private namespace (loopback only, scouting off), stopped by its PID at the end of the run; the lab's `robo-director@robo` was not
+involved. The model was not loaded at the start of seed 1.
+
+Each cell is mean / median / sd (min to max) over the eight seeds.
+
+| | (i) on-board, nearest | (ii) director, qwen4 |
+|---|---|---|
+| coverage % | 45.1 / 43.7 / 7.8 (34.5 to 57.1) | 44.2 / 48.9 / 10.6 (24.6 to 53.7) |
+| path m | 6.29 / 6.88 / 1.53 (3.91 to 8.49) | 6.74 / 7.53 / 2.97 (2.43 to 10.38) |
+| legs | 32.5 / 32.0 / 5.7 (23 to 43) | 27.9 / 28.0 / 6.1 (17 to 39) |
+| legs done | 10.1 / 9.0 / 4.1 (5 to 15) | 11.1 / 11.5 / 3.6 (4 to 16) |
+| time standing, waiting for the director, s a run | 0 | 26.0 / 25.9 / 4.4 (18.6 to 32.3) |
+| ended early (sim time under 415 s) | 2 (s4 303 s, s6 379 s: "pose is lost") | 1 (s3 284 s) |
+| contacts | 0 | 0 |
+
+Coverage by seed 1 to 8: (i) 48.3, 54.4, 39.2, 34.5, 45.3, 39.8, 57.1, 42.1; (ii) 53.7, 24.6, 32.4, 41.1, 51.0, 48.1, 49.6, 53.1. Paired by seed,
+(ii) minus (i) is -0.9 points (sd 13.5, standard error 4.8). The early ends of s4 (i) and s3 (ii) are the explorer's "open floor the camera could not
+certify: N frontiers looked at and given up".
+
+The director's answers (arm ii: 240 decisions, 229 asked, 11 not asked because only one frontier was reachable):
+
+| | |
+|---|---|
+| answered in time (`DIRECTOR`) | 229 of 229 |
+| late (`ONBOARD_LATE`), invalid (`ONBOARD_INVALID`), none heard | 0, 0, 0 |
+| answer time, all decisions | mean 0.91 s, median 0.80 s, max 8.03 s |
+| answer time, first decision of a run | 8.03 s (s1, model not loaded), then 3.6, 3.4, 3.0, 3.5, 2.8, 2.9, 2.7 s |
+| answer time, all but the first decision of each run | mean 0.80 s, max 1.20 s |
+| differed from the rover's own pick | 179 of 229 (78 %) |
+
+The 8.03 s of seed 1 is a cold start of the 36 GB model and used two thirds of the 12 s first wait; every later run's first answer took 2.7 to 3.6 s
+(the model was loaded by the run before it, and each run starts a new director). The model quotes the figure ("offers the most unseen floor (0.2 m2)").
+
+**Against the seed spread.** The means are 45.1 and 44.2 and the medians 43.7 and 48.9: the difference in coverage is under one point (the paired
+standard error is 4.8 points) against a spread between seeds of 8 to 11 points, so it does not beat the seed spread, and neither arm is shown better
+or worse. The director's runs are more spread (seed 2 reached 24.6 % with 39 legs, 4 of them done and 2.43 m of path; not looked into), its median is
+higher and its mean is not, and it stands about 26 s a run (6 % of the time) for answers that came in time every time.
