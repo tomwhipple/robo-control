@@ -312,7 +312,12 @@ another machine can connect; else `127.0.0.1`).
 others connect to; the default connects), `env` (more environment variables, expanded like `cmd`; a fixed one for the
 mapper's settings file), `mkdir` (directories made first), and what says it is ready before the next starts: `ready_file`
 (a path or a list), `ready_log` (a regular expression its log must match), `ready_timeout_s`; a `listen` process is also ready
-when its bus port accepts connections. `launch.sim_core`, when given, is the same without the mapper and in the simplest
+when its bus port accepts connections. `optional` (true) marks a process the robot can run without: where its program (the
+command's first word, a path) is not built, the launcher leaves it out, prints `<name>: not available on this machine (...)`,
+and puts it in the simulator's record and in its console's environment (`ROBO_SIM_LEFT_OUT`, a JSON object of name and
+reason); for the process named `mapper`, the Map tab says "mapper not available on this machine (...)" instead of "no mapper
+heard". The rover's mapper, `roverslam`, is built on Linux only (rover-bot#203), so a simulated rover on the Mac runs without
+a map; the lab server's simulators (§7) have it. `launch.sim_core`, when given, is the same without the mapper and in the simplest
 room: `robo.launch --core` starts it instead, for tests of the bus and the control. A console connected to the adapter at
 another host reaches a camera the adapter announced on loopback at that host (`robo.endpoints.reachable_url`).
 

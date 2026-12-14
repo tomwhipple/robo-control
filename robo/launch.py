@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 
 from robo import registry, robot_lock
-from robo.console.camera_why import no_render_env
+from robo.console.camera_why import left_out_env, no_render_env
 
 CHECKOUT = Path(__file__).resolve().parent.parent
 STOP_GRACE_S = 10.0     # after SIGTERM to the stack, before what is left is killed (the lab service's own grace is longer)
@@ -70,6 +70,8 @@ class Run:
         self.run_dir = run_dir
         self.procs: list[tuple[str, subprocess.Popen]] = []
         self.ports: dict[str, int] = {}
+        # the recipe's `optional` processes left out because their program is not built on this machine: {name: why}
+        self.left_out: dict[str, str] = {}
 
     def port(self, name: str) -> int:
         if name not in self.ports:
@@ -157,7 +159,11 @@ def start_sim(run: Run, description: dict, repo: Path, env: dict[str, str], subs
     another machine can connect, and for a rover the mapper). Each starts when the one before is ready: its
     `ready_file` (one path or a list) exists, its log matches `ready_log`, its bus endpoint accepts connections. Returns the
     environment that reaches that bus from this machine: scouting off, ROBO_ZENOH_CONNECT the adapter's loopback
-    endpoint. `env` carries the bus namespace."""
+    endpoint. `env` carries the bus namespace.
+
+    A process marked `optional` whose program (the command's first word) is not built on this machine is left out, with a
+    line that says so, and recorded in `run.left_out`; the robot runs without it (the rover's mapper, roverslam, is built on
+    Linux only)."""
     extra = extra or {}
     bus_port = run.port("bus")
     env = dict(env, ROBO_ZENOH_SCOUTING="0")
@@ -169,6 +175,11 @@ def start_sim(run: Run, description: dict, repo: Path, env: dict[str, str], subs
     for spec in sim_specs(description, core):
         name = spec["name"]
         cmd = [run.expand(c, subst, home) for c in spec["cmd"]] + extra.get(name, [])
+        why = left_out_why(spec, cmd)
+        if why:
+            run.left_out[name] = why
+            print(f"{name}: not available on this machine ({why}); the simulator runs without it", flush=True)
+            continue
         proc_env = dict(listen if spec.get("bus") == "listen" else connect)
         for key, value in (spec.get("env") or {}).items():
             proc_env[key] = run.expand(value, subst, home)
@@ -186,6 +197,15 @@ def start_sim(run: Run, description: dict, repo: Path, env: dict[str, str], subs
         if spec.get("bus") == "listen":
             run.wait_for(f"{name} (bus endpoint)", lambda: port_open(bus_port))
     return connect
+
+
+def left_out_why(spec: dict, cmd: list[str]) -> str:
+    """Why an `optional` process of a recipe is left out on this machine ("" when it starts): its program, a path, is not
+    there (the robot's `make robo-control` does not build it here). A program named without a path is never left out."""
+    if not spec.get("optional") or not cmd or os.sep not in cmd[0]:
+        return ""
+    program = Path(cmd[0])
+    return "" if program.exists() else f"{program.name} is not built here: no {program}"
 
 
 def sim_specs(description: dict, core: bool = False) -> list[dict]:
@@ -308,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
                 robot_id=description["id"], name=description.get("name", description["id"]),
                 namespace=env.get("ROBO_NS", "robo"), endpoint=env["ROBO_ZENOH_CONNECT"], pid=os.getpid(),
                 run_dir=str(run.run_dir), started=time.time(), description=str(description_path),
-                no_render=no_render))
+                no_render=no_render, left_out=dict(run.left_out)))
         if not args.no_logger:
             service = None if args.sim else find_logger_service(python, env, args.service_wait)
             if service:
@@ -331,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(0.2)
         console = run.start("console", [python, "-m", "robo.console", "--robot", description["id"],
                                         "--description", str(description_path)] + extra.get("console", []),
-                            dict(env, **no_render_env(no_render)), CHECKOUT)
+                            dict(env, **no_render_env(no_render), **left_out_env(run.left_out)), CHECKOUT)
         print(f"{description['name']}: console running; logs in {run.run_dir}", flush=True)
         while console.poll() is None:
             for name, proc in run.procs:

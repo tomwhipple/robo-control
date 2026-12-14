@@ -10,6 +10,7 @@ A 15 Hz pose therefore costs a blit and some vector drawing, never a pass over t
 from __future__ import annotations
 
 import math
+import os
 import textwrap
 import time
 
@@ -23,7 +24,7 @@ import robo_v1_pb2 as pb
 from robo import directorcontrol, mapcontrol
 from robo.director import questions
 from robo.frontiers import Frontier, FrontierBoard
-from robo.console import theme
+from robo.console import camera_why, theme
 from robo.console.camera import CameraView
 from robo.console.keyframe_images import KeyframeImages, mirror_address
 from robo.console.objectedits import EditClient, EditsPanel, SeparateDialog
@@ -1479,11 +1480,15 @@ class MapTab(QWidget):
                  clock=time.monotonic, camera_inset: dict | None = None, orientation: str | None = None,
                  view_wedge: dict | None = None, keyframe_mirror: str | None = None,
                  frontiers_shown: bool | None = None, home_shown: bool | None = None,
-                 objects_mode: str | None = None) -> None:
+                 objects_mode: str | None = None, mapper_left_out: str | None = None) -> None:
         """`keyframe_mirror`: where the lab server keeps the rover's keyframe pictures, for when the rover is off ("" for
-        none); None reads $ROBO_KEYFRAME_MIRROR, the console setting `keyframe_mirror`, else http://mira:7453."""
+        none); None reads $ROBO_KEYFRAME_MIRROR, the console setting `keyframe_mirror`, else http://mira:7453.
+        `mapper_left_out`: why this simulator's launcher left its mapper out ("" for not left out); None reads
+        $ROBO_SIM_LEFT_OUT (camera_why.left_out_from_env)."""
         super().__init__(parent)
         self.d = description
+        self.mapper_left_out = (camera_why.left_out_from_env(os.environ).get("mapper", "") if mapper_left_out is None
+                                else mapper_left_out)
         self._orientation = orientation if orientation in ORIENTATIONS else DEFAULT_ORIENTATION
         inset = camera_inset if isinstance(camera_inset, dict) else {}
         self._inset_camera = str(inset.get("camera", ""))
@@ -2366,8 +2371,13 @@ class MapTab(QWidget):
         return lim, mapcontrol.limits_problem(lim)
 
     def waiting_text(self) -> str:
-        """What the empty picture waits for: the mapper itself, or its first pose and map."""
-        return "mapper up, no map yet" if self.control.present() else "no mapper heard"
+        """What the empty picture waits for: the mapper itself, or its first pose and map. A simulator whose launcher left
+        the mapper out (not built on that machine) never has one, and the picture says so."""
+        if self.control.present():
+            return "mapper up, no map yet"
+        if self.mapper_left_out:
+            return f"mapper not available on this machine ({self.mapper_left_out})"
+        return "no mapper heard"
 
     def _refresh_waiting(self) -> None:
         text = self.waiting_text()
@@ -2403,6 +2413,8 @@ class MapTab(QWidget):
                                      else f"Not now: {can.load_at_home.why}")
         self._refresh_off_limits(can.mark)
         line = self.control.status_line()
+        if self.mapper_left_out and not self.control.present():
+            line = f"mapper: not available on this machine ({self.mapper_left_out})"
         self.mapper_status.setText(line)
         self.mapper_status.setToolTip(line)           # the line can be longer than the room it has
         self.box_note.setText(problem)

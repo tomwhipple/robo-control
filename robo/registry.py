@@ -39,6 +39,8 @@ class SimRecord:
     started: float         # time.time()
     description: str       # the robot.json the stack was started from
     no_render: bool = False   # started without rendering (`--extra twin=--no-render`): the twin makes no camera pictures
+    # the recipe's optional processes left out because they are not built on this machine: {name: why} (robo/launch.py)
+    left_out: dict[str, str] = field(default_factory=dict)
     path: Path | None = field(default=None, compare=False, repr=False)
 
 

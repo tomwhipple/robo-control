@@ -95,6 +95,44 @@ def test_a_log_line_that_never_comes_is_a_failure_that_says_what_was_waited_for(
         run.stop_all()
 
 
+def test_an_optional_process_whose_program_is_not_built_here_is_left_out_and_said_so(tmp_path, capsys):
+    """The rover's mapper, roverslam, is built on Linux only (rover-bot#203): on the Mac the simulator runs without it, and
+    says so, instead of failing to start. Here "not built" is a program path that does not exist."""
+    script = tmp_path / "twin.py"
+    script.write_text("import pathlib, sys, time\npathlib.Path(sys.argv[1]).write_text('x')\ntime.sleep(60)\n")
+    missing = tmp_path / "build" / "roverslam" / "roverslam"
+    d = {"id": "bot", "launch": {"sim": [
+        {"name": "twin", "cmd": ["{python}", str(script), "{run_dir}/ready"], "ready_file": "{run_dir}/ready"},
+        {"name": "mapper", "optional": True, "ready_log": "bus on", "mkdir": ["{run_dir}/maps"],
+         "cmd": ["{build}/roverslam/roverslam", "--maps-dir", "{run_dir}/maps"]}]}}
+    run = launch.Run(tmp_path)
+    try:
+        launch.start_sim(run, d, tmp_path, {"ROBO_NS": "t"}, {"python": sys.executable, "run_dir": str(tmp_path),
+                                                             "build": str(tmp_path / "build")}, {})
+        assert [name for name, _ in run.procs] == ["twin"]
+        assert run.left_out == {"mapper": f"roverslam is not built here: no {missing}"}
+        assert not (tmp_path / "maps").exists()          # nothing of a left-out process is done
+        assert "mapper: not available on this machine (roverslam is not built here" in capsys.readouterr().out
+    finally:
+        run.stop_all()
+
+
+def test_an_optional_process_that_is_built_starts_and_one_not_marked_optional_is_never_left_out(tmp_path):
+    prog = tmp_path / "mapper.py"
+    prog.write_text("import time\nprint('bus on', flush=True)\ntime.sleep(60)\n")
+    spec = {"name": "mapper", "optional": True, "cmd": ["{python}", str(prog)], "ready_log": "bus on"}
+    run = launch.Run(tmp_path)
+    try:
+        launch.start_sim(run, {"id": "bot", "launch": {"sim": [spec]}}, tmp_path, {"ROBO_NS": "t"},
+                         {"python": sys.executable, "run_dir": str(tmp_path)}, {})
+        assert [name for name, _ in run.procs] == ["mapper"] and run.left_out == {}
+    finally:
+        run.stop_all()
+    assert launch.left_out_why({"optional": True}, [str(tmp_path / "nothing")]).startswith("nothing is not built here")
+    assert launch.left_out_why({}, [str(tmp_path / "nothing")]) == ""        # not optional: it fails as it always did
+    assert launch.left_out_why({"optional": True}, ["roverslam"]) == ""      # no path: not the launcher's to judge
+
+
 def test_the_camera_url_of_a_simulator_on_another_host_is_on_that_host():
     url = "http://127.0.0.1:50061/mast.mjpg"
     assert reachable_url(url, ["tcp/192.168.2.5:7449"]) == "http://192.168.2.5:50061/mast.mjpg"

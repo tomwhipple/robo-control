@@ -101,6 +101,33 @@ def test_the_map_tab_says_what_it_waits_for(qtbot):
     assert tab.canvas.waiting == "no mapper heard"
 
 
+def test_the_map_tab_of_a_simulator_whose_mapper_was_left_out_says_it_is_not_available_here(qtbot, monkeypatch):
+    """A Mac's local simulator runs without roverslam (built on Linux only): the tab says so, not "no mapper heard"."""
+    why = "roverslam is not built here: no /x/build/roverslam/roverslam"
+    monkeypatch.setenv("ROBO_SIM_LEFT_OUT", '{"mapper": "' + why + '"}')
+    tab = MapTab(description())
+    qtbot.addWidget(tab)
+    assert tab.canvas.waiting == f"mapper not available on this machine ({why})"
+    assert tab.mapper_status.text() == f"mapper: not available on this machine ({why})"
+    tab.show_status(pb.MapStatus())                  # a mapper heard after all wins
+    assert tab.canvas.waiting == "mapper up, no map yet"
+    monkeypatch.delenv("ROBO_SIM_LEFT_OUT")
+    other = MapTab(description())
+    qtbot.addWidget(other)
+    assert other.canvas.waiting == "no mapper heard"
+
+
+def test_a_simulator_with_a_process_left_out_opens_its_console_with_the_word(tmp_path):
+    rec = _record(False)
+    rec.left_out = {"mapper": "roverslam is not built here"}
+    env = sim_launch(rec, {"ROBO_SIM_LEFT_OUT": '{"twin": "stale"}'}).env
+    assert camera_why.left_out_from_env(env) == {"mapper": "roverslam is not built here"}
+    assert "ROBO_SIM_LEFT_OUT" not in sim_launch(_record(False), {"ROBO_SIM_LEFT_OUT": '{"twin": "stale"}'}).env
+    registry.write(registry.SIMS, rec, tmp_path)
+    assert registry.read(registry.SIMS, registry.SimRecord, tmp_path)[0].left_out == rec.left_out
+    assert camera_why.left_out_from_env({"ROBO_SIM_LEFT_OUT": "not json"}) == {}
+
+
 class Rig:
     """A fake adapter whose camera nothing serves (port 1) and the console windows opened on it. Every window is handed
     to qtbot.addWidget and shut down before the wire closes."""
