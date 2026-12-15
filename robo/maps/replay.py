@@ -17,7 +17,8 @@ from robo.logger.reader import iter_messages
 from robo.maps.archiver import Archiver
 from robo.maps.store import Archive, log
 
-WANTED = ("map/tiles", "map/stations", "map/objects", "map/status", "pose", "info", "map/director", "session/state")
+WANTED = ("map/tiles", "map/stations", "map/objects", "map/status", "pose", "info", "map/director", "map/keyframe",
+          "session/state")
 
 
 def decode(key: str, msg: Any) -> Any | None:
@@ -49,8 +50,9 @@ def replay(archive: Archive, sessions: Iterable[Path], *, robots: frozenset[str]
     """Feed every session (a directory with `bus.mcap`, or a .mcap file) in order; returns the finished Archiver.
 
     `merge` fills an archive that already holds runs (a live service may be writing to it): a run the index already
-    has is skipped, a map keeps its metadata, only run-end snapshots are written, no state file is read or written, and
-    at the end the robot's index is put in time order with the runs renumbered (see `Archive.renumber_runs`)."""
+    has is skipped, a map keeps its metadata, only run-end snapshots and a save `map.json` lacks are written, keyframes
+    the map's file lacks are added, no state file is read or written, and at the end the robot's index is put in time
+    order with the runs renumbered (see `Archive.renumber_runs`)."""
     sessions = [Path(s).expanduser() for s in sessions]
     ns = namespace or (namespace_of(sessions[0]) if sessions else "")
     kw = {} if interval_s is None else {"interval_s": interval_s}

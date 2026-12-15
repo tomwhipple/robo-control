@@ -12,7 +12,12 @@ in the session index. Snapshots are taken
 - `run_end`, 1.5 s after a run's end is announced, so the last tiles of the run are in (all kept),
 - `new_map` / `load`, of the map the robot just left (all kept),
 - `shutdown`, of every map held when the archiver stops (all kept),
+- `saved`, when the robot saved the map (a new `MapStatus.saved_revision`): once the grid has reached that revision, or
+  after SAVED_WAIT_S at the latest (the rover saves up to every 30 s while it moves: thinned like `interval`),
 - `interval`, every INTERVAL_S while the map changes (thinned by store.Archive.thin).
+
+Each map's `Keyframe` messages (`map/keyframe`) go into its `keyframes.jsonl`, once per id, from the time the map is worth
+archiving (it has a station, or a snapshot was written); the pictures stay in the keyframe mirror.
 
 A snapshot needs a whole grid. A map joined late (the archiver started in the middle of a build) has none until the
 mapper's next full MapTiles, at most 60 s later; nothing is written for it meanwhile and a run that ends in that time
@@ -22,6 +27,8 @@ from __future__ import annotations
 
 import time
 from typing import Any
+
+from google.protobuf import json_format
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
@@ -40,6 +47,9 @@ MIN_AREA_M2 = 2.0           # a map with no station and no run is archived only 
                             # mapper's empty map shows 0.6 m2 around the robot)
 KEEP_MAPS = 4              # maps held in memory per robot
 MAX_DIRECTOR_CHANGES = 20
+SAVED_WAIT_S = 75.0         # a saved snapshot waits this long at most for the grid to reach the saved revision (the mapper
+                            # sends the whole map every 60 s)
+KEYFRAMES_PENDING_MAX = 5000  # keyframes held for a map not yet worth archiving
 
 _END = {v: k[4:] for k, v in pb.ExploreEnd.items()}
 _GOAL_SRC = {v: k[12:].lower() for k, v in pb.GoalSource.items()}
@@ -74,6 +84,17 @@ def edit_dict(e: pb.ObjectEditRecord) -> dict:
             "result_ids": list(e.result_ids)}
 
 
+def keyframe_line(kf: pb.Keyframe, t_ns: int) -> dict:
+    """A keyframe as the archive keeps it: the whole message in protobuf's JSON mapping (field names as in the schema,
+    64-bit numbers as strings, fields at their default left out), with its id and the time it was heard."""
+    return {"id": kf.id, "t_ns": t_ns, "keyframe": json_format.MessageToDict(kf, preserving_proto_field_name=True)}
+
+
+def keyframe_message(line: dict) -> pb.Keyframe:
+    """The `Keyframe` a line of `keyframes.jsonl` holds, as it came off the bus."""
+    return json_format.ParseDict(line["keyframe"], pb.Keyframe(), ignore_unknown_fields=True)
+
+
 def rect_dict(r: pb.MapRect) -> dict:
     return {"min_x_m": round(r.min_x_m, 4), "min_y_m": round(r.min_y_m, 4), "max_x_m": round(r.max_x_m, 4),
             "max_y_m": round(r.max_y_m, 4)}
@@ -102,6 +123,11 @@ class _Map:
         self.last_sig: Any = None
         self.next_snap_t = t_ns + int(FIRST_SNAPSHOT_S * 1e9)
         self.runs = 0
+        self.kf_ids: set[int] | None = None          # the keyframe ids written (read from the file on first need)
+        self.kf_pending: list[dict] = []             # heard before the map was worth archiving
+        self.saved_revision = 0                      # the newest saved revision a `saved` snapshot holds
+        self.saved_due: dict | None = None           # a save heard: {"revision", "heard_ns", "rising"}
+        self.saved_seen: int | None = None           # the saved revision of the first status heard of the map
 
     def has_grid(self) -> bool:
         return self.mirror.revision > 0 and "occupancy" in self.mirror.specs and \
@@ -169,7 +195,7 @@ class Archiver:
                 fn = {"map/tiles": self._on_tiles, "map/stations": self._on_stations, "map/objects": self._on_objects,
                       "map/object_edits": self._on_object_edits, "map/trail": self._on_trail,
                       "map/status": self._on_status, "pose": self._on_pose, "info": self._on_info,
-                      "map/director": self._on_director}.get(topic)
+                      "map/director": self._on_director, "map/keyframe": self._on_keyframe}.get(topic)
                 if fn is not None:
                     fn(self._robot(rid, t), msg, t)
             except Exception as e:                                        # one bad message never stops the archive
@@ -198,7 +224,8 @@ class Archiver:
             mp.name = meta.get("map_name", "")
             mp.began_at_home = meta.get("began_at_home")
             mp.home_evidence = meta.get("home_evidence", "")
-            mp.runs = 0 if self.merge else max([x.get("run") or 0 for x in self.archive.runs(r.id, map_id)
+            mp.saved_revision = int(meta.get("saved_revision") or 0)
+            mp.runs =0 if self.merge else max([x.get("run") or 0 for x in self.archive.runs(r.id, map_id)
                                                 if not x.get("imported")] or [0])
             while len(r.maps) > KEEP_MAPS:
                 old = next((k for k in r.maps if k != r.cur and k != map_id), None)
@@ -221,6 +248,7 @@ class Archiver:
             mp.stations = [station_dict(s) for s in whole.stations]
             mp.edges = [edge_dict(e) for e in whole.edges]
             mp.stations_revision = whole.revision
+            self._flush_keyframes(r, mp)
 
     def _on_trail(self, r: _Robot, m: pb.MapTrail, t: int) -> None:
         """The newest path history the robot sent of this map, kept with each snapshot (`trail` in the meta: the message's
@@ -246,6 +274,35 @@ class Archiver:
         mp = self._map(r, m.map_id, t)
         if mp is not None:
             mp.object_edits = [edit_dict(e) for e in m.edits]
+
+    def _on_keyframe(self, r: _Robot, m: pb.Keyframe, t: int) -> None:
+        mp = self._map(r, m.map_id, t)
+        if mp is None:
+            return
+        if mp.kf_ids is None:
+            mp.kf_ids = self.archive.keyframe_ids(r.id, mp.map_id)
+        if m.id in mp.kf_ids or any(x["id"] == m.id for x in mp.kf_pending):
+            self.counts["keyframes_known"] = self.counts.get("keyframes_known", 0) + 1
+            return
+        if len(mp.kf_pending) >= KEYFRAMES_PENDING_MAX:
+            mp.kf_pending.pop(0)
+            self.counts["keyframes_dropped"] = self.counts.get("keyframes_dropped", 0) + 1
+        mp.kf_pending.append(keyframe_line(m, t))
+        self._flush_keyframes(r, mp)
+
+    def _flush_keyframes(self, r: _Robot, mp: _Map) -> None:
+        """Write the keyframes heard, once the map is worth archiving: it has a station or the archive holds it already."""
+        if not mp.kf_pending:
+            return
+        if not (mp.stations or self.archive.map_meta(r.id, mp.map_id)):
+            return
+        if mp.kf_ids is None:
+            mp.kf_ids = self.archive.keyframe_ids(r.id, mp.map_id)
+        lines = [x for x in mp.kf_pending if x["id"] not in mp.kf_ids]
+        self.archive.append_keyframes(r.id, mp.map_id, lines)
+        mp.kf_ids.update(x["id"] for x in lines)
+        mp.kf_pending = []
+        self.counts["keyframes"] = self.counts.get("keyframes", 0) + len(lines)
 
     def _on_pose(self, r: _Robot, m: pb.PoseEstimate, t: int) -> None:
         r.pose = {**_pose(m.map_pose), "state": pb.PoseState.Name(m.state).removeprefix("POSE_"), "map_id": m.map_id,
@@ -315,6 +372,10 @@ class Archiver:
             mp.began_at_home = True
             mp.home_evidence = f"a go-home run parked with the marker seen, error {st.home_park_error_m:.2f} m"
             self.archive.update_map_meta(r.id, mp.map_id, began_at_home=True, home_evidence=mp.home_evidence)
+        if mp.saved_seen is None:
+            mp.saved_seen = st.saved_revision
+        if st.saved_revision > mp.saved_revision and (mp.saved_due is None or mp.saved_due["revision"] < st.saved_revision):
+            mp.saved_due = {"revision": st.saved_revision, "heard_ns": t, "save_heard": st.saved_revision > mp.saved_seen}
         if r.resume is not None:
             self._resolve_resume(r, st, t)
         if st.explore_state == pb.EXPLORE_EXPLORING:
@@ -461,9 +522,31 @@ class Archiver:
         self._persist(r, t, force=True)
 
     # ------------------------------------------------------------------ snapshots
-    def _snapshot(self, r: _Robot, mp: _Map, kind: str, t: int, run: dict | None = None) -> dict | None:
+    def _saved_due(self, r: _Robot, mp: _Map, t: int, final: bool = False) -> None:
+        """Take the `saved` snapshot of a save heard, once the grid holds the saved revision (the rover's saved revision is
+        its grid's), or after SAVED_WAIT_S with the grid as it is; `final` (shutdown): now, with what is held."""
+        due = mp.saved_due
+        if due is None:
+            return
+        waited = t - due["heard_ns"]
+        reached = mp.mirror.revision >= due["revision"]
+        if not final and (waited < SETTLE_S * 1e9 or (not reached and waited < SAVED_WAIT_S * 1e9)):
+            return
+        mp.saved_due = None
+        mp.saved_revision = max(mp.saved_revision, due["revision"])     # not asked again for this revision
+        if not mp.has_grid():
+            self.counts["saved_no_grid"] = self.counts.get("saved_no_grid", 0) + 1
+            log(f"{r.id}/{mp.map_id}: saved revision {due['revision']} not kept: no whole grid yet")
+            return
+        snap = self._snapshot(r, mp, "saved", t, saved={**due, "reached": reached})
+        if snap is not None:
+            self.archive.update_map_meta(r.id, mp.map_id, saved_revision=due["revision"], saved_name=mp.name,
+                                         saved_snapshot=snap["seq"])
+
+    def _snapshot(self, r: _Robot, mp: _Map, kind: str, t: int, run: dict | None = None,
+                  saved: dict | None = None) -> dict | None:
         """Write a snapshot of the map as held; the meta it wrote (with `seq`, `stats`) or None."""
-        if self.merge and kind != "run_end":
+        if self.merge and kind not in ("run_end", "saved"):
             return None
         if not mp.has_grid():
             if kind == "run_end":
@@ -473,10 +556,10 @@ class Archiver:
         cell = mp.mirror.cell_m
         stats = grid.stats(layers, cell)
         sig = mp.signature()
-        worthwhile = stats["known_m2"] >= MIN_AREA_M2 or bool(mp.stations) or run is not None
+        worthwhile = stats["known_m2"] >= MIN_AREA_M2 or bool(mp.stations) or run is not None or saved is not None
         if not worthwhile:
             return None
-        if kind != "run_end" and sig == mp.last_sig:
+        if kind not in ("run_end", "saved") and sig == mp.last_sig:
             return None
         sid, _ = self._lab_session(t)
         meta = {
@@ -491,8 +574,13 @@ class Archiver:
             "build": dict(r.info), "lab_session": sid,
             "frontiers_left": run.get("frontiers_left") if run else None,
         }
+        if saved is not None:
+            # the save: the robot's saved revision, when the archive heard it, whether it heard the revision rise (false:
+            # it joined after the save, so the grid may be newer than what was saved) and whether the grid had reached it
+            meta["saved"] = {"revision": saved["revision"], "heard_ns": saved["heard_ns"],
+                             "save_heard": saved["save_heard"], "reached": saved["reached"]}
         png = None
-        if kind != "interval":
+        if kind not in ("interval", "saved"):           # those two are drawn on request
             try:
                 seq_next = self.archive.next_seq(r.id, mp.map_id)
                 png = render.render_png({**meta, "robot": r.id, "map_id": mp.map_id, "seq": seq_next}, layers)
@@ -507,11 +595,12 @@ class Archiver:
             if mp.name and not have.get("map_name"):
                 fields["map_name"] = mp.name
         self.archive.update_map_meta(r.id, mp.map_id, **fields)
+        self._flush_keyframes(r, mp)            # the map is archived now: its keyframes go with it
         mp.last_sig = sig
         mp.next_snap_t = t + self.interval_ns
         self.counts["snapshots"] += 1
-        if kind == "interval":
-            self.archive.thin(r.id, mp.map_id)
+        if kind in ("interval", "saved"):
+            self.archive.thin(r.id, mp.map_id, kind)
         return {**meta, "seq": seq}
 
     # ------------------------------------------------------------------ time
@@ -532,6 +621,9 @@ class Archiver:
                     self._write_line(r, saved, saved.get("last_seen_ns", t), "ARCHIVE_DOWN",
                                      "the archive was down and heard no status afterwards", None, complete=False)
                     self._persist(r, t, force=True)
+                for m in list(r.maps.values()):
+                    if m.saved_due is not None:
+                        self._guard(self._saved_due, r, m, t)
                 mp = r.maps.get(r.cur) if r.cur else None
                 if mp is not None and t >= mp.next_snap_t:
                     self._guard(self._snapshot, r, mp, "interval", t)
@@ -556,7 +648,8 @@ class Archiver:
             log(f"{r.id}: could not write the state file: {e}")
 
     def finish(self, close_open: bool = False) -> None:
-        """At shutdown: finish the runs waiting for their last tiles, and snapshot every map held. A run still open is
+        """At shutdown: finish the runs waiting for their last tiles, take a save still waiting for its grid, and snapshot
+        every map held. A run still open is
         left in the state file for the next start to resume, or (`close_open`, for a replay) closed as `OPEN`."""
         with self.lock:
             t = self.now_ns or time.time_ns()
@@ -571,7 +664,9 @@ class Archiver:
                         self._guard(self._finalize, r, run, t)
                     r.closing = []
                 for mp in r.maps.values():
+                    self._guard(self._saved_due, r, mp, t, final=True)
                     self._guard(self._snapshot, r, mp, "shutdown", t)
+                    self._guard(self._flush_keyframes, r, mp)
                 self._persist(r, t, force=True)
 
     def health(self) -> dict:

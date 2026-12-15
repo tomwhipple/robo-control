@@ -19,7 +19,7 @@ import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo.maps import __main__ as maps_main
 from robo.maps import catalog, compare, grid, importer, render
-from robo.maps.archiver import RUN_SILENT_S, Archiver
+from robo.maps.archiver import RUN_SILENT_S, SAVED_WAIT_S, Archiver, keyframe_message
 from robo.maps.grid import Layer
 from robo.maps.replay import replay
 from robo.maps.server import Server
@@ -873,5 +873,193 @@ def test_the_service_follows_the_trail_topic_and_the_snapshot_keeps_it(monkeypat
         (line,) = arch.runs("rover")
         meta, _ = arch.read_snapshot("rover", "room-1", line["snapshot"])
         assert len(meta["trail"]["x_mm"]) == 30
+    finally:
+        wire.close()
+
+
+# ------------------------------------------------------------------------------------------------ the saved map (#137)
+def keyframe_msgs(script):
+    return [m for m in script if m[0].endswith("/map/keyframe")]
+
+
+def test_a_maps_keyframe_messages_are_kept_with_it_once_each(arch):
+    script, slam = scenario()
+    arc = Archiver(arch, "robo")
+    feed(arc, script)
+    feed(arc, keyframe_msgs(script))                               # announced again (a catch-up, a replay): not again
+    arc.finish()
+    lines = arch.keyframes("rover", "room-1")
+    assert len(slam.keyframes) >= 10 and [x["id"] for x in lines] == [k.id for k in slam.keyframes]
+    assert [keyframe_message(x) for x in lines] == slam.keyframes                # the message as it came off the bus
+    raw = (arch.map_dir("rover", "room-1") / "keyframes.jsonl").read_text().splitlines()
+    assert len(raw) == len(lines)
+    assert arc.health()["keyframes"] == len(lines) and arc.health()["keyframes_known"] == len(lines)
+    again = Archiver(arch, "robo")                                 # a restarted service knows what the file holds
+    feed(again, keyframe_msgs(script))
+    again.finish()
+    assert len((arch.map_dir("rover", "room-1") / "keyframes.jsonl").read_text().splitlines()) == len(raw)
+
+
+def test_keyframes_of_a_map_nothing_else_happened_on_are_not_archived(arch):
+    script, _ = scenario()
+    arc = Archiver(arch, "robo")
+    feed(arc, keyframe_msgs(script))
+    arc.finish()
+    assert arch.maps("rover") == []
+
+
+def test_keyframes_heard_before_the_first_station_are_written_with_it(arch):
+    script, slam = scenario()
+    first_station = next(t for k, _, t in script if k.endswith("/map/stations"))
+    early = [m for m in keyframe_msgs(script)]
+    arc = Archiver(arch, "robo")
+    feed(arc, early)                                              # every keyframe first, then the rest
+    assert not (arch.root / "rover" / "room-1").exists()
+    feed(arc, [m for m in script if not m[0].endswith("/map/keyframe") and m[2] >= first_station])
+    arc.finish()
+    assert [x["id"] for x in arch.keyframes("rover", "room-1")] == [k.id for k in slam.keyframes]
+
+
+def test_a_keyframe_line_cut_off_by_a_crash_is_skipped(arch):
+    arch.append_keyframes("rover", "room-1", [{"id": 1, "t_ns": 1, "keyframe": {"map_id": "room-1", "id": 1}}])
+    with open(arch.map_dir("rover", "room-1") / "keyframes.jsonl", "a") as f:
+        f.write('{"id": 2, "t_ns": 2, "keyfr')
+    assert [x["id"] for x in arch.keyframes("rover", "room-1")] == [1]
+
+
+def saved_at(script, t_from_s, revision, name="kitchen"):
+    """The script with the mapper reporting a save from t_from_s on (the name too)."""
+    out = []
+    for key, msg, t in script:
+        if key.endswith("/map/status") and t >= T0 + int(t_from_s * S):
+            msg = pb.MapStatus.FromString(msg.SerializeToString())
+            msg.saved_revision, msg.map_name = revision, name
+        out.append((key, msg, t))
+    return out
+
+
+def test_a_save_gives_one_saved_snapshot_of_the_map(arch):
+    script, _ = scenario()
+    script = saved_at(script, 20, 1)
+    arc = Archiver(arch, "robo", interval_s=8.0)
+    feed(arc, script)
+    arc.finish()
+    saved = [s for s in arch.snapshots("rover", "room-1") if s["kind"] == "saved"]
+    assert len(saved) == 1                                         # the status repeats the revision: one snapshot
+    s = saved[0]
+    assert s["saved"] == {"revision": 1, "heard_ns": T0 + 20 * S, "save_heard": True, "reached": True}
+    assert T0 + int(21.5 * S) <= s["time_ns"] < T0 + 23 * S and s["map_name"] == "kitchen"
+    assert not s["png"] and s["revision"] >= 1 and len(s["stations"]) >= 1        # the picture is drawn on request
+    mm = arch.map_meta("rover", "room-1")
+    assert mm["saved_revision"] == 1 and mm["saved_name"] == "kitchen" and mm["saved_snapshot"] == s["seq"]
+    for i in range(30):                                            # plenty of interval snapshots later: not thinned by them
+        arch.write_snapshot("rover", "room-1", {"kind": "interval", "time_ns": T0 + (100 + i) * 600 * S}, {})
+        arch.thin("rover", "room-1")
+    assert s["seq"] in arch.seqs("rover", "room-1")
+    again = Archiver(arch, "robo")                                 # a restart hears the same revision: nothing new
+    feed(again, script)
+    again.finish()
+    assert len([x for x in arch.snapshots("rover", "room-1") if x["kind"] == "saved"]) == 1
+
+
+def test_the_saves_of_a_run_are_thinned_to_the_newest_five_and_one_an_hour(arch):
+    """The rover saves a revision up to every 30 s while it moves: each save is a snapshot, the newest five stay."""
+    script, _ = scenario(seconds=40)
+    out = []
+    for key, msg, t in script:                                    # a save every 4 s from 4 s on
+        if key.endswith("/map/status") and t >= T0 + 4 * S:
+            msg = pb.MapStatus.FromString(msg.SerializeToString())
+            msg.saved_revision = (t - T0) // S // 4
+        out.append((key, msg, t))
+    arc = Archiver(arch, "robo")
+    feed(arc, out)
+    arc.finish()
+    saved = [s for s in arch.snapshots("rover", "room-1") if s["kind"] == "saved"]
+    assert [s["saved"]["revision"] for s in saved] == [1, 5, 6, 7, 8, 9]          # the first of the hour, the newest five
+    assert arc.health()["snapshots"] >= 9 + 1                     # nine saves (and the run's end) were written
+    assert arch.map_meta("rover", "room-1")["saved_snapshot"] == saved[-1]["seq"]
+    run_ends = [s for s in arch.snapshots("rover", "room-1") if s["kind"] == "run_end"]
+    assert len(run_ends) == 1                                      # the other kinds are not touched
+
+
+def test_a_save_made_before_the_archive_joined_is_kept_and_says_so(arch):
+    script, _ = scenario()
+    script = saved_at(script, 0, 3)
+    arc = Archiver(arch, "robo")
+    feed(arc, script)
+    arc.finish()
+    (s,) = [x for x in arch.snapshots("rover", "room-1") if x["kind"] == "saved"]
+    assert s["saved"]["revision"] == 3 and s["saved"]["save_heard"] is False
+
+
+def test_a_saved_snapshot_waits_for_the_grid_to_reach_the_saved_revision(arch):
+    script, _ = scenario(seconds=40)
+    script = saved_at(script, 20, 10**9)                         # a revision the grid has not reached
+    arc = Archiver(arch, "robo")
+    feed(arc, script)
+    assert not [x for x in arch.snapshots("rover", "room-1") if x["kind"] == "saved"]
+    arc.tick(T0 + 20 * S + int(SAVED_WAIT_S * S) + S)            # waited long enough: the grid as it is
+    (s,) = [x for x in arch.snapshots("rover", "room-1") if x["kind"] == "saved"]
+    assert s["saved"]["reached"] is False and s["revision"] < 10**9
+
+
+def test_a_recorded_session_keeps_the_same_keyframes_and_a_merge_fills_those_the_service_missed(tmp_path):
+    script = two_run_script()
+    script = saved_at(script, 30, 1)
+    sess = write_session(tmp_path / "20261210-120000Z-lab", script)
+    whole = Archive(tmp_path / "whole")
+    replay(whole, [sess])
+    live = Archive(tmp_path / "live")
+    arc = Archiver(live, "robo")                                   # the service joined in the middle of the first run
+    feed(arc, [m for m in script if m[2] >= T0 + 15 * S])
+    arc.finish()
+    path = live.map_dir("rover", "room-1") / "keyframes.jsonl"
+    lines_before = len(path.read_text().splitlines())
+    missed = len(whole.keyframes("rover", "room-1")) - lines_before
+    assert lines_before > 0 and missed > 0
+    replay(live, [sess], merge=True)
+    assert live.keyframes("rover", "room-1") == whole.keyframes("rover", "room-1")       # the same lines, the same times
+    assert len(path.read_text().splitlines()) == lines_before + missed                  # only those it missed
+    replay(live, [sess], merge=True)                                                     # and a second merge adds none
+    assert len(path.read_text().splitlines()) == lines_before + missed
+    saved = [x for x in whole.snapshots("rover", "room-1") if x["kind"] == "saved"]
+    assert len(saved) == 1 and saved[0]["saved"]["revision"] == 1
+
+
+def test_the_http_side_serves_a_maps_keyframes(srv, populated):
+    code, h, body = http(srv, "/maps/rover/room-1/keyframes.json")
+    d = json.loads(body)
+    assert code == 200 and h["Content-Type"] == "application/json"
+    assert d["robot"] == "rover" and d["map_id"] == "room-1" and d["count"] == len(d["keyframes"]) >= 10
+    assert keyframe_message(d["keyframes"][0]).id == d["keyframes"][0]["id"]
+    assert json.loads(http(srv, "/maps/rover/room-1/index.json")[2])["keyframes"] == d["count"]
+    assert http(srv, "/maps/rover/room-9/keyframes.json")[0] == 404
+    assert http(srv, "/maps/rover/room-1/keyframes.json?x=1")[0] == 404
+    assert http(srv, "/maps/rover/room-1/keyframes.json", "POST")[0] == 405
+
+
+def test_the_service_follows_the_keyframe_topic(monkeypatch, tmp_path):
+    from robo.maps.service import TOPICS
+    assert "map/keyframe" in TOPICS
+    wire = Wire(monkeypatch).start()
+    arch = Archive(tmp_path / "live-kf")
+    try:
+        arc = Archiver(arch, robo_bus.namespace())
+        f = Follower(wire.bus(), arc).start()
+        pub = wire.bus()
+        time.sleep(0.5)
+        script, slam = scenario(seconds=40)
+        for key, msg, t in script:
+            if key.endswith(("/pose", "map/director", "/info", "session/state")):
+                continue
+            msg.header.Clear()
+            pub.publish(key, msg)
+            if key.endswith("map/status"):
+                time.sleep(0.01)
+        deadline = time.time() + 20
+        while time.time() < deadline and len(arch.keyframes("rover", "room-1")) < len(slam.keyframes):
+            time.sleep(0.2)
+        f.stop()
+        assert [x["id"] for x in arch.keyframes("rover", "room-1")] == [k.id for k in slam.keyframes]
     finally:
         wire.close()

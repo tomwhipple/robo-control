@@ -6,6 +6,7 @@
     <root>/<robot>/<map_id>/snap-0007.json  a snapshot: its metadata, stations, edges, objects, off-limits, home
     <root>/<robot>/<map_id>/snap-0007.npz   its cells, one array per layer
     <root>/<robot>/<map_id>/snap-0007.png   its picture (run-end, new-map, load, shutdown and imported snapshots)
+    <root>/<robot>/<map_id>/keyframes.jsonl the map's `Keyframe` messages, one JSON line each, appended (the first of an id counts)
 
 Every file is written to a temporary name and renamed into place, and a snapshot exists once its `.json` does (the
 cells and the picture are written first), so a crash leaves either the whole snapshot or none of it. Names that reach
@@ -31,7 +32,9 @@ DEFAULT_ROOT = Path.home() / "rover-data" / "map-archive"
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 SNAP_RE = re.compile(r"snap-([0-9]{4,6})\.json")
 KEEP_KINDS = ("run_end", "new_map", "load", "shutdown", "imported")   # never thinned
-KEEP_RECENT_INTERVALS = 8       # the newest interval snapshots of a map are all kept ...
+KEYFRAMES = "keyframes.jsonl"
+KEEP_RECENT = {"interval": 8,   # the newest interval snapshots of a map are all kept ...
+               "saved": 5}      # (and the newest saves: the rover keeps its newest 5 saved revisions, saving up to every 30 s)
 THIN_BUCKET_S = 3600            # ... of the older ones one an hour
 
 
@@ -195,12 +198,14 @@ class Archive:
                     best = (key, int(m["seq"]))
         return best[1] if best else None
 
-    def thin(self, robot: str, map_id: str) -> list[int]:
-        """Drop old interval snapshots: the newest KEEP_RECENT_INTERVALS stay, of the older ones the first of each
-        hour. Every other kind stays for good. Returns the sequence numbers removed."""
+    def thin(self, robot: str, map_id: str, kind: str = "interval") -> list[int]:
+        """Drop old snapshots of a kind that is thinned (`interval`, `saved`): the newest KEEP_RECENT[kind] by time stay,
+        of the older ones the first of each hour. Every other kind stays for good. Returns the sequence numbers removed."""
+        keep = KEEP_RECENT[kind]
         with self._lock:
-            ivals = [m for m in self.snapshots(robot, map_id) if m.get("kind") == "interval"]
-            old = ivals[:-KEEP_RECENT_INTERVALS] if len(ivals) > KEEP_RECENT_INTERVALS else []
+            ivals = sorted((m for m in self.snapshots(robot, map_id) if m.get("kind") == kind),
+                           key=lambda m: (m.get("time_ns", 0), int(m["seq"])))
+            old = ivals[:-keep] if len(ivals) > keep else []
             seen: set[int] = set()
             gone = []
             for m in old:
@@ -302,6 +307,43 @@ class Archive:
                 except (OSError, ValueError):
                     continue
             return len(changed)
+
+    # ---- the map's keyframes ----
+    def append_keyframes(self, robot: str, map_id: str, lines: list[dict]) -> None:
+        """Append keyframe lines (`{"id", "t_ns", "keyframe"}`, see archiver.keyframe_line) to the map's file."""
+        if not lines:
+            return
+        with self._lock:
+            d = self.map_dir(robot, map_id)
+            d.mkdir(parents=True, exist_ok=True)
+            data = "".join(json.dumps(x, sort_keys=True) + "\n" for x in lines).encode()
+            fd = os.open(d / KEYFRAMES, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def keyframes(self, robot: str, map_id: str) -> list[dict]:
+        """The map's keyframe lines in id order, one per id (the first written; a line cut off by a crash is skipped)."""
+        try:
+            text = (self.map_dir(robot, map_id) / KEYFRAMES).read_text()
+        except OSError:
+            return []
+        out: dict[int, dict] = {}
+        for ln in text.split("\n"):
+            if not ln.strip():
+                continue
+            try:
+                d = json.loads(ln)
+                kid = int(d["id"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            out.setdefault(kid, d)
+        return [out[k] for k in sorted(out)]
+
+    def keyframe_ids(self, robot: str, map_id: str) -> set[int]:
+        return {int(d["id"]) for d in self.keyframes(robot, map_id)}
 
     # ---- the open run's state ----
     def read_state(self, robot: str) -> dict:

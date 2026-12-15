@@ -63,7 +63,8 @@ def parser() -> argparse.ArgumentParser:
     rp.add_argument("--keep-open", action="store_true", help="leave a run still going at the end open, not closed as OPEN")
     rp.add_argument("--merge", action="store_true",
                     help="fill an archive that already holds runs (a service may be running): skip runs it has, write "
-                         "only run-end snapshots, keep map metadata, renumber the runs in time order")
+                         "only run-end snapshots and saves the archive lacks, add missing keyframes, keep map metadata, "
+                         "renumber the runs in time order")
 
     an = sub.add_parser("annotate", help="say whether a map began on the home marker (the bus does not say)")
     an.add_argument("map")

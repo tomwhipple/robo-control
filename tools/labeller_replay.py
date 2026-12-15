@@ -2,9 +2,13 @@
 """Replay a saved map's keyframes through the labeller, offline (docs/labeller.md, "Seeing the same thing twice").
 
     PYTHONPATH=<worktree>:<worktree>/build/gen/py <venv>/bin/python tools/labeller_replay.py \
-        --map ~/rover-data/maps/map-20261209-233059 [--map ...] [--out DIR] [--rules old,new]
+        --archive-map map-20261209-233059 [--archive-map ...] [--map DIR ...] [--out DIR] [--rules old,new]
 
-For every map: the keyframes (`objects/kf-N.rvkf` and `.jpg`, the rover's map store) in id order go through the
+A map comes from the lab server (`--archive-map MAP`: the map archive keeps its `Keyframe` messages and snapshots, the
+keyframe mirror its pictures; the occupancy is the newest `saved` snapshot's, else the newest snapshot's, `MAP@N` picks
+one) or from a copy of the rover's map store (`--map DIR`, what `pull-maps` brings: `objects/kf-N.rvkf` and `.jpg`, the
+newest revision's tiles). The two give the labeller the same keyframes: the fields it uses are the ones `Keyframe`
+carries. For every map: the keyframes in id order go through the
 labeller's own `Labeller.label`, with a model that answers from a disk cache and asks the real Ollama only for a frame it
 has not seen (the cache is under `--cache`, keyed by the JPEG's hash, the model, num_ctx and the prompt), once per rule:
 `old` (position and name only: `Settings(appearance=False)`) and `new` (rays, crops, features, consolidation). Nothing is
@@ -26,6 +30,7 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -164,12 +169,64 @@ def keyframes_of(map_dir: Path) -> list[tuple[dict, Path]]:
 
 
 def make_keyframe(map_id: str, meta: dict, revision: int) -> pb.Keyframe:
-    kf = pb.Keyframe(map_id=map_id, id=meta["id"], pan_rad=math.radians(meta["pan_deg"]), image_url="file://replay",
-                     capture_ns=meta["wall_ns"], map_revision=revision)
+    kf = pb.Keyframe(map_id=map_id, id=meta["id"], station_id=meta.get("station", 0), pan_rad=math.radians(meta["pan_deg"]),
+                     image_url="file://replay", capture_ns=meta["wall_ns"], map_revision=revision)
     kf.pose.x_m, kf.pose.y_m, kf.pose.yaw_rad = meta["x"], meta["y"], meta["heading"]
     for k, v in CAMERA.items():
         setattr(kf.camera, k, v)
     return kf
+
+
+class Source:
+    """A map to replay: its id, its occupancy grid and its keyframes in id order, each the `Keyframe` the labeller is given
+    (its `image_url` a stand-in) with its JPEG."""
+
+    def __init__(self, map_id: str, grid: Grid, keyframes: list[tuple[pb.Keyframe, bytes]], missing: int = 0,
+                 origin: str = "") -> None:
+        self.map_id, self.grid, self.keyframes, self.missing, self.origin = map_id, grid, keyframes, missing, origin
+
+
+def from_rover_map(map_dir: Path, limit: int | None = None) -> Source:
+    """A map as the rover saved it (`pull-maps`): the newest revision's tiles and `objects/kf-N.rvkf` with `.jpg`."""
+    rev = newest_revision(map_dir)
+    grid = Grid(*read_tiles(rev / "tiles.rvmap")) if rev else Grid(np.zeros((1, 1), np.int8), 0, 0, 0.05)
+    kfs = [(make_keyframe(map_dir.name, meta, 1), jpg.read_bytes()) for meta, jpg in keyframes_of(map_dir)[:limit]]
+    return Source(map_dir.name, grid, kfs, origin=str(map_dir))
+
+
+def from_archive(ref: str, archive_dir: Path, mirror_dir: Path, pulled_dir: Path, limit: int | None = None) -> Source:
+    """A map as the lab server keeps it: the `Keyframe` messages from the map archive, their pictures from the keyframe
+    mirror (or a pulled map's, the mirror's second place), and the occupancy of the newest `saved` snapshot, else of the
+    newest snapshot (`MAP@N`: snapshot N). A keyframe whose picture neither holds is left out and counted."""
+    from robo.keyframes.store import Store
+    from robo.maps.archiver import keyframe_message
+    from robo.maps.compare import resolve
+    from robo.maps.store import Archive
+    arch = Archive(archive_dir)
+    robot, map_id, seq = resolve(arch, ref)
+    if seq is None:
+        seq = arch.latest_seq(robot, map_id, ("saved",)) or arch.latest_seq(robot, map_id)
+    if seq is not None:
+        _, layers = arch.read_snapshot(robot, map_id, seq)
+        occ = layers.get("occupancy")
+        meta = arch.snapshot_meta(robot, map_id, seq)
+        grid = (Grid(occ.arr.astype(np.int8), occ.x0, occ.y0, float(meta["cell_m"])) if occ is not None
+                else Grid(np.zeros((1, 1), np.int8), 0, 0, float(meta["cell_m"])))
+    else:
+        grid = Grid(np.zeros((1, 1), np.int8), 0, 0, 0.05)
+    store = Store(mirror_dir, pulled_dir)
+    kfs, missing = [], 0
+    for line in arch.keyframes(robot, map_id)[:limit]:
+        kf = keyframe_message(line)
+        fd = store.open_jpeg(robot, map_id, kf.id)
+        if fd is None:
+            missing += 1
+            continue
+        with open(fd, "rb") as f:
+            data = f.read()
+        kf.image_url, kf.map_revision = "file://replay", 1
+        kfs.append((kf, data))
+    return Source(map_id, grid, kfs, missing, origin=f"{robot}/{map_id}" + (f"@{seq}" if seq is not None else ""))
 
 
 # -- evaluation ------------------------------------------------------------------------------------------------
@@ -284,11 +341,8 @@ def write_sheets(store: merge.Store, out_dir: Path, per_page: int = 12) -> dict:
 
 
 # -- one map, one rule -----------------------------------------------------------------------------------------
-def replay(map_dir: Path, rule: str, model: CachedModel, out: Path, pair_per_min: int, limit: int | None) -> dict:
-    map_id = map_dir.name
-    rev = newest_revision(map_dir)
-    grid = Grid(*read_tiles(rev / "tiles.rvmap")) if rev else Grid(np.zeros((1, 1), np.int8), 0, 0, 0.05)
-    kfs = keyframes_of(map_dir)[:limit]
+def replay(src: Source, rule: str, model: CachedModel, out: Path, pair_per_min: int) -> dict:
+    map_id, grid, kfs = src.map_id, src.grid, src.keyframes
     settings = Settings(appearance=(rule == "new"), pair_check_per_min=0, unload_on_stop=False)
     lab = Labeller(NullBus(), settings, model=model)
     rid = "rover"
@@ -303,10 +357,8 @@ def replay(map_dir: Path, rule: str, model: CachedModel, out: Path, pair_per_min
         lab._pair_check = PairChecker(model, pair_per_min)
     times = []
     path = []
-    for n, (meta, jpg) in enumerate(kfs, start=1):
-        data = jpg.read_bytes()
-        kf = make_keyframe(map_id, meta, 1)
-        path.append((meta["x"], meta["y"]))
+    for n, (kf, data) in enumerate(kfs, start=1):
+        path.append((kf.pose.x_m, kf.pose.y_m))
         lab._fetch = lambda url, d=data: d
         t0 = time.monotonic()
         asked_before = model.asked
@@ -319,7 +371,8 @@ def replay(map_dir: Path, rule: str, model: CachedModel, out: Path, pair_per_min
         lab.consolidate()
     ev =evaluate(lab, rid, grid, path)
     status = lab.status()
-    ev.update({"map_id": map_id, "rule": rule, "keyframes": len(kfs), "status": status,
+    ev.update({"map_id": map_id, "rule": rule, "keyframes": len(kfs), "status": status, "source": src.origin,
+               "keyframes_without_picture": src.missing,
                "label_ms_median_without_model": round(sorted(times)[len(times) // 2], 1) if times else None,
                "label_ms_p90_without_model": round(sorted(times)[int(0.9 * len(times))], 1) if times else None,
                "retired": lab._robots[rid].store.retired})
@@ -332,8 +385,16 @@ def replay(map_dir: Path, rule: str, model: CachedModel, out: Path, pair_per_min
 
 
 def main(argv=None) -> int:
+    env = os.environ.get
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--map", action="append", required=True, type=Path)
+    ap.add_argument("--map", action="append", default=[], type=Path, help="a map the rover saved (pull-maps' directory)")
+    ap.add_argument("--archive-map", action="append", default=[], metavar="MAP",
+                    help="a map of the lab's map archive: its id, a unique prefix, robot/id, MAP@N for snapshot N's grid")
+    ap.add_argument("--archive", type=Path, default=Path(env("ROBO_MAPS_DIR") or Path.home() / "rover-data/map-archive"))
+    ap.add_argument("--mirror", type=Path, default=Path(env("ROBO_KEYFRAME_STORE") or Path.home() / "rover-data/keyframe-mirror"),
+                    help="the keyframe mirror's store (the pictures of --archive-map)")
+    ap.add_argument("--pulled", type=Path, default=Path(env("ROBO_KEYFRAME_MAPS") or Path.home() / "rover-data/maps"),
+                    help="the pulled maps, the mirror's second place to look")
     ap.add_argument("--out", type=Path, default=Path.home() / "rover-data/labeller-replay/results")
     ap.add_argument("--cache", type=Path, default=Path.home() / "rover-data/labeller-replay/cache")
     ap.add_argument("--rules", default="old,new")
@@ -345,13 +406,20 @@ def main(argv=None) -> int:
     ap.add_argument("--pair-check-per-min", type=int, default=0)
     ap.add_argument("--limit", type=int, default=None, help="only the first N keyframes of each map")
     args = ap.parse_args(argv)
+    if not args.map and not args.archive_map:
+        ap.error("give at least one --map or --archive-map")
+    try:
+        sources = ([from_rover_map(m, args.limit) for m in args.map] +
+                   [from_archive(ref, args.archive, args.mirror, args.pulled, args.limit) for ref in args.archive_map])
+    except LookupError as e:
+        ap.error(str(e))
     model = CachedModel(args.cache, (args.quiet_from, args.quiet_to), host=args.host, model=args.model,
                         num_ctx=args.num_ctx, keep_alive="2m")
     try:
         for rule in args.rules.split(","):
-            for m in args.map:
-                ev = replay(m, rule, model, args.out, args.pair_check_per_min, args.limit)
-                print(f"{m.name} {rule}: {ev['keyframes']} keyframes, {ev['published']} published, "
+            for src in sources:
+                ev = replay(src, rule, model, args.out, args.pair_check_per_min)
+                print(f"{src.map_id} {rule}: {ev['keyframes']} keyframes ({src.missing} without a picture), {ev['published']} published, "
                       f"driven_over {ev['driven_over']}, on_free {ev['on_free']}, names {ev['per_name']}", flush=True)
     except StopForGpu as e:
         print(f"stopped: {e}; {model.asked} frames asked this run, {model.hits} from the cache", file=sys.stderr)

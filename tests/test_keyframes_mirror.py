@@ -1,5 +1,6 @@
 """The keyframe mirror (robo/keyframes, robo-control#125): the store, the read-only HTTP side and its refusals, and
 the follower that fetches each announced keyframe from the rover."""
+import collections
 import io
 import json
 import os
@@ -476,3 +477,67 @@ def test_a_robot_filter_and_a_keyframe_in_a_pulled_map_are_not_fetched(monkeypat
     assert not f._queue
     f._on_msg(robo_bus.map_keyframe_key("rover"), kf(rover, 2))
     assert len(f._queue) == 1
+
+
+# -- retries over the rover's ring (robo-control#137) ----------------------------------------------------------------
+def test_the_retries_span_the_rovers_ring():
+    from robo.record import RING_S
+    assert sum(service_mod.RETRY_DELAYS_S) == RING_S
+    assert service_mod.RETRY_DELAYS_S[0] <= 1.0 and max(service_mod.RETRY_DELAYS_S) <= 30.0
+
+
+class Outage:
+    """A fetch that fails for some keyframes for their first `fails` tries (a Wi-Fi gap), and answers otherwise."""
+
+    def __init__(self, fails: dict[int, int]):
+        self.fails, self.tries = dict(fails), collections.Counter()
+        self.seen_at: dict[int, dict[int, int]] = {}         # the tries of every keyframe when n was first asked for
+
+    def __call__(self, url: str) -> bytes:
+        n = int(url.rsplit("/", 1)[1].removesuffix(".jpg"))
+        self.seen_at.setdefault(n, dict(self.tries))
+        self.tries[n] += 1
+        if self.tries[n] <= self.fails.get(n, 0):
+            raise FetchError(f"{url}: no route to host")
+        return jpeg((n * 20 % 255, 40, 90))
+
+
+def test_a_keyframe_announced_in_a_gap_is_fetched_once_the_link_is_back_and_holds_no_worker(store):
+    gap = Outage({1: 6, 2: 6, 3: 6})                                # three keyframes lost to a gap of 6 tries each
+    f = Follower(None, store, fetch=gap, delays_s=(0.3,) * 10)
+    for n in (1, 2, 3, 4):
+        f.submit("rover", pb.Keyframe(map_id="map-1", id=n, image_url=f"http://rover.local:8081/keyframes/{n}.jpg"))
+    f.submit("rover", pb.Keyframe(map_id="map-1", id=1, image_url="http://rover.local:8081/keyframes/1.jpg"))
+    assert f.counts["already_waiting"] == 1                                      # announced again while it waits
+    for i in range(service_mod.WORKERS):
+        f._threads.append(threading.Thread(target=f._work, daemon=True))
+        f._threads[-1].start()
+    try:
+        wait_until(lambda: store.has("rover", "map-1", 4))
+        assert all(gap.seen_at[4].get(n, 0) < 7 for n in (1, 2, 3))             # fetched while the three still waited
+        wait_until(lambda: all(store.has("rover", "map-1", n) for n in (1, 2, 3)))
+        assert [gap.tries[n] for n in (1, 2, 3, 4)] == [7, 7, 7, 1]
+        assert f.counts["stored"] == 4 and f.counts["gave_up"] == 0 and f.health()["retrying"] == 0 and not f._held
+    finally:
+        f.stop()
+
+
+def test_a_keyframe_is_given_up_after_the_ring_and_can_be_announced_again(store, capfd):
+    gap = Outage({5: 100})
+    clock = [1000.0]
+    f = Follower(None, store, fetch=gap, delays_s=(1.0, 2.0, 4.0), clock=lambda: clock[0])
+    f.submit("rover", pb.Keyframe(map_id="map-1", id=5, image_url="http://rover.local:8081/keyframes/5.jpg"))
+    item = f._queue.popleft()
+    results = []
+    while True:
+        results.append(f.try_once(item))
+        if results[-1] is not None:
+            break
+        due, _, item = f._later.pop(0)
+        assert due == clock[0] + f.delays_s[item[4] - 1]                         # the timetable, not a sleep
+        clock[0] = due
+    assert results == [None, None, None, False] and gap.tries[5] == 4
+    assert f.counts["gave_up"] == 1 and f.counts["retries"] == 3 and not f._held and not f._later
+    assert "keyframe 5 of map-1: not fetched after 4 tries over 7 s" in capfd.readouterr().err
+    f.submit("rover", pb.Keyframe(map_id="map-1", id=5, image_url="http://rover.local:8081/keyframes/5.jpg"))
+    assert len(f._queue) == 1                                                    # a later announcement tries again

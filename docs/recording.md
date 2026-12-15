@@ -385,14 +385,16 @@ still writes its own recordings, the two copies of a run are compared. A run wit
 the events are compared within the run's span, because the pre-roll's first record is cut by age and can differ by
 one.
 
-**Saved maps** (robo-control#137 Next 4). The lab keeps what `pull-maps` brings and any tool here reads: tiles,
+**Saved maps** (robo-control#137). The lab keeps what `pull-maps` brings and any tool here reads: tiles,
 stations, objects and the trail in the map archive; each map's `Keyframe` messages (the archive keeps them with the
-map); and the keyframe pictures in the mirror. With `map/keyframe` in the ring, an announcement lost in a gap is asked
-for again. The mirror keeps trying a picture for the ring's 180 s instead of 7 s, while the rover still serves it from
-its map store. The archive also writes a snapshot of kind `saved` at each new `MapStatus.saved_revision`.
-`tools/labeller_replay.py` then reads a map from the archive and the mirror instead of the rover's `objects/kf-*.rvkf`
-files: the fields it uses are the ones `Keyframe` carries. The keyframes' features and sweeps stay on the rover. Only
-the rover reads them, to continue a map, and no tool here compares them.
+map, `keyframes.jsonl`, [below](#map-archive)); and the keyframe pictures in the mirror. With `map/keyframe` in the
+ring, an announcement lost in a gap is asked for again by the logger, so the lab's session holds it, and
+`python -m robo.maps replay --merge SESSION` puts it in the archive. The mirror keeps trying a picture for the ring's
+180 s, while the rover still serves it from its map store. The archive also writes a snapshot of kind `saved` at each
+new `MapStatus.saved_revision`. `tools/labeller_replay.py --archive-map MAP` reads a map from the archive and the
+mirror instead of the rover's `objects/kf-*.rvkf` files: the fields it uses are the ones `Keyframe` carries, and both
+give the labeller the same keyframes (`tests/test_labeller_replay_sources.py`). The keyframes' features and sweeps stay
+on the rover. Only the rover reads them, to continue a map, and no tool here compares them.
 
 ### Building it
 
@@ -416,7 +418,7 @@ The order of the work, and what lands on its own:
    on the fake and the twin first, then compared with `slam-fetch`'s copy of real runs.
 7. **The rover's tools read from the lab** (rover-bot#163 Next 4, after 6): `make slam-run`, with every `REC=` target
    on it.
-8. **The map store** (robo-control#137 Next 4): independent of 2 to 7 except for the keyframe ring, which follows 5.
+8. **The map store** (robo-control#137): independent of 2 to 7 except for the keyframe ring, which follows 5.
 9. **The console's and the agent's views** (robo-control#137 Next 5, after 6): the run report and the frames at a
    stop come from the lab's session over the bus or the lab's HTTP.
 10. **Retiring the copies** (rover-bot#163 Next 5, robo-control#137 Next 6): `slam-fetch`, `slam-runs`, `pull-maps` and
@@ -489,8 +491,15 @@ session itself, with the video and the telemetry, stays in `~/lab-sessions/<ns>/
   <robot>/<map_id>/map.json               the map as a whole: name, began at home, first seen, imported
   <robot>/<map_id>/snap-0007.json         a snapshot: revision, time, kind, stats, stations, edges, objects, off-limits, home
   <robot>/<map_id>/snap-0007.npz          its cells: one numpy array per layer (occupancy, surface_gain, stuck, seen, off_limits)
-  <robot>/<map_id>/snap-0007.png          its picture (not for interval snapshots; drawn on request)
+  <robot>/<map_id>/snap-0007.png          its picture (not for interval and saved snapshots; drawn on request)
+  <robot>/<map_id>/keyframes.jsonl        the map's Keyframe messages, one JSON line each, appended
 ```
+
+**Keyframes.** Each `map/keyframe` the archive hears becomes a line of its map's `keyframes.jsonl`: `id`, `t_ns` (when it
+was heard) and `keyframe`, the whole message in protobuf's JSON mapping (`robo.maps.archiver.keyframe_message` gives the
+`Keyframe` back). An id is written once, the first announcement counting; a map's keyframes are written from the time
+the map is worth archiving (it has a station or a snapshot). The pictures stay in the keyframe mirror, by the same robot,
+map and keyframe id ([lab-server.md](lab-server.md#keyframe-mirror)).
 
 **Snapshots.** The grid is assembled from `map/tiles` exactly as a console does (`robo.slam.MapMirror`), at the revision
 the archive holds, cropped to the cells that are known (`x0`, `y0` and `shape` per layer in the `.json`; the array's `arr[j, i]` is cell
@@ -499,12 +508,13 @@ the archive holds, cropped to the cells that are known (`x0`, `y0` and `shape` p
 | kind | when | kept |
 |---|---|---|
 | `run_end` | 1.5 s after a run's end is announced (so the run's last tiles are in) | always |
+| `saved` | the robot saved the map (`MapStatus.saved_revision` rose above the one `map.json` holds): at least 1.5 s after, once the grid has reached the saved revision (the rover's is its grid's revision when saved), or after 75 s with the grid as it is. The meta's `saved` says the revision, when it was heard, `save_heard` (false: the archive joined after the save, so the grid may be newer than what was saved) and `reached`; `map.json` gets `saved_revision`, `saved_name` and `saved_snapshot`. The rover saves a revision up to every 30 s while it moves and when it settles (rover-bot `docs/slam.md`, "Keeping the map"), so these come often during a run; no picture is drawn (on request, like `interval`) | the newest 5 per map (as the rover keeps its newest 5 revisions), of the older ones the first of each hour |
 | `new_map`, `load` | the robot moved to another map (a new map, or `MAP_COMMAND_LOAD_MAP`): the map it left | always |
 | `shutdown` | the service stops: every map it holds | always |
 | `interval` | every 3 minutes while the map changes (new revision, station, object or off-limits), the first 30 s after a map is seen | the newest 8 per map, of the older ones the first of each hour |
 | `imported` | `python -m robo.maps import` | always |
 
-A snapshot is written only when something changed since the last one of the map (except `run_end`). A map that never had a
+A snapshot is written only when something changed since the last one of the map (except `run_end` and `saved`). A map that never had a
 station, a run or 2 m2 of known floor (a restarted mapper's empty map) is not archived.
 
 **The session index** (`<robot>/sessions.jsonl`), one line per run (a run is `MapStatus` going to `EXPLORE_EXPLORING` and
@@ -551,7 +561,7 @@ before it has repaired is marked `stale`). Two robots in a namespace are two dir
 | `compare A B [--align auto\|home\|search\|none] [--out F] [--json]` | a side-by-side PNG (A, B, and B's walls over A's after alignment) and a table |
 | `import DIR [--robot R] [--force]` | the maps the rover saved, read only (below) |
 | `replay SESSION... [--robot R]` | feed recorded lab sessions through the same code, in the order given; a run still going at the end is closed as `OPEN` |
-| `replay --merge SESSION...` | the same into an archive that already holds runs, a running service included: a run the index has (same map, start within 30 s) is skipped, only run-end snapshots are written, map metadata is kept (blanks are filled), no state file is touched, and at the end the index is put in time order with each map's runs renumbered 1..n (the snapshots' `run` follows). Repeating it changes nothing. The index is replaced atomically, and left alone if the service appended to it meanwhile (run it again) |
+| `replay --merge SESSION...` | the same into an archive that already holds runs, a running service included: a run the index has (same map, start within 30 s) is skipped, only run-end snapshots and a `saved` one of a save `map.json` does not have are written, keyframes the map's file lacks are added (so those the service missed, or the logger caught up after a gap, reach the archive), map metadata is kept (blanks are filled), no state file is touched, and at the end the index is put in time order with each map's runs renumbered 1..n (the snapshots' `run` follows). Repeating it changes nothing. The index is replaced atomically, and left alone if the service appended to it meanwhile (run it again) |
 | `annotate MAP --began-at-home\|--not-at-home` | say whether the map began on the home marker, which the bus does not say |
 | `serve` | the service |
 

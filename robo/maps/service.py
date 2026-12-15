@@ -12,7 +12,8 @@ from robo.maps.store import log
 QUEUE_MAX = 20000
 POSE_MIN_GAP_S = 0.5
 TICK_S = 1.0
-TOPICS = ("map/tiles", "map/stations", "map/objects", "map/object_edits", "map/trail", "map/status", "pose", "info", "map/director")
+TOPICS = ("map/tiles", "map/stations", "map/objects", "map/object_edits", "map/trail", "map/status", "pose", "info", "map/director",
+          "map/keyframe")
 
 
 class Follower:

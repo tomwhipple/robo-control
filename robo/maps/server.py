@@ -9,6 +9,7 @@
     GET|HEAD /maps/<robot>/<map_id>/<n>.png            its picture (drawn on the spot when only interval-snapshotted)
     GET|HEAD /maps/<robot>/<map_id>/<n>.npz            its cells: one array per layer (numpy savez)
     GET|HEAD /maps/<robot>/<map_id>/latest.png         the newest snapshot's picture (and latest.json)
+    GET|HEAD /maps/<robot>/<map_id>/keyframes.json     {"robot", "map_id", "count", "keyframes": [the map's Keyframe lines]}
 
 The request path is matched whole against these shapes, with an ASCII character set for the names: no query, no '%',
 no '.' or '/' in a name, no directory listing, so no path leaves the archive. Methods other than GET and HEAD get 405;
@@ -32,6 +33,7 @@ NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
 
 SNAP_RE = re.compile(rf"/maps/({NAME})/({NAME})/([0-9]{{1,6}}|latest)\.(json|png|npz)")
 INDEX_RE = re.compile(rf"/maps/({NAME})/({NAME})/index\.json")
+KEYFRAMES_RE = re.compile(rf"/maps/({NAME})/({NAME})/keyframes\.json")
 
 
 def make_handler(archive: Archive, health: Callable[[], dict]):
@@ -78,6 +80,9 @@ def make_handler(archive: Archive, health: Callable[[], dict]):
                 m = INDEX_RE.fullmatch(path)
                 if m:
                     return self._index(*m.groups(), head=head)
+                m = KEYFRAMES_RE.fullmatch(path)
+                if m:
+                    return self._keyframes(*m.groups(), head=head)
                 m = SNAP_RE.fullmatch(path)
                 if m:
                     return self._snapshot(*m.groups(), head=head)
@@ -92,7 +97,14 @@ def make_handler(archive: Archive, health: Callable[[], dict]):
                                             "imported", "stale", "lab_session")} |
                      {"stations": len(s.get("stations", [])), "objects": len(s.get("objects", []))}
                      for s in archive.snapshots(robot, map_id)]
-            self._json({"map": archive.map_meta(robot, map_id), "snapshots": snaps, "runs": archive.runs(robot, map_id)}, head)
+            self._json({"map": archive.map_meta(robot, map_id), "snapshots": snaps, "runs": archive.runs(robot, map_id),
+                        "keyframes": len(archive.keyframes(robot, map_id))}, head)
+
+        def _keyframes(self, robot: str, map_id: str, head: bool) -> None:
+            if not (valid_name(robot) and valid_name(map_id)) or map_id not in archive.maps(robot):
+                return self._error(404, f"no map {map_id}", head)
+            kfs = archive.keyframes(robot, map_id)
+            self._json({"robot": robot, "map_id": map_id, "count": len(kfs), "keyframes": kfs}, head)
 
         def _snapshot(self, robot: str, map_id: str, n: str, ext: str, head: bool) -> None:
             if not valid_name(robot) or map_id not in archive.maps(robot):

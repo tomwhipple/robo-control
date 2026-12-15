@@ -16,7 +16,7 @@ worktree.*
 | `robo-labeller@robo.service` | names what a robot's keyframes show with the lab server's own Ollama (`qwen3.5:ctx96k`) and publishes the objects on `robo/robot/<id>/map/objects`; listens on 7451 | [labeller.md](labeller.md) |
 | `robo-director@robo.service` | the explore director: for a run with an external director, asks a local model (`qwen4:35b-a3b-nvfp4` on the Mac's Ollama by default) which frontier the rover drives to next and publishes `robo/robot/<id>/map/choice`; takes an operator's goal and hints from a console (`map/instruction`), publishes what it holds (`map/director`) and keeps them in `~/.local/state/robo-control/director-<ns>.json`; answers questions about what a robot and the lab cameras (`cameras.json`) see (`map/ask`, the answers on `map/answer`); listens on 7452 | [director.md](director.md) |
 | `robo-keyframes@robo.service` | keeps a copy of each keyframe picture the rover announces and serves them, with the pulled maps' pictures, read-only on HTTP port 7453, for a console while the rover is off | [below](#keyframe-mirror) |
-| `robo-maps@robo.service` | the map archive: keeps every map a robot builds (snapshots, stations, objects, a session-index line per run, a picture of each run's end) in `~/rover-data/map-archive` and serves it read-only on HTTP port 7454 | [below](#map-archive) |
+| `robo-maps@robo.service` | the map archive: keeps every map a robot builds (snapshots, stations, objects, its `Keyframe` messages, a session-index line per run, a picture of each run's end, a snapshot of each save) in `~/rover-data/map-archive` and serves it read-only on HTTP port 7454 | [below](#map-archive) |
 
 **Install, or reinstall after a change to the code or the units**, as `claw` on the lab server:
 
@@ -45,7 +45,7 @@ mirror keeps the pictures so the console's Map tab can show them when it is off 
 | | |
 |---|---|
 | command | `.venv/bin/python -m robo.keyframes` (unit `lab/systemd/robo-keyframes@.service`, instance = the bus namespace) |
-| follows | `<ns>/robot/*/map/keyframe`; each keyframe's `image_url` (only `http(s)://host/keyframes/<digits>.jpg`, no redirects) is fetched as it is announced, 4 tries 1, 2, 4 s apart, then given up and logged. Only a whole JPEG (markers and Pillow's read) is kept; a keyframe already held, here or in a pulled map, is not fetched again |
+| follows | `<ns>/robot/*/map/keyframe`; each keyframe's `image_url` (only `http(s)://host/keyframes/<digits>.jpg`, no redirects) is fetched as it is announced. A failed fetch is tried again over the rover's ring of 180 s (1, 2, 4, 8, 15 s apart, then every 30 s, 11 tries), on a timetable that holds no worker, so a Wi-Fi gap shorter than the ring costs no picture; then it is given up and logged. Only a whole JPEG (markers and Pillow's read) is kept; a keyframe already held, here or in a pulled map, is not fetched again |
 | store | `~/rover-data/keyframe-mirror/<robot>/<map_id>/<keyframe_id>.jpg` (`ROBO_KEYFRAME_STORE`), written to a temporary file and renamed, a good file never overwritten. Capped at 5 GB (`ROBO_KEYFRAME_CAP_GB`): over it, whole maps are dropped, the one whose newest picture is oldest first, never the one being written, each with a line in the log |
 | also serves | the maps pulled by `make pull-maps` in rover-bot, `~/rover-data/maps/<map_id>/objects/kf-<id, 6 digits>.jpg` (`ROBO_KEYFRAME_MAPS`), read-only, as the second place to look: every map pulled so far works with no import |
 | HTTP | `0.0.0.0:7453` (`ROBO_KEYFRAME_PORT`): `GET`/`HEAD /keyframes/<robot>/<map_id>/<id>.jpg`, `/keyframes/<robot>/<map_id>/index.json` (`{robot, map_id, count, keyframes: [ids]}`), `/health` |
@@ -57,8 +57,9 @@ no query, no `%` escape (so no encoded slash), no directory listing. A file is o
 any step below its root and only if it is a regular file of at most 8 MiB, so nothing outside the store and the maps
 can be reached. Other methods get 405, a path over 200 characters 414, a client that stalls 10 s is cut off, and past 32
 connections at once new ones are dropped. `tests/test_keyframes_mirror.py` has a test for each refusal. Not covered: a
-keyframe announced while the mirror was not running and whose map was never pulled has no copy; a picture is kept only
-as the rover gave it (nothing is re-encoded).
+keyframe whose announcement the mirror did not hear (the mirror was not running, or the announcement was lost in a gap and
+only the logger caught it up) and whose map was never pulled has no copy, though the map archive keeps its `Keyframe`
+message; a picture is kept only as the rover gave it (nothing is re-encoded).
 
 ## Map archive
 
@@ -69,10 +70,10 @@ the lab keeps the record, nothing is copied off a robot). What it holds, the fil
 | | |
 |---|---|
 | command | `.venv/bin/python -m robo.maps serve` (unit `lab/systemd/robo-maps@.service`, instance = the bus namespace) |
-| follows | `<ns>/robot/*/{map/tiles, map/stations, map/objects, map/object_edits (the labeller's operator edits, kept in each snapshot's meta as `object_edits`), map/status, map/director, pose, info}` and `<ns>/session/state`, for every robot (`--robot ID`, repeatable, limits it). It publishes nothing and asks nothing of a robot: no query goes to the rover |
-| archive | `~/rover-data/map-archive/<robot>/<map_id>/` and `<robot>/sessions.jsonl` (`ROBO_MAPS_DIR`); written to a temporary file and renamed. Nothing is deleted but thinned interval snapshots; the data is a few hundred KB per snapshot of a house-sized map |
+| follows | `<ns>/robot/*/{map/tiles, map/stations, map/objects, map/object_edits (the labeller's operator edits, kept in each snapshot's meta as `object_edits`), map/keyframe (each map's `keyframes.jsonl`), map/status, map/director, pose, info}` and `<ns>/session/state`, for every robot (`--robot ID`, repeatable, limits it). It publishes nothing and asks nothing of a robot: no query goes to the rover |
+| archive | `~/rover-data/map-archive/<robot>/<map_id>/` and `<robot>/sessions.jsonl` (`ROBO_MAPS_DIR`); written to a temporary file and renamed. Nothing is deleted but thinned interval and saved snapshots; the data is a few hundred KB per snapshot of a house-sized map |
 | settings | `ROBO_MAPS_PORT` (7454), `ROBO_MAPS_INTERVAL_S` (180, an interval snapshot at most this often, and only if the map changed), `ROBO_MAPS_HOST` (0.0.0.0); `~/.config/robo-control/maps-<ns>.env` |
-| HTTP | `0.0.0.0:7454`, `GET`/`HEAD` only: `/health`, `/maps.json` (one summary per map), `/sessions.json` and `/sessions.jsonl` (every index line), `/maps/<robot>/<map_id>/index.json`, `/maps/<robot>/<map_id>/<n>.json`, `.png`, `.npz` (`<n>` = a snapshot's number or `latest`) |
+| HTTP | `0.0.0.0:7454`, `GET`/`HEAD` only: `/health`, `/maps.json` (one summary per map), `/sessions.json` and `/sessions.jsonl` (every index line), `/maps/<robot>/<map_id>/index.json`, `/maps/<robot>/<map_id>/<n>.json`, `.png`, `.npz` (`<n>` = a snapshot's number or `latest`), `/maps/<robot>/<map_id>/keyframes.json` (`{robot, map_id, count, keyframes: [the Keyframe lines]}`) |
 | bus | peer, multicast scouting like the other units; subscribes only |
 
 Why a service of its own and not part of the keyframe mirror: the mirror is a store of pictures with a size cap that drops
