@@ -106,6 +106,11 @@ of its own ([recording.md](recording.md#the-lab-logger-service)).
 A restart finalises the open session; the next activity starts a new one. Each manifest records the commit the
 logger ran from (`schema.git_commit`) and which logger wrote it (`logger: {host, pid, service}`).
 
+A Zenoh link to a robot that stays up but routes nothing (robo-control#192) needs no restart. The logger reopens its
+own Zenoh session after 30 s of silence from a robot that is still its peer, and fills the hole from the robot's ring
+([recording.md](recording.md#a-link-that-routes-nothing)). The journal says so:
+`journalctl --user -u robo-logger@robo | grep -E 'routes nothing|reopened|heard again'`.
+
 **Another namespace** (a development or test bus): `systemctl --user start robo-logger@<ns>` once
 `~/.config/robo-control/logger-<ns>.env` holds `ROBO_ZENOH_LISTEN=tcp/[::]:0` (the lab instance owns 7448). It
 writes `~/lab-sessions/<ns>`. Stop it with `systemctl --user stop robo-logger@<ns>`.

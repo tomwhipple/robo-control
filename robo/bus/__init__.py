@@ -5,7 +5,7 @@ import json
 import os
 import threading
 import time
-from typing import Callable, Type, TypeVar
+from typing import Callable, Iterator, Type, TypeVar
 
 import zenoh
 import robo_v1_pb2 as pb
@@ -295,6 +295,8 @@ def host_clock_dict(m: pb.HostClock) -> dict:
 
 
 CLOCK_REPORT_S = 10.0
+REOPEN_CLOSE_TIMEOUT_S = 10.0   # Bus.reopen: how long the old session may take to close (and free its listening port)
+REOPEN_RETRY_S = 2.0           # ... and how often a failed open of the new one is tried again
 
 
 def clock_synced() -> bool:
@@ -343,9 +345,13 @@ class Bus:
         self.listen = list(listen) if listen is not None else _env_list("ROBO_ZENOH_LISTEN")
         self.connect = list(connect) if connect is not None else env_connect()
         self.scouting = scouting if scouting is not None else env_scouting()
-        self._session = zenoh.open(_config(self.listen, self.connect, self.scouting))
+        # None only while `reopen` replaces it.
+        self._session: zenoh.Session | None = zenoh.open(_config(self.listen, self.connect, self.scouting))
         self._pubs: dict[str, zenoh.Publisher] = {}
         self._handles: list = []
+        # What `subscribe` and `serve` declared, to declare again on a reopened session: (kind, key expr, callback).
+        self._decls: list[tuple[str, str, Callable]] = []
+        self.reopened = 0
         self._seq: dict[str, int] = {}
         # Never held across a Zenoh call: Zenoh may hold its own locks while it runs a callback, and a
         # callback may publish.
@@ -380,18 +386,27 @@ class Bus:
         if not msg.header.source_time_ns:
             msg.header.CopyFrom(self.header(key))
         with self._lock:
+            session = self._session
             pub = self._pubs.get(key)
-        if pub is None:
-            topic = topic_of(key)[1]
-            pub = self._session.declare_publisher(
-                key,
-                reliability=zenoh.Reliability.BEST_EFFORT if topic in BEST_EFFORT else zenoh.Reliability.RELIABLE,
-                congestion_control=(zenoh.CongestionControl.DROP if drop_on_congestion(topic)
-                                    else zenoh.CongestionControl.BLOCK),
-            )
-            with self._lock:
-                pub = self._pubs.setdefault(key, pub)
-        pub.put(msg.SerializeToString())
+        if session is None:
+            return                      # being reopened: lost, as on a link that is gone
+        try:
+            if pub is None:
+                topic = topic_of(key)[1]
+                pub = session.declare_publisher(
+                    key,
+                    reliability=zenoh.Reliability.BEST_EFFORT if topic in BEST_EFFORT else zenoh.Reliability.RELIABLE,
+                    congestion_control=(zenoh.CongestionControl.DROP if drop_on_congestion(topic)
+                                        else zenoh.CongestionControl.BLOCK),
+                )
+                with self._lock:
+                    if self._session is session:
+                        pub = self._pubs.setdefault(key, pub)
+            pub.put(msg.SerializeToString())
+        except Exception:
+            if self._session is session:
+                raise
+            # The session was closed under us by `reopen`: lost, as above.
 
     def subscribe(self, key_expr: str, callback: Callable[[str, object], None], cls: Type[M] | None = None) -> None:
         """callback(key, message). Without cls the type comes from the key; unknown keys get raw bytes."""
@@ -410,7 +425,21 @@ class Bus:
                 return
             callback(key, msg)
 
-        handle = self._session.declare_subscriber(key_expr, on_sample)
+        self._declare("subscriber", key_expr, on_sample)
+
+    def _declare(self, kind: str, key_expr: str, callback: Callable) -> None:
+        """Declare a subscriber or queryable now, and again on every session `reopen` opens."""
+        with self._lock:
+            self._decls.append((kind, key_expr, callback))
+            session = self._session
+        if session is None:
+            return                      # being reopened: `reopen` declares it on the new session
+        try:
+            handle = _declare_on(session, kind, key_expr, callback)
+        except Exception:
+            if self._session is session:
+                raise
+            return                      # closed under us by `reopen`, which declares it on the new session
         with self._lock:
             self._handles.append(handle)
 
@@ -441,25 +470,35 @@ class Bus:
                 return
             threading.Thread(target=run, args=(query, req), name=f"serve:{key}", daemon=True).start()
 
-        handle = self._session.declare_queryable(key, on_query)
-        with self._lock:
-            self._handles.append(handle)
+        self._declare("queryable", key, on_query)
 
     def request(self, key: str, msg, reply_cls: Type[M], timeout_s: float) -> M | None:
         """Send msg as a Zenoh query on key and return the first reply that parses as reply_cls, or None when
         none came within timeout_s (nobody answers on key, or not in time)."""
         if not msg.header.source_time_ns:
             msg.header.CopyFrom(self.header(key))
-        for r in self._session.get(key, payload=msg.SerializeToString(), timeout=timeout_s):
-            if r.ok is None:
-                continue
+        for data in self._get(key, msg, timeout_s):
             out = reply_cls()
             try:
-                out.ParseFromString(r.ok.payload.to_bytes())
+                out.ParseFromString(data)
             except Exception:
                 continue
             return out
         return None
+
+    def _get(self, key: str, msg, timeout_s: float, **kw) -> Iterator[bytes]:
+        """The payloads of the replies to a query, as they come. None while `reopen` replaces the session, and none
+        more once it has closed the session the query went out on."""
+        session = self._session
+        if session is None:
+            return
+        try:
+            for r in session.get(key, payload=msg.SerializeToString(), timeout=timeout_s, **kw):
+                if r.ok is not None:
+                    yield r.ok.payload.to_bytes()
+        except Exception:
+            if self._session is session:
+                raise
 
     def request_all(self, key: str, msg, reply_cls: Type[M], timeout_s: float) -> list[M]:
         """Like `request`, but every reply that parses as reply_cls, in arrival order, until the query ends or
@@ -467,17 +506,68 @@ class Bus:
         if not msg.header.source_time_ns:
             msg.header.CopyFrom(self.header(key))
         out: list[M] = []
-        for r in self._session.get(key, payload=msg.SerializeToString(), timeout=timeout_s,
-                                       consolidation=zenoh.ConsolidationMode.NONE):
-            if r.ok is None:
-                continue
+        for data in self._get(key, msg, timeout_s, consolidation=zenoh.ConsolidationMode.NONE):
             m = reply_cls()
             try:
-                m.ParseFromString(r.ok.payload.to_bytes())
+                m.ParseFromString(data)
             except Exception:
                 continue
             out.append(m)
         return out
+
+    def peers(self) -> set[str]:
+        """The Zenoh ids of the peers this session has a transport to now (empty while it is being reopened)."""
+        session = self._session
+        if session is None:
+            return set()
+        try:
+            return {str(z) for z in session.info.peers_zid()}
+        except Exception:
+            return set()
+
+    def zid(self) -> str:
+        session = self._session
+        return str(session.info.zid()) if session is not None else ""
+
+    def reopen(self, close_timeout_s: float = REOPEN_CLOSE_TIMEOUT_S, retry_s: float = REOPEN_RETRY_S) -> bool:
+        """Close the Zenoh session and open a new one with the same configuration (a new Zenoh id), declaring again
+        every subscriber and queryable: the cure for a link that routes nothing (robo-control#192). Meanwhile a
+        publish is lost and a query has no answer. The old session's listening endpoint must be free before the new
+        one binds it, so the close is waited for (at most close_timeout_s) and a failed open is tried again every
+        retry_s until it works or the bus is closed. False when the bus was closed meanwhile."""
+        with self._lock:
+            if self._closed:
+                return False
+            old, self._session = self._session, None
+            self._pubs = {}
+            self._handles = []
+        if old is not None:
+            closer = threading.Thread(target=_close_quietly, args=(old,), name="bus-reopen-close", daemon=True)
+            closer.start()
+            closer.join(close_timeout_s)
+        while True:
+            try:
+                session = zenoh.open(_config(self.listen, self.connect, self.scouting))
+                break
+            except Exception as exc:
+                print(f"bus: reopening the Zenoh session failed: {exc!r}; trying again in {retry_s:g} s", flush=True)
+                with self._lock:
+                    if self._closed:
+                        return False
+                time.sleep(retry_s)
+        handles = []
+        for kind, key_expr, callback in list(self._decls):
+            handles.append(_declare_on(session, kind, key_expr, callback))
+        with self._lock:
+            if self._closed:
+                _close_quietly(session)
+                return False
+            # A declaration added while the session was None (none had a session to go on) is declared now.
+            for kind, key_expr, callback in self._decls[len(handles):]:
+                handles.append(_declare_on(session, kind, key_expr, callback))
+            self._session, self._handles = session, handles
+            self.reopened += 1
+        return True
 
     def close(self, timeout_s: float = 3.0) -> None:
         """Close the session. Waits at most timeout_s for Zenoh (a session still trying to reach an
@@ -486,9 +576,18 @@ class Bus:
             if self._closed:
                 return
             self._closed = True
-        closer = threading.Thread(target=_close_quietly, args=(self._session,), name="bus-close", daemon=True)
+            session = self._session
+        if session is None:
+            return                      # `reopen` sees the bus closed and closes what it opened
+        closer = threading.Thread(target=_close_quietly, args=(session,), name="bus-close", daemon=True)
         closer.start()
         closer.join(timeout_s)
+
+
+def _declare_on(session: zenoh.Session, kind: str, key_expr: str, callback: Callable):
+    if kind == "subscriber":
+        return session.declare_subscriber(key_expr, callback)
+    return session.declare_queryable(key_expr, callback)
 
 
 def _close_quietly(session: zenoh.Session) -> None:

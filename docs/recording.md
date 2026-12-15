@@ -288,6 +288,38 @@ replies, and sends its queries from a thread per query. A logger stopped with ho
 `tests/test_logger_catchup.py` tests it against the fake robot's ring, and through `robo/testing/gap_proxy.py`, which
 cuts the link and holds every packet of a new connection for 10 s.
 
+### A link that routes nothing
+
+Zenoh 1.10.2 has a reconnect race (robo-control#192): when a reconnect handshake completes just as Zenoh's 10 s open
+timeout fires, both peers can keep a transport that delivers nothing. Both still list each other as peers, and every
+later reconnect is turned away. After a Wi-Fi gap the lab logger could hear nothing more from the rover until it was
+restarted. The logger has a watchdog for this (`robo/logger/watchdog.py`).
+
+- **The rule.** A robot with a ring sends `rec/status` every second. If nothing of its record (`rec/*`) has arrived for
+  30 s, but every peer the logger's session listed while the robot was being heard is still listed, the link is deaf.
+  The robot's peers are the ones listed at every second the robot was heard in its last 20 s. Zenoh does not say
+  which peer sent a message, so this is how the watchdog tells.
+- **The cure.** The logger logs a line (`rover is still a Zenoh peer (…) but nothing of its record has arrived for
+  30 s: the link routes nothing …; reopening the bus session`) and reopens its Zenoh session (`Bus.reopen`). The new
+  session has a new Zenoh id, so the robot's side takes it as a new peer and links at once. The listening port is bound
+  again, and every subscriber and queryable is declared again. The recording session and its file are not touched;
+  only the bus session changes. The next `rec/` message or `rec/status` shows the hole, and the catch-up fills it from
+  the ring. 30 s plus a few seconds to link again is a sixth of the 180 s ring. When the robot is heard again, the log
+  says how long after the reset it was.
+- **A robot that is gone is not deaf.** A robot that is switched off, or out of Wi-Fi, leaves the peer list when its
+  link closes or its 10 s lease runs out. That is well inside the 30 s, so the robot is absent and nothing is reset. A
+  robot heard only through a router (no peer in common) is never reset for.
+- **Back-off.** If a reset does not bring the robot back (its program is hung but its Zenoh session is alive), the
+  next one waits twice as long: 30, 60, 120, 240 s, then every 300 s. Hearing the robot again starts over. A reset
+  briefly interrupts the other robots too; each one's silence is counted from the reset, and their rings fill the
+  second or so they lose.
+
+`GapProxy.deafen()` makes such a link on purpose, every time. Each open Zenoh connection keeps its TCP connection, but
+the proxy passes nothing more on except a KeepAlive batch each second, so both leases hold. Through it,
+`tests/test_logger_catchup.py` shows the logger finding the deaf link, reopening, and recording the run with no hole.
+Without the watchdog it stays deaf, with the same signature #200 saw: every topic stops at the cut, and none of the
+announced statuses arrives.
+
 ### The camera's video with a gap
 
 The recorder reads a camera that numbers its frames (`X-Frame-Seq`, `X-Stream-Id`: rovercam) with

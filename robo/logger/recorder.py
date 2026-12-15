@@ -24,12 +24,14 @@ import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import clock
 from robo.logger.catchup import REQUEST_TIMEOUT_S, Ask, CatchUp, hole_dict
+from robo.logger.watchdog import DEAF_AFTER_S, Deaf, Watchdog
 
 MANIFEST_VERSION = 1
 CONTEXT_PERIOD_S = 10.0
 FLUSH_PERIOD_S = 1.0
 MANIFEST_PERIOD_S = 2.0
 STATE_PERIOD_S = 1.0
+WATCH_PERIOD_S = 1.0       # the deaf-link watchdog looks at the session's peers this often (robo/logger/watchdog.py)
 QUEUE_SIZE = 20000
 RING_MAX = 50000
 RETRY_AFTER_FAILURE_S = 10.0
@@ -90,7 +92,8 @@ def _sanitize(s: str) -> str:
 
 class Recorder:
     def __init__(self, bus: robo_bus.Bus, sessions_dir: str | Path, idle_s: float = 180.0, preroll_s: float = 5.0,
-                 session_gap_s: float = 1800.0, label: str = "", service: bool = False) -> None:
+                 session_gap_s: float = 1800.0, label: str = "", service: bool = False,
+                 deaf_after_s: float = DEAF_AFTER_S) -> None:
         self.bus = bus
         self.sessions_dir = Path(sessions_dir).expanduser()
         self.idle_ns = int(idle_s * 1e9)
@@ -130,6 +133,12 @@ class Recorder:
         # A robot's record: holes per key and stream, asked for with rec/replay (docs/recording.md, "The logger with
         # a gap").
         self.catchup = CatchUp(requester=f"{self.host} logger {os.getpid()}")
+        # A robot still a peer but heard from no more: the bus session is reopened (robo-control#192). Only on a bus
+        # that can (robo/bus Bus.reopen); a test's stand-in has none.
+        self.watchdog = Watchdog(deaf_after_s=deaf_after_s)
+        self._watch = callable(getattr(bus, "peers", None)) and callable(getattr(bus, "reopen", None))
+        self._last_watch = 0.0
+        self._reopener: threading.Thread | None = None
 
     def start(self) -> None:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -142,10 +151,15 @@ class Recorder:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=30)
+        if self._reopener:
+            self._reopener.join(timeout=15)
 
     def _on_sample(self, key: str, msg: Any) -> None:
         if self._stopped_input:
             return
+        rid, topic = robo_bus.topic_of(key)
+        if rid and topic.startswith("rec/"):        # the robot's own record: only it publishes there
+            self.watchdog.heard(rid, time.monotonic())
         with self._enqueue_lock:
             try:
                 self._q.put_nowait((key, msg, time.time_ns()))
@@ -280,6 +294,37 @@ class Recorder:
         if mono - self._last_state >= STATE_PERIOD_S:
             self._last_state = mono
             self._publish_state(now)
+        if self._watch and mono - self._last_watch >= WATCH_PERIOD_S:
+            self._last_watch = mono
+            self._check_links(mono)
+
+    # -- a link that routes nothing (robo/logger/watchdog.py) ----------------------------------------------------
+    def _check_links(self, mono: float) -> None:
+        if self._reopener is not None and self._reopener.is_alive():
+            return
+        deaf, back = self.watchdog.tick(mono, self.bus.peers())
+        for rid, after in back:
+            self._warn(f"{rid} heard again {after:.1f} s after the bus session was reopened")
+        if not deaf or self._stop.is_set():
+            return
+        for d in deaf:
+            self._warn(d.line())
+        self.watchdog.reset(deaf, mono)
+        self._reopener = threading.Thread(target=self._reopen, args=(deaf,), name="logger-reopen", daemon=True)
+        self._reopener.start()
+
+    def _reopen(self, deaf: list[Deaf]) -> None:
+        """On a thread of its own: the writer goes on writing what is queued meanwhile. What is recorded stays as it
+        is; the catch-up fills the hole from the robots' rings once they are heard again."""
+        t0 = time.monotonic()
+        try:
+            ok = self.bus.reopen()
+        except Exception as exc:
+            self._warn(f"reopening the bus session failed: {exc!r}")
+            return
+        if ok:
+            self._warn(f"bus session reopened in {time.monotonic() - t0:.1f} s (Zenoh id {self.bus.zid()[:8]}); "
+                       f"waiting for {', '.join(d.robot for d in deaf)}")
 
     def _publish_state(self, now: int) -> None:
         s = self._sess

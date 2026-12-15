@@ -185,8 +185,8 @@ def pnet(monkeypatch):
     n.close()
 
 
-def start_logger(net, tmp_path, start=True) -> Recorder:
-    rec = Recorder(net.logbus, tmp_path, idle_s=120.0, preroll_s=5.0)
+def start_logger(net, tmp_path, start=True, **kw) -> Recorder:
+    rec = Recorder(net.logbus, tmp_path, idle_s=120.0, preroll_s=5.0, **kw)
     if start:
         rec.start()
         ready = threading.Event()
@@ -401,3 +401,80 @@ def test_a_10_s_gap_leaves_no_hole_when_the_ring_covers_it(pnet, tmp_path, ring_
         assert m["holes"] and {x["reason"] for x in m["holes"]} == {record.OUT_OF_THE_RING}
         assert m["record"]["recovered"]["rover"] > 0                # the part still in the ring came back
     check_whole(d, fake, m["holes"])
+
+
+# -- a link that routes nothing (robo/logger/watchdog.py, robo-control#192 Next 2) --------------------------------
+def test_a_deaf_link_keeps_both_peers_and_routes_nothing_until_the_session_is_reopened(pnet):
+    """The gap proxy's deafen() makes the link Zenoh 1.10.2 can be left with after a reconnect race, every time: both
+    sessions list each other as peers past the 10 s lease and nothing arrives. Bus.reopen clears it."""
+    got: list[float] = []
+    pnet.logbus.subscribe(f"{pnet.ns}/tick", lambda k, m: got.append(time.monotonic()), pb.Note)
+    stop = threading.Event()
+
+    def pump():
+        while not stop.is_set():
+            pnet.pub.publish(f"{pnet.ns}/tick", pb.Note(text="x"))
+            stop.wait(0.1)
+    t = threading.Thread(target=pump, daemon=True)
+    t.start()
+    try:
+        for _ in range(50):
+            if got:
+                break
+            time.sleep(0.1)
+        assert got, "never linked"
+        old = pnet.logbus.zid()
+        assert pnet.proxy.deafen() == 1
+        deaf_at = time.monotonic()
+        time.sleep(13.0)                                            # past Zenoh's 10 s lease
+        assert not [x for x in got if x > deaf_at + 0.5]            # nothing routed ...
+        assert pnet.pub.zid() in pnet.logbus.peers() and old in pnet.pub.peers()     # ... and both still peers
+        assert pnet.logbus.reopen() and pnet.logbus.reopened == 1 and pnet.logbus.zid() != old
+        back = time.monotonic()
+        for _ in range(100):
+            if [x for x in got if x > back]:
+                break
+            time.sleep(0.1)
+        assert [x for x in got if x > back], "nothing after the session was reopened"
+        for _ in range(50):                                         # the old session is gone from the publisher's
+            if old not in pnet.pub.peers():
+                break
+            time.sleep(0.1)
+        assert old not in pnet.pub.peers() and pnet.logbus.zid() in pnet.pub.peers()
+    finally:
+        stop.set()
+        t.join(2)
+
+
+def test_a_deaf_link_is_reopened_by_the_logger_and_its_catch_up_leaves_no_hole(pnet, tmp_path, capsys):
+    fake = FakeRecord(run=(0.3, 60.0))
+    fake.serve(pnet.pub)
+    rec = start_logger(pnet, tmp_path, deaf_after_s=3.0)
+    timer = threading.Timer(2.0, pnet.proxy.deafen)
+    timer.start()
+    fake.publish_live(pnet.pub, 14.0)
+    timer.join()
+    assert pnet.proxy.deafened == 1
+    settle(rec, fake, pnet.pub, timeout=40)
+    rec.stop()
+    assert rec.watchdog.resets == 1 and pnet.logbus.reopened == 1
+    err = capsys.readouterr().err
+    assert "rover is still a Zenoh peer" in err and "the link routes nothing" in err and "reopening the bus" in err
+    assert "rover heard again" in err
+    d = session(tmp_path)
+    m = reader.read_manifest(d)
+    assert m["holes"] == [] and pnet.holes == []
+    assert m["record"]["recovered"]["rover"] > 30                  # at least the 3 s of rec/events before the reset
+    check_whole(d, fake, [])
+
+
+def test_a_robot_that_is_gone_is_absent_and_the_logger_does_not_reset_for_it(pnet, tmp_path):
+    fake = FakeRecord(run=(0.3, 60.0))
+    rec = start_logger(pnet, tmp_path, deaf_after_s=2.0)
+    fake.publish_live(pnet.pub, 2.0)
+    assert rec.watchdog.robots["rover"].heard > 0
+    pnet.proxy.hold(60.0, park=False)                               # its link closes and it does not come back
+    time.sleep(8.0)                                                 # four times the bound
+    assert pnet.logbus.peers() == set()
+    assert rec.watchdog.resets == 0 and pnet.logbus.reopened == 0
+    rec.stop()
