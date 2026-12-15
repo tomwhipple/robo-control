@@ -871,6 +871,13 @@ and `home_stage_x_m`, `home_stage_y_m`, `home_stage_valid` (fields 35 to 37), th
 mapper that does not publish them leaves them 0/false and the console draws no marker. `python -m robo.maprun home [--wait] [--time-limit S]` sends it; the Map tab's Mapper group has a
 "Go home" button beside Explore and Stop (the top bar's HOME button homes the servos and is another thing).
 
+The mapper's judgment of its sensors (robo-control#205; additive): `sensors` (field 38), one `SensorStatus` per sensor the mapper judges
+(`kind` gyro, time-of-flight or camera; `state` not configured, present, absent or failed; `reason`, short words), in every status, idle
+too; and `no_gyro_run` (field 39), true while a run is on without the gyro. A mapper that sends no list reads as `SENSOR_STATE_UNKNOWN`
+for each sensor: the console then goes by the robot's data alone (#203, #204). `maprun status` prints a line per configured sensor; the
+Map tab shows them (absent and failed in the warning colour, not configured nothing), marks a no-gyro run, and draws the time-of-flight
+overlay only while the sensor is not said to be absent or failed.
+
 ## 11. The explore director: who chooses the next frontier
 
 An exploring run picks, again and again, a frontier (floor the robot has seen, next to floor it has not) to drive to.
