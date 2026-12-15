@@ -193,10 +193,29 @@ class OverlayState:
     def __init__(self, enabled: bool = True) -> None:
         self.enabled = bool(enabled)
         self.store = CameraViewStore()
+        self.heard = False                # a CameraView has arrived from this robot
         self._listeners: list[Callable[[bool], None]] = []
+        self._on_present: list[Callable[[], None]] = []
 
     def on_change(self, fn: Callable[[bool], None]) -> None:
         self._listeners.append(fn)
+
+    def on_present(self, fn: Callable[[], None]) -> None:
+        """`fn` is called when `present()` changes: at the first message, and at `reset`."""
+        self._on_present.append(fn)
+
+    def present(self) -> bool:
+        """The robot says what it sees: a CameraView has been heard from it. Until then there is nothing the switch
+        could show, and the console shows no switch."""
+        return self.heard
+
+    def reset(self) -> None:
+        """Forget every message, for when another robot answers."""
+        self.store = CameraViewStore()
+        if self.heard:
+            self.heard = False
+            for fn in list(self._on_present):
+                fn()
 
     def set_enabled(self, on: bool) -> None:
         on = bool(on)
@@ -208,6 +227,10 @@ class OverlayState:
 
     def add(self, msg: pb.CameraView) -> None:
         self.store.add(msg)
+        if not self.heard:
+            self.heard = True
+            for fn in list(self._on_present):
+                fn()
 
     def applies_to(self, camera_name: str) -> bool:
         return self.enabled and bool(self.store.camera) and camera_name == self.store.camera

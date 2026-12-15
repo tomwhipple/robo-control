@@ -176,7 +176,7 @@ def metres(mm: float) -> str:
 
 def status_line(s: TofStatus) -> tuple[str, str]:
     """The status in one line, and how it reads: "ok", "warn" (fresh but no zone has a range), "bad" (frames stopped) or
-    "muted" (none heard yet)."""
+    "muted" (none heard yet: the console then shows no line at all)."""
     if not s.heard:
         return "no frames heard", "muted"
     if not s.fresh:
@@ -411,6 +411,13 @@ class TofState:
             for fn in list(self._on_frames):
                 fn()
 
+    def reset(self) -> None:
+        """Forget every frame, for when another robot answers: the sensor is to be heard again before it is shown.
+        Whoever listens for frames is told, since what they show changes."""
+        self.store = TofStore(self.store.clock)
+        for fn in list(self._on_frames):
+            fn()
+
     def mount(self) -> Mount:
         return mount_from(self.geometry, self.camera_model())
 
@@ -425,8 +432,9 @@ class TofState:
                 f"the robot's description does not place the sensor{assumed}") + f". The camera: {self.lens(4 / 3).source}."
 
     def present(self) -> bool:
-        """The robot has the sensor: its description says so, or a frame has been heard."""
-        return self.store.count > 0 or any(str(k).startswith("tof_") for k in self.geometry)
+        """The robot has the sensor: a frame has been heard from it. Its description's `tof_*` keys say where the sensor
+        would be, not that it is installed."""
+        return self.store.count > 0
 
     def applies_to(self, camera_name: str) -> bool:
         return self.enabled and camera_name == str(self.geometry.get("tof_camera") or DEFAULT_CAMERA)

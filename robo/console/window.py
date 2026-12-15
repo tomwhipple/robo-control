@@ -609,6 +609,11 @@ class ConsoleWindow(QMainWindow):
         self.map_tab.show_state(st)
 
     def _on_info(self, info: pb.Info) -> None:
+        # Another robot under the same id (its adapter on another machine, or a simulator in place of the real one): which
+        # sensors are there is evidence about the robot that gave it, so it is forgotten (docs/console.md)
+        before = self._info
+        if before is not None and (before.hostname, before.simulated) != (info.hostname, info.simulated):
+            self.forget_sensors()
         self._info, self._info_rx = info, time.monotonic()
         self.bar.set_simulated(info.simulated)
         self.map_tab.set_simulated(info.simulated)
@@ -619,6 +624,14 @@ class ConsoleWindow(QMainWindow):
         self.state_tab.show_info(info)
         self.show_cli_tab(cli_relay.cli_path(info) is not None)
         self.cli_tab.set_info(info)
+
+    def forget_sensors(self) -> None:
+        """Nothing is shown about a sensor until the robot's data says it is there (robo/console/seen.py); this forgets
+        what has been seen, so each sensor is shown again by its own first data."""
+        self.state_tab.forget()
+        self.map_tab.forget_sensors()
+        self.tof_state.reset()
+        self.rover_view.reset()
 
     def _on_session(self, s: pb.SessionState) -> None:
         self._session, self._session_rx = s, time.monotonic()

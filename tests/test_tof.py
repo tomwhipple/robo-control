@@ -302,13 +302,14 @@ def test_the_state_switch_the_camera_and_who_has_the_sensor():
     seen, heard = [], []
     s.on_change(seen.append)
     s.on_frames(lambda: heard.append(1))
-    assert s.present() and s.applies_to("mast") and not s.applies_to("overview")
+    assert not s.present(), "the description's keys alone do not say the sensor is installed"
+    assert s.applies_to("mast") and not s.applies_to("overview")
     s.set_enabled(False)
     s.set_enabled(False)
     assert seen == [False] and not s.applies_to("mast")
     s.add_events(events(frame()))
     s.add_events(pb.RecordEvents(format=tof.EVENTS_FORMAT))     # a batch with no frame in it: nobody is told
-    assert heard == [1] and s.fan(0, 0, 0, 0) is None           # switched off: nothing on the map
+    assert heard == [1] and s.present() and s.fan(0, 0, 0, 0) is None      # switched off: nothing on the map
     s.set_enabled(True)
     assert s.fan(0, 0, 0, 0) is not None
     clock.t += 5
@@ -317,6 +318,10 @@ def test_the_state_switch_the_camera_and_who_has_the_sensor():
     assert not biped.present()
     biped.add_events(events(frame()))
     assert biped.present()                                      # a robot whose description is silent, once a frame is heard
+    s.reset()                                                   # another robot answers: to be heard again
+    assert heard == [1, 1] and not s.present() and s.store.status() == tof.TofStatus() and s.fan(0, 0, 0, 0) is None
+    s.add_events(events(frame()))
+    assert s.present() and s.fan(0, 0, 0, 0) is not None
 
 
 # ---- painting, offscreen -------------------------------------------------------------------------------------------
@@ -401,7 +406,7 @@ def test_switch_off_stale_and_another_camera_draw_nothing(qtbot):
     assert compact.grab().toImage() != _view(qtbot, tof.TofState(GEOM, True, clock), 216, 162, compact=True).grab().toImage()
 
 
-def test_the_status_line_and_the_boxes_appear_with_the_sensor(qtbot):
+def test_the_status_line_and_the_boxes_appear_with_the_first_frame(qtbot):
     from robo.console.tabs.state import StateTab
     from tests.test_schematic import description
     clock = Clock()
@@ -413,9 +418,7 @@ def test_the_status_line_and_the_boxes_appear_with_the_sensor(qtbot):
         state = tof.TofState(d.geometry, True, clock)
         t.perception.set_tof_state(state)
         t.show_tof(state.store.status(), state.present())
-        assert t.tof_row.isVisible() == described and t.perception.tof_box.isVisible() == described
-        if described:
-            assert t.tof_text.text() == "no frames heard"
+        assert not t.tof_row.isVisible() and not t.perception.tof_box.isVisible(), "described or not: nothing until a frame"
         state.add_events(events(*[frame(k * 100_000_000, zones={(3, 3): 560}) for k in range(5)]))
         t.show_tof(state.store.status(), state.present())
         assert t.tof_row.isVisible() and t.perception.tof_box.isVisible()
@@ -428,6 +431,9 @@ def test_the_status_line_and_the_boxes_appear_with_the_sensor(qtbot):
         assert t.tof_text.text().startswith("STALE") and t.tof_text.property("how") == "bad"
         t.perception.tof_box.setChecked(False)
         assert not state.enabled
+        state.reset()                                           # another robot answers: nothing again
+        t.show_tof(state.store.status(), state.present())
+        assert not t.tof_row.isVisible() and not t.perception.tof_box.isVisible()
         clock.t += 100
 
 
@@ -443,7 +449,8 @@ def test_the_map_draws_the_fan_from_the_pose_and_the_switch_hides_it(qtbot):
     t.show()
     st = tof.TofState(t.d.geometry, True, clock)
     t.set_tof_state(st)
-    assert t.tof_box.isVisible() and t.canvas.tof_fan is None
+    assert not t.tof_box.isVisible() and t.canvas.tof_fan is None      # the description has the keys; no frame yet
+    assert not any(words.startswith("range sensor") for _, words in t.canvas.legend_rows())
     t.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D(x_m=1.0, y_m=0.5, yaw_rad=0.0), state=pb.POSE_TRACKING))
     t.show_state(robot_state(30.0, None))
     zones = open_floor()
@@ -451,7 +458,7 @@ def test_the_map_draws_the_fan_from_the_pose_and_the_switch_hides_it(qtbot):
     before = t.canvas.grab().toImage()
     st.add_events(events(frame(zones=zones)))
     fan = t.canvas.tof_fan
-    assert fan is not None and fan.yaw == pytest.approx(math.radians(30))
+    assert fan is not None and fan.yaw == pytest.approx(math.radians(30)) and t.tof_box.isVisible()
     assert fan.nearest_standing_m() == pytest.approx(0.8 * math.cos(0.5 * ZONE))
     assert any(words.startswith("range sensor, nearest 0.80 m") for _, words in t.canvas.legend_rows())
     after = t.canvas.grab().toImage()
@@ -466,6 +473,8 @@ def test_the_map_draws_the_fan_from_the_pose_and_the_switch_hides_it(qtbot):
     assert not any(words.startswith("range sensor") for _, words in t.canvas.legend_rows())
     t.tof_box.setChecked(True)
     assert t.canvas.tof_fan is not None
+    st.reset()
+    assert not t.tof_box.isVisible() and t.canvas.tof_fan is None
     clock.t += 5.0
     t.tick()
     assert t.canvas.tof_fan is None                             # the frames stopped: the fan goes at the next tick

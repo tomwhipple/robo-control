@@ -73,12 +73,14 @@ nothing to the robot.
   the firmware caps; nothing is drawn when nothing says where the zone is; where the range sensor rides on the mast
   (`"range_on": "pan"`), the beam turns with the pan and the last return seen at each pan angle is drawn
   where it is in the robot's frame, fading over a minute and cleared when a wheel turns); a table of every
-  actuator (commanded / applied / measured) and sensor, loop time and deadline misses, and the console's
+  actuator (commanded / applied / measured) and of every sensor that is there (*A sensor that is not there* below: the
+  beam, the slow zone and the table's row come with the sensor's first real reading), loop time and deadline misses, and the console's
   own command tick (mean and worst interval over the last 5 s; amber when a tick ran late, red when one
   took three periods). Right: the robot's
   cameras from `Info.cameras` (MJPEG), one large and one inset, stacked or single, with frame age and the
-  range overlaid. Under the tables, for a robot with a time-of-flight range sensor, its status line (*The range
-  sensor's zones* below). Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
+  range overlaid ("RANGE  150 cm", "RANGE  no echo" in the muted colour, once the range sensor has given a real echo).
+  Under the tables, once a time-of-flight frame has been heard, that sensor's status line (*The range sensor's zones*
+  below). Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
   one bar per actuator. **The biped** (`biped`): a front view (the robot's right on the left) of its joints
   grouped as the body from the description's actuator names (the neck on top, then right and left arm,
   right and left leg, hip to ankle), each a bar of its measured angle against its limits with the angle in
@@ -293,7 +295,8 @@ nothing to the robot.
   is within 70 ms of its `frame_ns`. While the head sweeps, a message is never drawn over a frame of another pan; with the head
   still, the newest message is drawn over later frames, labelled "N ms from this frame", fading after 0.15 s and gone after 0.5 s
   (stale means nothing is drawn). A frame with no exposure time gets nothing. **Toggle.** *Rover's view* (the check box beside
-  the camera boxes on the Current state tab and the Map tab's View panel; one switch for all of them; on by default) is
+  the camera boxes on the Current state tab and the Map tab's View panel; one switch for all of them; on by default; there
+  once a `CameraView` has been heard, so a robot with no mapper has no such box) is
   remembered in the console's settings (`camera_overlay`). Tests: `tests/test_camera_overlay.py` (geometry from the message,
   matching, offscreen paints at three sizes over a real frame of the lab floor).
 
@@ -316,8 +319,8 @@ nothing to the robot.
   takes frames at (on its own clock, over 2 s), the nearest vouched-for range, how many zones have one, and how many
   have no target or a status the sensor does not vouch for ("8x8 · 15.0 Hz · nearest 0.42 m · 60 of 64 zones valid · 3
   no target, 1 not vouched for"); amber when no zone has a range; red "STALE: the last frame came 3.6 s ago" when the
-  frames stop; "no frames heard" for a robot whose description has the sensor and that sends none. Its tooltip says what
-  the zones are placed with and what was assumed. The line is absent for a robot without the sensor.
+  frames stop. Its tooltip says what the zones are placed with and what was assumed. There is no line until a frame
+  has been heard: the description's `tof_*` keys say where the sensor would be, not that it is installed.
   **On the map**, a ray a column from the sensor (at the robot's pose, the pan, and the mount) to what that column sees:
   the nearest return above the floor ends the ray in a dot of its range's colour, a return from below the floor's level
   (a step down) in a magenta ring, and a column that sees only floor is a faint green line as far as the floor was seen;
@@ -326,14 +329,32 @@ nothing to the robot.
   with a tolerance of 3 cm or 6 % of its distance; with no height known only the level and rising zones are placed.
   This is the console's reading of one frame for a person to look at, not the mapper's classification, which is what the
   occupancy layer shows. **Toggle.** *Range zones* (beside *Rover's view* on the Current state tab and in the Map tab's
-  View panel; one switch for the videos and the map; on by default; shown once the description has the sensor or a
-  frame is heard) is remembered in the console's settings (`tof_overlay`). Tests: `tests/test_tof.py` (the record's bytes,
+  View panel; one switch for the videos and the map; on by default; shown once a frame has been heard) is remembered in the
+  console's settings (`tof_overlay`). Tests: `tests/test_tof.py` (the record's bytes,
   staleness and rate, the projection and the map's rays, offscreen paints of the three places with made-up frames;
   `ROBO_TOF_SHOTS=docs/img` rewrites the two pictures here).
 
   ![The zones over a flat grey picture: a wall at 2.1 m, a box at 0.42 m, the floor below](img/tof-zones-over-video.png)
 
   ![The same frame on the map, the head panned 30 degrees left](img/tof-fan-on-map.png)
+- **A sensor that is not there** (robo-control#203, `robo/console/seen.py`). The console shows nothing about a sensor
+  that is not installed: no switch, no status line, no table row, no text over the video, no legend row, no drawing. A
+  sensor in the robot's description is not proof that it is installed (the rover's lists a sonar it no longer carries),
+  so a sensor is there only once this robot's own data says so, in this window:
+
+  | what | is there once | until then, none of |
+  |---|---|---|
+  | a sensor of the description (`State.sensors`) | it has given a real reading: a valid one; for `range` a real echo (valid, above 0, below the firmware's 999 and within `range_max_cm`) | its row in the sensors table; for `range` also "RANGE ..." over the video and the schematic's beam, rings, slow zone and "range: no echo" |
+  | the sonar on the map | a real echo came in the last 20 s | the cone, its legend row |
+  | the time-of-flight sensor | a frame has been heard (`rec/events`, kind 19) | *Range zones* (both boxes), the *TIME OF FLIGHT* line, the zones, the map's rays and legend rows |
+  | the rover's view | a `CameraView` has been heard | *Rover's view* (both boxes), the overlay |
+
+  Once a sensor has been seen, its silence is something to show: the row reads "no reading", the video "RANGE  no
+  echo", the time-of-flight line "STALE". What has been seen is kept for the window's life and forgotten when another
+  robot answers under the same id (its `Info` names another `hostname`, or a simulator takes the real robot's place or
+  the reverse): each sensor is then shown again by its own first data. A camera is there when `Info.cameras` announces
+  it; one that is announced and sends no picture is a fault, and its view says why. Tests:
+  `tests/test_console_absent_sensors.py`.
 - **Command line.** Shown, before History, while the robot's Info offers a command line (`limits` `cli`, the
   biped's `bipedd`; docs/interfaces.md §12; never for the rover): the robot's own lines (`cli/out`) scroll in a
   monospace transcript of the newest 2000 lines, whoever holds control, with each relayed line as `> line`. A line
