@@ -67,6 +67,31 @@ reproduced in a re-run (every failed test passed in the next whole gate). The wa
 steady. The two pytest failures are waits on a Qt widget and on a lab server endpoint in a network namespace that timed out at
 30 s while the machine had load 4 to 7.
 
+## Ten gates on main, to be four of them beside a rover-bot gate (2026-12-15, 08:17 to 08:42, main b573760): stopped at six
+
+`robo-gate` on one fresh worktree of main b573760, one run after another. Another session's rover-bot bench (two lanes of
+twin runs) had 0 to 2 simulators running throughout. Load average before a run: 3.7 to 10. Logs are
+`build/prepush-logs/<dir>` of the worktree.
+
+| run | wall (s) | others' twins at start | result | log dir |
+|---|---|---|---|---|
+| alone 1 (first run: cold builds) | 198 | 2 | passed | 20261215-081728-4185892 |
+| alone 2 | 128 | 0 | passed | 20261215-082107-17948 |
+| alone 3 | 126 | 2 | passed | 20261215-082431-41460 |
+| alone 4 | 128 | 2 | passed | 20261215-083558-75782 |
+| alone 5 | 131 | 1 | passed | 20261215-083807-95086 |
+| alone 6 | 126 | 2 | passed | 20261215-084026-115148 |
+
+Six of six passed: pytest 120 to 130 s, wander-test 124 to 126 s, playback-test 42 to 43 s, parity-test 50 to 51 s; a warm
+gate is 126 to 131 s. No run was beside a rover-bot gate.
+
+Why it stopped at six: a gate runs up to 7 simulators (`rover_twin.py`) of its own, not 2. wander-test runs 3 at once
+(`-n 3`, one per start pose), playback-test 1, parity-test 1, and pytest up to 2 (`SIM_STACK_LANES`). Counted every 2 s
+(`ps -eo args | grep -c '[r]over_twin.py'`), the gate's own were 5 to 6 for the first 50 s, while playback-test and
+parity-test run, then 3 until wander-test ends. With the bench's 2 that made 8 on the machine, twice the cap of 4
+simulators by day. A gate alone on an otherwise idle machine is over the cap; one beside rover-bot's gate, whose sim-test
+also runs twins in parallel workers, is further over. So no beside run was started and the series stopped at six.
+
 ## Which gates a push runs (tools/gate_plan.py)
 
 Before the gates, `common-rules`, `image-guard`, `generated` and the robots' builds always run. Then the plan:
