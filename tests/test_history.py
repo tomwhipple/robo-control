@@ -142,6 +142,16 @@ def _rrd_reader(path):
         return RrdReader(path)
 
 
+def saved_blueprints(path) -> bool:
+    """Whether a file the viewer is still saving holds a blueprint yet. Read while it is being written it can end in
+    the middle of a message, which the reader refuses (robo-control#155: once, beside another gate): that is "not
+    yet", not a failure."""
+    try:
+        return bool(rrd_blueprints(path))
+    except RuntimeError:
+        return False
+
+
 def rrd_blueprints(path):
     """Each blueprint store in an .rrd: {"play_state": [...], "timeline": [...], "ranges": [(timeline, start, end)]}."""
     r = _rrd_reader(path)
@@ -224,7 +234,7 @@ def test_live_view_is_a_fresh_recording_that_follows(tmp_path, monkeypatch):
                        env=env, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         deadline = time.time() + 30
-        while time.time() < deadline and not (out.exists() and rrd_blueprints(out)):
+        while time.time() < deadline and not (out.exists() and saved_blueprints(out)):
             pub.publish(key, state())
             time.sleep(0.05)
         for _ in range(20):   # a little more after the blueprint

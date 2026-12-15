@@ -90,7 +90,10 @@ def test_arm_button_needs_control_and_shows_the_robots_word(qtbot, wire, console
     qtbot.waitUntil(lambda: wire.adapter.L, timeout=2000)
     qtbot.waitUntil(lambda: bar.arm_state.text() == "ARMED" and bar.arm.text() == "DISARM", timeout=2000)
     assert f"background:{theme.OK}" in bar.arm_state.styleSheet()
-    assert bar.mode.text() in ("STAND", "LIVE")
+    # The arm pill reads the controller's copy of the State, set on the bus thread; the mode pill the window's, which
+    # comes over a queued Qt signal. One refresh can fall between the two (robo-control#155: BENCH once, beside
+    # another gate): the State that says ARMED says STAND, and the mode pill shows it at the next refresh.
+    qtbot.waitUntil(lambda: bar.mode.text() in ("STAND", "LIVE"), timeout=2000)
     seq = last_seq(console)
     qtbot.mouseClick(bar.arm, Qt.MouseButton.LeftButton)
     assert all(m.channels["arm"] == 0.0 for m in after(qtbot, wire, console, seq))
