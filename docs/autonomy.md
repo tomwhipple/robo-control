@@ -87,6 +87,9 @@ wander is told that (`--beam-half-deg`, `--beam-axis-deg`; else the robot descri
   have one. A wall along the path does not close, so it is not discounted. Passes the other way, the scan's
   readings and one or two bins alone are not trusted: the servo's lag depends on how it moves, and on a
   slanted wall a few degrees are tens of cm (the twin, at 8.5 cm/s, read up to 120 cm/s that way).
+  The measured speed is capped at `closing_max_cm_s` (30), and a discounted reading never counts for less than
+  `discount_floor_cm` (1): one discounted to 0 or below would drop its bearing from `cleared()` as unseen,
+  where it should stop the rover.
 - Beside a wall the cone's edge meets the wall: a wall 45 cm off the centre line reads at most
   45 / sin 30° = 90 cm however long the lane. `stop_cm`, `backstop_cm`, `clear_cm` and the hysteresis are
   cut to what the narrowest lane the rover drives along (`lane_cm`, 45 from the centre line) can show,

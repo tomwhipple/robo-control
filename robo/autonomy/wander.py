@@ -58,6 +58,10 @@ class WanderConfig:
     settle_s: float = 0.2        # after the pan reports arrival: the report is open-loop, the servo lags
     sample_s: float = 0.2        # then the median of the readings over this long (about 5)
     reading_ttl_s: float = 2.5   # a CRUISE reading older than this is forgotten
+    closing_max_cm_s: float = 30.0   # CRUISE: the measured closing speed is capped here, about twice the fastest cruise
+                                 # tried (15 cm/s; the twin's 0.35 is 8.5): a wild measurement must not erase readings
+    discount_floor_cm: float = 1.0   # CRUISE: a discounted reading counts as at least this (0 or less would drop
+                                 # its bearing from cleared(), as if unseen, instead of blocking it)
     bin_samples: float = 3       # CRUISE: the median of a bin's last readings
     pass_gap_s: float = 0.4      # CRUISE: readings of one bin this far apart are different passes of the head
                                  # (a pass over a 5 deg bin takes 0.1 s, an end's dwell 0.3 s; a sweep 0.85 s)
@@ -729,10 +733,10 @@ class Wander(Behaviour):
         # that much less, the closing speed times its age. Without this the farthest-cone rule (cleared()) takes
         # the oldest of a sweep's readings of a wall ahead, up to 2.5 s old, and the stop came 10 to 13 cm late,
         # inside the firmware's slow zone (robo-control#155).
-        closing = self._closing(t)
+        closing = min(self._closing(t), c.closing_max_cm_s)
         fresh = []
         for k, readings in self._bins.items():
-            recent = [r - closing * (t - tr) for tr, r in readings if t - tr <= c.reading_ttl_s]
+            recent = [max(c.discount_floor_cm, r - closing * (t - tr)) for tr, r in readings if t - tr <= c.reading_ttl_s]
             if recent and lo - 5 <= k * 5.0 <= hi + 5:
                 fresh.append((k * 5.0, statistics.median(recent)))
         nearest = c.far_cm

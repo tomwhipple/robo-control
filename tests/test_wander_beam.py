@@ -225,3 +225,28 @@ def test_the_closing_speed_compares_passes_of_the_head_the_same_way():
     # One or two bins are noisy the same way (an end's dwell reads while the servo still moves): no evidence.
     w._history = sorted(h for h in history if h[1][0] in (0, 1))
     assert w._closing(1.9) == 0.0
+
+
+def _cruising_on(reading_cm: float, age_s: float, closing: float, **cfg) -> wd.Setpoint:
+    """A CRUISE whose bins all hold `reading_cm` taken `age_s` ago, no fresh reading, `closing` cm/s measured."""
+    w = wd.Wander(wd.WanderConfig(beam_half_deg=0.0, beam_axis_deg=0.0, **cfg))
+    w.attach((-70.0, 70.0))
+    w._prev_pan = 0.0
+    w._start_cruise(0.0, [(a, reading_cm) for a in (-20.0, -10.0, -5.0, 0.0, 5.0, 10.0, 20.0)], "CRUISE: test")
+    w._closing = lambda t: closing
+    sp = w.step(wd.Observation(t=age_s, state=None, range_cm=None, pan_deg=0.0, mode="IDLE", flags=frozenset()))
+    return sp, w
+
+
+def test_a_reading_discounted_to_nothing_still_blocks_its_bearing():
+    """Closing at 60 cm/s with 70 cm readings 1.5 s old: the discount took them to -20 cm, cleared() keeps only
+    readings above 0, and the bearings said nothing, so the CRUISE went on at 0.35. Floored they stop it."""
+    sp, w = _cruising_on(70.0, 1.5, 60.0, closing_max_cm_s=1000.0)
+    assert w.state != wd.CRUISE and "in the way" in w.status, (sp, w.status)
+
+
+def test_a_wild_closing_speed_is_capped():
+    """A 170 cm reading 1.5 s old at a measured 60 cm/s counted as 80 cm and stopped the CRUISE; capped at 30 cm/s
+    it counts as 125 cm and the rover slows but goes on."""
+    sp, w = _cruising_on(170.0, 1.5, 60.0)
+    assert w.state == wd.CRUISE and sp.linear > 0, (sp, w.status)
