@@ -146,3 +146,82 @@ def test_a_return_near_the_heading_is_never_relieved():
     w = make(WIDE)
     assert w.blocking(0.0, 89.0) < w.cfg.stop_cm
     assert w.blocking(-4.0, 89.0) < w.cfg.stop_cm
+
+
+# -- a CRUISE driven, the head sweeping (robo-control#155) ------------------------------------------------------
+SLOW_ZONE_CM = 80        # the rover firmware's SLOW_CM: Info.limits slow_cm
+
+
+def cruise(pose: tuple[float, float, float], speed_cm_s: float = 8.5, seconds: float = 12.0):
+    """One CRUISE in ROOM, as the twin runs it: the pan moves a degree every 16 ms toward where it was told, a State
+    comes every 50 ms with the cone's reading at the reported pan, the wander ticks every 50 ms on the newest State,
+    and the rover drives straight at `speed_cm_s` per 0.35 of linear command (the twin: 8.5). Returns (the clear
+    distance straight ahead of the sensor when the CRUISE ended, cm; whether a State had the range inside the slow
+    zone with the wheels forward and the wall ahead inside it too; the wander's status)."""
+    w = make(WIDE)
+    x, y, yaw = pose
+    seed = [(a, reading(x, y, yaw, a, WIDE)) for a in (-20.0, -10.0, 0.0, 10.0, 20.0)]   # the TURN's check
+    w._prev_pan = 0.0
+    w._start_cruise(0.0, seed, "CRUISE: test")
+    c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+
+    def ahead() -> float:
+        ox, oy = x + SENSOR_AHEAD * c, y + SENSOR_AHEAD * s
+        return 100 * min((t for b in ROOM for lat in (-0.1, 0.0, 0.1)
+                          if (t := b.ray(ox - lat * s, oy + lat * c, c, s)) is not None), default=4.0)
+
+    pan = target = 0
+    linear, rng, dt, t, zone = 0.0, None, 0.004, 0.0, False
+    for i in range(int(seconds / dt)):
+        if i % 4 == 0 and pan != target:              # 16 ms a degree
+            pan += 1 if target > pan else -1
+        if i % 12 == 0:                               # every 48 ms, near enough the 50 of State and of a tick
+            rng = reading(x, y, yaw, pan, WIDE)
+            zone = zone or (rng < SLOW_ZONE_CM and linear > 0 and ahead() < SLOW_ZONE_CM)
+            sp = w.step(wd.Observation(t=t, state=None, range_cm=rng, pan_deg=float(pan), mode="IDLE",
+                                       flags=frozenset()))
+            if w.state != wd.CRUISE:
+                return ahead(), zone, w.status
+            linear = sp.linear
+            target = round(sp.pan) if sp.pan is not None else target
+        d = speed_cm_s * linear / 0.35 * dt / 100
+        x, y, t = x + d * c, y + d * s, t + dt
+    return ahead(), zone, w.status
+
+
+@pytest.mark.parametrize("speed", [8.5, 15.0], ids=["the twin's speed", "nearly twice it"])
+def test_a_cruise_at_a_wall_ends_outside_the_slow_zone(speed):
+    """Head-on at the east wall from 1.5 m. Every cone of the sweep holds the wall, and the farthest-cone rule takes
+    the oldest of those readings: undiscounted it is up to 2.5 s old, and here the stop came at 79 cm at the twin's
+    speed and 71 cm at 15 cm/s, inside the zone the wander's stop distance (90) is there to keep it out of. Each
+    reading now counts for less by the closing speed measured from the sweep, times its age."""
+    clear, zone, status = cruise((0.85, 0.0, 0.0), speed)
+    assert status.startswith("ESCAPE:") and "in the way" in status, status
+    assert not zone and clear >= 85, (clear, status)
+
+
+def test_a_wall_beside_the_path_does_not_stop_a_cruise():
+    """45 cm off the north wall heading east, nothing ahead for 2.3 m: the cone's edge reads the wall beside the path
+    (53 to 90 cm) on every pass, and it does not close, so nothing is discounted: the CRUISE runs to its time limit.
+    Discounting by the fastest-closing bin instead of the median stopped this one on the wall beside it."""
+    clear, zone, status = cruise((0.0, 2.5 - 0.45, 0.0))
+    assert "of cruising" in status and not zone, (clear, status)
+
+
+def test_the_closing_speed_compares_passes_of_the_head_the_same_way():
+    """The twin's servo lags the reported pan by an amount that depends on how it moves, and on a slanted wall a few
+    degrees are tens of cm. Comparing each pass with the one just before, whichever way it went, read 30 to 120 cm/s
+    in twin runs at 8.5 cm/s: in one, a 126 cm reading 1.3 s old counted as 36 cm and the CRUISE stopped on nothing.
+    Here five bins are swept right, back and right again while the rover closes at 8 cm/s, and the sweep back reads
+    40 cm farther (the lag): compared with it, the last pass would say 48 cm/s."""
+    w = make(WIDE)
+    history = []
+    for k in range(-2, 3):
+        history.append((0.05 * (k + 2), (k, 1), 150.0))
+        history.append((0.6 + 0.05 * (2 - k), (k, -1), 150.0 + 40.0 - 8.0 * 0.6))
+        history.append((1.6 + 0.05 * (k + 2), (k, 1), 150.0 - 8.0 * 1.6))
+    w._history = sorted(history)
+    assert w._closing(1.9) == pytest.approx(8.0, abs=0.5)
+    # One or two bins are noisy the same way (an end's dwell reads while the servo still moves): no evidence.
+    w._history = sorted(h for h in history if h[1][0] in (0, 1))
+    assert w._closing(1.9) == 0.0

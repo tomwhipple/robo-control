@@ -59,6 +59,8 @@ class WanderConfig:
     sample_s: float = 0.2        # then the median of the readings over this long (about 5)
     reading_ttl_s: float = 2.5   # a CRUISE reading older than this is forgotten
     bin_samples: float = 3       # CRUISE: the median of a bin's last readings
+    pass_gap_s: float = 0.4      # CRUISE: readings of one bin this far apart are different passes of the head
+                                 # (a pass over a 5 deg bin takes 0.1 s, an end's dwell 0.3 s; a sweep 0.85 s)
     confirm_s: float = 0.1       # TURN: the watched range must stay open this long (a pivot passes a lane's
                                  # few degrees of open heading in under 0.2 s)
     pivot_max_s: float = 8.0     # TURN: give up and rescan
@@ -723,9 +725,14 @@ class Wander(Behaviour):
                 key = self._bin(pan)
                 self._bins.setdefault(key, deque(maxlen=int(c.bin_samples))).append((t, reading))
                 self._history.append((t, (key, self._pan_dir), reading))
+        # A reading says what was clear when it was taken, and the rover has driven on since: each counts for
+        # that much less, the closing speed times its age. Without this the farthest-cone rule (cleared()) takes
+        # the oldest of a sweep's readings of a wall ahead, up to 2.5 s old, and the stop came 10 to 13 cm late,
+        # inside the firmware's slow zone (robo-control#155).
+        closing = self._closing(t)
         fresh = []
         for k, readings in self._bins.items():
-            recent = [r for tr, r in readings if t - tr <= c.reading_ttl_s]
+            recent = [r - closing * (t - tr) for tr, r in readings if t - tr <= c.reading_ttl_s]
             if recent and lo - 5 <= k * 5.0 <= hi + 5:
                 fresh.append((k * 5.0, statistics.median(recent)))
         nearest = c.far_cm
@@ -745,6 +752,40 @@ class Wander(Behaviour):
             return Setpoint(pan=pan)
         frac = min(1.0, max(0.0, (nearest - c.stop_cm) / (c.slow_cm - c.stop_cm)))
         return Setpoint(linear=c.speed * (c.slow_floor + (1 - c.slow_floor) * frac), pan=self._sweep_target)
+
+    def _closing(self, t: float) -> float:
+        """How fast what the head sees ahead has been getting nearer while driving, cm/s; 0 without evidence.
+
+        The rover has no odometry, so this is measured. For each pan bin and sweep direction: the median of its
+        readings on the head's latest pass over it against the pass before in the same direction, over the time
+        between them, within reading_ttl_s. Then the median across the bins, once three have a rate: where what
+        most of the arc sees is closing, that is the rover driving at it; a wall along the path does not close.
+        Passes in opposite directions are not compared, nor the scan's readings where CRUISE began: the servo lags
+        the reported pan by an amount that depends on how it moves, and on a slanted wall a few degrees are tens of
+        cm. Compared, in the twin at 8.5 cm/s they read 30 to 120 cm/s, and a 126 cm reading 1.3 s old counted as
+        36 cm (robo-control#155). One or two bins are noisy the same way (an end's dwell reads while the servo
+        still moves). Returns at stuck_range_cm or beyond do not count: there a slew of a few degrees moves the
+        beam more than driving does. Discounting by the fastest bin instead stopped the rover on a wall 45 cm
+        beside it."""
+        c = self.cfg
+        passes: dict[tuple[int, int], list[list[tuple[float, float]]]] = {}
+        for tr, key, r in self._history:
+            if t - tr > c.reading_ttl_s or r >= c.stuck_range_cm:
+                continue
+            runs = passes.setdefault(key, [])
+            if runs and tr - runs[-1][-1][0] < c.pass_gap_s:
+                runs[-1].append((tr, r))
+            else:
+                runs.append([(tr, r)])
+        rates = []
+        for runs in passes.values():
+            if len(runs) < 2:
+                continue
+            (t0, r0), (t1, r1) = ((statistics.median(x for x, _ in run), statistics.median(y for _, y in run))
+                                  for run in runs[-2:])
+            if t1 > t0:
+                rates.append((r0 - r1) / (t1 - t0))
+        return max(0.0, statistics.median(rates)) if len(rates) >= 3 else 0.0
 
     def _stuck(self, t: float) -> bool:
         """Driving forward for stuck_s and what is in the way, within stuck_range_cm, has not come
