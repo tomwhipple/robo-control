@@ -2,11 +2,20 @@
 
     proxy = GapProxy(upstream_port)          # listens on proxy.port, forwards to 127.0.0.1:upstream_port
     proxy.hold(10.0)                         # the link is gone for 10 s
+    proxy.hold(10.0, park=False)             # ... and a connection tried meanwhile is refused (a Zenoh peer's)
 
 A bus peer connects to `tcp/127.0.0.1:<proxy.port>` instead of to the publisher. `hold(s)` cuts every connection
 through the proxy at once, as a link that is gone, and holds every packet of a connection made during the next `s`
 seconds: such a connection is accepted but nothing is read from it or sent on until the hold ends, when it goes on
 as if the link had come back. What the publisher sent meanwhile never reached the subscriber: a gap to catch up.
+
+`hold(s, park=False)` closes a connection made during the hold at once instead: the client's next try after the hold
+gets through. Use it for a Zenoh peer (robo-control#192). A peer reconnects at once when its link is cut, so a parked
+handshake waits exactly `s`; with s = 10 that is Zenoh's open timeout (transport/unicast/open_timeout, 10 s), and when
+the timeout fires as the parked handshake completes, Zenoh 1.10.2 can keep a transport that routes nothing: both
+sessions list each other as peers, nothing is delivered, and every later try is turned away (6 of 240 runs of the
+logger's gap test under load, 7 of 90 bare bus pairs). A real link that is gone carries no handshake, so refusing is the
+nearer model for a new connection. An HTTP client (tests/test_video_from.py) times out in 3 s and parks harmlessly.
 """
 from __future__ import annotations
 
@@ -27,9 +36,11 @@ class GapProxy:
         self._lock = threading.Lock()
         self._pairs: list[tuple[socket.socket, socket.socket]] = []
         self._hold_until = 0.0
+        self._park = True
         self._closed = threading.Event()
         self.connections = 0
         self.cuts = 0
+        self.refused = 0                    # connections closed because they were made in a hold(park=False)
         self._threads: list[threading.Thread] = []
         self._spawn(self._accept_loop, "gap-proxy-accept")
 
@@ -38,10 +49,11 @@ class GapProxy:
         self._threads.append(t)
         t.start()
 
-    def hold(self, seconds: float) -> None:
-        """Cut every connection now and hold new ones for `seconds`."""
+    def hold(self, seconds: float, park: bool = True) -> None:
+        """Cut every connection now, and for `seconds` hold new ones until it ends (park) or close them at once."""
         with self._lock:
             self._hold_until = time.monotonic() + seconds
+            self._park = park
             pairs, self._pairs = self._pairs, []
             self.cuts += 1
         for a, b in pairs:
@@ -63,6 +75,13 @@ class GapProxy:
             self._spawn(self._serve, "gap-proxy-conn", client)
 
     def _serve(self, client: socket.socket) -> None:
+        with self._lock:
+            refuse = not self._park and time.monotonic() < self._hold_until
+            if refuse:
+                self.refused += 1
+        if refuse:
+            _close(client)
+            return
         while not self._closed.is_set():          # a connection made in a hold waits, unread, until it ends
             with self._lock:
                 wait = self._hold_until - time.monotonic()

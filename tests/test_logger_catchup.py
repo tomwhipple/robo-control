@@ -3,6 +3,7 @@ tracks Header.stream and seq per key, asks rec/replay for what it missed, record
 marks what cannot be had as a RecordHole on session/hole and in the manifest. Against the fake robot's ring
 (robo/testing/record_fake.py), directly and through a proxy that takes the link away for 10 s."""
 import os
+import socket
 import threading
 import time
 from pathlib import Path
@@ -344,12 +345,47 @@ def test_a_logger_joining_inside_a_run_asks_back_to_the_runs_first_message(net, 
 
 
 # -- through the proxy: the 10 s Wi-Fi gap ------------------------------------------------------------------------
+def test_the_proxy_refuses_a_connection_made_in_a_hold_without_park_and_forwards_after_it():
+    srv = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def echo():
+        srv.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                c, _ = srv.accept()
+            except socket.timeout:
+                continue
+            with c:
+                c.sendall(c.recv(16))
+    t = threading.Thread(target=echo, daemon=True)
+    t.start()
+    proxy = GapProxy(srv.getsockname()[1])
+    try:
+        proxy.hold(1.0, park=False)
+        with socket.create_connection(("127.0.0.1", proxy.port), timeout=0.5) as c:
+            assert c.recv(16) == b""                                     # closed at once, nothing parked
+        assert proxy.refused == 1 and proxy.connections == 0
+        time.sleep(1.1)
+        with socket.create_connection(("127.0.0.1", proxy.port), timeout=2) as c:
+            c.sendall(b"back")
+            assert c.recv(16) == b"back"
+        assert proxy.connections == 1
+    finally:
+        proxy.close()
+        stop.set()
+        t.join(2)
+        srv.close()
+
+
 @pytest.mark.parametrize("ring_s,whole", [(record.RING_S, True), (4.0, False)], ids=["ring-covers", "ring-short"])
 def test_a_10_s_gap_leaves_no_hole_when_the_ring_covers_it(pnet, tmp_path, ring_s, whole):
     fake = FakeRecord(run=(0.3, 60.0), ring_s=ring_s)
     fake.serve(pnet.pub)
     rec = start_logger(pnet, tmp_path)
-    timer = threading.Timer(2.0, pnet.proxy.hold, args=(10.0,))
+    # A try to reconnect during the gap is refused, not parked: a handshake parked for the whole 10 s lands on Zenoh's
+    # 10 s open timeout and can leave a link that routes nothing (robo-control#192, robo/testing/gap_proxy.py).
+    timer = threading.Timer(2.0, pnet.proxy.hold, args=(10.0, False))
     timer.start()
     fake.publish_live(pnet.pub, 15.0)
     timer.join()
