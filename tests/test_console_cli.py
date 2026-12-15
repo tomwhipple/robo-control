@@ -200,6 +200,12 @@ def test_input_off_while_stopped_or_an_agent_holds_control(qtbot, wire, console)
     console.stop("test")
     qtbot.waitUntil(lambda: not tab.line.isEnabled(), timeout=3000)
     assert tab.reason.text().startswith("A stop is latched") and tab.line.toolTip() == tab.reason.text()
+    # A Stop goes out three times 50 ms apart (docs/interfaces.md), the repeats on a thread; the first one's
+    # ControlState disables the line. A repeat the adapter handles after the re-take latches the stop again, and the
+    # line stays off for good (robo-control#155: once in 9 gates, beside another). So, as tests/test_controller.py does,
+    # the adapter has all three before the take.
+    qtbot.waitUntil(lambda: len([s for s in wire.adapter.messages("cmd/stop")
+                                 if s.sender_id == console.controller.id]) == 3, timeout=3000)
     take(qtbot, console)
     console.release_control()
     qtbot.waitUntil(lambda: tab.reason.text().startswith("Nobody holds control"), timeout=3000)

@@ -298,22 +298,30 @@ def test_one_lab_server_endpoint_reaches_both_services_only_when_they_are_linked
     env.update(ROBO_NS=ns, ROBO_ZENOH_SCOUTING="0", PYTHONPATH=f"{REPO}:{REPO}/build/gen/py",
                ROBO_CONFIG_DIR=str(tmp_path / "svc-config"))
     sim_args = ["--max", "1", "--loopback", "--no-build", "--no-logger", "--run-root", str(tmp_path)]
+    logs = {name: tmp_path / f"{name}.log" for name in ("sessions", "linked", "alone")}
     started = [
         procs.popen([sys.executable, "-m", "robo.labsessions.service", "--dir", str(sessions)],
-                    env={**env, "ROBO_ZENOH_LISTEN": ses_ep}, cwd=REPO, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL),
+                    env={**env, "ROBO_ZENOH_LISTEN": ses_ep}, cwd=REPO, stdout=logs["sessions"].open("w"),
+                    stderr=subprocess.STDOUT),
         procs.popen([sys.executable, "-m", "robo.labsim.service", *sim_args],
                     env={**env, "ROBO_ZENOH_LISTEN": linked_ep, "ROBO_ZENOH_CONNECT": ses_ep}, cwd=REPO,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+                    stdout=logs["linked"].open("w"), stderr=subprocess.STDOUT),
         procs.popen([sys.executable, "-m", "robo.labsim.service", *sim_args],
-                    env={**env, "ROBO_ZENOH_LISTEN": alone_ep}, cwd=REPO, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL),
+                    env={**env, "ROBO_ZENOH_LISTEN": alone_ep}, cwd=REPO, stdout=logs["alone"].open("w"),
+                    stderr=subprocess.STDOUT),
     ]
     own = bus.Bus(connect=[], scouting=False, listen=["tcp/127.0.0.1:0"])
     lab_env = {"ROBO_LAB_SERVER": linked_ep, "ROBO_DISCOVERY_SCOUTING": "0"}
     tab = make_tab(qtbot, own, tmp_path, cache=tmp_path / "cache", env=lab_env)
     try:
-        wait_for(qtbot, tab, lambda: s.name in rows(tab), timeout_s=40)
+        try:
+            wait_for(qtbot, tab, lambda: s.name in rows(tab), timeout_s=40)
+        except AssertionError as err:
+            # robo-control#155: failed once in 9 gates, the services' side unseen. Say what each was doing.
+            said = {name: (p.poll(), log.read_text(errors="replace")[-1500:])
+                    for (name, log), p in zip(logs.items(), started)}
+            raise AssertionError(f"{err}; sessions {ses_ep}, linked {linked_ep}, alone {alone_ep}; "
+                                 f"(exit code or None, output) {said}") from None
         assert rows(tab)[s.name]["Where"] == socket.gethostname()
 
         lab_env["ROBO_LAB_SERVER"] = alone_ep
