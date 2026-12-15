@@ -36,7 +36,7 @@ from typing import Callable, TextIO
 
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
-from robo import directorcontrol, mapcontrol
+from robo import directorcontrol, mapcontrol, sensorstate
 from robo.director import questions
 from robo.frontiers import FrontierBoard
 from robo.endpoints import robot_endpoint
@@ -157,6 +157,8 @@ class MapRun:
         if self.pose is not None:
             p = self.pose.map_pose
             bits.append(f"pose x {p.x_m:.2f} y {p.y_m:.2f} yaw {math.degrees(p.yaw_rad):.0f} deg")
+        if sensorstate.no_gyro_run(s):
+            bits.append("NO-GYRO RUN")
         bits.append(f"path {s.path_m:.2f} m")
         bits.append(f"stations {self.stations}")
         if s.frontiers_known and not going:
@@ -214,6 +216,8 @@ class MapRun:
         if frontiers:
             self.frontiers(frontiers_wait_s)
         s = self.control.status
+        for text, _bad in sensorstate.lines(s):          # one line per configured sensor, as the mapper judges it (#205)
+            self.say(f"sensor {text}")
         if self.control.box_text():
             self.say(self.control.box_text())
         if s is not None and (s.director or s.limits.director) == pb.DIRECTOR_EXTERNAL:

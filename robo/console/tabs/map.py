@@ -13,6 +13,7 @@ import math
 import os
 import textwrap
 import time
+from html import escape as html_escape
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QStringListModel, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QBrush, QFont, QFontMetrics, QImage, QRadialGradient, QPainter, QPainterPath, QPen, QPolygonF,
@@ -21,7 +22,7 @@ from PyQt6.QtWidgets import (QGraphicsOpacityEffect, QMenu, QToolTip,QCheckBox, 
                              QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
-from robo import directorcontrol, mapcontrol
+from robo import directorcontrol, mapcontrol, sensorstate
 from robo.director import questions
 from robo.frontiers import Frontier, FrontierBoard
 from robo.console import camera_why, theme, tof
@@ -1797,6 +1798,14 @@ class MapTab(QWidget):
         self.mapper_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.mapper_note.setStyleSheet(f"color:{theme.MUTED};")
         buttons.addWidget(self.mapper_note, 1)
+        # The mapper's own word on each configured sensor, and a no-gyro run (MapStatus.sensors, robo-control#205). Empty, and hidden,
+        # for a mapper that does not say; a problem is in the warning colour.
+        self.sensor_note = QLabel("")
+        self.sensor_note.setTextFormat(Qt.TextFormat.RichText)
+        self.sensor_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.sensor_note.setStyleSheet(f"color:{theme.MUTED};")
+        self.sensor_note.hide()
+        buttons.addWidget(self.sensor_note, 1)
         for w in (self.time_limit, self.speed_cap, self.box_edit, self.map_name, self.instruction_edit, self.question_edit):
             w.setFocusPolicy(Qt.FocusPolicy.ClickFocus)       # keys drive the robot unless a field was clicked
         self.instruction_edit.textChanged.connect(self._instruction_text_changed)
@@ -2305,7 +2314,7 @@ class MapTab(QWidget):
         self.tof_box.blockSignals(True)
         self.tof_box.setChecked(state.enabled)
         self.tof_box.blockSignals(False)
-        self.tof_box.setVisible(state.present())
+        self.tof_box.setVisible(self._tof_box_wanted())
 
         def changed(on: bool) -> None:
             self.tof_box.blockSignals(True)
@@ -2316,7 +2325,7 @@ class MapTab(QWidget):
             self.canvas.update()
 
         def frames() -> None:
-            self.tof_box.setVisible(state.present())
+            self.tof_box.setVisible(self._tof_box_wanted())
             if self.canvas.isVisible() and self._update_cone():
                 self.canvas.update()
         state.on_change(changed)
@@ -2504,6 +2513,7 @@ class MapTab(QWidget):
             line = f"mapper: not available on this machine ({self.mapper_left_out})"
         self.mapper_status.setText(line)
         self.mapper_status.setToolTip(line)           # the line can be longer than the room it has
+        self._refresh_sensors()
         self.box_note.setText(problem)
         self.box_note.setVisible(bool(problem))
         force = self.control.limits_in_force() if not self.control.restart()[0] else ""
@@ -2534,6 +2544,22 @@ class MapTab(QWidget):
         if s is not None and s.map_name and not self.map_name.hasFocus() and not self.map_name.text():
             self.map_name.setPlaceholderText(f"saved as {s.map_name}")
         self._refresh_director()
+
+    def _refresh_sensors(self) -> None:
+        """One line per configured sensor as the mapper judges it (a problem in the warning colour), and a no-gyro run said plainly."""
+        rows = sensorstate.lines(self.control.status)
+        html = "<br>".join(f'<span style="color:{theme.WARN if bad else theme.MUTED};">{html_escape(text)}</span>' for text, bad in rows)
+        if html != self.sensor_note.text():
+            self.sensor_note.setText(html)
+        self.sensor_note.setVisible(bool(rows))
+        self.sensor_note.setToolTip("\n".join(text for text, _bad in rows))
+        # The range overlay needs the mapper's word as well as the data's: a sensor it says is absent or failed is not drawn.
+        self.tof_box.setVisible(self._tof_box_wanted())
+        if self._update_cone():
+            self.canvas.update()
+
+    def _tof_box_wanted(self) -> bool:
+        return self.tof_state is not None and self.tof_state.present() and sensorstate.usable(self.control.status, pb.SENSOR_TOF)
 
     # -- the explore director: instructions to it and what it holds ---------------------------------------
     def show_director(self, msg: pb.DirectorState) -> None:
@@ -2846,7 +2872,7 @@ class MapTab(QWidget):
             changed = True
             self.canvas.wedge = wedge
         fan = None
-        if self.tof_state is not None and self.model.pose is not None:
+        if self.tof_state is not None and self.model.pose is not None and sensorstate.usable(self.control.status, pb.SENSOR_TOF):
             mp = self.model.pose.map_pose
             fan = self.tof_state.fan(mp.x_m, mp.y_m, mp.yaw_rad,
                                      MapModel.pan_rad(g, self._state, self.d.actuator("pan") is not None))

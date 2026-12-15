@@ -809,6 +809,26 @@ enum MapRefusal {
   REFUSAL_NO_SUCH_MAP = 14;       // no saved map has that name
 }
 
+// The mapper's own judgment of one sensor (robo-control#205, rover-bot#240), in every MapStatus, also while idle.
+enum SensorKind {
+  SENSOR_KIND_UNSPECIFIED = 0;
+  SENSOR_GYRO = 1;               // the IMU's gyro
+  SENSOR_TOF = 2;                // the time-of-flight sensor
+  SENSOR_CAMERA = 3;             // reserved: the mapper does not judge the camera yet
+}
+enum SensorState {
+  SENSOR_STATE_UNKNOWN = 0;      // the mapper did not say (an old mapper sends no list at all)
+  SENSOR_NOT_CONFIGURED = 1;     // not installed or not switched on: a console shows nothing about it
+  SENSOR_PRESENT = 2;            // the device answered lately: used by the mapper
+  SENSOR_ABSENT = 3;             // configured, and has never answered since the mapper started
+  SENSOR_FAILED = 4;             // answered before, silent now
+}
+message SensorStatus {
+  SensorKind kind = 1;
+  SensorState state = 2;
+  string reason = 3;             // short, in words ("no report in 1.5 s"); empty when there is nothing to add
+}
+
 // robot/<id>/map/status: what the robot's mapper is doing. On every change, at 1 Hz while a run is on, and every
 // 2 s otherwise (so a console knows the mapper is there). Reliable, dropped on congestion; each message stands alone.
 message MapStatus {
@@ -867,6 +887,12 @@ message MapStatus {
   float home_stage_x_m = 35;         // the staging pose, map frame (the place the marker is looked for from)
   float home_stage_y_m = 36;
   bool home_stage_valid = 37;        // true when home_stage_x_m / _y_m say something
+  // Added for the sensors' state (robo-control#205); additive. One entry per sensor the mapper judges, in every status (idle too). A mapper
+  // that sends none reads as "unknown" for every sensor: a console then goes by the robot's data alone (#203), as it did before.
+  repeated SensorStatus sensors = 38;
+  // True while a run is on that is going ahead without the gyro (its heading hold, turn limit and tilt stop are off); false when idle,
+  // and in a run with a gyro. The state of the gyro itself is in `sensors`.
+  bool no_gyro_run = 39;
 }
 
 // Who made a choice (MapStatus.last_choice_source).

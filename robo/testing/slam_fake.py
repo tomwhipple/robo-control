@@ -409,7 +409,9 @@ class FakeMapper:
         self.home_fixes = 0
         self.home_fix_shift_m = 0.0
         self._home_fix_t = 0.0
-        self.home_stage: tuple[float, float] | None = None       # a go-home run's staging spot, while approach or search
+        self.sensors: list[pb.SensorStatus] = []                 # the mapper's word on each sensor (empty: an old rover's, which says none)
+        self.no_gyro_run = False                                  # a run going ahead without the gyro
+        self.home_stage: tuple[float, float] | None = None      # a go-home run's staging spot, while approach or search
         self.trail = FakeTrail()
         self._mirror = slam.MapMirror()                           # the map as published so far: what a query on the tiles gets
         self._mirror_lock = threading.Lock()
@@ -1073,12 +1075,13 @@ class FakeMapper:
             home_seen=self.home_seen_now and self.home_phase == "parked", map_unverified=self.map_unverified,
             home_map=self.home_map, home_fixes=self.home_fixes,
             home_fix_age_s=round(now - self._home_fix_t, 1) if self.home_fixes else 0.0,
-            home_fix_shift_m=self.home_fix_shift_m if self.home_fixes else 0.0)
+            home_fix_shift_m=self.home_fix_shift_m if self.home_fixes else 0.0,
+            sensors=self.sensors, no_gyro_run=self.no_gyro_run and self.state == pb.EXPLORE_EXPLORING)
         if self.home_stage is not None and self.home_phase in ("approach", "search"):
             st.home_stage_x_m, st.home_stage_y_m, st.home_stage_valid = self.home_stage[0], self.home_stage[1], True
         key = (self.home_map, self.home_fixes, st.home_stage_valid,st.map_id, st.map_name, st.saved_revision, st.explore_state, st.activity, st.end_reason, st.end_text,
                st.frontiers_left, st.reply_to, tuple(self.off_limits), tuple(st.saved_maps), self._choice_status,
-               st.home_phase, st.map_unverified)
+               st.home_phase, st.map_unverified, tuple((s.kind, s.state, s.reason) for s in self.sensors), st.no_gyro_run)
         period = 1.0 if self.state == pb.EXPLORE_EXPLORING else 2.0
         if not force and key == self._last_status_key and now - self._last_status_t < period:
             return
