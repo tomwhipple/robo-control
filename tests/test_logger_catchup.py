@@ -199,9 +199,14 @@ def start_logger(net, tmp_path, start=True) -> Recorder:
     return rec
 
 
-def settle(rec: Recorder, fake: FakeRecord, timeout=30.0) -> None:
-    """Until the logger has caught up with everything the fake published, or has marked it."""
+def settle(rec: Recorder, fake: FakeRecord, pub: bus.Bus, timeout=30.0) -> None:
+    """Until the logger has caught up with everything the fake published, or has marked it. Meanwhile the fake goes on
+    announcing its rec/status every second on `pub`, as a robot does: rec/* is dropped on congestion, and a logger
+    that lost the last messages of publish_live and its last rec/status (a link busy with replies through the gap
+    proxy) would otherwise never hear of them (robo-control#192). On a timeout it says what is behind."""
     end = time.monotonic() + timeout
+    next_status = time.monotonic() + 1.0
+    tops: dict[str, int] = {}
     while time.monotonic() < end:
         try:
             tops = {k[0]: t.top for k, t in list(rec.catchup.tracks.items()) if k[1] == fake.stream}
@@ -209,8 +214,14 @@ def settle(rec: Recorder, fake: FakeRecord, timeout=30.0) -> None:
             continue
         if rec.catchup.recovering == 0 and all(tops.get(fake.key(tp), 0) >= n for tp, n in fake.seq.items()):
             return
+        if time.monotonic() >= next_status:
+            next_status += 1.0
+            fake.announce(pub)
         time.sleep(0.1)
-    raise AssertionError(f"not caught up: {rec.catchup.open_holes()}")
+    behind = {tp: (tops.get(fake.key(tp), 0), n) for tp, n in fake.seq.items() if tops.get(fake.key(tp), 0) < n}
+    raise AssertionError(f"not caught up in {timeout:g} s: recovering {rec.catchup.recovering}, queries in flight to "
+                         f"{sorted(rec.catchup.in_flight)}, behind (top, published) {behind}, "
+                         f"open holes {rec.catchup.open_holes()}")
 
 
 def session(tmp_path: Path) -> Path:
@@ -253,7 +264,7 @@ def test_messages_missed_live_come_from_the_ring_in_place(net, tmp_path):
     missed = set(range(10, 20))
     fake.publish_live(net.pub, 3.0, skip=lambda k, m: (bus.topic_of(k)[1] == "rec/events" and m.header.seq in missed)
                       or (bus.topic_of(k)[1] == "rec/table/odom" and m.header.seq == 2))
-    settle(rec, fake)
+    settle(rec, fake, net.pub)
     rec.stop()
     d = session(tmp_path)
     m = reader.read_manifest(d)
@@ -266,6 +277,24 @@ def test_messages_missed_live_come_from_the_ring_in_place(net, tmp_path):
     assert abs(run["end_ns"] - run["start_ns"] - int(2.2 * NS)) < NS // 10
 
 
+def test_the_last_messages_lost_on_the_way_come_from_the_ring_after_the_robots_next_status(net, tmp_path):
+    """robo-control#192: rec/* is dropped on congestion, so the last messages of a burst and its last rec/status can be
+    lost together. Nothing after them tells the logger; the robot's next rec/status does (a tail gap)."""
+    fake = FakeRecord(run=(0.3, 60.0))
+    fake.serve(net.pub)
+    rec = start_logger(net, tmp_path)
+    last = {"rec/events": 30, "rec/frames": 3, "rec/table/odom": 3, "rec/table/explore-trace": 3, "rec/status": 3}
+    fake.publish_live(net.pub, 3.0, skip=lambda k, m: last.get(bus.topic_of(k)[1]) == m.header.seq)
+    assert {tp: fake.seq[tp] for tp in last} == last             # each was the last of its topic
+    settle(rec, fake, net.pub)
+    rec.stop()
+    d = session(tmp_path)
+    m = reader.read_manifest(d)
+    assert m["holes"] == [] and net.holes == []
+    assert m["record"]["recovered"]["rover"] >= len(last)        # those five, and anything else lost on the way
+    check_whole(d, fake, [])
+
+
 def test_a_gap_older_than_the_ring_is_an_explicit_hole(net, tmp_path):
     fake = FakeRecord(run=(0.3, 60.0), ring_s=1.0)
     fake.serve(net.pub)
@@ -273,7 +302,7 @@ def test_a_gap_older_than_the_ring_is_an_explicit_hole(net, tmp_path):
     states: list[pb.SessionState] = []
     net.pub.subscribe(bus.session_key("state"), lambda k, m: states.append(m), pb.SessionState)
     fake.publish_live(net.pub, 4.0, skip=lambda k, m: bus.topic_of(k)[1] == "rec/events" and 5 <= m.header.seq <= 30)
-    settle(rec, fake)
+    settle(rec, fake, net.pub)
     time.sleep(1.5)                                             # a SessionState after the holes
     rec.stop()
     d = session(tmp_path)
@@ -304,7 +333,7 @@ def test_a_logger_joining_inside_a_run_asks_back_to_the_runs_first_message(net, 
         time.sleep(0.1)
     done.wait(10)
     t.join(5)
-    settle(rec, fake)
+    settle(rec, fake, net.pub)
     rec.stop()
     d = session(tmp_path)
     m = reader.read_manifest(d)
@@ -325,7 +354,7 @@ def test_a_10_s_gap_leaves_no_hole_when_the_ring_covers_it(pnet, tmp_path, ring_
     fake.publish_live(pnet.pub, 15.0)
     timer.join()
     assert pnet.proxy.cuts == 1 and pnet.proxy.connections >= 2      # the link went and came back
-    settle(rec, fake, timeout=40)
+    settle(rec, fake, pnet.pub, timeout=40)
     rec.stop()
     d = session(tmp_path)
     m = reader.read_manifest(d)

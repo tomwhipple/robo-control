@@ -159,6 +159,7 @@ class FakeRecord:
         self._frame_seq = 0
         self._lock = threading.Lock()          # one query at a time, and never while a message goes into the ring
         self._answer_lock = threading.Lock()
+        self._live_t0_ns = 0                   # publish_live's start (wall clock): the boot clock of announce()
 
     # -- what it publishes ---------------------------------------------------------------------------------------
     def key(self, topic: str) -> str:
@@ -224,7 +225,7 @@ class FakeRecord:
                      stop: threading.Event | None = None) -> int:
         """Publish on bus as time passes; a message skip(key, message) is true for goes into the ring only.
         Returns the number of messages published."""
-        t0 = time.time_ns()
+        t0 = self._live_t0_ns = time.time_ns()
         start = time.monotonic()
         sent = 0
         for t_ns, topic, msg in self.timeline(seconds, t0):
@@ -236,6 +237,17 @@ class FakeRecord:
                 bus.publish(key, m)
                 sent += 1
         return sent
+
+    def announce(self, bus) -> None:
+        """Publish a rec/status now, as the robot does every second whether or not it is publishing anything else.
+        rec/* is dropped on congestion (robo/bus DROP_ON_CONGESTION), so a logger that lost the last messages and the
+        last rec/status of publish_live learns of them only from a later one (robo-control#192). It is stamped at the
+        fake's own clock, the newest message's time, so announcing does not age the ring."""
+        with self._lock:
+            t_ns = self.ring._newest_ns or time.time_ns()
+        boot = BOOT0_NS + (t_ns - self._live_t0_ns if self._live_t0_ns else 0)
+        key, m = self.emit("rec/status", self.status(boot, t_ns), t_ns)
+        bus.publish(key, m)
 
     def _events(self, b0: int, b1: int, i: int) -> pb.RecordEvents:
         recs: list[tuple[int, int, bytes]] = []
