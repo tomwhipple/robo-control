@@ -451,8 +451,9 @@ def test_every_keyframe_the_bus_announces_is_mirrored(monkeypatch, rover, store)
         pub = wire.bus()
         time.sleep(0.5)
         pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 1))
-        pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 2, map_id="map-2"))
-        wait_until(lambda: store.has("rover", "map-1", 1) and store.has("rover", "map-2", 2))
+        wait_until(lambda: store.has("rover", "map-1", 1))
+        pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 2, map_id="map-2"))     # then on another map
+        wait_until(lambda: store.has("rover", "map-2", 2))
         assert (store.store / "rover" / "map-2" / "2.jpg").read_bytes() == rover.pictures[2]
         before = len(rover.requests)
         pub.publish(robo_bus.map_keyframe_key("rover"), kf(rover, 1))            # announced again: not fetched again
@@ -541,3 +542,124 @@ def test_a_keyframe_is_given_up_after_the_ring_and_can_be_announced_again(store,
     assert "keyframe 5 of map-1: not fetched after 4 tries over 7 s" in capfd.readouterr().err
     f.submit("rover", pb.Keyframe(map_id="map-1", id=5, image_url="http://rover.local:8081/keyframes/5.jpg"))
     assert len(f._queue) == 1                                                    # a later announcement tries again
+
+
+# -- catch-up from the map archive (robo-control#137) ----------------------------------------------------------------
+def grey(level: int) -> bytes:
+    buf = io.BytesIO()
+    Image.new("L", (32, 24), level).save(buf, "JPEG")
+    return buf.getvalue()
+
+
+def archive_line(map_id: str, n: int) -> dict:
+    return {"id": n, "t_ns": 1, "keyframe": {"map_id": map_id, "id": n,
+                                             "image_url": f"http://rover.local:8081/keyframes/{n}.jpg"}}
+
+
+class RoverMaps:
+    """The rover's keyframe server as it is: `/keyframes/<id>.jpg` of the map it is on only, the same ids in every map."""
+
+    def __init__(self, maps: dict[str, dict[int, bytes]], on: str):
+        self.maps, self.on, self.asked = maps, on, []
+
+    def __call__(self, url: str) -> bytes:
+        n = int(url.rsplit("/", 1)[1].removesuffix(".jpg"))
+        self.asked.append((self.on, n))
+        data = self.maps[self.on].get(n)
+        if data is None:
+            raise service_mod.NotThere(f"{url}: HTTP Error 404")
+        return data
+
+
+def run_workers(f):
+    for _ in range(service_mod.WORKERS):
+        f._threads.append(threading.Thread(target=f._work, daemon=True))
+        f._threads[-1].start()
+
+
+def test_the_mirror_fetches_what_the_archive_has_only_while_the_rover_is_on_that_map(store, capfd):
+    rover = RoverMaps({"map-1": {n: grey(10 * n) for n in (1, 2, 3)}, "map-2": {n: grey(200 + n) for n in (1, 2, 3, 4)}},
+                      on="map-2")
+    archive = {("rover", "map-1"): [archive_line("map-1", n) for n in (1, 2, 3, 4)]}
+    f = Follower(None, store, fetch=rover, delays_s=(0.01,) * 3, archive=lambda r, m: archive.get((r, m)))
+    store.put("rover", "map-1", 1, grey(10))                       # heard live before the gap
+    assert f.catch_up() == {}                                       # no map heard of the robot: nothing to compare
+    f.note_map("rover", "map-1")
+    f.note_map("rover", "map-2")                                    # the robot left map-1 for map-2
+    rep = f.catch_up()[("rover", "map-1")]
+    assert rep["missing"] == 3 and rep["state"].startswith("waiting: rover is on map map-2") and not f._queue
+    assert rover.asked == []                                        # map-2's pictures have map-1's numbers: never asked
+    f._on_msg(robo_bus.map_keyframe_key("rover"), pb.Keyframe(map_id="map-2", id=4,
+                                                              image_url="http://rover.local:8081/keyframes/4.jpg"))
+    f.submit("rover", pb.Keyframe(map_id="map-1", id=2, image_url="http://rover.local:8081/keyframes/2.jpg"))
+    run_workers(f)
+    try:
+        wait_until(lambda: store.has("rover", "map-2", 4) and f.counts["not_on_map"] == 1)
+        assert not store.has("rover", "map-1", 2) and ("map-2", 2) not in rover.asked   # a retry on another map: not asked
+        assert "rover is on map map-2 now and serves only its pictures" in capfd.readouterr().err
+        rover.on = "map-1"
+        f.note_map("rover", "map-1")                                # back on map-1: the three are asked for
+        rep = f.catch_up()[("rover", "map-1")]
+        assert rep["missing"] == 3 and rep["state"] == "fetching"
+        wait_until(lambda: store.has("rover", "map-1", 2) and store.has("rover", "map-1", 3) and f.counts["gone"] == 1)
+        assert open(store.store / "rover" / "map-1" / "3.jpg", "rb").read() == grey(30)
+        err = capfd.readouterr().err
+        assert "keyframe 4 of map-1: gone for good: rover is on map-1 and has no picture of it (404)" in err
+        assert rover.asked.count(("map-1", 4)) == 2                 # asked twice, then not again
+        rep = f.catch_up()[("rover", "map-1")]
+        assert rep == {"archive": 4, "held": 3, "missing": 0, "gone": 1, "state": "complete"}
+        assert rover.asked.count(("map-1", 4)) == 2
+        assert f.health()["catchup"]["maps"]["rover/map-1"]["gone"] == 1 and f.health()["catchup"]["on_map"] == {"rover": "map-1"}
+    finally:
+        f.stop()
+
+
+def test_leaving_a_map_with_pictures_missing_is_logged_and_a_given_up_keyframe_is_asked_again_later(store, capfd):
+    clock = [1000.0]
+    archive ={("rover", "map-1"): [archive_line("map-1", 7)]}
+    f = Follower(None, store, fetch=lambda url: (_ for _ in ()).throw(FetchError(f"{url}: no route to host")),
+                 delays_s=(1.0,), archive=lambda r, m: archive.get((r, m)), clock=lambda: clock[0])
+    f.note_map("rover", "map-1")
+    assert f.catch_up()[("rover", "map-1")]["missing"] == 1 and len(f._queue) == 1
+    item = f._queue.popleft()
+    assert f.try_once(item) is None
+    clock[0] += 1.0
+    assert f.try_once(heapq_pop(f)) is False and f.counts["gave_up"] == 1      # the rover did not answer: given up
+    f.catch_up()
+    assert not f._queue                                             # not asked again at once ...
+    clock[0] += service_mod.REASK_S
+    f.note_map("rover", "map-1")
+    f.catch_up()
+    assert len(f._queue) == 1                                       # ... but after a while
+    f._queue.clear()
+    f._held.clear()
+    capfd.readouterr()
+    f.note_map("rover", "map-2")
+    assert "rover is on map map-2 now (was map-1); 1 pictures of map-1 are not here" in capfd.readouterr().err
+
+
+def heapq_pop(f):
+    import heapq
+    return heapq.heappop(f._later)[2]
+
+
+def test_the_catch_up_asks_the_map_archive_over_http(tmp_path):
+    from robo.maps.server import Server as MapsServer
+    from robo.maps.store import Archive
+    a = Archive(tmp_path / "archive")
+    a.append_keyframes("rover", "map-1", [archive_line("map-1", 1), archive_line("map-1", 2)])
+    s = MapsServer(("127.0.0.1", 0), a)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{s.server_address[1]}"
+    try:
+        assert [x["id"] for x in service_mod.archive_keyframes(base, "rover", "map-1")] == [1, 2]
+        assert service_mod.archive_keyframes(base, "rover", "map-9") is None          # a map it does not keep
+        assert service_mod.archive_keyframes(base, "rover", "../x") is None           # never asked
+        assert service_mod.line_keyframe(archive_line("map-1", 2)).image_url.endswith("/keyframes/2.jpg")
+    finally:
+        s.shutdown()
+        s.server_close()
+    with pytest.raises(FetchError):
+        service_mod.archive_keyframes(base, "rover", "map-1", timeout_s=1.0)      # the archive is down
+    from robo.keyframes.__main__ import parser
+    assert parser().parse_args([]).archive_url == "http://127.0.0.1:7454"

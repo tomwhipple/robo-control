@@ -290,6 +290,49 @@ class Archiver:
         mp.kf_pending.append(keyframe_line(m, t))
         self._flush_keyframes(r, mp)
 
+    def merge_keyframes(self, items: list[tuple[str, pb.Keyframe, int]]) -> dict:
+        """Keyframes read back from a recorded session (`(key, Keyframe, log time)`, those the logger caught up after a gap
+        among them; sessions.py): each one a map lacks is added, as if heard live. A map held in memory takes it through
+        the same path as the bus (written once the map is worth archiving); a map only on disk gets the line appended; a
+        map the archive has not kept is left alone (`unarchived`). Nothing else of the archive changes."""
+        out = {"added": 0, "known": 0, "unarchived": 0, "refused": 0}
+        direct: dict[tuple[str, str], list[tuple[pb.Keyframe, int]]] = {}
+        with self.lock:
+            for key, kf, t in items:
+                rid = robo_bus.topic_of(key)[0]
+                if not rid or (self.robots_filter is not None and rid not in self.robots_filter):
+                    continue
+                if not (valid_name(rid) and valid_name(kf.map_id)):
+                    out["refused"] += 1
+                    continue
+                r = self.r.get(rid)
+                mp = r.maps.get(kf.map_id) if r is not None else None
+                if mp is None:
+                    direct.setdefault((rid, kf.map_id), []).append((kf, t))
+                    continue
+                if mp.kf_ids is None:
+                    mp.kf_ids = self.archive.keyframe_ids(rid, mp.map_id)
+                known = kf.id in mp.kf_ids or any(x["id"] == kf.id for x in mp.kf_pending)
+                self._guard(self._on_keyframe, r, kf, t)
+                out["known" if known else "added"] += 1
+            for (rid, map_id), kfs in direct.items():
+                have = self.archive.keyframe_ids(rid, map_id)
+                if not (have or self.archive.map_meta(rid, map_id)):
+                    out["unarchived"] += len(kfs)
+                    continue
+                lines = []
+                for kf, t in kfs:
+                    if kf.id in have:
+                        out["known"] += 1
+                        continue
+                    have.add(kf.id)
+                    lines.append(keyframe_line(kf, t))
+                self.archive.append_keyframes(rid, map_id, lines)
+                out["added"] += len(lines)
+                self.counts["keyframes"] = self.counts.get("keyframes", 0) + len(lines)
+            self.counts["keyframes_merged"] = self.counts.get("keyframes_merged", 0) + out["added"]
+        return out
+
     def _flush_keyframes(self, r: _Robot, mp: _Map) -> None:
         """Write the keyframes heard, once the map is worth archiving: it has a station or the archive holds it already."""
         if not mp.kf_pending:

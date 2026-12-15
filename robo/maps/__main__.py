@@ -30,6 +30,10 @@ def parser() -> argparse.ArgumentParser:
     sv.add_argument("--interval-s", type=float, default=float(env("ROBO_MAPS_INTERVAL_S") or 180),
                     help="snapshot a changing map at most this often (default %(default)s)")
     sv.add_argument("--no-follow", action="store_true", help="serve only: do not join the bus")
+    sv.add_argument("--sessions", type=Path, default=None,
+                    help="the lab logger's sessions, whose keyframes (those caught up after a gap among them) are merged "
+                         "into the archive (default $ROBO_MAPS_SESSIONS or ~/lab-sessions/<namespace>)")
+    sv.add_argument("--no-sessions", action="store_true", help="do not read the logger's sessions")
 
     ls = sub.add_parser("list", help="every map: date, runs, path, area, objects, end reasons")
     ls.add_argument("--robot")
@@ -87,20 +91,29 @@ def cmd_serve(args, arch: Archive) -> int:
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    follower = bus = None
+    follower = bus = watcher = None
     if not args.no_follow:
         from robo import bus as robo_bus
         from robo.maps.service import Follower
         bus = robo_bus.Bus()
         arc = Archiver(arch, robo_bus.namespace(), frozenset(args.robot) or None, interval_s=args.interval_s)
         follower = Follower(bus, arc).start()
-    server = Server((args.host, args.port), arch, follower.health if follower else dict)
+        if not args.no_sessions:
+            from robo.maps.sessions import SessionWatcher, default_sessions_dir
+            watcher = SessionWatcher(arc, args.sessions or default_sessions_dir(robo_bus.namespace())).start()
+
+    def health() -> dict:
+        return {**(follower.health() if follower else {}), **(watcher.health() if watcher else {})}
+
+    server = Server((args.host, args.port), arch, health)
     threading.Thread(target=server.serve_forever, name="maps-http", daemon=True).start()
     log(f"keeping {arch.root}; serving http://{args.host}:{server.server_address[1]}/maps.json"
         + ("; not following the bus" if args.no_follow else ""))
     stop.wait()
     server.shutdown()
     server.server_close()
+    if watcher:
+        watcher.stop()
     if follower:
         follower.stop()
         bus.close()

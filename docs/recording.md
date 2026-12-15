@@ -388,9 +388,14 @@ one.
 **Saved maps** (robo-control#137). The lab keeps what `pull-maps` brings and any tool here reads: tiles,
 stations, objects and the trail in the map archive; each map's `Keyframe` messages (the archive keeps them with the
 map, `keyframes.jsonl`, [below](#map-archive)); and the keyframe pictures in the mirror. With `map/keyframe` in the
-ring, an announcement lost in a gap is asked for again by the logger, so the lab's session holds it, and
-`python -m robo.maps replay --merge SESSION` puts it in the archive. The mirror keeps trying a picture for the ring's
-180 s, while the rover still serves it from its map store. The archive also writes a snapshot of kind `saved` at each
+ring, an announcement lost in a gap is asked for again by the logger, so the lab's session holds it. The archive service
+reads the logger's sessions and adds the keyframes it lacks, while a session records (a pass after the logger caught
+something up) and again once it is finalised ([below](#map-archive), "Keyframes the bus lost"). The mirror keeps trying a
+picture for the ring's 180 s, and every 20 s compares the archive with what it holds and fetches the pictures it lacks.
+The rover serves the pictures of the map it is on only, under ids that every map reuses, so the mirror fetches a
+keyframe only while the rover's status names its map: a picture missing when the rover leaves the map waits until it is
+on that map again (or the map is pulled), and the mirror's health and log say so. A keyframe the rover answers 404 for
+on its own map is gone for good, and the log says that too. The archive also writes a snapshot of kind `saved` at each
 new `MapStatus.saved_revision`. `tools/labeller_replay.py --archive-map MAP` reads a map from the archive and the
 mirror instead of the rover's `objects/kf-*.rvkf` files: the fields it uses are the ones `Keyframe` carries, and both
 give the labeller the same keyframes (`tests/test_labeller_replay_sources.py`). The keyframes' features and sweeps stay
@@ -501,6 +506,24 @@ was heard) and `keyframe`, the whole message in protobuf's JSON mapping (`robo.m
 the map is worth archiving (it has a station or a snapshot). The pictures stay in the keyframe mirror, by the same robot,
 map and keyframe id ([lab-server.md](lab-server.md#keyframe-mirror)).
 
+**Keyframes the bus lost** (`robo/maps/sessions.py`). A keyframe is announced once, so one lost in a Wi-Fi gap never
+reaches the service live; the logger asks the rover's ring for it and writes it into its session. The service therefore
+watches the logger's sessions directory (`--sessions`, `$ROBO_MAPS_SESSIONS`, default `~/lab-sessions/<namespace>`)
+every 15 s and merges a session's `Keyframe` messages into the archive, each id it lacks once, as if heard live:
+
+- while the session records, when the manifest's `record.recovered` has risen, one pass after the rise was seen (the
+  logger flushes its file every second and its manifest every 2 s, so what the count covered is on disk by then). The
+  file has no footer yet and is read as a stream, as far as it is flushed;
+- once the session is finalised, the whole of it, which also fills what the service missed for any other reason (it was
+  not running, its queue overflowed).
+
+Only keyframes are merged: the rest comes again on the bus by itself (the whole map every 60 s, the stations every 30 s,
+the status every second), and runs and snapshots are `replay --merge`'s, by hand. A keyframe of a map the archive does not
+keep is left out (counted as `sessions_unarchived` in `/health`). A session counts once its manifest changes after the
+service first ran with this (`since_ns` in `<archive>/_sessions.json`, beside what was merged), so the first start does not
+read back the lab's history; `replay --merge` does that for an older session. A session whose file cannot be read three
+times running is given up with a line in the log.
+
 **Snapshots.** The grid is assembled from `map/tiles` exactly as a console does (`robo.slam.MapMirror`), at the revision
 the archive holds, cropped to the cells that are known (`x0`, `y0` and `shape` per layer in the `.json`; the array's `arr[j, i]` is cell
 (x0+i, y0+j), which covers x in [x0+i, x0+i+1) * `cell_m`). Every file is written to a temporary name and renamed; a snapshot exists once its `.json` does. Kinds:
@@ -563,7 +586,7 @@ before it has repaired is marked `stale`). Two robots in a namespace are two dir
 | `replay SESSION... [--robot R]` | feed recorded lab sessions through the same code, in the order given; a run still going at the end is closed as `OPEN` |
 | `replay --merge SESSION...` | the same into an archive that already holds runs, a running service included: a run the index has (same map, start within 30 s) is skipped, only run-end snapshots and a `saved` one of a save `map.json` does not have are written, keyframes the map's file lacks are added (so those the service missed, or the logger caught up after a gap, reach the archive), map metadata is kept (blanks are filled), no state file is touched, and at the end the index is put in time order with each map's runs renumbered 1..n (the snapshots' `run` follows). Repeating it changes nothing. The index is replaced atomically, and left alone if the service appended to it meanwhile (run it again) |
 | `annotate MAP --began-at-home\|--not-at-home` | say whether the map began on the home marker, which the bus does not say |
-| `serve` | the service |
+| `serve [--sessions DIR \| --no-sessions]` | the service; it merges the keyframes of the logger's sessions in DIR (above) |
 
 **The picture** follows the Map tab's default: +x down, +y right ("north up from home" for a map begun at the home marker
 facing south), never mirrored; unknown cells grey, free white, occupied dark (weak cells paler), `stuck` cells red,

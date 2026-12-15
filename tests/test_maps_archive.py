@@ -1063,3 +1063,168 @@ def test_the_service_follows_the_keyframe_topic(monkeypatch, tmp_path):
         assert [x["id"] for x in arch.keyframes("rover", "room-1")] == [k.id for k in slam.keyframes]
     finally:
         wire.close()
+
+
+# ------------------------------------------------------------------------------------------------ keyframe catch-up (#137)
+def lost_in_a_gap(script, ids):
+    """The script without the announcements of these keyframes: what a service on the bus heard across a Wi-Fi gap."""
+    return [m for m in script if not (m[0].endswith("/map/keyframe") and m[1].id in ids)]
+
+
+def set_manifest(path: Path, recovered=0, finalized=False, mtime_s=100.0):
+    p = path / "manifest.json"
+    p.write_text(json.dumps({"session_id": path.name, "namespace": "robo", "finalized": finalized,
+                             "record": {"recovered": {"rover": recovered} if recovered else {}, "recovering": 0}}))
+    os.utime(p, ns=(int(mtime_s * S), int(mtime_s * S)))
+
+
+def write_logger_session(path: Path, script, recovered=0, finalized=False, mtime_s=100.0):
+    """A session as the logger writes it: protobuf channels; while it records, the file has no footer (flushed chunks
+    only); `recovered` is the manifest's count of what rec/replay gave back."""
+    from mcap.writer import CompressionType, Writer
+    from mcap_protobuf.schema import register_schema
+    path.mkdir(parents=True, exist_ok=True)
+    with open(path / "bus.mcap", "wb") as f:
+        w = Writer(f, chunk_size=4096, compression=CompressionType.ZSTD)
+        w.start()
+        chans, schemas = {}, {}
+        for key, msg, t in script:
+            if key not in chans:
+                name = type(msg).DESCRIPTOR.full_name
+                if name not in schemas:
+                    schemas[name] = register_schema(w, type(msg))
+                chans[key] = w.register_channel(topic=key, message_encoding="protobuf", schema_id=schemas[name])
+            w.add_message(chans[key], log_time=t, data=msg.SerializeToString(), publish_time=t)
+        if finalized:
+            w.finish()
+        else:
+            w.flush()
+    set_manifest(path, recovered, finalized, mtime_s)
+    return path
+
+
+def test_keyframes_lost_in_a_gap_reach_the_archive_from_the_loggers_session_while_it_records(tmp_path):
+    from robo.maps.sessions import SessionWatcher, session_keyframes
+    script, slam = scenario()
+    lost = {slam.keyframes[2].id, slam.keyframes[3].id}
+    arch = Archive(tmp_path / "archive")
+    arc = Archiver(arch, "robo")
+    feed(arc, lost_in_a_gap(script, lost))                         # the service heard all but the two lost in a gap
+    have = {x["id"] for x in arch.keyframes("rover", "room-1")}
+    assert have and not have & lost
+    sessions = tmp_path / "lab-sessions"
+    sess = write_logger_session(sessions / "20261210-120000Z-rover", script, recovered=2)   # the logger asked the ring
+    assert [k.id for _, k, _ in session_keyframes(sess, False)] == [k.id for k in slam.keyframes]   # no footer: a stream
+    w = SessionWatcher(arc, sessions, clock=lambda: 0)
+    assert w.scan() == []                       # the count is seen; it is merged at the next look, once flushed for sure
+    assert w.scan() == [sess.name]
+    assert [x["id"] for x in arch.keyframes("rover", "room-1")] == [k.id for k in slam.keyframes]
+    assert w.health()["sessions_keyframes_added"] == 2 and arc.health()["keyframes_merged"] == 2
+    assert w.scan() == []                                           # nothing new: the session is not read again
+    set_manifest(sess, recovered=3, mtime_s=110)                    # one more caught up
+    assert w.scan() == [] and w.scan() == [sess.name]
+    write_logger_session(sess, script, recovered=3, finalized=True, mtime_s=120)
+    assert w.scan() == [sess.name] and w.scan() == []               # finalised: read once more, whole, then done
+    raw = (arch.map_dir("rover", "room-1") / "keyframes.jsonl").read_text().splitlines()
+    assert len(raw) == len(slam.keyframes)                          # each keyframe once, however often it was read
+    assert SessionWatcher(Archiver(arch, "robo"), sessions).scan() == []    # a restart remembers what was merged
+    arc.finish()
+    assert [keyframe_message(x) for x in arch.keyframes("rover", "room-1")] == slam.keyframes
+
+
+def test_a_finalised_session_fills_a_map_on_disk_and_older_sessions_and_unkept_maps_are_left_alone(tmp_path):
+    from robo.maps.sessions import SessionWatcher
+    script, slam = scenario()
+    lost = {slam.keyframes[0].id, slam.keyframes[-1].id}
+    arch = Archive(tmp_path / "archive")
+    arc = Archiver(arch, "robo")
+    feed(arc, lost_in_a_gap(script, lost))
+    arc.finish()                                                    # the service restarted since: the map is on disk only
+    other = FakeSlam("rover", map_id="room-2")
+    other_kf = keyframe_msgs(other.messages(40, T0 + 100 * S))      # a map that never got a station on the bus
+    assert other_kf
+    sessions = tmp_path / "lab-sessions"
+    write_logger_session(sessions / "a-before", script, finalized=True, mtime_s=50)
+    new = write_logger_session(sessions / "b-after", script + other_kf, finalized=True, mtime_s=200)
+    w = SessionWatcher(Archiver(arch, "robo"), sessions, clock=lambda: 100 * S)
+    assert w.scan() == [new.name]                                   # the one before the watcher began is not read
+    assert "a-before" not in w.state["sessions"] and w.counts["merges"] == 1
+    assert [x["id"] for x in arch.keyframes("rover", "room-1")] == [k.id for k in slam.keyframes]
+    assert w.counts["unarchived"] == len(other_kf) and "room-2" not in arch.maps("rover")
+    state = json.loads((arch.root / "_sessions.json").read_text())
+    assert state["since_ns"] == 100 * S and state["sessions"]["b-after"]["done"] is True
+    assert "_sessions" not in arch.robots()
+
+
+def test_the_service_reads_the_loggers_sessions_unless_told_not_to():
+    args = maps_main.parser().parse_args(["serve"])
+    assert args.sessions is None and not args.no_sessions
+    from robo.maps.sessions import default_sessions_dir
+    assert default_sessions_dir("robo") == Path.home() / "lab-sessions" / "robo"
+    assert maps_main.parser().parse_args(["serve", "--no-sessions"]).no_sessions
+
+
+def grey_jpeg(level: int) -> bytes:
+    import io
+    buf = io.BytesIO()
+    Image.new("L", (32, 24), level % 256).save(buf, "JPEG")
+    return buf.getvalue()
+
+
+def test_a_keyframe_lost_in_a_gap_ends_with_its_picture_in_the_mirror(tmp_path):
+    """The whole path on the fakes: the bus loses two announcements, the logger's session has them, the archive merges
+    them, and the mirror fetches their pictures from the rover (a stub) while it is still on the map."""
+    from robo.keyframes import service as kf_service
+    from robo.keyframes.store import Store
+    from robo.maps.sessions import SessionWatcher
+    script, slam = scenario()
+    lost = {slam.keyframes[4].id, slam.keyframes[5].id}
+    heard = lost_in_a_gap(script, lost)
+    arch = Archive(tmp_path / "archive")
+    arc = Archiver(arch, "robo")
+    feed(arc, heard)
+    fetched = []
+
+    def rover(url: str) -> bytes:
+        n = int(url.rsplit("/", 1)[1].removesuffix(".jpg"))
+        fetched.append(n)
+        return grey_jpeg(40 + 9 * n)
+
+    srv = Server(("127.0.0.1", 0), arch)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    store = Store(tmp_path / "mirror", tmp_path / "pulled")
+    m = kf_service.Follower(None, store, fetch=rover, delays_s=(0.01,),
+                            archive_url=f"http://127.0.0.1:{srv.server_address[1]}")
+    for _ in range(2):
+        m._threads.append(threading.Thread(target=m._work, daemon=True))
+        m._threads[-1].start()
+    try:
+        for key, msg, t in heard:                                   # the mirror heard what the archive heard
+            if key.endswith("/map/keyframe"):
+                m._on_msg(key, msg)
+            elif key.endswith("/map/status"):
+                m._on_status(key, msg)
+        wanted = [k.id for k in slam.keyframes]
+        deadline = time.time() + 20
+        while time.time() < deadline and len(store.ids("rover", "room-1") or []) < len(wanted) - 2:
+            time.sleep(0.05)
+        assert m.catch_up()[("rover", "room-1")]["missing"] == 0     # the archive does not know of the two yet
+        sessions = tmp_path / "lab-sessions"
+        write_logger_session(sessions / "20261210-120000Z-rover", script, recovered=2)
+        w = SessionWatcher(arc, sessions, clock=lambda: 0)
+        w.scan()
+        w.scan()
+        rep = m.catch_up()[("rover", "room-1")]
+        assert rep["missing"] == 2 and rep["state"] == "fetching"
+        while time.time() < deadline and store.ids("rover", "room-1") != wanted:
+            time.sleep(0.05)
+        assert store.ids("rover", "room-1") == wanted == [x["id"] for x in arch.keyframes("rover", "room-1")]
+        assert sorted(fetched) == wanted                            # each picture fetched once
+        assert m.catch_up()[("rover", "room-1")] == {"archive": len(wanted), "held": len(wanted), "missing": 0,
+                                                      "gone": 0, "state": "complete"}
+        assert m.health()["catchup"]["maps"]["rover/room-1"]["state"] == "complete"
+    finally:
+        m.stop()
+        srv.shutdown()
+        srv.server_close()
+        arc.finish()

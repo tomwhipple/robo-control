@@ -30,6 +30,10 @@ def parser() -> argparse.ArgumentParser:
                     help="size cap of the store; the oldest maps are dropped first (default %(default)s GB)")
     ap.add_argument("--robot", action="append", default=[], metavar="ID",
                     help="mirror only this robot's keyframes (repeatable; default: every robot)")
+    ap.add_argument("--archive-url", default=env("ROBO_KEYFRAME_ARCHIVE_URL", "http://127.0.0.1:7454"),
+                    help="the map archive (robo.maps serve) whose keyframes this store should have pictures of: those "
+                         "it lacks are fetched while the robot is on their map ('none' turns the catch-up off; default "
+                         "$ROBO_KEYFRAME_ARCHIVE_URL or %(default)s)")
     ap.add_argument("--no-follow", action="store_true",
                     help="serve only: do not join the bus or fetch anything (for trying the server by hand)")
     return ap
@@ -46,7 +50,8 @@ def main(argv: list[str] | None = None) -> int:
         from robo import bus as robo_bus
         from robo.keyframes.service import Follower
         bus = robo_bus.Bus()
-        follower = Follower(bus, store, frozenset(args.robot) or None).start()
+        url = "" if args.archive_url.strip().lower() in ("", "none", "off") else args.archive_url.strip()
+        follower = Follower(bus, store, frozenset(args.robot) or None, archive_url=url).start()
     server = Server((args.host, args.port), store, follower.health if follower else dict)
     threading.Thread(target=server.serve_forever, name="keyframes-http", daemon=True).start()
     log(f"serving http://{args.host}:{server.server_address[1]}/keyframes/<robot>/<map_id>/<id>.jpg from {args.store}, "
