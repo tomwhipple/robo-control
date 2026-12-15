@@ -311,8 +311,10 @@ another machine can connect; else `127.0.0.1`).
 zones over that camera's video and on the map, docs/console.md "The range sensor's zones"): `tof_fov_deg` (its field,
 each way; 45 when absent), `tof_x_m` and `tof_y_m` (its face ahead of the pan axis and to the left of it; absent: at the
 lens), `tof_height_m` (above the floor; absent: the height of the camera in the mapper's keyframes), `tof_camera` (the
-camera it sits beside; absent: `mast`) and `mast_lens_x_m` (that camera's lens ahead of the pan axis; absent: 0). Any of
-these keys says the robot has the sensor. Its frames are in the run's record (§15).
+camera it sits beside; absent: `mast`) and `mast_lens_x_m` (that camera's lens ahead of the pan axis; absent: 0). These
+keys say where the sensor is when the robot carries it, not that it does: the console shows it once a frame has been
+heard (§15), as it shows a sensor of `sensors` once that has given a real reading (docs/console.md "A sensor that is
+not there").
 
 `launch.sim` lists the processes of the whole simulated robot, in the order they start (the rover's: the twin, `roverd
 --simulated`, and its mapper `roverslam`). A process may have, besides `name` and `cmd`: `bus` (`"listen"` for the one the

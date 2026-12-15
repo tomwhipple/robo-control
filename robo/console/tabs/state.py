@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QLabel
 import robo_v1_pb2 as pb
 from robo.console import schematic, theme, tof
 from robo.console.perception import PerceptionPane
+from robo.console.seen import SensorsSeen
 from robo.controller import RobotDescription
 
 DASH = "—"
@@ -49,10 +50,17 @@ def _table(headers: list[str], rows: int, names: list[str] = ()) -> QTableWidget
             t.setItem(r, c, item)
     # A long table (the biped's 17 joints) shows ROWS_SHOWN rows and scrolls, so the schematic keeps its room.
     if rows > ROWS_SHOWN:
-        t.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         t.setMinimumWidth(t.minimumWidth() + t.verticalScrollBar().sizeHint().width())
-    t.setFixedHeight(30 + 26 * min(rows, ROWS_SHOWN) + 4)
+    _fit(t)
     return t
+
+
+def _fit(t: QTableWidget) -> None:
+    """The table is as tall as the rows it shows (a hidden row takes no room), up to ROWS_SHOWN; beyond that it scrolls."""
+    rows = sum(1 for r in range(t.rowCount()) if not t.isRowHidden(r))
+    t.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn if rows > ROWS_SHOWN
+                                 else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    t.setFixedHeight(30 + 26 * min(rows, ROWS_SHOWN) + 4)
 
 
 def _set(t: QTableWidget, r: int, c: int, text: str, colour: str | None = None) -> None:
@@ -106,6 +114,12 @@ class StateTab(QWidget):
         for s, i in self.sensor_rows.items():
             _set(self.sensors, i, 0, s)
             _set(self.sensors, i, 2, self.d.sensor(s).unit or "")
+        # A sensor's row is there once the sensor has given a real reading (seen.py): the description alone is no proof
+        self.seen = SensorsSeen(description.geometry)
+        self.schematic.seen = self.seen
+        for i in self.sensor_rows.values():
+            self.sensors.setRowHidden(i, True)
+        _fit(self.sensors)
         self.extra_rows = {name: len(description.sensors) + k for k, name in enumerate(extra)}
         for name, i in self.extra_rows.items():
             _set(self.sensors, i, 0, name, theme.MUTED)
@@ -113,7 +127,7 @@ class StateTab(QWidget):
         tables.addWidget(self.actuators, 3, Qt.AlignmentFlag.AlignTop)
         tables.addWidget(self.sensors, 2, Qt.AlignmentFlag.AlignTop)
         ll.addLayout(tables)
-        # The time-of-flight range sensor in one line (tof.status_line); shown once the robot is known to have the sensor
+        # The time-of-flight range sensor in one line (tof.status_line); shown once a frame has been heard from it
         self.tof_row = QWidget()
         tl = QHBoxLayout(self.tof_row)
         tl.setContentsMargins(0, 0, 0, 0)
@@ -148,8 +162,20 @@ class StateTab(QWidget):
              theme.WARN if abs(tick.mean_ms - nominal_ms) > 0.2 * nominal_ms else theme.TEXT)
         _set(self.sensors, self.extra_rows["console tick, worst"], 1, f"{tick.worst_ms:.0f}", colour)
 
+    def forget(self) -> None:
+        """Another robot answers: which sensors are there is to be shown again by its own readings."""
+        self.seen.reset()
+        for i in self.sensor_rows.values():
+            self.sensors.setRowHidden(i, True)
+            _set(self.sensors, i, 1, DASH, theme.TEXT)
+        _fit(self.sensors)
+        self.perception.set_overlay("", theme.TEXT)
+        forget = getattr(self.schematic, "forget", None)    # optional on a schematic
+        if forget is not None:
+            forget()
+
     def show_tof(self, status: tof.TofStatus, present: bool, basis: str = "") -> None:
-        """The range sensor's line: hidden for a robot that has none. `basis`: what its zones are placed with."""
+        """The range sensor's line: hidden until a frame has been heard from it. `basis`: what its zones are placed with."""
         self.tof_row.setVisible(present)
         if not present:
             return
@@ -170,9 +196,14 @@ class StateTab(QWidget):
             show(info)
 
     def show_state(self, st: pb.State | None) -> None:
+        new = self.seen.note(st)
         self.schematic.show_state(st)
         if st is None:
             return
+        if new:
+            for name in new & self.sensor_rows.keys():
+                self.sensors.setRowHidden(self.sensor_rows[name], False)
+            _fit(self.sensors)
         for a in st.actuators:
             i = self.act_rows.get(a.name)
             if i is None:
@@ -208,7 +239,7 @@ class StateTab(QWidget):
         _set(self.sensors, self.extra_rows["firmware link"], 1, f"{st.firmware_link_age_ms:.0f}",
              theme.WARN if st.firmware_link_age_ms > 200 else theme.TEXT)
         rng = next((s for s in st.sensors if s.name == "range"), None)
-        if rng is not None:
+        if rng is not None and "range" in self.seen:
             spec = self.d.sensor("range")
             slowed = "SLOWED" in st.flags
             if not rng.valid:

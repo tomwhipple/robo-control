@@ -78,6 +78,7 @@ class DiffDriveSchematic(QWidget):
                     "fov_deg": float(g.get("range_fov_deg", 15)),
                     "on_pan": g.get("range_on") == "pan" and self.mast is not None} if sensor else None)
         self.returns: dict[int, tuple[float, float]] = {}   # pan angle (whole degrees) -> (cm, time seen)
+        self.seen = None      # the sensors that have given a real reading (seen.SensorsSeen); None: the description's
         self.clock = time.monotonic
         self.range_max = float(g.get("range_max_cm") or (sensor.max if sensor else 400.0))
         self.warn_below = sensor.warn_below if sensor else None
@@ -103,7 +104,7 @@ class DiffDriveSchematic(QWidget):
 
     def _draw_slow_zone_legend(self, p: QPainter, x: float, y: float) -> None:
         """A legend entry beside "applied"/"commanded": a dashed swatch like the arc, then its meaning."""
-        if not (self.rs and self.slow_cm):
+        if not (self.range_there() and self.slow_cm):
             return
         colour = theme.qc(theme.WARN)
         p.save()
@@ -125,6 +126,15 @@ class DiffDriveSchematic(QWidget):
         if zone != (self.slow_cm, self.creep_cm):
             self.slow_cm, self.creep_cm = zone
             self.update()
+
+    def range_there(self) -> bool:
+        """The robot has the range sensor: its description lists it and, where the console keeps count (`seen`), it has
+        given a real reading. Until then nothing of it is drawn: no beam, no rings, no slow zone, no "no echo"."""
+        return bool(self.rs) and (self.seen is None or self.rs["sensor"] in self.seen)
+
+    def forget(self) -> None:
+        self.returns.clear()
+        self.update()
 
     def show_state(self, state: pb.State | None) -> None:
         self.state = state
@@ -288,7 +298,7 @@ class DiffDriveSchematic(QWidget):
         p.drawEllipse(origin, r, r)
 
     def _draw_range(self, p: QPainter, pt, top: float, width: float) -> None:
-        if not self.rs:
+        if not self.range_there():
             return
         on_pan = self.rs["on_pan"]
         reading = self._sensor(self.rs.get("sensor", "range"))

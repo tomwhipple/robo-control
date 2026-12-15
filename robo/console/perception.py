@@ -93,8 +93,9 @@ class PerceptionPane(QWidget):
         self.overlay_box.setToolTip("draw over the video where the robot thinks the floor ends, what it treats as obstacles, "
                                     "the distances it estimates and the line it will stop at")
         self.overlay_box.toggled.connect(self._overlay_toggled)
+        self.overlay_box.hide()           # there once the robot has said what it sees
         head.addWidget(self.overlay_box)
-        # The range sensor's zones over the same video (tof.py); the box is there once the robot is known to have the sensor
+        # The range sensor's zones over the same video (tof.py); the box is there once a frame has been heard
         self.tof_state = None
         self.tof_box = QCheckBox("Range zones")
         self.tof_box.setChecked(True)
@@ -137,9 +138,16 @@ class PerceptionPane(QWidget):
         self.overlay_box.blockSignals(True)
         self.overlay_box.setChecked(state.enabled)
         self.overlay_box.blockSignals(False)
+        self.overlay_box.setVisible(state.present())
         state.on_change(self._overlay_changed)
+        state.on_present(self._overlay_present)
         for view in self.views.values():
             view.overlay_state = state
+
+    def _overlay_present(self) -> None:
+        self.overlay_box.setVisible(self.overlay_state.present())
+        for view in self.views.values():
+            view.update()
 
     def set_tof_state(self, state) -> None:
         """Share `state` (tof.TofState) with every view here; the box follows it and sets it."""
@@ -165,8 +173,9 @@ class PerceptionPane(QWidget):
             view.update()
 
     def _tof_frames(self) -> None:
-        if self.tof_box.isHidden():
-            self.tof_box.show()
+        self.tof_box.setVisible(self.tof_state.present())
+        for view in self.views.values():
+            view.update()
 
     def _overlay_toggled(self, on: bool) -> None:
         if self.overlay_state is not None:

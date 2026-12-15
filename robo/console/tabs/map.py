@@ -1855,6 +1855,7 @@ class MapTab(QWidget):
         self.overlay_box.setToolTip("draw over the inset where the robot thinks the floor ends and the line it will stop at")
         self.overlay_state = None
         self.overlay_box.toggled.connect(self._overlay_toggled)
+        self.overlay_box.hide()                          # there once the robot has said what it sees
         cl.addWidget(self.overlay_box)
         vv.addLayout(cl)
         self.tof_box = QCheckBox("Range zones")          # the same switch as the Current state tab's (tof.py)
@@ -2205,6 +2206,12 @@ class MapTab(QWidget):
         if self.model.align is not None:
             self.canvas.update()
 
+    def forget_sensors(self) -> None:
+        """Another robot answers: the range sensor is to give a real echo again before its cone is drawn."""
+        self._echo_t = None
+        if self._update_cone():
+            self.canvas.update()
+
     def show_state(self, st: pb.State) -> None:
         self._state = st
         if MapModel.echo_cm(st, self.d.geometry) is not None:
@@ -2309,8 +2316,7 @@ class MapTab(QWidget):
             self.canvas.update()
 
         def frames() -> None:
-            if self.tof_box.isHidden():
-                self.tof_box.show()
+            self.tof_box.setVisible(state.present())
             if self.canvas.isVisible() and self._update_cone():
                 self.canvas.update()
         state.on_change(changed)
@@ -2333,7 +2339,13 @@ class MapTab(QWidget):
             self.overlay_box.setChecked(on)
             self.overlay_box.blockSignals(False)
             self.canvas.inset.update()
+
+        def present() -> None:
+            self.overlay_box.setVisible(state.present())
+            self.canvas.inset.update()
+        self.overlay_box.setVisible(state.present())
         state.on_change(changed)
+        state.on_present(present)
 
     def _inset_changed(self, *_args) -> None:
         self._inset_saved = True
