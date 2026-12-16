@@ -7,8 +7,9 @@ import uuid
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QSize, Qt
 from PyQt6.QtGui import QColor, QImage
+from PyQt6.QtWidgets import QApplication
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
@@ -549,14 +550,29 @@ def test_a_gap_fetches_the_whole_map_from_the_robot(qtbot, wire, console):
     assert len(console.map_tab.model.tile_keys()) >= 3 and console.map_tab.model.revision == last_full.revision
 
 
+def settled_minimum(qtbot, win: ConsoleWindow) -> QSize:
+    """The window's minimum once its layout has caught up with its tabs. The first states fill the State tab, which then
+    needs a little more height; the window raises its minimum on the LayoutRequest that follows (`_fit_minimum`), and
+    under load that request can still be queued when the first state is in."""
+    seen: list[QSize] = []
+
+    def steady() -> bool:
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest.value)
+        seen.append(win.minimumSize())
+        return len(seen) > 1 and seen[-1] == seen[-2]
+    qtbot.waitUntil(steady, timeout=5000)
+    return seen[-1]
+
+
 def test_the_tab_does_not_raise_the_windows_minimum_size(qtbot, console):
     """The window is never smaller than its biggest tab needs (`_fit_minimum`); the Map tab fits where the others do."""
-    before = console.minimumSize()
+    before = settled_minimum(qtbot, console)
     console.show_map_tab(True)
     qtbot.wait(100)
     console.tabs.setCurrentWidget(console.map_tab)
     qtbot.wait(100)
-    assert console.minimumSize() == before, (before, console.minimumSize(), console.map_tab.minimumSizeHint())
+    after = settled_minimum(qtbot, console)
+    assert after == before, (before, after, console.map_tab.minimumSizeHint())
 
 
 def test_the_robots_cameras_reach_the_inset_and_the_choice_is_kept(qtbot, wire, tmp_path, monkeypatch):
