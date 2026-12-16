@@ -18,7 +18,7 @@ from robo.keyframes import server as server_mod
 from robo.keyframes import service as service_mod
 from robo.keyframes.server import Server
 from robo.keyframes.service import FetchError, Follower, check_url, fetch_jpeg
-from robo.keyframes.store import Store, is_jpeg, valid_names
+from robo.keyframes.store import PULLED_NOTE, Store, is_jpeg, valid_names
 from robo.testing.wire import Wire
 
 pytestmark = pytest.mark.timeout(60)
@@ -182,7 +182,33 @@ def test_the_index_and_health(srv, store, roots):
     assert code == 200 and json.loads(body) == {"robot": "rover", "map_id": "map-1", "count": 2, "keyframes": [1, 3]}
     assert get(srv, "/keyframes/rover/nope/index.json")[0] == 404
     code, hdr, body = get(srv, "/health")
-    assert code == 200 and json.loads(body) == {"ok": True, "waiting": 0}
+    assert code == 200 and json.loads(body) == {"ok": True, "waiting": 0,
+                                                "pulled_maps": {"served": 0, "maps": {}, "note": PULLED_NOTE}}
+
+
+def test_a_picture_from_a_pulled_map_says_so(srv, store, roots, capsys):
+    """robo-control#137: a pulled map is a copy of the rover's own files, served only as the fallback, and every
+    picture that comes from it says so: the header, a count per map in /health, a log line for the first of a map."""
+    store.put("rover", "map-1", 3, GOOD)
+    pulled(roots[1], "map-1", 4)
+    pulled(roots[1], "map-2", 7)
+    code, hdr, _ = get(srv, "/keyframes/rover/map-1/3.jpg")
+    assert code == 200 and hdr["X-Keyframe-Source"] == "mirror"
+    for _ in range(3):
+        code, hdr, body = get(srv, "/keyframes/rover/map-1/4.jpg")
+        assert code == 200 and body == GOOD and hdr["X-Keyframe-Source"] == "pulled-map"
+    assert get(srv, "/keyframes/rover/map-2/7.jpg")[1]["X-Keyframe-Source"] == "pulled-map"
+    code, hdr, _ = get(srv, "/keyframes/rover/map-2/7.jpg", "HEAD")     # a HEAD sends no picture: not counted
+    assert code == 200 and hdr["X-Keyframe-Source"] == "pulled-map"
+    assert get(srv, "/keyframes/rover/map-1/9.jpg")[0] == 404
+    health = json.loads(get(srv, "/health")[2])["pulled_maps"]
+    assert health["served"] == 4 and health["maps"] == {"rover/map-1": 3, "rover/map-2": 1}
+    log = capsys.readouterr().err
+    assert log.count("from a pulled map") == 2 and "keyframe 4 of rover/map-1" in log and "pull-maps" in log
+    assert "rover-bot#163" in log
+    store.put("rover", "map-1", 4, jpeg((1, 2, 3)))                    # once the mirror has it, it is the mirror's
+    assert get(srv, "/keyframes/rover/map-1/4.jpg")[1]["X-Keyframe-Source"] == "mirror"
+    assert json.loads(get(srv, "/health")[2])["pulled_maps"]["served"] == 4
 
 
 HOSTILE = [

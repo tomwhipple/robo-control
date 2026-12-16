@@ -1,8 +1,11 @@
 """The mirror's read-only HTTP side, on the LAN.
 
-    GET|HEAD /keyframes/<robot>/<map_id>/<keyframe_id>.jpg    the picture
+    GET|HEAD /keyframes/<robot>/<map_id>/<keyframe_id>.jpg    the picture; X-Keyframe-Source: mirror | pulled-map
     GET|HEAD /keyframes/<robot>/<map_id>/index.json           {"robot", "map_id", "count", "keyframes": [ids]}
-    GET|HEAD /health                                          {"ok": true, ...the service's counts}
+    GET|HEAD /health                                          {"ok": true, ...the service's counts, "pulled_maps"}
+
+A picture from a map pulled off the rover (the store's fallback) says so: `X-Keyframe-Source: pulled-map`, a count per
+map in /health's `pulled_maps`, and a log line for the first of each map (robo-control#137).
 
 Nothing else is answered. The request path is matched whole, as it came, against these shapes, with an ASCII
 character set for the names: no query, no '%' (so no encoded slash), no '.' or '/' in a name, no absolute path, no
@@ -19,7 +22,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from robo.keyframes.store import MAX_JPEG_BYTES, Store, valid_names
+from robo.keyframes.store import MAX_JPEG_BYTES, SOURCE_PULLED, Store, valid_names
 
 TIMEOUT_S = 10.0
 MAX_PATH = 200
@@ -57,7 +60,8 @@ def make_handler(store: Store, health: Callable[[], dict]):
             if len(path) > MAX_PATH:
                 return self._error(414, "path too long", head)
             if path == "/health":
-                return self._send(200, json.dumps({"ok": True, **health()}).encode(), "application/json", head)
+                return self._send(200, json.dumps({"ok": True, **health(), "pulled_maps": store.pulled_health()}).encode(),
+                                  "application/json", head)
             m = PICTURE_RE.fullmatch(path)
             if m:
                 return self._picture(*m.groups(), head=head)
@@ -67,7 +71,7 @@ def make_handler(store: Store, health: Callable[[], dict]):
             self._error(404, "not found", head)
 
         def _picture(self, robot: str, map_id: str, kid: str, head: bool) -> None:
-            fd = store.open_jpeg(robot, map_id, kid)
+            fd, source = store.open_jpeg_from(robot, map_id, kid)
             if fd is None:
                 return self._error(404, f"no copy of keyframe {int(kid)} of map {map_id}", head)
             try:
@@ -80,7 +84,10 @@ def make_handler(store: Store, health: Callable[[], dict]):
                 os.close(fd)
             if len(data) > MAX_JPEG_BYTES:
                 return self._error(404, "not found", head)
-            self._send(200, data, "image/jpeg", head, {"Cache-Control": "public, max-age=86400"})
+            if source == SOURCE_PULLED and not head:
+                store.note_pulled_served(robot, map_id, int(kid))
+            self._send(200, data, "image/jpeg", head, {"Cache-Control": "public, max-age=86400",
+                                                       "X-Keyframe-Source": source})
 
         def _index(self, robot: str, map_id: str, head: bool) -> None:
             ids = store.ids(robot, map_id) if valid_names(robot, map_id) else None

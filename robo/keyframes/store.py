@@ -2,6 +2,8 @@
 
 Two roots. The mirror's own store, `<store>/<robot>/<map_id>/<keyframe_id>.jpg`, which the service fills from the bus,
 and the maps pulled from the rover (`make pull-maps` in rover-bot), `<maps>/<map_id>/objects/kf-<id, 6 digits>.jpg`.
+The second is a copy of the rover's own files, read only as the fallback: a picture served from it says so (the
+`X-Keyframe-Source: pulled-map` header, a log line for the first of each map, and `/health`'s `pulled_maps`).
 Every name that reaches a path is checked against a strict character set first and the file is opened without
 following a symlink and only if it is a regular file inside its root (`open_jpeg`).
 """
@@ -25,6 +27,11 @@ ROBOT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 MAP_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 KID_RE = re.compile(r"[0-9]{1,9}")
 PULLED_RE = re.compile(r"kf-([0-9]{1,9})\.jpg")
+# Where a served picture came from (the X-Keyframe-Source header): the mirror's store, filled from the robot's stream,
+# or a map pulled from the rover, read only as the fallback until rover-bot#163 step 10 retires pull-maps.
+SOURCE_MIRROR = "mirror"
+SOURCE_PULLED = "pulled-map"
+PULLED_NOTE = "a copy of the rover's own map store (pull-maps), the fallback until rover-bot#163 step 10 retires it"
 
 
 def log(text: str) -> None:
@@ -83,18 +90,43 @@ class Store:
         self.clock = clock
         self._lock = threading.Lock()
         self.dropped_maps: list[str] = []
+        self._pulled_served: dict[str, int] = {}
 
     # -- reading ----------------------------------------------------------------------------------------
+    def open_jpeg_from(self, robot: str, map_id: str, kid: str | int) -> tuple[int | None, str]:
+        """A read-only descriptor for the keyframe's file and where it is: SOURCE_MIRROR (the mirror's store, first)
+        or SOURCE_PULLED (a map pulled from the rover, the fallback); (None, "") when neither has it (or a name is
+        not a plain one)."""
+        if not valid_names(robot, map_id, kid):
+            return None, ""
+        n = int(kid)
+        fd = _open_regular(self.store, (robot, map_id, f"{n}.jpg"))
+        if fd is not None:
+            return fd, SOURCE_MIRROR
+        fd = _open_regular(self.maps, (map_id, "objects", f"kf-{n:06d}.jpg"))
+        return (fd, SOURCE_PULLED) if fd is not None else (None, "")
+
     def open_jpeg(self, robot: str, map_id: str, kid: str | int) -> int | None:
         """A read-only descriptor for the keyframe's file: the mirror's store first, then the pulled maps; None when
         neither has it (or a name is not a plain one)."""
-        if not valid_names(robot, map_id, kid):
-            return None
-        n = int(kid)
-        fd = _open_regular(self.store, (robot, map_id, f"{n}.jpg"))
-        if fd is None:
-            fd = _open_regular(self.maps, (map_id, "objects", f"kf-{n:06d}.jpg"))
-        return fd
+        return self.open_jpeg_from(robot, map_id, kid)[0]
+
+    def note_pulled_served(self, robot: str, map_id: str, kid: int) -> None:
+        """A picture went out from a pulled map (robo-control#137): counted per map for the health, and the first of
+        each map logged, naming it as a copy of the rover's own files."""
+        key = f"{robot}/{map_id}"
+        with self._lock:
+            first = key not in self._pulled_served
+            self._pulled_served[key] = self._pulled_served.get(key, 0) + 1
+        if first:
+            log(f"served keyframe {kid} of {key} from a pulled map ({self.maps}), not from the mirror: {PULLED_NOTE} "
+                "(further ones of this map are counted in /health, pulled_maps)")
+
+    def pulled_health(self) -> dict:
+        """What the HTTP side served from the pulled maps since it started: the count, and per map."""
+        with self._lock:
+            maps = dict(self._pulled_served)
+        return {"served": sum(maps.values()), "maps": maps, "note": PULLED_NOTE}
 
     def has(self, robot: str, map_id: str, kid: int) -> bool:
         fd = self.open_jpeg(robot, map_id, kid)
