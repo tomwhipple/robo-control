@@ -326,7 +326,12 @@ command's first word, a path) is not built, the launcher leaves it out, prints `
 and puts it in the simulator's record and in its console's environment (`ROBO_SIM_LEFT_OUT`, a JSON object of name and
 reason); for the process named `mapper`, the Map tab says "mapper not available on this machine (...)" instead of "no mapper
 heard". The rover's mapper, `roverslam`, is built on Linux only (rover-bot#203), so a simulated rover on the Mac runs without
-a map; the lab server's simulators (§7) have it. `launch.sim_core`, when given, is the same without the mapper and in the simplest
+a map; the lab server's simulators (§7) have it. A process that ends with exit code 75 (`EX_TEMPFAIL`, "start me again": the mapper does after New map, Load and Join and load) is
+said (`mapper exited with code 75 (asks to be started again); starting it again in 2 s`) and started again with the same command,
+environment and directory 2 s later, as the rover's systemd unit (`Restart=on-failure`, `RestartSec=2`) does, in every loop that
+watches the processes; its log goes on in the same file, and its `ready_file`, `ready_log` and port are not waited for again. A
+sixth restart within 30 s is not made: the process then ends the run (or is dropped, a helper or with a console) like any other.
+Any other exit code is an ending as before. `launch.sim_core`, when given, is the same without the mapper and in the simplest
 room: `robo.launch --core` starts it instead, for tests of the bus and the control. A console connected to the adapter at
 another host reaches a camera the adapter announced on loopback at that host (`robo.endpoints.reachable_url`).
 

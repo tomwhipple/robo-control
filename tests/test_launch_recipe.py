@@ -192,3 +192,138 @@ def test_the_simulators_labeller_is_asked_for_by_flag_or_environment(monkeypatch
         with pytest.raises(Stop):
             launch.main(argv)
         assert seen["labeller"] is want, (argv, env)
+
+
+# A process that ends with 75 asks to be started again (rover-bot's mapper, roverslam; the rover's systemd unit does it).
+ASKS_TWICE = ("import pathlib, sys, time\n"
+              "n = pathlib.Path(sys.argv[1])\n"
+              "count = int(n.read_text()) if n.exists() else 0\n"
+              "n.write_text(str(count + 1))\n"
+              "print('start', count + 1, flush=True)\n"
+              "if count < 2:\n"
+              "    raise SystemExit(75)\n"
+              "time.sleep(60)\n")
+
+
+def starts(tmp_path: Path) -> str:
+    f = tmp_path / "count"
+    return f.read_text() if f.exists() else ""
+
+
+@pytest.fixture
+def quick_restart(monkeypatch):
+    monkeypatch.setattr(launch, "RESTART_DELAY_S", 0.3)
+
+
+def test_a_process_that_exits_75_is_started_again_while_the_run_waits_and_goes_on(tmp_path, quick_restart, capsys):
+    run = launch.Run(tmp_path)
+    try:
+        run.start("mapper", [sys.executable, "-c", ASKS_TWICE, str(tmp_path / "count")], {}, tmp_path)
+        run.start("twin", [sys.executable, "-c", "import time; time.sleep(60)"], {}, tmp_path)
+        run.wait_for("the third start", lambda: run.log_text("mapper").count("start") == 3)
+        run.check_alive()
+        assert [n for n, _ in run.procs] == ["mapper", "twin"]            # in its place, not added
+        assert run.procs[0][1].poll() is None
+        assert run.log_text("mapper").splitlines() == ["start 1", "start 2", "start 3"]   # the log was appended to
+        out = capsys.readouterr().out
+        assert out.count("mapper exited with code 75 (asks to be started again); starting it again in 0.3 s") == 2
+    finally:
+        run.stop_all()
+    assert all(proc.poll() is not None for _, proc in run.procs)         # stop_all stopped the restarted one
+
+
+def test_the_wait_for_a_ready_file_survives_a_restart_and_the_restart_is_not_waited_for(tmp_path, quick_restart):
+    run = launch.Run(tmp_path)
+    try:
+        run.start("mapper", [sys.executable, "-c", ASKS_TWICE, str(tmp_path / "count")], {}, tmp_path)
+        run.wait_for("a file", lambda: starts(tmp_path) == "2")      # through the first restart
+        run.wait_for("the last start", lambda: starts(tmp_path) == "3")
+        run.check_alive()
+    finally:
+        run.stop_all()
+
+
+def test_a_process_waiting_to_start_again_is_neither_failed_nor_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(launch, "RESTART_DELAY_S", 5.0)
+    run = launch.Run(tmp_path)
+    try:
+        run.start("mapper", [sys.executable, "-c", "raise SystemExit(75)"], {}, tmp_path)
+        run.procs[0][1].wait(10)
+        assert run.restarts() == {"mapper"}
+        assert run.restarts() == {"mapper"}                                # said once
+        run.check_alive()                                                  # does not raise while it waits
+        run.drop_ended(run.procs[0][1])
+        run.drop_ended(None)                                               # nor does the console's loop drop it
+        assert [n for n, _ in run.procs] == ["mapper"]
+    finally:
+        run.stop_all()
+
+
+def test_the_no_console_loop_runs_on_through_restarts(tmp_path, quick_restart):
+    """robo.launch --no-console is `while True: run.check_alive()`: the mapper's 75 does not end the launch."""
+    run = launch.Run(tmp_path)
+    try:
+        run.start("mapper", [sys.executable, "-c", ASKS_TWICE, str(tmp_path / "count")], {}, tmp_path)
+        deadline = time.monotonic() + 20
+        while starts(tmp_path) != "3" and time.monotonic() < deadline:
+            run.check_alive()
+            time.sleep(0.05)
+        assert starts(tmp_path) == "3"
+        run.check_alive()
+    finally:
+        run.stop_all()
+
+
+def test_a_process_that_keeps_asking_is_given_up_on_and_fails_like_any_other_ending(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(launch, "RESTART_DELAY_S", 0.05)
+    run = launch.Run(tmp_path)
+    try:
+        run.start("mapper", [sys.executable, "-c", "raise SystemExit(75)"], {}, tmp_path)
+        with pytest.raises(RuntimeError, match="mapper exited with code 75"):
+            run.wait_for("never", lambda: False, timeout=20)
+        err = capsys.readouterr()
+        assert err.out.count("starting it again") == launch.RESTART_LIMIT
+        assert f"{launch.RESTART_LIMIT} restarts in" in err.err
+    finally:
+        run.stop_all()
+
+
+def test_another_exit_code_is_not_started_again(tmp_path, quick_restart, capsys):
+    run = launch.Run(tmp_path)
+    try:
+        run.start("mapper", [sys.executable, "-c", "raise SystemExit(1)"], {}, tmp_path)
+        run.procs[0][1].wait(10)
+        with pytest.raises(RuntimeError, match="mapper exited with code 1"):
+            run.check_alive()
+        assert "starting it again" not in capsys.readouterr().out
+    finally:
+        run.stop_all()
+
+
+def test_a_helper_that_exits_75_is_started_again_too(tmp_path, quick_restart):
+    run = launch.Run(tmp_path)
+    try:
+        run.start("labeller", [sys.executable, "-c", ASKS_TWICE, str(tmp_path / "count")], {}, tmp_path)
+        run.helpers.add("labeller")
+        run.wait_for("the third start", lambda: run.log_text("labeller").count("start") == 3)
+        assert [n for n, _ in run.procs] == ["labeller"]
+    finally:
+        run.stop_all()
+
+
+def test_the_console_loop_restarts_a_process_that_exits_75_and_drops_any_other_that_ends(tmp_path, quick_restart, capsys):
+    run = launch.Run(tmp_path)
+    try:
+        console = run.start("console", [sys.executable, "-c", "import time; time.sleep(60)"], {}, tmp_path, restartable=False)
+        run.start("mapper", [sys.executable, "-c", ASKS_TWICE, str(tmp_path / "count")], {}, tmp_path)
+        run.start("logger", [sys.executable, "-c", "raise SystemExit(3)"], {}, tmp_path)
+        deadline = time.monotonic() + 20
+        while starts(tmp_path) != "3" and time.monotonic() < deadline:
+            run.drop_ended(console)
+            time.sleep(0.05)
+        run.drop_ended(console)
+        assert starts(tmp_path) == "3"
+        assert [n for n, _ in run.procs] == ["console", "mapper"]          # the logger was dropped, the mapper went on
+        assert "warning: logger exited with code 3" in capsys.readouterr().err
+    finally:
+        run.stop_all()

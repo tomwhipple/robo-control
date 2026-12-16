@@ -32,6 +32,10 @@ from robo.console.camera_why import left_out_env, no_render_env
 
 CHECKOUT = Path(__file__).resolve().parent.parent
 STOP_GRACE_S = 10.0     # after SIGTERM to the stack, before what is left is killed (the lab service's own grace is longer)
+RESTART_CODE = 75       # EX_TEMPFAIL: a process that ends with it asks to be started again (rover-bot's mapper, roverslam)
+RESTART_DELAY_S = 2.0   # before it is started again, as the rover's systemd unit (RestartSec=2) does
+RESTART_LIMIT = 5       # starts again allowed within RESTART_WINDOW_S; one more is an ordinary exit
+RESTART_WINDOW_S = 30.0
 LABELLER_ENV = "ROBO_SIM_LABELLER"   # 1: a simulated run starts its own labeller (--labeller)
 
 
@@ -75,6 +79,11 @@ class Run:
         self.left_out: dict[str, str] = {}
         # processes the run goes on without when they end (the simulator's labeller)
         self.helpers: set[str] = set()
+        # how to start a process again (cmd, env, cwd), when it ends with RESTART_CODE; the moment (time.monotonic) a
+        # restart is due, per name; the times of the restarts made, per name
+        self.again: dict[str, tuple[list[str], dict[str, str], Path]] = {}
+        self.restart_due: dict[str, float] = {}
+        self.restarted: dict[str, list[float]] = {}
 
     def port(self, name: str) -> int:
         if name not in self.ports:
@@ -93,11 +102,48 @@ class Run:
             text = text.replace("{" + k + "}", v)
         return text
 
-    def start(self, name: str, cmd: list[str], env: dict[str, str], cwd: Path) -> subprocess.Popen:
+    def start(self, name: str, cmd: list[str], env: dict[str, str], cwd: Path,
+              restartable: bool = True) -> subprocess.Popen:
+        """Start a process of the run, its output in `<name>.log`. One that ends with RESTART_CODE is started again
+        (`restartable`; see `restarts`)."""
         log = open(self.run_dir / f"{name}.log", "wb")
         proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+        log.close()
         self.procs.append((name, proc))
+        if restartable:
+            self.again[name] = (cmd, env, cwd)
         return proc
+
+    def restarts(self) -> set[str]:
+        """Start again the processes that ended with RESTART_CODE, as the rover's systemd unit does (`Restart=on-failure`,
+        `RestartSec=2`): a process that ends with it is said, and started again RESTART_DELAY_S later (this does not wait: call
+        it in every loop that watches the processes). The new process takes the old one's place in `procs`, its log goes on
+        in the same file, and what the recipe waited for (ready files, ports) is not waited for again. After RESTART_LIMIT
+        starts again within RESTART_WINDOW_S the process is left to end like any other. Returns the names that are waiting to
+        be started again, which the caller does not treat as ended."""
+        now = time.monotonic()
+        for i, (name, proc) in enumerate(list(self.procs)):
+            if name not in self.again or proc.poll() != RESTART_CODE:
+                continue
+            if name not in self.restart_due:
+                times = [t for t in self.restarted.get(name, []) if now - t < RESTART_WINDOW_S]
+                if len(times) >= RESTART_LIMIT:
+                    print(f"{name} exited with code {RESTART_CODE} again; {RESTART_LIMIT} restarts in "
+                          f"{RESTART_WINDOW_S:g} s are enough, not starting it again", file=sys.stderr, flush=True)
+                    self.again.pop(name)
+                    continue
+                self.restart_due[name] = now + RESTART_DELAY_S
+                print(f"{name} exited with code {RESTART_CODE} (asks to be started again); starting it again in "
+                      f"{RESTART_DELAY_S:g} s", flush=True)
+            elif now >= self.restart_due[name]:
+                cmd, env, cwd = self.again[name]
+                log = open(self.run_dir / f"{name}.log", "ab")
+                fresh = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+                log.close()
+                self.procs[i] = (name, fresh)
+                del self.restart_due[name]
+                self.restarted[name] = [t for t in self.restarted.get(name, []) if now - t < RESTART_WINDOW_S] + [now]
+        return set(self.restart_due)
 
     def log_tail(self, name: str, lines: int = 25) -> str:
         try:
@@ -114,14 +160,24 @@ class Run:
 
     def check_alive(self) -> None:
         """Raise when a process of the run has ended; one the run can do without (`helpers`) is said and dropped."""
+        waiting = self.restarts()
         for name, proc in list(self.procs):
-            if proc.poll() is not None:
+            if proc.poll() is not None and name not in waiting:
                 if name in self.helpers:
                     print(f"warning: {name} exited with code {proc.returncode}; the run goes on without it:\n"
                           f"{self.log_tail(name)}", file=sys.stderr, flush=True)
                     self.procs.remove((name, proc))
                     continue
                 raise RuntimeError(f"{name} exited with code {proc.returncode}:\n{self.log_tail(name)}")
+
+    def drop_ended(self, keep: subprocess.Popen) -> None:
+        """The console's loop: a process other than `keep` (the console) that has ended is said and dropped; the run goes on."""
+        waiting = self.restarts()
+        for name, proc in list(self.procs):
+            if proc is not keep and proc.poll() is not None and name not in waiting:
+                print(f"warning: {name} exited with code {proc.returncode}:\n{self.log_tail(name)}",
+                      file=sys.stderr, flush=True)
+                self.procs.remove((name, proc))
 
     def wait_for(self, what: str, ready, timeout: float = 30.0) -> None:
         deadline = time.monotonic() + timeout
@@ -373,14 +429,11 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(0.2)
         console = run.start("console", [python, "-m", "robo.console", "--robot", description["id"],
                                         "--description", str(description_path)] + extra.get("console", []),
-                            dict(env, **no_render_env(no_render), **left_out_env(run.left_out)), CHECKOUT)
+                            dict(env, **no_render_env(no_render), **left_out_env(run.left_out)), CHECKOUT,
+                            restartable=False)
         print(f"{description['name']}: console running; logs in {run.run_dir}", flush=True)
         while console.poll() is None:
-            for name, proc in run.procs:
-                if proc is not console and proc.poll() is not None:
-                    print(f"warning: {name} exited with code {proc.returncode}:\n{run.log_tail(name)}",
-                          file=sys.stderr, flush=True)
-                    run.procs.remove((name, proc))
+            run.drop_ended(console)
             time.sleep(0.2)
         code = console.returncode
         if code:
