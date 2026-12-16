@@ -411,7 +411,15 @@ and UTC start its list of "things the mapper could publish" asks for, and they r
 rover-bot's `make slam-run REC=<id|last>` finds the session holding the run (the map archive's `sessions.jsonl` has the
 `lab_session` per run) and extracts it into `~/rover-data/recordings/<id>/`, which is where `slam-fetch` puts a run.
 `tools/run_report.py`, `slam-replay`, `slam-live`, `slam-home-fix`, the landmark truth tables and
-`tools/camera_tilt.py` then read it unchanged; only the step that filled the directory is different. While the rover
+`tools/camera_tilt.py` then read it unchanged; only the step that filled the directory is different. The run report
+reads the lab first: `make slam-report REC=<id>|last` extracts the run from the lab's sessions into
+`~/rover-data/lab-runs/<id>/` (again only when its sessions have changed) even when a `slam-fetch` copy is there, and
+the report's second line names the sessions and the holes. It reads the `slam-fetch` copy only when the lab cannot give
+the run (no session holds it, or holes without `ALLOW_HOLES=1`), and then says so on the terminal and in the report,
+until `slam-fetch` is retired (rover-bot#163 step 10). The rover's frames at each camera stop come from the extracted
+`frames.bin`, so from the session's video, and the lab camera's from the session as before; a run from the lab has
+no `started_*` clock pair in `meta.txt` (those are the rover's recorder's own lines), so the report takes `run.txt`'s.
+While the rover
 still writes its own recordings, the two copies of a run are compared. A run with no holes must give the same
 `frames.idx` and `frames.bin`, the same event records and the same table rows (`run.txt` and `meta.txt` key for key);
 the events are compared within the run's span, because the pre-roll's first record is cut by age and can differ by
