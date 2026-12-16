@@ -706,6 +706,12 @@ enum MapCommandKind {
   // Added for continued maps (rover-bot#46, robo-control#97); nothing above changed.
   MAP_COMMAND_CONFIRM_POSE = 8;     // the operator says the robot is where the map says: a continued map's "unverified"
                                     // ends (REFUSAL_MAP_UNVERIFIED no longer refuses a start). Refused while a run is on.
+  // Added for joinable maps (rover-bot#164); nothing above changed.
+  MAP_COMMAND_JOIN_MAPS = 9;        // join the saved maps `join_a` and `join_b` into a NEW saved map called `name` (empty: the robot's
+                                    // default, "join-<A>-<B>"); A and B are left as they were. With `dry_run` nothing is saved: the answer
+                                    // says what the join would do (MapStatus.join). Refused while a run is on (BUSY), for a name no saved
+                                    // map has (NO_SUCH_MAP) and on weak or contradictory evidence (JOIN_REFUSED, the numbers in reply_text).
+                                    // It may take seconds: the answer comes when it is done (MapStatus.join.running meanwhile).
 }
 
 // A rectangle in the map frame with its sides along the frame's axes (docs/interfaces.md section 10); min <= max.
@@ -754,6 +760,12 @@ message MapCommand {
   // +x): the loaded map's pose is then its origin, placed by hand (about 5 cm, 5 degrees), and verified by that word. For a robot that
   // was switched off and set on the marker, whose saved pose is the drifted estimate. Only a map begun on the home marker has such an origin.
   bool at_home = 8;
+  // MAP_COMMAND_JOIN_MAPS only (rover-bot#164). The maps are named as MapStatus.saved_maps names them.
+  string join_a = 9;              // the saved map whose frame the joined map is in (B's when only B was begun on the home marker)
+  string join_b = 10;             // the saved map joined to it
+  bool dry_run = 11;              // compute the join and say what it would do (MapStatus.join), save nothing
+  bool load_joined = 12;          // once the joined map is saved, go on with it as MAP_COMMAND_LOAD_MAP would (the mapper restarts;
+                                  // the pose is unverified). Ignored with dry_run.
 }
 
 enum ExploreState {
@@ -807,6 +819,34 @@ enum MapRefusal {
   REFUSAL_CONTROL_NOT_GRANTED = 12;  // the robot did not grant control within the time allowed
   REFUSAL_BAD_OFF_LIMITS = 13;    // the off-limits rectangles are not usable: `reply_text` says which and why
   REFUSAL_NO_SUCH_MAP = 14;       // no saved map has that name
+  // Added for joinable maps (rover-bot#164); nothing above changed.
+  REFUSAL_JOIN_REFUSED = 15;      // the two maps' evidence is too thin or disagrees: `reply_text` says why, with the numbers
+}
+
+// What became of the newest MAP_COMMAND_JOIN_MAPS (rover-bot#164), in every MapStatus once one was asked for. The transform is what a
+// console needs to draw B over A before it asks for the join itself: A's pose = T o B's pose (B's origin at (t_x_m, t_y_m) in A's
+// frame, turned t_heading_rad).
+message MapJoinReport {
+  uint64 request_id = 1;          // the MapCommand it answers; 0 = no join asked since the mapper started
+  bool running = 2;               // still being computed: the answer (reply_to) comes when it is done
+  bool dry_run = 3;
+  string map_a = 4;               // the names as asked
+  string map_b = 5;
+  bool joined = 6;                // the evidence holds: saved (or, with dry_run, it would be). False: refused (reply_text says why)
+  string result_name = 7;         // the joined map's name, as saved_maps lists it (with dry_run: the name it would have)
+  bool has_transform = 8;         // the transform below was found (a refusal after it was found still carries it)
+  float t_x_m = 9;
+  float t_y_m = 10;
+  float t_heading_rad = 11;
+  float t_sd_m = 12;              // its uncertainty: the larger position sd, and the heading's
+  float t_sd_heading_rad = 13;
+  uint32 matches_used = 14;       // accepted matches between the two maps in the largest set that agrees (what joins them)
+  uint32 matches_left_out = 15;   // accepted matches outside it
+  bool home_used = 16;            // both maps were begun on the home marker and the home is part of the evidence
+  bool frame_is_b = 17;           // the joined map is in B's frame (only B was begun on the home marker)
+  uint32 stations_a = 18;         // stations of each map in the joined map (0 before the join was computed)
+  uint32 stations_b = 19;
+  float seconds = 20;             // how long the computation took
 }
 
 // The mapper's own judgment of one sensor (robo-control#205, rover-bot#240), in every MapStatus, also while idle.
@@ -893,6 +933,9 @@ message MapStatus {
   // True while a run is on that is going ahead without the gyro (its heading hold, turn limit and tilt stop are off); false when idle,
   // and in a run with a gyro. The state of the gyro itself is in `sensors`.
   bool no_gyro_run = 39;
+  // Added for joinable maps (rover-bot#164); additive. The newest join asked for, while it runs and after (a mapper that knows no join
+  // leaves it unset).
+  MapJoinReport join = 40;
 }
 
 // Who made a choice (MapStatus.last_choice_source).

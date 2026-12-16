@@ -21,6 +21,7 @@ pytestmark = pytest.mark.timeout(60)
 def _full_command() -> pb.MapCommand:
     return pb.MapCommand(
         requester="tom@mac console", request_id=1_700_000_000_123, kind=pb.MAP_COMMAND_EXPLORE, name="kitchen", at_home=True,
+        join_a="lab", join_b="lab later", dry_run=True, load_joined=True,
         limits=pb.ExploreLimits(has_box=True, box_min_x_m=-2.5, box_min_y_m=-1.0, box_max_x_m=3.0, box_max_y_m=4.5,
                                 time_limit_s=300.0, speed_cap_mps=0.1, director=pb.DIRECTOR_EXTERNAL))
 
@@ -36,7 +37,9 @@ def _full_status() -> pb.MapStatus:
         last_choice_decision_id=7, last_choice_candidate_id=3, home_phase="parked", home_park_error_m=0.07, home_seen=True,
         map_unverified=True, home_map=True, home_fixes=2, home_fix_age_s=31.5, home_fix_shift_m=0.12,
         home_stage_x_m=0.6, home_stage_y_m=-0.6, home_stage_valid=True,
-        sensors=[pb.SensorStatus(kind=pb.SENSOR_GYRO, state=pb.SENSOR_ABSENT, reason="no report in 1.5 s")], no_gyro_run=True)
+        sensors=[pb.SensorStatus(kind=pb.SENSOR_GYRO, state=pb.SENSOR_ABSENT, reason="no report in 1.5 s")], no_gyro_run=True,
+        join=pb.MapJoinReport(request_id=1_700_000_000_124, map_a="lab", map_b="lab later", result_name="join-lab-lab later",
+                              has_transform=True, t_x_m=0.12, t_y_m=-0.04, t_heading_rad=0.05, matches_used=14, matches_left_out=3))
 
 
 def test_keys_types_and_delivery(monkeypatch):
@@ -73,7 +76,7 @@ def test_nothing_that_existed_changed():
                  "ChoiceSource"):
         assert pb.DESCRIPTOR.enum_types_by_name[enum].values[0].number == 0
     numbers = [f.number for f in pb.MapStatus.DESCRIPTOR.fields]
-    assert numbers == sorted(numbers) == list(range(1, 40))          # 38 and 39: the sensors' state and the no-gyro run (#205); 22 to 26: the explore director (#122); 27 to 29: go home (#149); 30: unverified (#46); 31 to 34: home map and fixes (#124); 35 to 37: the go-home staging pose (#148)
+    assert numbers == sorted(numbers) == list(range(1, 41))          # 40: the join's report (rover-bot#164); 38 and 39: the sensors' state and the no-gyro run (#205); 22 to 26: the explore director (#122); 27 to 29: go home (#149); 30: unverified (#46); 31 to 34: home map and fixes (#124); 35 to 37: the go-home staging pose (#148)
     ms = pb.MapStatus.DESCRIPTOR.fields_by_name
     assert {k: ms[k].number for k in ("home_map", "home_fixes", "home_fix_age_s", "home_fix_shift_m", "home_stage_x_m",
                                       "home_stage_y_m", "home_stage_valid")} == \
@@ -82,15 +85,16 @@ def test_nothing_that_existed_changed():
     assert pb.ExploreCandidates.DESCRIPTOR.fields_by_name["for_information"].number == 10     # untouched (rover-bot#148)
     assert [f.number for f in pb.ExploreLimits.DESCRIPTOR.fields] == list(range(1, 9))   # 8: director
     # Off limits and loading (#98) only added: the earlier commands, refusals and fields are where they were.
-    assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 9))     # 8: at_home (rover-bot#46)
+    assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 13))    # 8: at_home (rover-bot#46); 9 to 12: join (rover-bot#164)
     kinds = pb.DESCRIPTOR.enum_types_by_name["MapCommandKind"].values_by_name
     assert {k: kinds[k].number for k in ("MAP_COMMAND_SAVE_MAP", "MAP_COMMAND_SET_OFF_LIMITS", "MAP_COMMAND_LOAD_MAP")} == \
         {"MAP_COMMAND_SAVE_MAP": 4, "MAP_COMMAND_SET_OFF_LIMITS": 5, "MAP_COMMAND_LOAD_MAP": 6}
     assert kinds["MAP_COMMAND_GO_HOME"].number == 7
     assert kinds["MAP_COMMAND_CONFIRM_POSE"].number == 8
+    assert kinds["MAP_COMMAND_JOIN_MAPS"].number == 9
     refusals = pb.DESCRIPTOR.enum_types_by_name["MapRefusal"].values_by_name
     assert (refusals["REFUSAL_CONTROL_NOT_GRANTED"].number, refusals["REFUSAL_BAD_OFF_LIMITS"].number,
-            refusals["REFUSAL_NO_SUCH_MAP"].number) == (12, 13, 14)
+            refusals["REFUSAL_NO_SUCH_MAP"].number, refusals["REFUSAL_JOIN_REFUSED"].number) == (12, 13, 14, 15)
 
 
 # -- the console's model --------------------------------------------------------------------------------

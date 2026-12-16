@@ -4,6 +4,8 @@
                           [--speed MPS] [--director onboard|external] [--wait]
     python -m robo.maprun [--robot rover] [--connect HOST] home [--time-limit S] [--speed MPS] [--wait]
     python -m robo.maprun stop | new-map | save NAME | load NAME [--at-home] | confirm-pose [--at-home] | off-limits [X0 Y0 X1 Y1 ...] | status
+    python -m robo.maprun join A B [--name NAME] [--dry-run | --load] [--wait S]
+                                                                       (two saved maps into a new one; rover-bot#164)
     python -m robo.maprun goal "TEXT" | hint "TEXT" | clear-goal      (to the explore director; docs/director.md)
     python -m robo.maprun explore --goal "TEXT" ...                    (the goal first, then the run, with the external director)
     python -m robo.maprun ask "TEXT" [--view rover|lab|map|keyframes|all] [--keyframes N]
@@ -14,7 +16,10 @@ sees. `explore --wait` prints one line for each change of state (state, activity
 ended, a refusal's words) until the run ends. `home` sends MAP_COMMAND_GO_HOME (the robot drives to the map's origin, the
 home marker, and parks on it); with `--wait` the lines say the phase ("going home: approach", "search", "final") and the
 end ("parked at home, marker seen, about 6 cm from its centre"); a run that ends "no known way home" exits 1. Ctrl-C or SIGTERM while it waits sends Stop first and waits for the robot to
-say the run is over, so the robot is never left exploring because this tool died.
+say the run is over, so the robot is never left exploring because this tool died. `join A B` asks the robot's mapper to
+join two of its saved maps into a new one and waits for the verdict (the join runs on the robot and takes some seconds):
+B's transform into A's frame, the matches used and left out, whether the home marker was used, or the refusal with its
+numbers; `--dry-run` computes it and saves nothing, which is how to look before joining.
 
 Exit status: 0 done (a run that ended by finishing, a stop, or a limit it was given; a command the robot accepted);
 1 the run ended some other way (blocked, pose lost, a person took over, ...); 2 the robot refused; 3 the mapper is
@@ -50,6 +55,7 @@ STOP_RESEND_S = 3.0        # a Stop that has no answer is sent again this often
 START_WAIT_S = 15.0        # an accepted start that never shows EXPLORING: how long until the status is believed
 FRONTIERS_WAIT_S = 30.0    # `status --frontiers` listens this long for an offer (the mapper makes one at each decision)
 DIRECTOR_STATE_S = 5.5     # `status` of a run with an external director waits this long for the director's state (it sends every 5 s)
+JOIN_WAIT_S = 600.0        # `join` waits this long for the robot to finish the join (it matches every station of B against A's)
 DIRECTORS = {"onboard": pb.DIRECTOR_ONBOARD, "external": pb.DIRECTOR_EXTERNAL}
 
 
@@ -304,6 +310,35 @@ class MapRun:
         self.say(("done: " if reply[0] else "refused: ") + reply[1])
         return OK if reply[0] else REFUSED
 
+    def join(self, a: str, b: str, name: str = "", dry_run: bool = False, load: bool = False,
+             wait_s: float = JOIN_WAIT_S) -> int:
+        """Joins two saved maps (or with `dry_run` says what the join would do) and prints the verdict: B's transform into A's
+        frame, the matches used and left out, whether the home marker was used. The robot answers when the join is done, which
+        may take a while: this waits up to `wait_s` while the mapper keeps speaking. Exit status: 0 joined (or would join); 2
+        refused; 3 no answer, or the mapper fell silent."""
+        cmd = self.control.join_maps(a, b, name, dry_run=dry_run, load=load)
+        said_running = False
+        end = time.monotonic() + wait_s
+        while cmd.request_id in self.control.sent:
+            if time.monotonic() >= end:
+                self.say(f"no answer to the join within {wait_s:g} s")
+                return LOST
+            if self.silent():
+                self.say(f"the mapper fell silent ({self.silent_s:g} s) before the join was answered")
+                return LOST
+            report = self.control.join_report(cmd.request_id)
+            if report is not None and report.running and not said_running:
+                said_running = True
+                self.say(mapcontrol.join_lines(report)[0])
+            self._pump()
+        accepted, words = self.control.last_reply or (False, "")
+        self.say(("done: " if accepted else "refused: ") + words)
+        report = self.control.join_report(cmd.request_id)
+        if report is not None:
+            for text in mapcontrol.join_lines(report):
+                self.say(text)
+        return OK if accepted else REFUSED
+
     def stop(self) -> int:
         reply = self.ask(self.control.stop_exploring)
         if reply is None:
@@ -452,6 +487,16 @@ def _parser() -> argparse.ArgumentParser:
     ld.add_argument("--at-home", action="store_true",
                     help="the robot is ON THE HOME MARKER, facing along its centre line (switched off and set there): the map's pose "
                          "is its origin and counts as verified, whatever pose the map was saved with")
+    jn = sub.add_parser("join", help="join two saved maps into a NEW saved map (A and B are left as they were), or with --dry-run "
+                                     "say what the join would do; prints B's transform into A's frame and the evidence")
+    jn.add_argument("a", metavar="A", help="the saved map whose frame the joined map is in")
+    jn.add_argument("b", metavar="B", help="the saved map joined to it")
+    jn.add_argument("--name", default="", help="the joined map's name (default the robot's: join-A-B)")
+    jn.add_argument("--dry-run", action="store_true", help="compute the join and say what it would do; save nothing")
+    jn.add_argument("--load", action="store_true", help="go on with the joined map once it is saved (the mapper restarts; "
+                                                       "the position is unverified until checked)")
+    jn.add_argument("--wait", type=float, default=JOIN_WAIT_S, metavar="S",
+                    help="how long to wait for the robot to finish the join (default %(default)s)")
     cp = sub.add_parser("confirm-pose", help="say the robot is where the map says (ends 'unverified'; a person may have driven it by hand; "
                                              "also finds a LOST pose again, with the robot standing still)")
     cp.add_argument("--at-home", action="store_true",
@@ -493,6 +538,17 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
     elif args.cmd in ("save", "load") and mapcontrol.name_problem(args.name):
         print(f"maprun: {mapcontrol.name_problem(args.name)}", file=sys.stderr)
         return USAGE
+    elif args.cmd == "join":
+        for what, name in (("A", args.a), ("B", args.b)) + ((("--name", args.name),) if args.name else ()):
+            if mapcontrol.name_problem(name):
+                print(f"maprun: {what}: {mapcontrol.name_problem(name)}", file=sys.stderr)
+                return USAGE
+        if args.a.strip() == args.b.strip():
+            print("maprun: A and B are the same map", file=sys.stderr)
+            return USAGE
+        if args.dry_run and args.load:
+            print("maprun: --load with --dry-run: a dry run saves nothing to load", file=sys.stderr)
+            return USAGE
     views: list[int] = []
     if args.cmd == "ask":
         try:
@@ -557,6 +613,8 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
                 return run.plain(run.control.new_map)
             if args.cmd == "load":
                 return run.plain(lambda: run.control.load_map(args.name, at_home=args.at_home))
+            if args.cmd == "join":
+                return run.join(args.a, args.b, args.name, args.dry_run, args.load, args.wait)
             if args.cmd == "confirm-pose":
                 return run.plain(lambda: run.control.confirm_pose(at_home=args.at_home))
             if args.cmd == "off-limits":

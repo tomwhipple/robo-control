@@ -33,7 +33,7 @@ def status(*sensors: pb.SensorStatus, running: bool = False, no_gyro: bool = Fal
 
 def test_the_schema_is_additive_and_unknown_is_zero():
     numbers = [f.number for f in pb.MapStatus.DESCRIPTOR.fields]
-    assert numbers == sorted(numbers) == list(range(1, 40))
+    assert numbers == sorted(numbers) and numbers[:39] == list(range(1, 40))      # (40 and on: added later)
     ms = pb.MapStatus.DESCRIPTOR.fields_by_name
     assert (ms["sensors"].number, ms["no_gyro_run"].number) == (38, 39)
     for enum in ("SensorKind", "SensorState"):

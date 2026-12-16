@@ -50,7 +50,38 @@ REFUSAL_TEXT = {pb.REFUSAL_NONE: "", pb.REFUSAL_CONTROL_HELD: "someone holds con
                 pb.REFUSAL_NOT_SUPPORTED: "not supported", pb.REFUSAL_BUSY: "busy with another map command",
                 pb.REFUSAL_CONTROL_NOT_GRANTED: "control was not granted",
                 pb.REFUSAL_BAD_OFF_LIMITS: "the off-limits rectangles are not usable",
-                pb.REFUSAL_NO_SUCH_MAP: "no saved map has that name"}
+                pb.REFUSAL_NO_SUCH_MAP: "no saved map has that name",
+                pb.REFUSAL_JOIN_REFUSED: "the maps' evidence does not hold for a join"}
+
+
+def join_default_name(a: str, b: str) -> str:
+    """The name a join is saved under when none is given (the robot's default too): "join-<A>-<B>", cut to NAME_MAX."""
+    return f"join-{a.strip()}-{b.strip()}"[:NAME_MAX]
+
+
+def join_lines(report: pb.MapJoinReport) -> list[str]:
+    """What a MapJoinReport says, in lines a person reads: the verdict, the transform of B into A's frame and the evidence."""
+    if not report.request_id:
+        return []
+    what = f"{report.map_a!r} + {report.map_b!r}"
+    if report.running:
+        return [f"join {what}: computing{' (dry run)' if report.dry_run else ''}"]
+    if report.joined:
+        head = (f"join {what}: would join as {report.result_name!r} (dry run: nothing saved)" if report.dry_run
+                else f"join {what}: joined, saved as {report.result_name!r}")
+    else:
+        head = f"join {what}: REFUSED"
+    out = [head + (f", {report.seconds:.1f} s" if report.seconds else "")]
+    if report.has_transform:
+        out.append(f"B in A's frame: x {report.t_x_m:+.3f} m, y {report.t_y_m:+.3f} m, heading "
+                   f"{math.degrees(report.t_heading_rad):+.2f} deg (sd {report.t_sd_m:.3f} m, "
+                   f"{math.degrees(report.t_sd_heading_rad):.2f} deg)")
+    home = "home marker used" if report.home_used else "home marker not used"
+    out.append(f"matches used {report.matches_used}, left out {report.matches_left_out}; {home}"
+               + ("; the joined map is in B's frame (only B began on the home marker)" if report.frame_is_b else ""))
+    if report.stations_a or report.stations_b:
+        out.append(f"stations: {report.stations_a} of A + {report.stations_b} of B")
+    return out
 
 
 HOME_PHASE_TEXT = {"approach": "driving to where the home marker can be seen", "search": "looking for the home marker",
@@ -243,7 +274,9 @@ class MapControl:
             self.last_reply_kind = sent.kind
             self.sent = {k: v for k, v in self.sent.items() if k > sent.request_id}
             self._sent_t = {k: t for k, t in self._sent_t.items() if k in self.sent}
-            if msg.reply_accepted and sent.kind in RESTART_KINDS:
+            restarts = sent.kind in RESTART_KINDS or (sent.kind == pb.MAP_COMMAND_JOIN_MAPS and sent.load_joined
+                                                      and not sent.dry_run)
+            if msg.reply_accepted and restarts:
                 self._restart = (now, msg.map_id, sent.kind)
                 answered_restart = True
         if self._restart is not None and not answered_restart:
@@ -336,6 +369,28 @@ class MapControl:
             cmd.at_home = True
         self._publish(cmd)
         return cmd
+
+    def join_maps(self, a: str, b: str, name: str = "", dry_run: bool = False, load: bool = False) -> pb.MapCommand:
+        """Join the saved maps `a` and `b` into a NEW saved map called `name` (empty: the robot's default, "join-<A>-<B>"); A and B
+        are left as they were. `dry_run`: compute it and say what it would do, save nothing (MapStatus.join carries B's transform
+        into A's frame and the evidence). `load`: go on with the joined map once it is saved (the mapper restarts). The answer comes
+        when the join is done, which may take some seconds (MapStatus.join.running meanwhile)."""
+        cmd = self._command(pb.MAP_COMMAND_JOIN_MAPS)
+        cmd.join_a, cmd.join_b = a.strip(), b.strip()
+        cmd.name = name.strip()
+        if dry_run:
+            cmd.dry_run = True
+        elif load:
+            cmd.load_joined = True
+        self._publish(cmd)
+        return cmd
+
+    def join_report(self, request_id: int) -> pb.MapJoinReport | None:
+        """The robot's report on that join once it has one (running or done), else None."""
+        s = self.status
+        if s is None or not s.HasField("join") or s.join.request_id != request_id:
+            return None
+        return s.join
 
     def go_home(self, limits: pb.ExploreLimits | None = None) -> pb.MapCommand:
         """Drive to the map's origin and park on it. Only the limits' time limit and speed cap are used (the box is not)."""

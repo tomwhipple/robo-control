@@ -134,7 +134,8 @@ nothing to the robot.
   `python -m robo.maprun --connect rover.local explore --wait`) sends the same `MapCommand`s through the same
   `MapControl` (`robo/maprun.py`; `CMD` is `explore [--box X0 Y0 X1 Y1] [--time-limit S] [--speed MPS] [--director onboard|external] [--wait]`
   (`--director external` asks for the explore director, [director.md](director.md); `status` and the followed lines then say who chose last and why),
-  `stop`, `new-map`, `save NAME`, `load NAME`, `off-limits [X0 Y0 X1 Y1 ...]` (the whole list; none clears it),
+  `stop`, `new-map`, `save NAME`, `load NAME`, `join A B [--name N] [--dry-run | --load]` (two saved maps into a new one on the
+  robot, or with `--dry-run` only the verdict: B's transform into A's frame and the matches; rover-bot#164), `off-limits [X0 Y0 X1 Y1 ...]` (the whole list; none clears it),
   `goal "TEXT"`, `hint "TEXT"`, `clear-goal` (to the explore director; each waits for the director's state to say it holds the
   instruction, exit 3 when no director is heard) or `status`, which also says the director's goal and hints when one is heard;
   `explore --goal "TEXT"` sends the goal first, uses the external director and does not start if none takes the goal;

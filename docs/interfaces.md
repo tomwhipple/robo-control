@@ -788,7 +788,7 @@ RELEASE), `NONE`. `end_reason`: `DONE` (nothing reachable left to see), `STOPPED
 Also `frontiers_known`/`frontiers_left`, `explore_time_s`, `path_m`, `limits` (the values in force, defaults filled
 in), `map_id`, `map_name` and `saved_revision` (what the last save did). `MapRefusal`: `CONTROL_HELD`,
 `STOP_LATCHED`, `POSE_LOST`, `MAP_UNVERIFIED`, `ROBOT_UNFIT`, `ALREADY_EXPLORING`, `BAD_LIMITS`, `BAD_NAME`,
-`NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`, `BAD_OFF_LIMITS`, `NO_SUCH_MAP`. A robot that does not
+`NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`, `BAD_OFF_LIMITS`, `NO_SUCH_MAP`, `JOIN_REFUSED`. A robot that does not
 know a command answers `NOT_SUPPORTED`. Also `off_limits` and `saved_maps` (below), and `director`,
 `last_choice_source`, `last_choice_reason`, `last_choice_decision_id` and `last_choice_candidate_id` (§11).
 
@@ -870,6 +870,21 @@ and `home_stage_x_m`, `home_stage_y_m`, `home_stage_valid` (fields 35 to 37), th
 (map frame; valid while `home_phase` is `"approach"` or `"search"`), which the Map tab draws as a ring named "stage". A
 mapper that does not publish them leaves them 0/false and the console draws no marker. `python -m robo.maprun home [--wait] [--time-limit S]` sends it; the Map tab's Mapper group has a
 "Go home" button beside Explore and Stop (the top bar's HOME button homes the servos and is another thing).
+
+**Joining saved maps.** `MAP_COMMAND_JOIN_MAPS` (9, added for rover-bot#164) asks the robot's mapper to join two of its saved
+maps into a NEW saved map: `join_a` (9) and `join_b` (10) name them as `saved_maps` does, `name` is the new map's
+name (empty: the robot's default, `join-<A>-<B>`, `mapcontrol.join_default_name`). A and B are left as they were, and the joined map
+is not loaded unless `load_joined` (12) asks for it (then the mapper restarts onto it as for `LOAD_MAP`, unverified). With `dry_run`
+(11) the robot does the same computation and saves nothing: how a console looks before it joins. The join runs where the maps are,
+on the robot (the rover's `map_join.hpp`, as its `make slam-join`), and takes seconds, so the answer (`reply_to`) comes when it is
+done; meanwhile `MapStatus.join` (40, a `MapJoinReport`) names the request and says `running`. Its verdict stays in `join` after:
+`joined`, `result_name`, B's transform into A's frame (`t_x_m`, `t_y_m`, `t_heading_rad`, A's pose = T o B's pose; `has_transform`,
+and its sd), `matches_used` and `matches_left_out` (the accepted matches inside and outside the largest set that agrees),
+`home_used`, `frame_is_b` (the joined map is in B's frame: only B began on the home marker), the stations of each map and the
+`seconds` it took. Refused at once while a run is on or another join is computed (`BUSY`), without a map store, for a name that
+is not usable or that no saved map has (`NO_SUCH_MAP`); refused when done on evidence that is too thin or disagrees
+(`REFUSAL_JOIN_REFUSED`, 15), with the numbers in `reply_text`. `python -m robo.maprun join A B [--name N] [--dry-run | --load]`
+sends it and prints the verdict.
 
 The mapper's judgment of its sensors (robo-control#205; additive): `sensors` (field 38), one `SensorStatus` per sensor the mapper judges
 (`kind` gyro, time-of-flight or camera; `state` not configured, present, absent or failed; `reason`, short words), in every status, idle

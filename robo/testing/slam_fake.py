@@ -353,6 +353,9 @@ class FakeMapper:
     * load: refused while exploring, without a map store, or for a name never saved (`REFUSAL_NO_SUCH_MAP`);
       otherwise the saved map's id and off-limits list come back, the room unknown again, and the map is unverified
       (as on the rover, a continued map is not explored from until the robot's place on it has been checked).
+    * join (rover-bot#164): two saved maps into a new saved one, or with `dry_run` only the verdict; refused while a run
+      or another join is on, for a name never saved; `MapStatus.join` says it runs for `join_s`, then carries the verdict
+      of `join_plan` (B's transform into A's frame, the matches, the home), which is the reply. See `_join`.
 
     * the explore director (docs/interfaces.md section 11): a run whose limits ask for `DIRECTOR_EXTERNAL` stops before each
       leg of the route and offers an `ExploreCandidates` (one candidate for each leg of the route still to drive, the
@@ -436,6 +439,13 @@ class FakeMapper:
         self.home_seen_now = False
         self._home: dict | None = None
         self.reply = (0, pb.MAP_COMMAND_UNSPECIFIED, False, pb.REFUSAL_NONE, "")
+        # joining saved maps (rover-bot#164): how long a join takes (real seconds), and what it finds; "refuse" set: refused
+        # with those words (the rover's carry slam-join's numbers)
+        self.join_s = 0.0
+        self.join_plan: dict[str, Any] = {"x": 0.12, "y": -0.04, "heading": math.radians(3.0), "used": 14, "left_out": 3,
+                                          "home": True, "refuse": ""}
+        self.join_report: pb.MapJoinReport | None = None
+        self._join_pending: tuple[pb.MapCommand, float] | None = None
         self.map_name = ""
         self.saved_revision = 0
         self.off_limits: list[tuple[float, float, float, float]] = []
@@ -520,6 +530,7 @@ class FakeMapper:
                 self._publish_status(now, force=True)
             while not self.commands.empty():
                 self._handle(self.commands.get_nowait(), now)
+            self._join_step(now)
             self._step(now, dt)
             self._publish_trail(now)
             self._publish_status(now)
@@ -604,6 +615,8 @@ class FakeMapper:
                 else:
                     self._answer(cmd, True, text=f"going on with {name!r} ({map_id}): its place on the map is unverified")
                 self._restart(begin, now)
+        elif cmd.kind == pb.MAP_COMMAND_JOIN_MAPS:
+            self._join(cmd, now, exploring)
         elif cmd.kind == pb.MAP_COMMAND_CONFIRM_POSE:
             if exploring:
                 self._answer(cmd, False, pb.REFUSAL_BUSY, "stop exploring first")
@@ -618,6 +631,74 @@ class FakeMapper:
                                               else "pose confirmed by the operator: exploring may start"))
         else:
             self._answer(cmd, False, pb.REFUSAL_NOT_SUPPORTED, "unknown command")
+        self._publish_status(now, force=True)
+
+    def _join(self, cmd: pb.MapCommand, now: float, exploring: bool) -> None:
+        """MAP_COMMAND_JOIN_MAPS (rover-bot#164) as the rover's mapper answers it: refused at once while a run is on, while
+        another join runs, without a map store, for a name not saved; otherwise MapStatus.join says it is running for
+        `join_s` real seconds, then the verdict (`join_plan`) comes as the reply, a saved join is listed in saved_maps, and
+        `load_joined` restarts onto it as a load does."""
+        from robo import mapcontrol
+        a, b, name = cmd.join_a.strip(), cmd.join_b.strip(), cmd.name.strip()
+        bad = [f"{what}: {mapcontrol.name_problem(n)}" for what, n in (("A", a), ("B", b), ("the name", name))
+               if (n or what != "the name") and mapcontrol.name_problem(n)]
+        missing = [n for n in (a, b) if n not in self.saved]
+        refusal: tuple[int, str] | None = None
+        if exploring:
+            refusal = (pb.REFUSAL_BUSY, "stop exploring first: a join is refused while a run is on")
+        elif self._join_pending is not None:
+            refusal = (pb.REFUSAL_BUSY, "another join is being computed")
+        elif not self.has_map_store:
+            refusal = (pb.REFUSAL_NO_MAP_STORE, "the robot keeps no saved maps")
+        elif bad:
+            refusal = (pb.REFUSAL_BAD_NAME, bad[0])
+        elif missing:
+            refusal = (pb.REFUSAL_NO_SUCH_MAP, f"no saved map called {missing[0]!r}")
+        if refusal is not None:
+            self._answer(cmd, False, refusal[0], refusal[1])
+            return
+        result = name or mapcontrol.join_default_name(a, b)
+        self.join_report = pb.MapJoinReport(request_id=cmd.request_id, running=True, dry_run=cmd.dry_run, map_a=a,
+                                            map_b=b, result_name=result)
+        self._join_pending = (cmd, now + self.join_s)
+
+    def _join_step(self, now: float) -> None:
+        if self._join_pending is None or now < self._join_pending[1]:
+            return
+        cmd, _ = self._join_pending
+        self._join_pending = None
+        plan = dict(self.join_plan)
+        r = self.join_report
+        r.running = False
+        r.has_transform, r.t_x_m, r.t_y_m, r.t_heading_rad = True, plan["x"], plan["y"], plan["heading"]
+        r.t_sd_m, r.t_sd_heading_rad = 0.04, math.radians(1.5)
+        r.matches_used, r.matches_left_out, r.home_used = plan["used"], plan["left_out"], plan["home"]
+        r.stations_a, r.stations_b, r.seconds = 12, 9, round(self.join_s, 2)
+        if plan.get("refuse"):
+            r.joined = False
+            r.stations_a = r.stations_b = 0
+            self._answer(cmd, False, pb.REFUSAL_JOIN_REFUSED, plan["refuse"])
+        elif cmd.dry_run:
+            r.joined = True
+            self._answer(cmd, True, text=f"would join {r.map_a!r} and {r.map_b!r} as {r.result_name!r}: nothing saved")
+        else:
+            r.joined = True
+            self._maps += 1
+            map_id = f"join-{self._maps}"
+            self.saved.pop(r.result_name, None)
+            self.saved[r.result_name] = (map_id, [])
+            if cmd.load_joined:
+                name = r.result_name
+
+                def begin(map_id=map_id, name=name) -> None:
+                    self._reset_world(map_id)
+                    self.map_name, self.off_limits, self.map_unverified = name, [], True
+                    self._publish_off_limits()
+
+                self._answer(cmd, True, text=f"joined as {name!r} ({map_id}) and loading it: the mapper restarts")
+                self._restart(begin, now)
+            else:
+                self._answer(cmd, True, text=f"joined {r.map_a!r} and {r.map_b!r} as {r.result_name!r} ({map_id})")
         self._publish_status(now, force=True)
 
     def _restart(self, begin, now: float) -> None:
@@ -1079,9 +1160,12 @@ class FakeMapper:
             sensors=self.sensors, no_gyro_run=self.no_gyro_run and self.state == pb.EXPLORE_EXPLORING)
         if self.home_stage is not None and self.home_phase in ("approach", "search"):
             st.home_stage_x_m, st.home_stage_y_m, st.home_stage_valid = self.home_stage[0], self.home_stage[1], True
+        if self.join_report is not None:
+            st.join.CopyFrom(self.join_report)
         key = (self.home_map, self.home_fixes, st.home_stage_valid,st.map_id, st.map_name, st.saved_revision, st.explore_state, st.activity, st.end_reason, st.end_text,
                st.frontiers_left, st.reply_to, tuple(self.off_limits), tuple(st.saved_maps), self._choice_status,
-               st.home_phase, st.map_unverified, tuple((s.kind, s.state, s.reason) for s in self.sensors), st.no_gyro_run)
+               st.home_phase, st.map_unverified, tuple((s.kind, s.state, s.reason) for s in self.sensors), st.no_gyro_run,
+               st.join.SerializeToString())
         period = 1.0 if self.state == pb.EXPLORE_EXPLORING else 2.0
         if not force and key == self._last_status_key and now - self._last_status_t < period:
             return

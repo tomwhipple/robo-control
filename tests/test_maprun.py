@@ -257,3 +257,80 @@ def test_explore_without_a_box_says_no_box_and_a_status_without_one_says_so(wire
     assert code == 0 and "accepted:" in out and "no box asked" in out, out
     code, out = Tool(wire, "explore", "--box", "-3", "-3", "3", "3").finish()
     assert "no box asked" not in out, out
+
+
+# ---- joining saved maps (rover-bot#164) ----
+
+def _two_saved(wire) -> None:
+    assert Tool(wire, "save", "lab").finish()[0] == 0
+    assert Tool(wire, "save", "lab later").finish()[0] == 0
+
+
+def test_join_dry_run_waits_for_the_join_and_prints_the_transform(wire, mapper):
+    _two_saved(wire)
+    mapper.join_s = 2.0                                                    # the join takes a while: the answer comes after it
+    code, out = Tool(wire, "join", "lab", "lab later", "--dry-run").finish(60)
+    assert code == 0, out
+    assert "computing (dry run)" in out                                    # MapStatus.join.running, before the answer
+    assert "would join as 'join-lab-lab later' (dry run: nothing saved)" in out, out
+    assert "B in A's frame: x +0.120 m, y -0.040 m, heading +3.00 deg" in out, out
+    assert "matches used 14, left out 3; home marker used" in out, out
+    assert "join-lab-lab later" not in mapper.saved                        # a dry run saves nothing
+
+
+def test_join_saves_a_new_map_under_its_name_and_can_load_it(wire, mapper):
+    _two_saved(wire)
+    first = mapper.map_id
+    code, out = Tool(wire, "join", "lab", "lab later", "--name", "lab joined").finish(60)
+    assert code == 0 and "joined, saved as 'lab joined'" in out, out
+    assert "lab joined" in mapper.saved and mapper.map_id == first           # saved, not loaded
+    assert mapper.saved["lab"][0] == first                                 # A and B are as they were
+    code, out = Tool(wire, "join", "lab", "lab later", "--name", "lab joined 2", "--load").finish(60)
+    assert code == 0 and "loading it" in out, out
+    wait(lambda: mapper.map_name == "lab joined 2", what="the joined map loaded")
+    assert mapper.map_unverified, "a loaded join is unverified, as a load is"
+
+
+def test_join_refusals(wire, mapper):
+    _two_saved(wire)
+    code, out = Tool(wire, "join", "lab", "attic").finish()
+    assert code == 2 and "no saved map called 'attic'" in out, out
+    mapper.join_plan["refuse"] = ("the matches are ambiguous: a rival set that agrees within itself has 7 claims the largest set "
+                                  "(34 matches) has not, against 13 of the largest set's it has not (the limit 6)")
+    code, out = Tool(wire, "join", "lab", "lab later").finish(60)
+    assert code == 2 and "refused: the matches are ambiguous" in out and "(the limit 6)" in out, out
+    assert "join 'lab' + 'lab later': REFUSED" in out, out
+    assert not any(n.startswith("join-") for n in mapper.saved)
+    mapper.join_plan["refuse"] = ""
+    mapper.speed = 1.0
+    assert Tool(wire, "explore", "--time-limit", "300").finish()[0] == 0
+    wait(lambda: mapper.state == pb.EXPLORE_EXPLORING, what="exploring")
+    code, out = Tool(wire, "join", "lab", "lab later", "--dry-run").finish()
+    assert code == 2 and "while a run is on" in out, out
+    assert Tool(wire, "stop").finish(60)[0] == 0
+
+
+def test_join_arguments_are_checked_before_anything_is_sent(wire, mapper):
+    assert Tool(wire, "join", "lab", "lab").finish()[0] == 64
+    assert Tool(wire, "join", "lab", "   ").finish()[0] == 64
+    assert Tool(wire, "join", "lab", "porch", "--dry-run", "--load").finish()[0] == 64
+    assert not any(s.HasField("join") for s in mapper.status_log)
+
+
+def test_join_command_fields_and_the_restart_it_asks_for():
+    from robo import mapcontrol
+    sent: list[pb.MapCommand] = []
+    t = [0.0]
+    mc = mapcontrol.MapControl(sent.append, clock=lambda: t[0])
+    cmd = mc.join_maps(" lab ", "porch", dry_run=True, load=True)
+    assert (cmd.kind, cmd.join_a, cmd.join_b, cmd.name, cmd.dry_run, cmd.load_joined) == (
+        pb.MAP_COMMAND_JOIN_MAPS, "lab", "porch", "", True, False)          # a dry run never loads
+    cmd = mc.join_maps("lab", "porch", name="both", load=True)
+    assert cmd.load_joined and not cmd.dry_run and cmd.name == "both"
+    st = pb.MapStatus(map_id="m1", reply_to=cmd.request_id, reply_kind=pb.MAP_COMMAND_JOIN_MAPS, reply_accepted=True,
+                      join=pb.MapJoinReport(request_id=cmd.request_id, joined=True, map_a="lab", map_b="porch",
+                                            result_name="both"))
+    mc.apply_status(st)
+    assert mc.restarting                                                  # a join that loads restarts the mapper, as a load does
+    assert mc.join_report(cmd.request_id) is not None and mc.join_report(cmd.request_id + 1) is None
+    assert mapcontrol.join_default_name("a" * 40, "b" * 40) == ("join-" + "a" * 40 + "-" + "b" * 40)[:64]
