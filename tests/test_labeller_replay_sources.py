@@ -184,3 +184,27 @@ def test_the_command_line_takes_a_map_of_the_archive(tmp_path, keyframes, monkey
     assert rc == 0 and f"{MAP} old: 8 keyframes (0 without a picture)" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         lr.main(["--rules", "old"])                               # no map named
+
+
+def test_the_archive_is_the_default_and_a_copy_of_the_rovers_map_store_says_so(tmp_path, keyframes, monkeypatch, capsys):
+    """robo-control#137: a map named alone is the lab's (the archive and the mirror); the pulled maps are read only when
+    named (--pulled, --map), and the output says what came from a copy of the rover's map store."""
+    archive, mirror = lab_server(tmp_path, keyframes, skip_picture=4)
+    pulled = tmp_path / "pulled" / MAP / "objects"
+    pulled.mkdir(parents=True)
+    (pulled / "kf-000004.jpg").write_bytes(keyframes[3]["jpeg"])
+    monkeypatch.setattr(lr, "CachedModel", lambda *a, **k: StubModel())
+    monkeypatch.setenv("ROBO_KEYFRAME_MAPS", str(tmp_path / "pulled"))     # the service's setting is not a default here
+    common = ["--archive", str(archive), "--mirror", str(mirror), "--rules", "old"]
+    assert lr.main([MAP, *common, "--out", str(tmp_path / "a")]) == 0
+    out = capsys.readouterr().out
+    assert f"{MAP} old: 7 keyframes (1 without a picture)" in out and "copy of the rover's map store" not in out
+    assert lr.main([MAP, *common, "--pulled", str(tmp_path / "pulled"), "--out", str(tmp_path / "b")]) == 0
+    out = capsys.readouterr().out
+    assert f"{MAP} old: 8 keyframes (0 without a picture)" in out
+    assert f"{MAP}: 1 of its 8 pictures from the pulled maps in {tmp_path / 'pulled'}" in out and "rover-bot#163" in out
+    assert lr.from_archive(MAP, archive, mirror).pulled == 0
+    rover = rover_map_store(tmp_path / "maps", keyframes)
+    assert lr.main(["--map", str(rover), "--rules", "old", "--out", str(tmp_path / "c")]) == 0
+    out = capsys.readouterr().out
+    assert f"{MAP}: from {rover}, a copy of the rover's map store (pull-maps), not the lab's map archive" in out

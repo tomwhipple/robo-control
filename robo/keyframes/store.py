@@ -84,9 +84,10 @@ def _open_regular(root: Path, rel: tuple[str, ...]) -> int | None:
 
 
 class Store:
-    def __init__(self, store: Path = DEFAULT_STORE, maps: Path = DEFAULT_MAPS, cap_bytes: int = DEFAULT_CAP_BYTES,
+    def __init__(self, store: Path = DEFAULT_STORE, maps: Path | None = DEFAULT_MAPS, cap_bytes: int = DEFAULT_CAP_BYTES,
                  clock=time.time) -> None:
-        self.store, self.maps, self.cap_bytes = Path(store), Path(maps), cap_bytes
+        self.store, self.cap_bytes = Path(store), cap_bytes
+        self.maps = Path(maps) if maps is not None else None     # None: no pulled maps, the mirror alone
         self.clock = clock
         self._lock = threading.Lock()
         self.dropped_maps: list[str] = []
@@ -103,7 +104,7 @@ class Store:
         fd = _open_regular(self.store, (robot, map_id, f"{n}.jpg"))
         if fd is not None:
             return fd, SOURCE_MIRROR
-        fd = _open_regular(self.maps, (map_id, "objects", f"kf-{n:06d}.jpg"))
+        fd = _open_regular(self.maps, (map_id, "objects", f"kf-{n:06d}.jpg")) if self.maps is not None else None
         return (fd, SOURCE_PULLED) if fd is not None else (None, "")
 
     def open_jpeg(self, robot: str, map_id: str, kid: str | int) -> int | None:
@@ -142,6 +143,8 @@ class Store:
         found: set[int] = set()
         for root, rel, rx, group in ((self.store, (robot, map_id), re.compile(r"([0-9]{1,9})\.jpg"), 1),
                                      (self.maps, (map_id, "objects"), PULLED_RE, 1)):
+            if root is None:
+                continue
             d = root.joinpath(*rel)
             try:
                 if d.is_symlink() or not d.is_dir():

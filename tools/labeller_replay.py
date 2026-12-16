@@ -2,13 +2,15 @@
 """Replay a saved map's keyframes through the labeller, offline (docs/labeller.md, "Seeing the same thing twice").
 
     PYTHONPATH=<worktree>:<worktree>/build/gen/py <venv>/bin/python tools/labeller_replay.py \
-        --archive-map map-20261209-233059 [--archive-map ...] [--map DIR ...] [--out DIR] [--rules old,new]
+        map-20261209-233059 [MAP ...] [--map DIR ...] [--pulled DIR] [--out DIR] [--rules old,new]
 
-A map comes from the lab server (`--archive-map MAP`: the map archive keeps its `Keyframe` messages and snapshots, the
-keyframe mirror its pictures; the occupancy is the newest `saved` snapshot's, else the newest snapshot's, `MAP@N` picks
-one) or from a copy of the rover's map store (`--map DIR`, what `pull-maps` brings: `objects/kf-N.rvkf` and `.jpg`, the
-newest revision's tiles). The two give the labeller the same keyframes: the fields it uses are the ones `Keyframe`
-carries. For every map: the keyframes in id order go through the
+A map comes from the lab server by default (`MAP`, or `--archive-map MAP`: the map archive keeps its `Keyframe` messages
+and snapshots, the keyframe mirror its pictures; the occupancy is the newest `saved` snapshot's, else the newest
+snapshot's, `MAP@N` picks one). A copy of the rover's map store is read only when named: `--map DIR` (what `pull-maps`
+brings: `objects/kf-N.rvkf` and `.jpg`, the newest revision's tiles), or `--pulled DIR` for the pictures the mirror
+lacks; the output says which maps and how many pictures came from such a copy, the fallback until rover-bot#163 step 10
+retires pull-maps (robo-control#137). The two give the labeller the same keyframes: the fields it uses are the ones
+`Keyframe` carries. For every map: the keyframes in id order go through the
 labeller's own `Labeller.label`, with a model that answers from a disk cache and asks the real Ollama only for a frame it
 has not seen (the cache is under `--cache`, keyed by the JPEG's hash, the model, num_ctx and the prompt), once per rule:
 `old` (position and name only: `Settings(appearance=False)`) and `new` (rays, crops, features, consolidation). Nothing is
@@ -177,13 +179,18 @@ def make_keyframe(map_id: str, meta: dict, revision: int) -> pb.Keyframe:
     return kf
 
 
+ROVER_COPY_NOTE = "the fallback until rover-bot#163 step 10 retires pull-maps"
+
+
 class Source:
     """A map to replay: its id, its occupancy grid and its keyframes in id order, each the `Keyframe` the labeller is given
-    (its `image_url` a stand-in) with its JPEG."""
+    (its `image_url` a stand-in) with its JPEG. `pulled`: how many of the pictures are from a copy of the rover's map
+    store (all of them for `--map`; for a map of the archive, those the mirror lacked and `--pulled` had)."""
 
     def __init__(self, map_id: str, grid: Grid, keyframes: list[tuple[pb.Keyframe, bytes]], missing: int = 0,
-                 origin: str = "") -> None:
+                 origin: str = "", pulled: int = 0, rover_copy: bool = False) -> None:
         self.map_id, self.grid, self.keyframes, self.missing, self.origin = map_id, grid, keyframes, missing, origin
+        self.pulled, self.rover_copy = pulled, rover_copy
 
 
 def from_rover_map(map_dir: Path, limit: int | None = None) -> Source:
@@ -191,14 +198,16 @@ def from_rover_map(map_dir: Path, limit: int | None = None) -> Source:
     rev = newest_revision(map_dir)
     grid = Grid(*read_tiles(rev / "tiles.rvmap")) if rev else Grid(np.zeros((1, 1), np.int8), 0, 0, 0.05)
     kfs = [(make_keyframe(map_dir.name, meta, 1), jpg.read_bytes()) for meta, jpg in keyframes_of(map_dir)[:limit]]
-    return Source(map_dir.name, grid, kfs, origin=str(map_dir))
+    return Source(map_dir.name, grid, kfs, origin=str(map_dir), pulled=len(kfs), rover_copy=True)
 
 
-def from_archive(ref: str, archive_dir: Path, mirror_dir: Path, pulled_dir: Path, limit: int | None = None) -> Source:
+def from_archive(ref: str, archive_dir: Path, mirror_dir: Path, pulled_dir: Path | None = None,
+                 limit: int | None = None) -> Source:
     """A map as the lab server keeps it: the `Keyframe` messages from the map archive, their pictures from the keyframe
-    mirror (or a pulled map's, the mirror's second place), and the occupancy of the newest `saved` snapshot, else of the
-    newest snapshot (`MAP@N`: snapshot N). A keyframe whose picture neither holds is left out and counted."""
-    from robo.keyframes.store import Store
+    mirror (and, only when `pulled_dir` is given, a pulled map's for those the mirror lacks, counted in `pulled`), and
+    the occupancy of the newest `saved` snapshot, else of the newest snapshot (`MAP@N`: snapshot N). A keyframe whose
+    picture is not there is left out and counted."""
+    from robo.keyframes.store import SOURCE_PULLED, Store
     from robo.maps.archiver import keyframe_message
     from robo.maps.compare import resolve
     from robo.maps.store import Archive
@@ -215,18 +224,20 @@ def from_archive(ref: str, archive_dir: Path, mirror_dir: Path, pulled_dir: Path
     else:
         grid = Grid(np.zeros((1, 1), np.int8), 0, 0, 0.05)
     store = Store(mirror_dir, pulled_dir)
-    kfs, missing = [], 0
+    kfs, missing, pulled = [], 0, 0
     for line in arch.keyframes(robot, map_id)[:limit]:
         kf = keyframe_message(line)
-        fd = store.open_jpeg(robot, map_id, kf.id)
+        fd, where = store.open_jpeg_from(robot, map_id, kf.id)
         if fd is None:
             missing += 1
             continue
+        pulled += where == SOURCE_PULLED
         with open(fd, "rb") as f:
             data = f.read()
         kf.image_url, kf.map_revision = "file://replay", 1
         kfs.append((kf, data))
-    return Source(map_id, grid, kfs, missing, origin=f"{robot}/{map_id}" + (f"@{seq}" if seq is not None else ""))
+    return Source(map_id, grid, kfs, missing, origin=f"{robot}/{map_id}" + (f"@{seq}" if seq is not None else ""),
+                  pulled=pulled)
 
 
 # -- evaluation ------------------------------------------------------------------------------------------------
@@ -387,14 +398,19 @@ def replay(src: Source, rule: str, model: CachedModel, out: Path, pair_per_min: 
 def main(argv=None) -> int:
     env = os.environ.get
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--map", action="append", default=[], type=Path, help="a map the rover saved (pull-maps' directory)")
-    ap.add_argument("--archive-map", action="append", default=[], metavar="MAP",
-                    help="a map of the lab's map archive: its id, a unique prefix, robot/id, MAP@N for snapshot N's grid")
+    ap.add_argument("maps", nargs="*", metavar="MAP",
+                    help="a map of the lab's map archive (the default source): its id, a unique prefix, robot/id, "
+                         "MAP@N for snapshot N's grid")
+    ap.add_argument("--archive-map", action="append", default=[], metavar="MAP", help="the same as a MAP argument")
+    ap.add_argument("--map", action="append", default=[], type=Path,
+                    help="a copy of the rover's map store (pull-maps' directory), not the lab's: the fallback until "
+                         "rover-bot#163 step 10 retires pull-maps; the output says so")
     ap.add_argument("--archive", type=Path, default=Path(env("ROBO_MAPS_DIR") or Path.home() / "rover-data/map-archive"))
     ap.add_argument("--mirror", type=Path, default=Path(env("ROBO_KEYFRAME_STORE") or Path.home() / "rover-data/keyframe-mirror"),
-                    help="the keyframe mirror's store (the pictures of --archive-map)")
-    ap.add_argument("--pulled", type=Path, default=Path(env("ROBO_KEYFRAME_MAPS") or Path.home() / "rover-data/maps"),
-                    help="the pulled maps, the mirror's second place to look")
+                    help="the keyframe mirror's store (the pictures of an archive map)")
+    ap.add_argument("--pulled", type=Path, default=None,
+                    help="pulled maps (e.g. ~/rover-data/maps) to take an archive map's pictures from when the mirror "
+                         "lacks them; none by default, and those taken are counted in the output")
     ap.add_argument("--out", type=Path, default=Path.home() / "rover-data/labeller-replay/results")
     ap.add_argument("--cache", type=Path, default=Path.home() / "rover-data/labeller-replay/cache")
     ap.add_argument("--rules", default="old,new")
@@ -406,13 +422,21 @@ def main(argv=None) -> int:
     ap.add_argument("--pair-check-per-min", type=int, default=0)
     ap.add_argument("--limit", type=int, default=None, help="only the first N keyframes of each map")
     args = ap.parse_args(argv)
-    if not args.map and not args.archive_map:
-        ap.error("give at least one --map or --archive-map")
+    refs = [*args.maps, *args.archive_map]
+    if not args.map and not refs:
+        ap.error("name a map of the archive (MAP), or --map DIR for a copy of the rover's map store")
     try:
         sources = ([from_rover_map(m, args.limit) for m in args.map] +
-                   [from_archive(ref, args.archive, args.mirror, args.pulled, args.limit) for ref in args.archive_map])
+                   [from_archive(ref, args.archive, args.mirror, args.pulled, args.limit) for ref in refs])
     except LookupError as e:
         ap.error(str(e))
+    for src in sources:                      # what is not the lab's says so (robo-control#137)
+        if src.rover_copy:
+            print(f"{src.map_id}: from {src.origin}, a copy of the rover's map store (pull-maps), not the lab's map "
+                  f"archive: {ROVER_COPY_NOTE}", flush=True)
+        elif src.pulled:
+            print(f"{src.map_id}: {src.pulled} of its {len(src.keyframes)} pictures from the pulled maps in {args.pulled}, "
+                  f"a copy of the rover's map store, not the lab's keyframe mirror: {ROVER_COPY_NOTE}", flush=True)
     model = CachedModel(args.cache, (args.quiet_from, args.quiet_to), host=args.host, model=args.model,
                         num_ctx=args.num_ctx, keep_alive="2m")
     try:

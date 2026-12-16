@@ -484,12 +484,12 @@ keyframes of map-20261210-222933 from `tests/data/labeller_map-20261210-222933_s
 poses and the occupancy as text; no pictures) through `Labeller.label`.
 
 `tools/labeller_replay.py` replays a map's keyframes through `Labeller.label` offline: a map the lab server keeps
-(`--archive-map MAP`: the map archive's `Keyframe` messages and its newest `saved` snapshot's occupancy, else the newest
+(by default: `MAP` or `--archive-map MAP`, the map archive's `Keyframe` messages and its newest `saved` snapshot's occupancy, else the newest
 snapshot's, `MAP@N` for snapshot N, with the pictures from the keyframe mirror; [recording.md](recording.md#map-archive)),
-or a copy of the rover's map store (`--map DIR`: `objects/kf-N.rvkf` and `.jpg` in `~/rover-data/maps/<map_id>/`), the
+or, only when named, a copy of the rover's map store (`--map DIR`: `objects/kf-N.rvkf` and `.jpg` in `~/rover-data/maps/<map_id>/`; `--pulled DIR` for pictures the mirror lacks; the output says what came from such a copy, the fallback until `pull-maps` goes), the
 two giving the labeller the same keyframes, once with the old rule and once with the new, with
 the model's replies cached under `~/rover-data/labeller-replay/cache` and no model request between 21:45 and 07:00. It
 writes per-map JSON (objects, counts per name, objects on the driven path and on free cells, the status counters, the
 cost per keyframe) and contact sheets of every merged object's views. Run it with the main checkout's interpreter:
-`PYTHONPATH=<worktree>:<worktree>/build/gen/py <main>/.venv/bin/python tools/labeller_replay.py --archive-map <map> ...`.
+`PYTHONPATH=<worktree>:<worktree>/build/gen/py <main>/.venv/bin/python tools/labeller_replay.py <map> ...`.
 Results of the first replay: [2026-12-09-labeller-view-matching.md](2026-12-09-labeller-view-matching.md).
