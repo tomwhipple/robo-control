@@ -272,7 +272,11 @@ class MapControl:
             words = msg.reply_text or ("done" if msg.reply_accepted else REFUSAL_TEXT.get(msg.reply_refusal, "refused"))
             self.last_reply = (msg.reply_accepted, words)
             self.last_reply_kind = sent.kind
-            self.sent = {k: v for k, v in self.sent.items() if k > sent.request_id}
+            # Older requests are given up on (the robot answers in order), except a join: its answer comes when it is
+            # done, after the answers to what was asked meanwhile (a save); kept until answered or its report says done.
+            self.sent = {k: v for k, v in self.sent.items()
+                         if k > sent.request_id or (v.kind == pb.MAP_COMMAND_JOIN_MAPS
+                                                    and not (msg.join.request_id == k and not msg.join.running))}
             self._sent_t = {k: t for k, t in self._sent_t.items() if k in self.sent}
             restarts = sent.kind in RESTART_KINDS or (sent.kind == pb.MAP_COMMAND_JOIN_MAPS and sent.load_joined
                                                       and not sent.dry_run)

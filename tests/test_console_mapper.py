@@ -159,6 +159,30 @@ def test_commands_carry_rising_ids_and_the_answer_is_matched():
     assert m.last_reply == (True, "saved") and not m.pending
 
 
+def test_a_join_is_still_waited_for_after_a_later_answer():
+    # (rover-bot#164) the join's answer comes when it is done, after the answer to a save sent meanwhile
+    m, _, _ = _model()
+    j = m.join_maps("lab", "hall")
+    s = m.save_map("x")
+    m.apply_status(_status(reply_to=s.request_id, reply_accepted=True, reply_text="saved",
+                           join=pb.MapJoinReport(request_id=j.request_id, running=True)))
+    assert m.last_reply == (True, "saved") and j.request_id in m.sent
+    m.apply_status(_status(reply_to=j.request_id, reply_kind=pb.MAP_COMMAND_JOIN_MAPS, reply_accepted=True,
+                           reply_text="joined", join=pb.MapJoinReport(request_id=j.request_id, joined=True)))
+    assert m.last_reply == (True, "joined") and m.last_reply_kind == pb.MAP_COMMAND_JOIN_MAPS and not m.sent
+    # a join whose answer was missed is let go once its report says it is done
+    j2 = m.join_maps("lab", "hall", name="b2")
+    s2 = m.save_map("y")
+    m.apply_status(_status(reply_to=s2.request_id, reply_accepted=True,
+                           join=pb.MapJoinReport(request_id=j2.request_id, joined=False)))
+    assert j2.request_id not in m.sent and not m.sent
+    # other commands are still given up on when a later one is answered
+    e = m.explore()
+    s3 = m.save_map("z")
+    m.apply_status(_status(reply_to=s3.request_id, reply_accepted=True))
+    assert e.request_id not in m.sent
+
+
 def test_a_command_nobody_answers_is_given_up_on():
     m, _, clock = _model()
     m.stop_exploring()
