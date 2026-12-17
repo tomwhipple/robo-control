@@ -76,12 +76,29 @@ def join_lines(report: pb.MapJoinReport) -> list[str]:
         out.append(f"B in A's frame: x {report.t_x_m:+.3f} m, y {report.t_y_m:+.3f} m, heading "
                    f"{math.degrees(report.t_heading_rad):+.2f} deg (sd {report.t_sd_m:.3f} m, "
                    f"{math.degrees(report.t_sd_heading_rad):.2f} deg)")
+    if report.has_solved_origin:
+        out.append(f"B's origin after the solve: x {report.b_origin_x_m:+.3f} m, y {report.b_origin_y_m:+.3f} m, heading "
+                   f"{math.degrees(report.b_origin_heading_rad):+.2f} deg")
     home = "home marker used" if report.home_used else "home marker not used"
     out.append(f"matches used {report.matches_used}, left out {report.matches_left_out}; {home}"
                + ("; the joined map is in B's frame (only B began on the home marker)" if report.frame_is_b else ""))
     if report.stations_a or report.stations_b:
         out.append(f"stations: {report.stations_a} of A + {report.stations_b} of B")
     return out
+
+
+def join_transform(report: pb.MapJoinReport, solved: bool = False) -> tuple[float, float, float] | None:
+    """B's frame into A's as (x, y, heading): the verdict's transform (A's pose = T o B's pose), or with `solved` where the joined graph's
+    solve put B's origin; None when the report has none."""
+    if solved:
+        return ((report.b_origin_x_m, report.b_origin_y_m, report.b_origin_heading_rad) if report.has_solved_origin else None)
+    return (report.t_x_m, report.t_y_m, report.t_heading_rad) if report.has_transform else None
+
+
+def b_to_a(t: tuple[float, float, float], x: float, y: float) -> tuple[float, float]:
+    """A point of B's frame in A's, through the transform t = (x, y, heading) of join_transform."""
+    c, s = math.cos(t[2]), math.sin(t[2])
+    return t[0] + c * x - s * y, t[1] + s * x + c * y
 
 
 HOME_PHASE_TEXT = {"approach": "driving to where the home marker can be seen", "search": "looking for the home marker",
@@ -395,6 +412,51 @@ class MapControl:
         if s is None or not s.HasField("join") or s.join.request_id != request_id:
             return None
         return s.join
+
+    @property
+    def joining(self) -> bool:
+        """The mapper says a join is being computed (MapStatus.join.running), or this console's join has not been answered yet."""
+        s = self.status
+        if s is not None and self.present() and s.HasField("join") and s.join.running:
+            return True
+        now = self._clock()      # (sent and not yet said to run: the robot's first status after it says so, within ANSWER_WAIT_S)
+        return any(c.kind == pb.MAP_COMMAND_JOIN_MAPS and now - self._sent_t.get(i, now) < ANSWER_WAIT_S for i, c in self.sent.items())
+
+    def join_can(self, a: str, b: str, name: str, *, online: bool) -> tuple[Can, Can]:
+        """Whether a join of the saved maps a and b (into `name`, empty: the default) can be asked for now: (preview, join). The preview is
+        the dry run; a join saves (and may load). The robot refuses a join while a run is on or another join runs, so the console does too."""
+        names = list(self.status.saved_maps) if self.status is not None else []
+        if not online:
+            no = Can(False, "the robot is not online")
+        elif self.restarting:
+            no = Can(False, "the mapper is restarting for the new or loaded map: a few seconds")
+        elif not self.present():
+            no = Can(False, "the robot's mapper has not been heard from")
+        elif self.joining:
+            no = Can(False, "a join is being computed (on the rover's Pi it may take a minute)")
+        elif self.exploring:
+            no = Can(False, "stop the run first: a join is refused while one is on")
+        elif len(names) < 2:
+            no = Can(False, "the robot has fewer than two saved maps: save one, go on with another, save it")
+        elif not a.strip() or not b.strip():
+            no = Can(False, "pick map A and map B")
+        elif a.strip() not in names or b.strip() not in names:
+            no = Can(False, f"no saved map called {(a if a.strip() not in names else b).strip()!r}")
+        elif a.strip() == b.strip():
+            no = Can(False, "A and B are the same map: pick two")
+        else:
+            no = None
+        if no is not None:
+            return no, no
+        preview = Can(True, "a dry run: the robot computes the join and says where B lies in A's frame, saves nothing; B's grid is drawn "
+                            "over A's")
+        if name.strip() and name_problem(name):
+            join = Can(False, name_problem(name))
+        elif (name.strip() or join_default_name(a, b)) in names:
+            join = Can(False, f"a saved map is called {(name.strip() or join_default_name(a, b))!r} already: give the join another name")
+        else:
+            join = Can(True, f"join A and B into a new saved map {(name.strip() or join_default_name(a, b))!r}; A and B stay as they are")
+        return preview, join
 
     def go_home(self, limits: pb.ExploreLimits | None = None) -> pb.MapCommand:
         """Drive to the map's origin and park on it. Only the limits' time limit and speed cap are used (the box is not)."""

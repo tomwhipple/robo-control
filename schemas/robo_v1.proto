@@ -481,6 +481,10 @@ message MapTiles {
   uint32 parts = 12;              // 0 is read as 1
   uint64 stamp_ns = 13;           // when the newest change in this revision was made
   TimeBase stamp_clock = 14;
+  // Added for joinable maps (rover-bot#164); nothing above changed. Set only in an answer to a MapRequest that names a saved map
+  // (MapRequest.saved_map): that name. Such an answer is the saved map's grid, not the live map: map_id is the saved map's own id,
+  // `revision` its saved revision, and a holder of the live map (a MapMirror of the published tiles) never takes it in.
+  string saved_map = 15;
 }
 
 // The query on robot/<id>/map/tiles (and, with the same meaning, on map/stations and map/objects).
@@ -488,6 +492,12 @@ message MapRequest {
   Header header = 1;
   string map_id = 2;              // empty = the map the robot is on
   repeated string layers = 3;     // tiles only: just these layers; empty = all
+  // Added for joinable maps (rover-bot#164); nothing above changed. map/tiles only: a saved map by its name, as MapStatus.saved_maps
+  // lists it (the newest of that name, the one a MAP_COMMAND_LOAD_MAP takes), read from the robot's saved files, so a console can
+  // draw a map the robot is not on (the Map tab's join preview). Answered with `full` MapTiles that carry the name in
+  // MapTiles.saved_map; `map_id` is then not looked at. A robot without such a map does not answer. A mapper from before this field
+  // reads the request as one for the map it is on and answers with that, without MapTiles.saved_map: an asker drops such an answer.
+  string saved_map = 4;
 }
 
 message StationEdge {
@@ -847,6 +857,13 @@ message MapJoinReport {
   uint32 stations_a = 18;         // stations of each map in the joined map (0 before the join was computed)
   uint32 stations_b = 19;
   float seconds = 20;             // how long the computation took
+  // Added for the console's join preview (rover-bot#164); nothing above changed. The transform above is the claim that placed B (with
+  // the home: the home's own, B's origin on A's); the joined graph, solved once, then moves B a little. Where B's origin is in A's frame
+  // after that solve (also with dry_run). has_solved_origin false: not solved (refused before it, or a mapper from before this).
+  bool has_solved_origin = 21;
+  float b_origin_x_m = 22;
+  float b_origin_y_m = 23;
+  float b_origin_heading_rad = 24;
 }
 
 // The mapper's own judgment of one sensor (robo-control#205, rover-bot#240), in every MapStatus, also while idle.

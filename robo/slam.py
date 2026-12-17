@@ -175,8 +175,14 @@ class MapMirror:
         self.specs: dict[str, pb.LayerSpec] = {}
         self.tiles: dict[tuple[str, int, int], np.ndarray] = {}   # (layer, tx, ty) -> n x n raw cells
         self._pending: dict[int, pb.MapTiles] = {}
+        self.complete = False     # a whole revision (every part) has been taken in, and no later one is half in
 
     def apply(self, msg: pb.MapTiles) -> bool:
+        ok = self._apply(msg)
+        self.complete = ok and not self._pending and bool(self.map_id or self.revision or self.specs)
+        return ok
+
+    def _apply(self, msg: pb.MapTiles) -> bool:
         n = msg.parts or 1
         if msg.full:
             ok = True

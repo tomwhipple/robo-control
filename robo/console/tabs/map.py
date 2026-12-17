@@ -27,6 +27,7 @@ from robo.director import questions
 from robo.frontiers import Frontier, FrontierBoard
 from robo.console import camera_why, theme, tof
 from robo.console.camera import CameraView
+from robo.console.join_preview import A_RGB, B_RGB, OLD_MAPPER_TEXT, JoinPreview, SavedGrids, occupancy_rgba
 from robo.console.keyframe_images import KeyframeImages, mirror_address
 from robo.console.objectedits import EditClient, EditsPanel, SeparateDialog
 from robo.console.settings import Settings
@@ -502,6 +503,10 @@ class MapCanvas(QWidget):
         self.explore_box: mapcontrol.Rect | None = None          # the box the run on is limited to (its status)
         self.explore_box_draft: mapcontrol.Rect | None = None    # the box typed in the field, a valid one, not yet in force
         self.show_explore_box = True                             # the "Explore box" box of the Layers panel
+        # A join's preview (rover-bot#164): while one is open the picture is A's grid and B's moved into A's frame, not the live map.
+        self.preview: JoinPreview | None = None
+        self._preview_images: dict[str, QImage] = {}   # "a"/"b" -> its picture (made again by preview_changed)
+        self._preview_fit = True                       # the preview is framed to A and B as they come, until the operator moves it
         self.setMinimumSize(360, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys keep driving the robot
@@ -546,8 +551,8 @@ class MapCanvas(QWidget):
                                        math.cos(yaw_rad) * ax + math.sin(yaw_rad) * bx))
 
     def fit(self) -> None:
-        """Frame everything known (the grid, the stations, the robot)."""
-        b = self.model.bounds_m()
+        """Frame everything known (the grid, the stations, the robot); with a join's preview open, A and B as drawn."""
+        b = self.preview.bounds_m() if self.preview is not None else self.model.bounds_m()
         if b is None or self.width() < 20:
             return
         w, h = max(b[2] - b[0], 0.5), max(b[3] - b[1], 0.5)
@@ -559,7 +564,7 @@ class MapCanvas(QWidget):
         self.update()
 
     def follow_pose(self) -> None:
-        if self.follow and self.model.pose is not None:
+        if self.follow and self.model.pose is not None and self.preview is None:
             self.centre = (self.model.pose.map_pose.x_m, self.model.pose.map_pose.y_m)
 
     def zoom_at(self, factor: float, at: QPointF) -> None:
@@ -575,7 +580,7 @@ class MapCanvas(QWidget):
     def resizeEvent(self, ev) -> None:
         super().resizeEvent(ev)
         self.inset.place()
-        if self.auto_fit and not self.follow:
+        if (self.auto_fit and not self.follow) or (self.preview is not None and self._preview_fit):
             self.fit()
 
     def wheelEvent(self, ev) -> None:
@@ -593,6 +598,8 @@ class MapCanvas(QWidget):
     def mousePressEvent(self, ev) -> None:
         if ev.button() == Qt.MouseButton.LeftButton:
             self._press, self._dragged = ev.position(), False
+            if self.preview is not None:
+                return                                            # a join's preview: a drag pans, nothing is marked or picked
             if self.marking:
                 self._mark_from = self.to_map(ev.position())
                 self.mark_preview = None
@@ -676,7 +683,7 @@ class MapCanvas(QWidget):
         self.selection_changed.emit()
 
     def contextMenuEvent(self, ev) -> None:
-        if self.marking:
+        if self.marking or self.preview is not None:
             return
         o = self.model.object_at(*self.to_map(QPointF(ev.pos())), 8.0 / self.scale)
         if o is not None and o.id not in self.selection:      # a right click on an object outside the selection selects it alone
@@ -687,6 +694,8 @@ class MapCanvas(QWidget):
 
     def hover_at(self, p: QPointF | None) -> None:
         """The mouse is at p (None: off the map): says which object it is over, as `object_hovered`."""
+        if self.preview is not None:
+            p = None                                              # nothing of the live map is drawn under it
         fid = 0 if p is None or self.marking else self.frontier_at(p)
         if fid != self.hovered_frontier:
             self.hovered_frontier = fid
@@ -705,6 +714,8 @@ class MapCanvas(QWidget):
     def click_at(self, p: QPointF, toggle: bool = False) -> None:
         """An object under the click is selected; else a station within a few pixels; else nothing. With `toggle` (Ctrl) an
         object is added to the selection, or taken out of it when it is in; a click on nothing then leaves the selection."""
+        if self.preview is not None:
+            return
         x, y = self.to_map(p)
         fid = self.frontier_at(p)
         o = None if fid else self.model.object_at(x, y, 8.0 / self.scale)
@@ -730,6 +741,7 @@ class MapCanvas(QWidget):
 
     def _user_moved(self, pan: bool = False) -> None:
         self.auto_fit = False
+        self._preview_fit = False
         if pan and self.follow:
             self.follow = False
         self.view_moved_by_user.emit()
@@ -741,6 +753,12 @@ class MapCanvas(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), theme.qc("#0f1115"))
         self._grid(p)
+        if self.preview is not None:
+            self._join_preview(p)
+            self._scale_bar(p)
+            self._compass(p)
+            p.end()
+            return
         self._atlas(p)
         self._off_limits(p)
         self._explore_boxes(p)
@@ -788,6 +806,117 @@ class MapCanvas(QWidget):
         p.setTransform(QTransform(k * ax, k * ay, -k * bx, -k * by, top_left.x(), top_left.y()))
         p.drawImage(0, 0, img)
         p.restore()
+
+    # -- a join's preview (rover-bot#164) --------------------------------------------------------------------
+    def map_to_screen(self) -> QTransform:
+        """The view as a QTransform from A's (the map's) frame to the screen: what to_screen does."""
+        (ax, ay), (bx, by) = ORIENTATIONS[self.orientation]
+        s, (cx, cy) = self.scale, self.centre
+        return QTransform(s * ax, s * ay, s * bx, s * by, self.width() / 2 - s * (cx * ax + cy * bx),
+                          self.height() / 2 - s * (cx * ay + cy * by))
+
+    def set_preview(self, preview: JoinPreview | None) -> None:
+        """Open a join's preview (the picture is then A and B, framed to them), or close it (None: the live map again, framed as before)."""
+        self.preview = preview
+        self._preview_images.clear()
+        self._preview_fit = True
+        if preview is None and (self.auto_fit and not self.follow):
+            self.fit()
+        self.preview_changed()
+
+    def preview_changed(self) -> None:
+        """The preview's pictures or report changed: the cached images are made again, the picture refit until the operator moved it."""
+        self._preview_images.clear()
+        if self.preview is not None and self._preview_fit:
+            self.fit()
+        self.update()
+
+    def _preview_image(self, key: str) -> tuple[QImage, QTransform] | None:
+        """A's or B's picture and the transform from its pixels to its own map frame (B's: B's frame, not yet moved)."""
+        pic = self.preview.pictures.get(key) if self.preview is not None else None
+        if pic is None:
+            return None
+        rgba, cx, cy, c = pic
+        img = self._preview_images.get(key)
+        if img is None:
+            h, w = rgba.shape[:2]
+            self._preview_images[key] = img = QImage(rgba.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
+        return img, QTransform(c, 0, 0, -c, cx * c, (cy + img.height()) * c)   # pixel (u, v): (x0 + u c, y_top - v c)
+
+    def preview_b_transform(self) -> QTransform | None:
+        """B's frame into A's as a QTransform (A's pose = T o B's pose), None while there is no transform."""
+        t = self.preview.transform() if self.preview is not None else None
+        if t is None:
+            return None
+        c, s = math.cos(t[2]), math.sin(t[2])
+        return QTransform(c, s, -s, c, t[0], t[1])
+
+    def _join_preview(self, p: QPainter) -> None:
+        pv = self.preview
+        view = self.map_to_screen()
+        k = min(c for *_, c in pv.pictures.values()) * self.scale if pv.pictures else 1.0
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, k < 1.0)
+        a = self._preview_image("a")
+        if a is not None:
+            p.setTransform(a[1] * view)
+            p.drawImage(0, 0, a[0])
+        b, tb = self._preview_image("b"), self.preview_b_transform()
+        if b is not None and tb is not None:
+            p.setTransform(b[1] * tb * view)
+            p.drawImage(0, 0, b[0])
+        p.restore()
+        # the origins: A's (a cross), B's as the verdict places it (a ring with its +x), and where the solve put it (dashed)
+        o = self.to_screen(0.0, 0.0)
+        p.setPen(QPen(theme.qc("#%02x%02x%02x" % A_RGB), 2))
+        p.drawLine(QPointF(o.x() - 8, o.y()), QPointF(o.x() + 8, o.y()))
+        p.drawLine(QPointF(o.x(), o.y() - 8), QPointF(o.x(), o.y() + 8))
+        b_col = theme.qc("#%02x%02x%02x" % B_RGB)
+        for t, dashed in ((pv.transform(), False), (pv.solved(), True)):
+            if t is None:
+                continue
+            at = self.to_screen(t[0], t[1])
+            p.setPen(QPen(b_col, 2, Qt.PenStyle.DashLine if dashed else Qt.PenStyle.SolidLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(at, 7.0, 7.0)
+            tip = self.to_screen(t[0] + 0.3 * math.cos(t[2]), t[1] + 0.3 * math.sin(t[2]))
+            p.drawLine(at, tip)
+        # what it says: the headline at the top, the legend at the bottom right
+        f = p.font()
+        f.setPixelSize(12)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(theme.qc(theme.WARN if pv.refused() else theme.MUTED if pv.computing() else theme.TEXT))
+        x0 = COMPASS_W + 20
+        top = QRectF(x0, 10, max(self.width() - x0 - 10, 50), 40)
+        p.drawText(top, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap), pv.headline())
+        if pv.note:
+            f.setBold(False)
+            p.setFont(f)
+            p.setPen(theme.qc(theme.WARN))
+            p.drawText(QRectF(x0, 52, top.width(), 40), int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap), pv.note)
+        rows = [("#%02x%02x%02x" % A_RGB, f"A  {pv.a}  (its own frame)"),
+                ("#%02x%02x%02x" % B_RGB, f"B  {pv.b}  " + ("moved by the dry run's transform" if pv.transform() is not None
+                                                             else "(not placed)"))]
+        if pv.solved() is not None:
+            rows.append(("#%02x%02x%02x" % B_RGB, "dashed ring: B's origin after the solve"))
+        f.setBold(False)
+        f.setPixelSize(11)
+        p.setFont(f)
+        fm = QFontMetrics(f)
+        w = max(fm.horizontalAdvance(t) for _, t in rows) + 30
+        h = len(rows) * 16 + 10
+        r = QRectF(self.width() - w - 10, self.height() - h - 10, w, h)
+        p.setPen(QPen(theme.qc(theme.BORDER), 1))
+        p.setBrush(theme.qc(theme.PANEL, 215))
+        p.drawRoundedRect(r, 5, 5)
+        for i, (colour, text) in enumerate(rows):
+            yy = r.y() + 9 + i * 16
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.qc(colour))
+            p.drawRect(QRectF(r.x() + 9, yy, 9, 9))
+            p.setPen(theme.qc(theme.TEXT))
+            p.drawText(QPointF(r.x() + 24, yy + 9), text)
 
     def _rect_on_screen(self, r: mapcontrol.Rect) -> QRectF:
         a, b = self.to_screen(r[0], r[3]), self.to_screen(r[2], r[1])
@@ -1514,6 +1643,7 @@ class MapTab(QWidget):
     home_shown_changed = pyqtSignal(bool)       # the Home layer's box: the same
     objects_mode_changed = pyqtSignal(str)      # the Objects choice, to be remembered
     edit_requested = pyqtSignal(object)         # an ObjectEdit for the labeller (the window sends it on the bus)
+    saved_map_requested = pyqtSignal(str)       # a saved map's grid, by name, for a join's preview (the window asks the robot for it)
 
     def __init__(self, description: RobotDescription, parent: QWidget | None = None,
                  clock=time.monotonic, camera_inset: dict | None = None, orientation: str | None = None,
@@ -1956,6 +2086,54 @@ class MapTab(QWidget):
         side.addWidget(off)
         self.canvas.rect_marked.connect(self._marked)
         self._undo: list[list[mapcontrol.Rect]] = []     # the robot's list before each change this console made
+
+        # Join two saved maps (rover-bot#164): a dry run first (Preview draws B's grid over A's where the verdict puts it), then Join.
+        join = QGroupBox("Join maps")
+        jl = QGridLayout(join)
+        jl.setSpacing(4)
+        self.join_a = QComboBox()
+        self.join_b = QComboBox()
+        self.join_name = QLineEdit()
+        self.join_name.setMaxLength(mapcontrol.NAME_MAX)
+        self.join_name.setToolTip("The joined map's name (empty: the default shown); A and B stay as they are")
+        for row, (text, w) in enumerate((("A", self.join_a), ("B", self.join_b), ("as", self.join_name))):
+            if isinstance(w, QComboBox):
+                w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                w.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                w.setMinimumContentsLength(8)
+                w.currentIndexChanged.connect(self._join_inputs_changed)
+            else:
+                w.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+                w.textChanged.connect(self._join_inputs_changed)
+            jl.addWidget(QLabel(text), row, 0)
+            jl.addWidget(w, row, 1, 1, 2)
+        self.join_a.setToolTip("Map A: the joined map is in A's frame (B is moved into it)")
+        self.join_b.setToolTip("Map B: moved into A's frame by the join's transform")
+        self.preview_button = QPushButton("Preview")
+        self.preview_button.clicked.connect(self._preview_clicked)
+        self.close_preview_button = QPushButton("Close preview")
+        self.close_preview_button.setToolTip("Back to the live map")
+        self.close_preview_button.clicked.connect(self._close_preview)
+        self.close_preview_button.setVisible(False)
+        self.join_button = QPushButton("Join")
+        self.join_button.clicked.connect(self._join_only_clicked)
+        self.join_load_button = QPushButton("Join and load")
+        self.join_load_button.clicked.connect(self._join_and_load_clicked)
+        for row, pair in ((3, (self.preview_button, self.close_preview_button)), (4, (self.join_button, self.join_load_button))):
+            box = QHBoxLayout()                  # the whole width: two buttons beside the labels' column would not fit SIDE_W
+            box.setSpacing(4)
+            for w in pair:
+                box.addWidget(w)
+            jl.addLayout(box, row, 0, 1, 3)
+        self.join_text = QLabel("")             # the verdict and its evidence (wrapped here: see layers_note)
+        self.join_text.setStyleSheet(f"color:{theme.MUTED};")
+        self.join_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.join_text.hide()
+        jl.addWidget(self.join_text, 5, 0, 1, 3)
+        side.addWidget(join)
+        self.saved_grids = SavedGrids(clock)
+        self._join_id = 0                       # this console's newest join (dry run or not)
+        self._join_answer: tuple[bool, str] | None = None   # the robot's answer to it: (accepted, words)
 
         lab = QGroupBox("Lab pose")
         lb = QVBoxLayout(lab)
@@ -2442,6 +2620,8 @@ class MapTab(QWidget):
         self._refresh_home(msg)
         self._ask_for_trail()           # not only from tick(): that runs only while this tab is the one shown
         self.control.apply_status(msg)
+        if self._join_id and msg.reply_to == self._join_id:
+            self._join_answer = self.control.last_reply
         self._refresh_mapper()
         self._header()                  # a restart is in the header too
         self._available()
@@ -2543,6 +2723,7 @@ class MapTab(QWidget):
         self.mapper_note.setStyleSheet(f"color:{theme.MUTED if reply is None or reply[0] else theme.WARN};")
         if s is not None and s.map_name and not self.map_name.hasFocus() and not self.map_name.text():
             self.map_name.setPlaceholderText(f"saved as {s.map_name}")
+        self._refresh_join(online)
         self._refresh_director()
 
     def _refresh_sensors(self) -> None:
@@ -2806,6 +2987,8 @@ class MapTab(QWidget):
     off_limits_note = ""
 
     def _refresh_off_limits(self, can: mapcontrol.Can) -> None:
+        if self.canvas.preview is not None and can.ok:
+            can = mapcontrol.Can(False, "close the join's preview first: the picture is not the live map")
         ok = can.ok
         self.mark_button.setEnabled(ok)
         self.mark_button.setToolTip(can.why if ok or not can.why else f"Not now: {can.why}")
@@ -2841,6 +3024,147 @@ class MapTab(QWidget):
         if names != self._saved_names.stringList():
             self._saved_names.setStringList(names)
             self.map_name.setToolTip("saved maps: " + ", ".join(names) if names else "")
+
+    # -- joining two saved maps (rover-bot#164) ------------------------------------------------------------
+    def _join_picks(self) -> tuple[str, str, str]:
+        return self.join_a.currentText(), self.join_b.currentText(), self.join_name.text()
+
+    def _join_inputs_changed(self, *_args) -> None:
+        self._refresh_join(self._ctx[0])
+
+    def _refresh_join(self, online: bool) -> None:
+        if not hasattr(self, "join_text"):          # (the panel is still being built)
+            return
+        s = self.control.status
+        names = list(s.saved_maps) if s is not None else []
+        if [self.join_a.itemText(k) for k in range(self.join_a.count())] != names:
+            picks = []
+            for i, combo in enumerate((self.join_a, self.join_b)):
+                was = combo.currentText()
+                combo.blockSignals(True)
+                combo.clear()
+                combo.addItems(names)
+                pick = was if was in names else names[min(i, len(names) - 1)] if names else ""
+                if i == 1 and pick == picks[0] and len(names) > 1:     # (B was A's only choice before: another now)
+                    pick = next(n for n in names if n != picks[0])
+                picks.append(pick)
+                combo.setCurrentIndex(names.index(pick) if pick in names else -1)
+                combo.blockSignals(False)
+        a, b, name = self._join_picks()
+        self.join_name.setPlaceholderText(mapcontrol.join_default_name(a, b) if a and b else "joined map's name")
+        preview_can, join_can = self.control.join_can(a, b, name, online=online)
+        for button, c in ((self.preview_button, preview_can), (self.join_button, join_can), (self.join_load_button, join_can)):
+            button.setEnabled(c.ok and not self.control.pending)
+            button.setToolTip(c.why if c.ok or not c.why else f"Not now: {c.why}")
+        if join_can.ok:
+            self.join_load_button.setToolTip(join_can.why + ", then go on with it (the mapper restarts)")
+        pv = self.canvas.preview
+        self.close_preview_button.setVisible(pv is not None)
+        if pv is not None:
+            self._refresh_preview(pv)
+        # The words: this console's join (its report, or the refusal that came without one), else the robot's newest join (anyone's).
+        report = self.control.join_report(self._join_id) if self._join_id else None
+        lines: list[str] = []
+        if report is not None:
+            lines = mapcontrol.join_lines(report)
+            if not report.running and not report.joined and self._join_answer is not None and not self._join_answer[0]:
+                lines.insert(1, f"refused: {self._join_answer[1]}")
+        elif self._join_answer is not None and not self._join_answer[0]:
+            lines = [f"join refused: {self._join_answer[1]}"]
+        elif self._join_id and self.control.joining:
+            lines = ["join sent, waiting for the robot"]
+        elif s is not None and s.HasField("join"):
+            lines = mapcontrol.join_lines(s.join)
+        if pv is not None and pv.note:
+            lines.append(pv.note)
+        text = self._wrapped("\n".join(lines), 30) if lines else ""
+        if text != self.join_text.text():
+            self.join_text.setText(text)
+        self.join_text.setVisible(bool(text))
+        refused = (report is not None and not report.running and not report.joined) or \
+            (report is None and self._join_answer is not None and not self._join_answer[0])
+        self.join_text.setStyleSheet(f"color:{theme.WARN if refused else theme.MUTED};")
+
+    def _refresh_preview(self, pv: JoinPreview) -> None:
+        """The open preview takes the dry run's report and words as they come, and asks for A's and B's grids until they are whole."""
+        changed = False
+        report = self.control.join_report(pv.request_id)
+        if report is not None and (pv.report is None or report.SerializeToString() != pv.report.SerializeToString()):
+            pv.report = pb.MapJoinReport()
+            pv.report.CopyFrom(report)
+            changed = True
+        if self._join_id == pv.request_id and self._join_answer is not None and not self._join_answer[0] \
+                and pv.refusal != self._join_answer[1]:
+            pv.refusal = self._join_answer[1]
+            changed = True
+        note = ""
+        if self.saved_grids.old_mapper:
+            note = OLD_MAPPER_TEXT
+        else:
+            for key, name in (("a", pv.a), ("b", pv.b)):
+                if self.saved_grids.grid(name) is not None:
+                    if key not in pv.pictures:
+                        note = f"the saved map {name!r} has no occupancy grid"
+                elif self.saved_grids.to_ask(name):
+                    self.saved_map_requested.emit(name)
+                elif self.saved_grids.given_up(name):
+                    note = f"no grid of {name!r} came from the robot (asked {self.saved_grids.asked[name][1]} times)"
+        if note != pv.note:
+            pv.note = note
+            changed = True
+        if changed:
+            self.canvas.preview_changed()
+
+    def show_saved_tiles(self, msg: pb.MapTiles) -> None:
+        """A part of a saved map's grid, asked for by name for the preview (the bridge's answer to saved_map_requested)."""
+        name = self.saved_grids.apply(msg)
+        pv = self.canvas.preview
+        if pv is None:
+            return
+        if name in (pv.a, pv.b):
+            key = "a" if name == pv.a else "b"
+            mirror = self.saved_grids.grid(name)
+            got = occupancy_rgba(mirror, A_RGB if key == "a" else B_RGB) if mirror is not None else None
+            if got is not None:
+                pv.pictures[key] = (got[0], got[1], got[2], mirror.cell_m)
+            else:
+                pv.pictures.pop(key, None)
+        self._refresh_preview(pv)
+        self.canvas.preview_changed()
+        self._refresh_join(self._ctx[0])
+
+    def _preview_clicked(self) -> None:
+        a, b, _name = self._join_picks()
+        if not self.preview_button.isEnabled():
+            return
+        cmd = self.control.join_maps(a, b, dry_run=True)
+        self._join_id, self._join_answer = cmd.request_id, None
+        self.saved_grids.reset(a, b)            # asked again: either may have been saved again since
+        self.saved_grids.old_mapper = False
+        if self.mark_button.isChecked():
+            self.mark_button.setChecked(False)
+        self.canvas.set_preview(JoinPreview(a, b, request_id=cmd.request_id))
+        self._refresh_mapper()
+
+    def _close_preview(self) -> None:
+        self.canvas.set_preview(None)
+        self._refresh_mapper()
+
+    def _join_only_clicked(self) -> None:
+        self._join_clicked(load=False)
+
+    def _join_and_load_clicked(self) -> None:
+        self._join_clicked(load=True)
+
+    def _join_clicked(self, load: bool) -> None:
+        a, b, name = self._join_picks()
+        if not (self.join_load_button if load else self.join_button).isEnabled():
+            return
+        cmd = self.control.join_maps(a, b, name, load=load)
+        self._join_id, self._join_answer = cmd.request_id, None
+        if load and self.canvas.preview is not None:
+            self.canvas.set_preview(None)       # the joined map comes up as the live one
+        self._refresh_mapper()
 
     def tick(self) -> None:
         """Called by the window a few times a second: marks a pose that stopped arriving, and repaints a stalled

@@ -13,6 +13,7 @@ ROBOT_TOPICS = ("state", "info", "event", "control/state", "control/request", "c
 # A robot's own pose and map (docs/interfaces.md section 9); the Map tab shows once any of them arrives.
 MAP_TOPICS = ("pose", "map/tiles", "map/stations", "map/keyframe", "map/objects")
 FETCH_TIMEOUT_S = 4.0
+SAVED_FETCH_TIMEOUT_S = 10.0      # a saved map is read from the robot's card first (rover-bot#164)
 # What the robot's mapper says about itself (docs/interfaces.md section 10); a robot without one never publishes it.
 MAP_STATUS_TOPIC = "map/status"
 SESSION_TOPICS = ("state", "note")
@@ -34,6 +35,7 @@ class BusBridge(QObject):
     map_objects = pyqtSignal(object)
     map_status = pyqtSignal(object)
     map_trail = pyqtSignal(object)           # the robot's own path history (MapTrail), pushed or answered
+    saved_map_tiles = pyqtSignal(object)     # a saved map's grid asked for by name (MapTiles of an answer, never the live map's)
     director_state = pyqtSignal(object)
     director_answer = pyqtSignal(object)     # a director's answer to a question, any asker's (the Map tab lists them)
     map_candidates = pyqtSignal(object)      # the frontiers the mapper offers before a choice (the Map tab draws them)
@@ -50,6 +52,7 @@ class BusBridge(QObject):
         self._bus, self._robot_id = bus, robot_id
         self._fetching = False
         self._fetching_trail = False
+        self._fetching_saved: set[str] = set()
         signals = {"state": self.state, "info": self.info, "event": self.event, "control/state": self.control,
                    "control/request": self.request, "cmd/stop": self.stop}
         for topic in ROBOT_TOPICS:
@@ -157,6 +160,28 @@ class BusBridge(QObject):
                 self._fetching_trail = False
 
         threading.Thread(target=run, name="trail-fetch", daemon=True).start()
+        return True
+
+    def fetch_saved_map(self, name: str) -> bool:
+        """Ask the robot for the grid of the saved map called `name` (a query on map/tiles with MapRequest.saved_map, rover-bot#164: the
+        join preview). The replies come back through `saved_map_tiles`, apart from the live map's. On a thread of its own, one at a time a
+        name; False when one is out for it. No answer (a robot without that map) is not an error: the asker asks again or gives up."""
+        if self._closed or not name or name in self._fetching_saved:
+            return False
+        self._fetching_saved.add(name)
+
+        def run() -> None:
+            try:
+                key = busmod.map_tiles_key(self._robot_id)
+                req = pb.MapRequest(saved_map=name, layers=["occupancy"])
+                for msg in self._bus.request_all(key, req, pb.MapTiles, SAVED_FETCH_TIMEOUT_S):
+                    self._forward(self.saved_map_tiles)(key, msg)
+            except Exception:
+                pass
+            finally:
+                self._fetching_saved.discard(name)
+
+        threading.Thread(target=run, name="saved-map-fetch", daemon=True).start()
         return True
 
     def close(self) -> None:

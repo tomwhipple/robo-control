@@ -39,7 +39,8 @@ def _full_status() -> pb.MapStatus:
         home_stage_x_m=0.6, home_stage_y_m=-0.6, home_stage_valid=True,
         sensors=[pb.SensorStatus(kind=pb.SENSOR_GYRO, state=pb.SENSOR_ABSENT, reason="no report in 1.5 s")], no_gyro_run=True,
         join=pb.MapJoinReport(request_id=1_700_000_000_124, map_a="lab", map_b="lab later", result_name="join-lab-lab later",
-                              has_transform=True, t_x_m=0.12, t_y_m=-0.04, t_heading_rad=0.05, matches_used=14, matches_left_out=3))
+                              has_transform=True, t_x_m=0.12, t_y_m=-0.04, t_heading_rad=0.05, matches_used=14, matches_left_out=3,
+                              has_solved_origin=True, b_origin_x_m=0.13, b_origin_y_m=-0.045, b_origin_heading_rad=0.052))
 
 
 def test_keys_types_and_delivery(monkeypatch):
@@ -92,6 +93,10 @@ def test_nothing_that_existed_changed():
     assert kinds["MAP_COMMAND_GO_HOME"].number == 7
     assert kinds["MAP_COMMAND_CONFIRM_POSE"].number == 8
     assert kinds["MAP_COMMAND_JOIN_MAPS"].number == 9
+    # The join preview (rover-bot#164) only added: a saved map's grid by name, and B's origin after the solve.
+    assert pb.MapRequest.DESCRIPTOR.fields_by_name["saved_map"].number == 4
+    assert [f.number for f in pb.MapTiles.DESCRIPTOR.fields][-1] == pb.MapTiles.DESCRIPTOR.fields_by_name["saved_map"].number == 15
+    assert [f.number for f in pb.MapJoinReport.DESCRIPTOR.fields] == list(range(1, 25))   # 21 to 24: B's solved origin
     refusals = pb.DESCRIPTOR.enum_types_by_name["MapRefusal"].values_by_name
     assert (refusals["REFUSAL_CONTROL_NOT_GRANTED"].number, refusals["REFUSAL_BAD_OFF_LIMITS"].number,
             refusals["REFUSAL_NO_SUCH_MAP"].number, refusals["REFUSAL_JOIN_REFUSED"].number) == (12, 13, 14, 15)

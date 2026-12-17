@@ -450,6 +450,11 @@ class FakeMapper:
         self.saved_revision = 0
         self.off_limits: list[tuple[float, float, float, float]] = []
         self.saved: dict[str, tuple[str, list[tuple[float, float, float, float]]]] = {}   # name: (map id, off limits)
+        # A saved map's grid, as a query naming it gets it (MapRequest.saved_map, rover-bot#164): its occupancy when it was saved.
+        # `serves_saved_maps` False is a mapper from before that, which answers such a query with the map it is on.
+        self.saved_grids: dict[str, tuple[str, int, list[tuple[int, int, str, np.ndarray]]]] = {}   # name: (map id, revision, tiles)
+        self.serves_saved_maps = True
+        self.saved_map_requests: list[str] = []
         self._off_tiles: set[tuple[int, int]] = set()     # tiles whose off_limits layer has been published non-empty
         self.map_revision = 0                              # the newest MapTiles revision published
         self.vt = 0.0                      # the room's clock: runs only while a run is on
@@ -578,6 +583,11 @@ class FakeMapper:
                 self.map_name, self.saved_revision = cmd.name.strip(), self.saved_revision + 1
                 self.saved.pop(self.map_name, None)
                 self.saved[self.map_name] = (self.map_id, list(self.off_limits))
+                with self._mirror_lock:
+                    m = self._mirror
+                    grid = [(tx, ty, layer, cells.copy()) for (layer, tx, ty), cells in m.tiles.items()
+                            if layer == "occupancy" and m.map_id == self.map_id]
+                self.saved_grids[self.map_name] = (self.map_id, self.saved_revision, grid)
                 self._answer(cmd, True, text=f"saved {self.map_id} as {self.map_name!r}, revision {self.saved_revision}")
         elif cmd.kind == pb.MAP_COMMAND_SET_OFF_LIMITS:
             rects = mapcontrol.rects_of(cmd.off_limits)
@@ -674,6 +684,10 @@ class FakeMapper:
         r.t_sd_m, r.t_sd_heading_rad = 0.04, math.radians(1.5)
         r.matches_used, r.matches_left_out, r.home_used = plan["used"], plan["left_out"], plan["home"]
         r.stations_a, r.stations_b, r.seconds = 12, 9, round(self.join_s, 2)
+        # where the joined graph's solve put B's origin: near the claim's (the plan's "solved", else a few mm from it)
+        sx, sy, sh = plan.get("solved", (plan["x"] + 0.008, plan["y"] - 0.005, plan["heading"] + math.radians(0.2)))
+        if not plan.get("refuse"):
+            r.has_solved_origin, r.b_origin_x_m, r.b_origin_y_m, r.b_origin_heading_rad = True, sx, sy, sh
         if plan.get("refuse"):
             r.joined = False
             r.stations_a = r.stations_b = 0
@@ -687,6 +701,8 @@ class FakeMapper:
             map_id = f"join-{self._maps}"
             self.saved.pop(r.result_name, None)
             self.saved[r.result_name] = (map_id, [])
+            a_grid = self.saved_grids.get(r.map_a)            # (a fake's join: A's grid; the rover's has both, in A's frame)
+            self.saved_grids[r.result_name] = (map_id, 1, list(a_grid[2]) if a_grid else [])
             if cmd.load_joined:
                 name = r.result_name
 
@@ -1129,8 +1145,22 @@ class FakeMapper:
                 self._mirror.apply(m)
             self.bus.publish(robo_bus.map_tiles_key(self.robot), m)
 
-    def _whole_map(self, _req: pb.MapRequest) -> list[pb.MapTiles]:
-        """The answer to a query on map/tiles: the map as published so far, as full messages (a console that joins mid-run)."""
+    def _whole_map(self, req: pb.MapRequest) -> list[pb.MapTiles]:
+        """The answer to a query on map/tiles: the map as published so far, as full messages (a console that joins mid-run); for one
+        naming a saved map (rover-bot#164), that map's grid, every message carrying the name (none for a name not saved, as the rover)."""
+        if req.saved_map and self.serves_saved_maps:
+            self.saved_map_requests.append(req.saved_map)
+            got = self.saved_grids.get(req.saved_map)
+            if got is None:
+                return []
+            map_id, rev, tiles = got
+            spec = slam.layer_spec("occupancy")
+            out = slam.tile_messages(map_id, rev, 0, [(tx, ty, layer, cells.copy()) for tx, ty, layer, cells in tiles], [spec],
+                                     full=True) or [pb.MapTiles(map_id=map_id, revision=rev, full=True, cell_m=slam.CELL_M,
+                                                                tile_cells=slam.TILE_CELLS, layers=[spec])]
+            for m in out:
+                m.saved_map = req.saved_map
+            return out
         with self._mirror_lock:
             mirror = self._mirror
             if mirror.revision == 0 or not mirror.tiles or mirror.map_id != self.map_id:

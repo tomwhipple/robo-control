@@ -699,6 +699,15 @@ layers' tiles as they were (`MapMirror`, the console's `MapModel`) (`Bus.serve`
 returns a list to send several; `Bus.request_all` collects them). The same query on `map/stations` and `map/objects` is
 answered with the snapshot in its parts.
 
+*A saved map's grid* (rover-bot#164, additive). A query on `map/tiles` whose `MapRequest.saved_map` (4) names a saved map (as
+`MapStatus.saved_maps` lists it) is answered with that map's grid as it was saved, not the live map's: `full` `MapTiles` in parts as
+above, the saved map's `map_id` and revision, the occupancy layer only, and every message carries the name in `MapTiles.saved_map`
+(15), which no other message sets. `map_id` in the request is not looked at. A name that is not saved, or a map that cannot be read, gets
+no answer. A saved map with no grid gets one message without tiles. A mapper from before this ignores the field and answers with the
+live map, whose messages have no `saved_map`: an asker drops those and knows the mapper does not serve saved grids. The console's join
+preview asks for A's and B's grids this way (`BusBridge.fetch_saved_map`, `robo/console/join_preview.py`); the rover reads them from its
+map store on a thread of their own (`rs-savedmap`), so the live map's answers do not wait behind the card.
+
 **`MapStations`** (`robot/<id>/map/stations`): the station graph, whole every time: `Station{id, pose, stamp_ns,
 keyframe_ids}` and `StationEdge{from_id, to_id, kind, relative, sigma_m}` (`kind` "odometry" for consecutive stations,
 "match" for the same place seen again). It is sent when a station is added or a correction moves poses, and every 30 s,
@@ -889,7 +898,10 @@ and its sd), `matches_used` and `matches_left_out` (the accepted matches inside 
 `seconds` it took. Refused at once while a run is on or another join is computed (`BUSY`), without a map store, for a name that
 is not usable or that no saved map has (`NO_SUCH_MAP`); refused when done on evidence that is too thin or disagrees
 (`REFUSAL_JOIN_REFUSED`, 15), with the numbers in `reply_text`. `python -m robo.maprun join A B [--name N] [--dry-run | --load]`
-sends it and prints the verdict.
+sends it and prints the verdict. The transform is the claim that placed B; the joined graph is then solved once, which moves B a
+little: `has_solved_origin` (21) and `b_origin_x_m`, `b_origin_y_m`, `b_origin_heading_rad` (22 to 24) say where B's origin is in A's
+frame after that solve (also with `dry_run`; not set for a refusal before the solve, nor by a mapper from before them). The Map tab's
+Join control previews a join with them ([console.md](console.md)).
 
 The mapper's judgment of its sensors (robo-control#205; additive): `sensors` (field 38), one `SensorStatus` per sensor the mapper judges
 (`kind` gyro, time-of-flight or camera; `state` not configured, present, absent or failed; `reason`, short words), in every status, idle

@@ -130,6 +130,17 @@ nothing to the robot.
   (`MAP_COMMAND_SET_OFF_LIMITS`) and draws what the robot says it holds (`MapStatus.off_limits`, hatched), a list
   sent and not yet answered dashed in its place; a refusal says why under the buttons. The cells are also the map's
   `off_limits` layer, a layer box like the others.
+  **Join maps** (side panel, rover-bot#164): pick map *A* and map *B* from the robot's saved maps and, if wanted, the joined map's name
+  (empty: `join-<A>-<B>`, shown greyed in the field). *Preview* sends the join as a dry run (`MAP_COMMAND_JOIN_MAPS`, `dry_run`) and
+  turns the picture into the preview: A's grid in grey in its own frame and B's in orange, moved into A's frame by the verdict's
+  transform, A's origin a cross, B's origin a ring with a tick along its +x (dashed: where the joined graph's solve put it). A line at the
+  top says "computing" while the robot works (`MapStatus.join.running`; seconds, up to a minute on the rover's Pi), then the verdict, the
+  matches used and left out and whether the home marker was used, or REFUSED with the robot's words; the panel lists the whole report.
+  The grids are asked for by name (a `MapRequest.saved_map` query, [interfaces.md](interfaces.md) section 9); a mapper too old to send
+  them gets the verdict and words saying why there is no picture. While the preview is open a drag pans, the wheel zooms, nothing
+  is picked or marked; *Close preview* brings the live map back. *Join* saves the joined map (A and B stay), *Join and load* also goes
+  on with it (the mapper restarts, and the preview closes). All three are off, saying why, while a run or another join is on, with
+  fewer than two saved maps, for A = B, and (Join) for a name that is taken.
   **The same without a window:** `make map-run CMD="explore --wait --time-limit 300" HOST=rover.local` (or
   `python -m robo.maprun --connect rover.local explore --wait`) sends the same `MapCommand`s through the same
   `MapControl` (`robo/maprun.py`; `CMD` is `explore [--box X0 Y0 X1 Y1] [--time-limit S] [--speed MPS] [--director onboard|external] [--wait]`
