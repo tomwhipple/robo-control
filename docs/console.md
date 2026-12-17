@@ -138,7 +138,8 @@ nothing to the robot.
   matches used and left out and whether the home marker was used, or REFUSED with the robot's words; the panel lists the whole report.
   The grids are asked for by name (a `MapRequest.saved_map` query, [interfaces.md](interfaces.md) section 9); a mapper too old to send
   them gets the verdict and words saying why there is no picture. While the preview is open a drag pans, the wheel zooms, nothing
-  is picked or marked; *Close preview* brings the live map back. *Join* saves the joined map (A and B stay), *Join and load* also goes
+  is picked or marked, and the live view's zoom, Follow and fit are left alone; *Close preview* brings the live map back as it was
+(Follow switched meanwhile is taken up then). A grid that does not come is fetched again up to 4 times, counting only fetches begun. *Join* saves the joined map (A and B stay), *Join and load* also goes
   on with it (the mapper restarts, and the preview closes). All three are off, saying why, while a run or another join is on, with
   fewer than two saved maps, for A = B, and (Join) for a name that is taken.
   **The same without a window:** `make map-run CMD="explore --wait --time-limit 300" HOST=rover.local` (or

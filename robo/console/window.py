@@ -224,6 +224,7 @@ class ConsoleWindow(QMainWindow):
         self.map_tab.trail_requested.connect(self.bridge.fetch_trail)
         self.map_tab.saved_map_requested.connect(self.bridge.fetch_saved_map)     # the join preview's grids (rover-bot#164)
         self.bridge.saved_map_tiles.connect(self.map_tab.show_saved_tiles)
+        self.bridge.saved_map_fetching.connect(self.map_tab.saved_map_fetching)
         self.bridge.map_status.connect(self.map_tab.show_status)
         self.bridge.map_status.connect(self._tof_follows_mapper)
         # What the robot believes it sees, over its video wherever it is shown; one switch, remembered

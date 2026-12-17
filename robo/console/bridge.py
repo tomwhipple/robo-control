@@ -13,7 +13,7 @@ ROBOT_TOPICS = ("state", "info", "event", "control/state", "control/request", "c
 # A robot's own pose and map (docs/interfaces.md section 9); the Map tab shows once any of them arrives.
 MAP_TOPICS = ("pose", "map/tiles", "map/stations", "map/keyframe", "map/objects")
 FETCH_TIMEOUT_S = 4.0
-SAVED_FETCH_TIMEOUT_S = 10.0      # a saved map is read from the robot's card first (rover-bot#164)
+SAVED_FETCH_TIMEOUT_S = 20.0      # a saved map is read from the robot's card first, one at a time (B's waits behind A's) (rover-bot#164)
 # What the robot's mapper says about itself (docs/interfaces.md section 10); a robot without one never publishes it.
 MAP_STATUS_TOPIC = "map/status"
 SESSION_TOPICS = ("state", "note")
@@ -36,6 +36,7 @@ class BusBridge(QObject):
     map_status = pyqtSignal(object)
     map_trail = pyqtSignal(object)           # the robot's own path history (MapTrail), pushed or answered
     saved_map_tiles = pyqtSignal(object)     # a saved map's grid asked for by name (MapTiles of an answer, never the live map's)
+    saved_map_fetching = pyqtSignal(str, bool)   # (name, True) a fetch of it began, (name, False) it is over (after its answers)
     director_state = pyqtSignal(object)
     director_answer = pyqtSignal(object)     # a director's answer to a question, any asker's (the Map tab lists them)
     map_candidates = pyqtSignal(object)      # the frontiers the mapper offers before a choice (the Map tab draws them)
@@ -169,6 +170,7 @@ class BusBridge(QObject):
         if self._closed or not name or name in self._fetching_saved:
             return False
         self._fetching_saved.add(name)
+        self.saved_map_fetching.emit(name, True)
 
         def run() -> None:
             try:
@@ -180,6 +182,11 @@ class BusBridge(QObject):
                 pass
             finally:
                 self._fetching_saved.discard(name)
+                if not self._closed:
+                    try:
+                        self.saved_map_fetching.emit(name, False)   # (queued after the answers: the tab takes them first)
+                    except RuntimeError:  # the window is gone
+                        self._closed = True
 
         threading.Thread(target=run, name="saved-map-fetch", daemon=True).start()
         return True

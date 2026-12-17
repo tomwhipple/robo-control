@@ -7,6 +7,7 @@ import os
 
 import numpy as np
 import pytest
+from PyQt6.QtCore import QPoint, Qt
 
 import robo_v1_pb2 as pb
 from robo import mapcontrol, slam
@@ -79,14 +80,17 @@ def test_a_saved_maps_grid_is_held_by_name_and_an_old_mappers_answer_is_dropped(
     assert g.old_mapper and g.grid("hall") is None
 
 
-def test_a_grid_is_asked_for_again_a_few_times_then_given_up_on():
+def test_a_grid_is_fetched_again_a_few_times_then_given_up_on():
     clock = Clock()
     g = SavedGrids(clock)
-    assert g.to_ask("lab") and not g.to_ask("lab")                     # asked: not again at once
-    for _ in range(ASK_MAX - 1):
+    for _ in range(ASK_MAX):
+        assert g.to_ask("lab") and not g.to_ask("lab")                 # requested: not again at once
+        g.started("lab")
+        clock.t += 30.0                                                # a fetch out longer than any pause is never asked again
+        assert not g.to_ask("lab") and not g.given_up("lab")
+        g.ended("lab")
+        assert not g.to_ask("lab")                                     # the pause counts from its end
         clock.t += ASK_AGAIN_S
-        assert g.to_ask("lab")
-    clock.t += ASK_AGAIN_S
     assert not g.to_ask("lab") and g.given_up("lab")
     g.reset("lab")
     assert g.to_ask("lab") and not g.given_up("lab")
@@ -94,6 +98,27 @@ def test_a_grid_is_asked_for_again_a_few_times_then_given_up_on():
         g.apply(m)
     clock.t += ASK_AGAIN_S
     assert not g.to_ask("lab")                                         # held whole: never asked again
+
+
+def test_a_request_the_bridge_did_not_start_is_not_counted():
+    clock = Clock()
+    g = SavedGrids(clock)
+    for _ in range(3 * ASK_MAX):                                       # (a fetch of it out already, or the bus closed)
+        assert g.to_ask("lab")
+        clock.t += ASK_AGAIN_S
+    assert not g.given_up("lab") and g.asked.get("lab") is None
+
+
+def test_the_tab_counts_only_fetches_the_bridge_started(tab):
+    asked: list[str] = []
+    tab.saved_map_requested.connect(asked.append)
+    tab.preview_button.click()
+    assert asked == ["lab", "hall"]
+    tab.saved_map_fetching("lab", True)                                # the bridge began A's only (B's: one was out already)
+    assert tab.saved_grids.asked["lab"][1] == 1 and "hall" not in tab.saved_grids.asked
+    assert not tab.saved_grids.to_ask("lab")                           # out: never requested again meanwhile
+    tab.saved_map_fetching("lab", False)
+    assert tab.saved_grids.fetching == set() and not tab.saved_grids.given_up("lab")
 
 
 def test_the_picture_has_the_highest_y_on_top_and_the_walls_opaque():
@@ -224,6 +249,58 @@ def test_preview_sends_a_dry_run_asks_for_both_grids_and_draws_b_moved_by_the_ve
     assert tab.preview_button.isEnabled()
     tab.close_preview_button.click()
     assert tab.canvas.preview is None and not tab.close_preview_button.isVisible() and tab.mark_button.isEnabled()
+
+
+@pytest.mark.parametrize("follow", [True, False], ids=["follow", "fit"])
+def test_closing_the_preview_gives_the_live_view_back_as_it_was(qtbot, tab, follow):
+    tab.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D(x_m=0.4, y_m=-0.3), state=pb.POSE_TRACKING))
+    tab.follow_box.setChecked(follow)
+    c = tab.canvas
+    if not follow:
+        c.scale, c.centre, c.auto_fit = 77.0, (2.5, -1.25), False      # a view the operator chose
+    before = (c.scale, c.centre, c.auto_fit, c.follow)
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.preview_button.click()
+    for m in answer("lab", A_BLOCK) + answer("hall", B_BLOCK, map_id="m2"):
+        tab.show_saved_tiles(m)
+    tab.show_status(idle(reply_to=sent[-1].request_id, reply_kind=pb.MAP_COMMAND_JOIN_MAPS, reply_accepted=True,
+                         join=report(sent[-1].request_id)))           # the verdict: B placed, the view framed to both
+    qtbot.mousePress(c, Qt.MouseButton.LeftButton, pos=QPoint(300, 300))
+    qtbot.mouseMove(c, QPoint(340, 320))
+    qtbot.mouseMove(c, QPoint(400, 360))
+    qtbot.mouseRelease(c, Qt.MouseButton.LeftButton, pos=QPoint(400, 360))
+    c.wheelEvent(WheelUp(c.rect().center().toPointF()))                # a pan and a zoom in the preview
+    assert (c.scale, c.centre) != before[:2] and not c._preview_fit
+    assert tab.follow_box.isChecked() == follow                        # the live view's Follow is not touched
+    tab.close_preview_button.click()
+    assert (c.scale, c.auto_fit, c.follow) == (before[0], before[2], before[3])
+    assert c.centre == pytest.approx((0.4, -0.3) if follow else before[1])
+    assert tab.follow_box.isChecked() == follow
+    tab.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D(x_m=1.0, y_m=0.5), state=pb.POSE_TRACKING))
+    assert c.centre == pytest.approx((1.0, 0.5) if follow else before[1])   # following again (or the view kept)
+
+
+def test_follow_switched_during_a_preview_is_taken_up_when_it_closes(tab):
+    tab.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D(x_m=0.4, y_m=-0.3), state=pb.POSE_TRACKING))
+    tab.preview_button.click()
+    tab.follow_box.setChecked(True)
+    assert not tab.canvas.follow                                       # the preview is not followed
+    tab.close_preview_button.click()
+    assert tab.canvas.follow and tab.canvas.centre == pytest.approx((0.4, -0.3))
+
+
+class WheelUp:
+    """Enough of a QWheelEvent for MapCanvas.wheelEvent: one notch up at `at`."""
+
+    def __init__(self, at) -> None:
+        self._at = at
+
+    def angleDelta(self) -> QPoint:
+        return QPoint(0, 120)
+
+    def position(self):
+        return self._at
 
 
 def test_a_refused_preview_says_the_robots_words(tab):

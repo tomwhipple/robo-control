@@ -17,8 +17,8 @@ import robo_v1_pb2 as pb
 from robo import slam
 from robo.mapcontrol import b_to_a
 
-ASK_AGAIN_S = 6.0           # a saved map's grid asked for and not complete this long is asked for again ...
-ASK_MAX = 4                 # ... this many times at most for one preview
+ASK_AGAIN_S = 4.0           # a fetch of a saved map's grid that ended without it whole is tried again this long after ...
+ASK_MAX = 4                 # ... this many fetches at most for one preview (a fetch counts once the bridge has started it)
 A_RGB = (203, 213, 225)     # A's walls: the live map's light grey
 B_RGB = (251, 146, 60)      # B's walls: orange, so where they fall on A's is plain to see
 OCC_FULL = 3.0              # log-odds at which a cell is drawn as sure (the live map's rule, mapmodel.OCC_FULL)
@@ -33,34 +33,52 @@ class SavedGrids:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self.clock = clock
         self.mirrors: dict[str, slam.MapMirror] = {}
-        self.asked: dict[str, tuple[float, int]] = {}      # name -> (when it was last asked for, how many times)
+        self.asked: dict[str, tuple[float, int]] = {}      # name -> (when its last fetch started or ended, how many were started)
+        self.requested: dict[str, float] = {}              # name -> when a fetch was last requested (started or not)
+        self.fetching: set[str] = set()                    # names whose fetch is out now
         self.old_mapper = False
 
     def reset(self, *names: str) -> None:
-        """Forget these names' grids and askings (a new preview asks again: the map may have been saved since)."""
+        """Forget these names' grids and askings (a new preview asks again: the map may have been saved since). A fetch still out stays
+        counted as out: its answer is taken when it comes."""
         for n in names:
             self.mirrors.pop(n, None)
             self.asked.pop(n, None)
+            self.requested.pop(n, None)
 
     def grid(self, name: str) -> slam.MapMirror | None:
         m = self.mirrors.get(name)
         return m if m is not None and m.complete else None
 
     def to_ask(self, name: str) -> bool:
-        """Whether the grid of `name` should be asked for now: not held whole, not asked lately, not asked too often. Counts the asking."""
-        if not name or self.grid(name) is not None:
+        """Whether a fetch of the grid of `name` should be requested now: not held whole, no fetch out, none requested, started or ended in
+        the last ASK_AGAIN_S, fewer than ASK_MAX started. A request is not counted: `started` counts the fetch the bridge began."""
+        if not name or self.grid(name) is not None or name in self.fetching:
             return False
         when, times = self.asked.get(name, (None, 0))
         now = self.clock()
-        if times >= ASK_MAX or (when is not None and now - when < ASK_AGAIN_S):
+        recent = [t for t in (when, self.requested.get(name)) if t is not None]
+        if times >= ASK_MAX or (recent and now - max(recent) < ASK_AGAIN_S):
             return False
-        self.asked[name] = (now, times + 1)
+        self.requested[name] = now
         return True
 
+    def started(self, name: str) -> None:
+        """The bridge began a fetch of `name` (one counted asking)."""
+        _, times = self.asked.get(name, (None, 0))
+        self.asked[name] = (self.clock(), times + 1)
+        self.fetching.add(name)
+
+    def ended(self, name: str) -> None:
+        """That fetch is over (its answers, if any, came before): the next may start ASK_AGAIN_S after."""
+        self.fetching.discard(name)
+        if name in self.asked:
+            self.asked[name] = (self.clock(), self.asked[name][1])
+
     def given_up(self, name: str) -> bool:
-        """Asked for as often as it will be, and still not whole."""
-        when, times = self.asked.get(name, (None, 0))
-        return (self.grid(name) is None and times >= ASK_MAX and when is not None and self.clock() - when >= ASK_AGAIN_S)
+        """Fetched as often as it will be, none out, and still not whole."""
+        _, times = self.asked.get(name, (None, 0))
+        return self.grid(name) is None and times >= ASK_MAX and name not in self.fetching
 
     def apply(self, msg: pb.MapTiles) -> str | None:
         """Takes one message of an answer; returns the saved map's name once its grid is whole (with this message), else None."""

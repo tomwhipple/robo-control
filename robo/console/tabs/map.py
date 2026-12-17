@@ -507,6 +507,7 @@ class MapCanvas(QWidget):
         self.preview: JoinPreview | None = None
         self._preview_images: dict[str, QImage] = {}   # "a"/"b" -> its picture (made again by preview_changed)
         self._preview_fit = True                       # the preview is framed to A and B as they come, until the operator moves it
+        self._live_view: tuple[float, tuple[float, float], bool, bool] | None = None   # (scale, centre, auto_fit, follow) to go back to
         self.setMinimumSize(360, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys keep driving the robot
@@ -529,7 +530,7 @@ class MapCanvas(QWidget):
             orientation = DEFAULT_ORIENTATION
         if orientation != self.orientation:
             self.orientation = orientation
-            if self.auto_fit and not self.follow:
+            if (self.preview is None and self.auto_fit and not self.follow) or (self.preview is not None and self._preview_fit):
                 self.fit()
             self.update()
 
@@ -570,7 +571,7 @@ class MapCanvas(QWidget):
     def zoom_at(self, factor: float, at: QPointF) -> None:
         before = self.to_map(at)
         self.scale = min(MAX_SCALE, max(MIN_SCALE, self.scale * factor))
-        if self.follow:
+        if self.follow and self.preview is None:
             self.follow_pose()
         else:
             after = self.to_map(at)
@@ -580,7 +581,7 @@ class MapCanvas(QWidget):
     def resizeEvent(self, ev) -> None:
         super().resizeEvent(ev)
         self.inset.place()
-        if (self.auto_fit and not self.follow) or (self.preview is not None and self._preview_fit):
+        if (self.preview is None and self.auto_fit and not self.follow) or (self.preview is not None and self._preview_fit):
             self.fit()
 
     def wheelEvent(self, ev) -> None:
@@ -740,8 +741,10 @@ class MapCanvas(QWidget):
         self.update()
 
     def _user_moved(self, pan: bool = False) -> None:
-        self.auto_fit = False
         self._preview_fit = False
+        if self.preview is not None:
+            return                       # the preview's own view: the live map's (fit, follow) comes back as it was on Close
+        self.auto_fit = False
         if pan and self.follow:
             self.follow = False
         self.view_moved_by_user.emit()
@@ -817,12 +820,42 @@ class MapCanvas(QWidget):
 
     def set_preview(self, preview: JoinPreview | None) -> None:
         """Open a join's preview (the picture is then A and B, framed to them), or close it (None: the live map again, framed as before)."""
+        if preview is not None and self.preview is None:
+            self._live_view = (self.scale, self.centre, self.auto_fit, self.follow)
         self.preview = preview
         self._preview_images.clear()
         self._preview_fit = True
-        if preview is None and (self.auto_fit and not self.follow):
-            self.fit()
+        if preview is None and self._live_view is not None:
+            self.scale, self.centre, self.auto_fit, self.follow = self._live_view
+            self._live_view = None
+            if self.follow:
+                self.follow_pose()
+            elif self.auto_fit:
+                self.fit()
         self.preview_changed()
+
+    def keep_live_follow(self, on: bool) -> None:
+        """Follow was switched while a preview is open: the live view takes it when the preview closes."""
+        if self._live_view is not None:
+            scale, centre, auto_fit, _ = self._live_view
+            self._live_view = (scale, centre, auto_fit and not on, on)
+
+    def live_follow(self) -> bool:
+        """Whether the live map's view follows the robot (while a preview is open: once it closes)."""
+        return self._live_view[3] if self._live_view is not None else self.follow
+
+    def set_live_auto_fit(self, on: bool) -> None:
+        """The live view frames the whole map as it grows (a new map): now, or once the preview closes."""
+        if self._live_view is not None:
+            scale, centre, _, follow = self._live_view
+            self._live_view = (scale, centre, on, follow)
+        else:
+            self.auto_fit = on
+
+    def refit_live(self) -> None:
+        """The live map grew: framed again while the view is the fit's (not while a preview is shown)."""
+        if self.preview is None and self.auto_fit and not self.follow:
+            self.fit()
 
     def preview_changed(self) -> None:
         """The preview's pictures or report changed: the cached images are made again, the picture refit until the operator moved it."""
@@ -2240,8 +2273,7 @@ class MapTab(QWidget):
             dirty = self.model.tile_keys()
         if dirty:
             self.canvas.atlas.paint(self.model, dirty, self.canvas.layers)
-        if self.canvas.auto_fit and not self.canvas.follow:
-            self.canvas.fit()
+        self.canvas.refit_live()
         self.canvas.update()
         self._refresh_layers()
         self._header()
@@ -2256,8 +2288,7 @@ class MapTab(QWidget):
         if self.model.map_id != before:
             self._new_map()
         if changed:
-            if self.canvas.auto_fit and not self.canvas.follow:
-                self.canvas.fit()
+            self.canvas.refit_live()
             self.canvas.update()
             self._header()
         self._available()
@@ -3115,6 +3146,15 @@ class MapTab(QWidget):
         if changed:
             self.canvas.preview_changed()
 
+    def saved_map_fetching(self, name: str, on: bool) -> None:
+        """The bridge began (on) or ended a fetch of a saved map's grid: only a fetch begun counts as an asking."""
+        if on:
+            self.saved_grids.started(name)
+        else:
+            self.saved_grids.ended(name)
+            if self.canvas.preview is not None:
+                self._refresh_preview(self.canvas.preview)
+
     def show_saved_tiles(self, msg: pb.MapTiles) -> None:
         """A part of a saved map's grid, asked for by name for the preview (the bridge's answer to saved_map_requested)."""
         name = self.saved_grids.apply(msg)
@@ -3222,7 +3262,7 @@ class MapTab(QWidget):
         self.peek.hide()
         self._set_frames([], None)
         self.selected_text.setText("click an object or a station")
-        self.canvas.auto_fit = not self.canvas.follow
+        self.canvas.set_live_auto_fit(not self.canvas.live_follow())
         self._objects_rx = None
         self._refresh_layers()
         if self.model.lab is not None:          # the lab pose does not belong to the new map's frame: not aligned now
@@ -3285,6 +3325,9 @@ class MapTab(QWidget):
         self.info_text.setText("   ·   ".join(bits))
 
     def _set_follow(self, on: bool) -> None:
+        if self.canvas.preview is not None:          # (the live view's: taken up when the preview closes)
+            self.canvas.keep_live_follow(on)
+            return
         self.canvas.follow = on
         if on:
             self.canvas.auto_fit = False
@@ -3301,6 +3344,10 @@ class MapTab(QWidget):
             self.follow_box.setChecked(False)
 
     def _fit(self) -> None:
+        if self.canvas.preview is not None:          # Fit map frames the preview; the live view is left as it was
+            self.canvas._preview_fit = True
+            self.canvas.fit()
+            return
         self.follow_box.setChecked(False)
         self.canvas.auto_fit = True
         self.canvas.fit()
