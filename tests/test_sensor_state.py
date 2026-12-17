@@ -147,3 +147,50 @@ def test_a_present_word_without_data_draws_nothing(qtbot):
     t, _ = _tab(qtbot)
     t.show_status(status(TOF_PRESENT))
     assert t.canvas.tof_fan is None and not t.tof_box.isVisible()          # #204's rule still holds
+
+
+# ---- the State tab and the camera overlay (robo-control#205 Next 2) ----------------------------------------------------
+def _follow(state: tof.TofState, msg: pb.MapStatus) -> None:
+    """What the window does with each MapStatus (ConsoleWindow._tof_follows_mapper), without a window."""
+    from robo.console.window import ConsoleWindow
+    ConsoleWindow._tof_follows_mapper(type("W", (), {"tof_state": state})(), msg)
+
+
+def test_the_state_tab_and_the_video_follow_the_mappers_word_on_the_range_sensor(qtbot):
+    from robo.console.tabs.state import StateTab
+    from tests.test_tof import GEOM, Clock, _view
+    clock = Clock()
+    state = tof.TofState(GEOM, True, clock)
+    tab = StateTab(description(**GEOM))
+    qtbot.addWidget(tab)
+    tab.show()
+    tab.perception.set_tof_state(state)
+    state.add_events(events(*[frame(k * 100_000_000, zones={(3, 3): 560}) for k in range(5)]))
+    plain = _view(qtbot, tof.TofState(GEOM, True, clock)).grab().toImage()
+
+    def look() -> tuple[bool, bool, bool]:
+        tab.show_tof(state.store.status(), state.present())
+        return tab.tof_row.isVisible(), tab.perception.tof_box.isVisible(), _view(qtbot, state).grab().toImage() != plain
+
+    assert look() == (True, True, True)                         # no word from a mapper: the data's rule alone
+    _follow(state, pb.MapStatus(map_id="m"))
+    assert look() == (True, True, True)
+    _follow(state, status(TOF_PRESENT))
+    assert look() == (True, True, True)
+    for st in (pb.SENSOR_FAILED, pb.SENSOR_ABSENT, pb.SENSOR_NOT_CONFIGURED):
+        _follow(state, status(pb.SensorStatus(kind=pb.SENSOR_TOF, state=st)))
+        assert look() == (False, False, False), st              # the line, the switch and the drawing all go
+        assert state.fan(0.0, 0.0, 0.0, 0.0) is None
+    _follow(state, status(GYRO_ABSENT))                         # a word about the gyro only: the sensor is not judged
+    assert look() == (True, True, True)
+    _follow(state, status(pb.SensorStatus(kind=pb.SENSOR_TOF, state=pb.SENSOR_FAILED)))
+    state.reset()                                               # another robot answers: back to its data
+    assert state.mapper_ok and not state.present()
+    state.add_events(events(frame(9_000_000_000)))
+    assert state.present()
+
+
+def test_the_mappers_word_does_not_conjure_a_sensor_without_data():
+    state = tof.TofState({}, True)
+    _follow(state, status(TOF_PRESENT))
+    assert not state.present()

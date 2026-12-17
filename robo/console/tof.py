@@ -389,6 +389,7 @@ class TofState:
         self.enabled = bool(enabled)
         self.store = TofStore(clock)
         self.camera_model: Callable[[], pb.CameraModel | None] = lambda: None    # the mapper's newest, when there is one
+        self.mapper_ok = True    # the mapper's word on the sensor (sensorstate.usable); True until it says it is not there
         self._on_change: list[Callable[[bool], None]] = []
         self._on_frames: list[Callable[[], None]] = []
 
@@ -415,6 +416,7 @@ class TofState:
         """Forget every frame, for when another robot answers: the sensor is to be heard again before it is shown.
         Whoever listens for frames is told, since what they show changes."""
         self.store = TofStore(self.store.clock)
+        self.mapper_ok = True
         for fn in list(self._on_frames):
             fn()
 
@@ -431,16 +433,26 @@ class TofState:
         return (f"placed from the robot's description{assumed}" if mount.described else
                 f"the robot's description does not place the sensor{assumed}") + f". The camera: {self.lens(4 / 3).source}."
 
+    def set_mapper_ok(self, ok: bool) -> None:
+        """The mapper's word on the sensor (MapStatus.sensors, robo-control#205): False when it says the sensor is not
+        configured, absent or failed. Whoever listens for frames is told when that changes, since what they show does."""
+        ok = bool(ok)
+        if ok == self.mapper_ok:
+            return
+        self.mapper_ok = ok
+        for fn in list(self._on_frames):
+            fn()
+
     def present(self) -> bool:
-        """The robot has the sensor: a frame has been heard from it. Its description's `tof_*` keys say where the sensor
-        would be, not that it is installed."""
-        return self.store.count > 0
+        """The robot has the sensor: a frame has been heard from it, and the mapper does not say it is not there and
+        working. Its description's `tof_*` keys say where the sensor would be, not that it is installed."""
+        return self.store.count > 0 and self.mapper_ok
 
     def applies_to(self, camera_name: str) -> bool:
-        return self.enabled and camera_name == str(self.geometry.get("tof_camera") or DEFAULT_CAMERA)
+        return self.enabled and self.mapper_ok and camera_name == str(self.geometry.get("tof_camera") or DEFAULT_CAMERA)
 
     def fan(self, x_m: float, y_m: float, yaw_rad: float, pan_rad: float) -> Fan | None:
-        f = self.store.fresh() if self.enabled else None
+        f = self.store.fresh() if self.enabled and self.mapper_ok else None
         return map_fan(f, x_m, y_m, yaw_rad, pan_rad, self.mount()) if f is not None else None
 
 

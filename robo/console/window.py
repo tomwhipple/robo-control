@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QLabel, 
 
 import robo_v1_pb2 as pb
 from robo import bus as busmod
-from robo import cli_relay
+from robo import cli_relay, sensorstate
 from robo.console import camera_overlay, camera_why, cameras, theme, tof
 from robo.console.bridge import BusBridge
 from robo.console.gamepad import DEFAULT_LABELS, PadBackend, PadMapping, PadReader, button_labels, open_backend
@@ -223,6 +223,7 @@ class ConsoleWindow(QMainWindow):
         self.bridge.map_trail.connect(self.map_tab.show_trail)
         self.map_tab.trail_requested.connect(self.bridge.fetch_trail)
         self.bridge.map_status.connect(self.map_tab.show_status)
+        self.bridge.map_status.connect(self._tof_follows_mapper)
         # What the robot believes it sees, over its video wherever it is shown; one switch, remembered
         self.rover_view = camera_overlay.OverlayState(bool(self.settings.get("camera_overlay", True)))
         self.rover_view.on_change(lambda on: self.settings.set("camera_overlay", on))
@@ -280,6 +281,11 @@ class ConsoleWindow(QMainWindow):
             self.tabs.insertTab(self.tabs.indexOf(self.history_tab), self.cli_tab, "Command line")
         elif not show and shown:
             self.tabs.removeTab(self.tabs.indexOf(self.cli_tab))
+
+    def _tof_follows_mapper(self, msg: pb.MapStatus) -> None:
+        """The range sensor is shown (State tab line, videos, map) only while the mapper does not say it is not there and
+        working (robo-control#205); a mapper that says nothing leaves it to the data."""
+        self.tof_state.set_mapper_ok(sensorstate.usable(msg, pb.SENSOR_TOF))
 
     def _history_tab(self) -> QWidget:
         try:
