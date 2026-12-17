@@ -236,9 +236,12 @@ def import_revisions(archive: Archive, map_dir: Path, robot: str = "rover", name
     archive already holds (`source.rover_revision_dir`) is not written again, one that does not check out is skipped.
 
     A map the archive lacks is first imported as `import_map` does (its newest revision, the map's metadata and one
-    index line); the older revisions add snapshots only: no index line (they are saves, not runs), no change to the
-    map's metadata, and their time is the rover's save time, so the newest snapshot (`Archive.latest_seq`) stays the
-    newest revision's. One summary per revision: `status` "imported", "exists" or "skipped", with `revision`."""
+    index line). Every other revision adds a snapshot only, marked `revision_only`: no index line (they are saves, not
+    runs), no change to the map's metadata, and never the map's newest snapshot (`Archive.latest_seq`) while it has
+    any other, whatever its time: the catalog, `latest` and compare see the map as they did before, also when a
+    revision is later than the newest snapshot the bus gave (the service missed the run's end). One summary per
+    revision: `status` "imported", "exists" or "skipped" (with `why`; a revision that fails never stops the rest), and
+    `revision`."""
     map_id = map_dir.name
     if not valid_name(map_id):
         return [{"map_id": map_id, "status": "skipped", "why": "not a plain map id"}]
@@ -255,12 +258,15 @@ def import_revisions(archive: Archive, map_dir: Path, robot: str = "rover", name
             continue
         try:
             man, layers = load_revision(rev)
-        except (ImportError_, OSError, ValueError) as e:
-            out.append({"map_id": map_id, "revision": n, "status": "skipped", "why": f"{rev.name}: {e}"})
+            meta, _, _ = imported_meta(map_dir, map_id, man, layers, rev.name, namespace)
+            meta["revision_only"] = True
+            png = render.render_png({**meta, "robot": robot, "map_id": map_id, "seq": archive.next_seq(robot, map_id)},
+                                    layers)
+            seq = archive.write_snapshot(robot, map_id, meta, layers, png)
+        except Exception as e:          # one bad revision never stops the rest
+            why = str(e) if isinstance(e, ImportError_) else f"{type(e).__name__}: {e}"
+            out.append({"map_id": map_id, "revision": n, "status": "skipped", "why": f"{rev.name}: {why}"})
             continue
-        meta, _, _ = imported_meta(map_dir, map_id, man, layers, rev.name, namespace)
-        png = render.render_png({**meta, "robot": robot, "map_id": map_id, "seq": archive.next_seq(robot, map_id)}, layers)
-        seq = archive.write_snapshot(robot, map_id, meta, layers, png)
         have[n] = seq
         out.append({"map_id": map_id, "revision": n, "status": "imported", "snapshot": seq, "stations": len(meta["stations"]),
                     "known_m2": meta["stats"]["known_m2"]})
@@ -303,7 +309,8 @@ def imported_meta(map_dir: Path, map_id: str, man: dict, layers: dict[str, Layer
 def import_dir(archive: Archive, root: Path, robot: str = "rover", force: bool = False,
                all_revisions: bool = False) -> list[dict]:
     """Every map directory directly under `root` (one that holds a `rev-*` directory); `root` itself if it is one.
-    `all_revisions`: every saved revision of each map, one summary per revision (`import_revisions`)."""
+    `all_revisions`: every saved revision of each map, one summary per revision (`import_revisions`, which reports a
+    revision that fails and goes on); `force` does not apply to it."""
     root = Path(root).expanduser()
     dirs = [root] if revisions(root) else sorted(p for p in root.iterdir() if p.is_dir())
     out = []

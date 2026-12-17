@@ -61,7 +61,8 @@ def parser() -> argparse.ArgumentParser:
     im.add_argument("--force", action="store_true", help="import again maps already imported")
     im.add_argument("--revisions", action="store_true",
                     help="every saved revision (rev-N) of each map, a snapshot each, not only the newest; revisions "
-                         "already there are left alone (what the director's staging reads)")
+                         "already there are left alone, and the map's newest snapshot stays what it was (what the "
+                         "director's staging reads; not with --force)")
 
     rp = sub.add_parser("replay", help="feed recorded lab sessions (bus.mcap) through the archiver, in the order given")
     rp.add_argument("sessions", nargs="+", type=Path)
@@ -164,6 +165,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "import":
         if not args.dir.is_dir():
             sys.exit(f"{args.dir}: not a directory")
+        if args.force and args.revisions:
+            sys.exit("--force and --revisions do not go together: a revision already in the archive is never written "
+                     "again (import --force imports a map's newest revision again)")
         res = importer.import_dir(arch, args.dir, args.robot, args.force, all_revisions=args.revisions)
         n = {k: sum(1 for r in res if r["status"] == k) for k in ("imported", "exists", "skipped")}
         for r in res:

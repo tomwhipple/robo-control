@@ -167,7 +167,7 @@ def test_orphans_of_a_crash_are_cleaned_and_a_snapshot_exists_only_with_its_json
         os.utime(d / p, (old, old))
     assert arch.seqs("rover", "m1") == [1]
     arch.clean_orphans()
-    assert sorted(p.name for p in d.iterdir()) == ["snap-0001.json", "snap-0001.npz"]
+    assert sorted(p.name for p in d.iterdir()) == [".snap.lock", "snap-0001.json", "snap-0001.npz"]
 
 
 def test_joining_late_waits_for_a_full_map_and_says_what_it_missed(arch):
@@ -712,6 +712,86 @@ def test_the_maps_pulled_to_the_lab_server_import_without_touching_them(tmp_path
     out.mkdir(exist_ok=True)
     (out / "map-archive-import.txt").write_text("\n".join(f"{r['map_id']} {r['status']} {r.get('why', '')}" for r in res) + "\n\n" +
                                                 catalog.format_list(catalog.map_summaries(a)))
+
+
+WRITER = """
+import sys, time
+import numpy as np
+from robo.maps.grid import Layer
+from robo.maps.store import Archive
+root, who, n, start = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+a = Archive(root)
+while time.time() < start:
+    pass
+for k in range(n):
+    lay = {"occupancy": Layer(np.full((8, 8), who * 1000 + k, np.int32), 0, 0, {"unknown_raw": 0})}
+    a.write_snapshot("rover", "room-1", {"kind": "interval", "time_ns": k, "who": who, "k": k}, lay, b"png%d-%d" % (who, k))
+"""
+
+
+def test_two_processes_writing_one_map_never_take_the_same_snapshot_number(tmp_path):
+    """The service and an import (`import --revisions`) may write snapshots of one map at once: the number is chosen
+    under a lock on the map's lock file, so each snapshot is whole and its own."""
+    import subprocess
+    import sys
+    n, start = 60, time.time() + 1.5
+    procs = [subprocess.Popen([sys.executable, "-c", WRITER, str(tmp_path), str(who), str(n), str(start)],
+                              env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}) for who in (1, 2)]
+    assert [p.wait(timeout=60) for p in procs] == [0, 0]
+    a = Archive(tmp_path)
+    assert a.seqs("rover", "room-1") == list(range(1, 2 * n + 1))
+    got = set()
+    for seq in a.seqs("rover", "room-1"):
+        meta, layers = a.read_snapshot("rover", "room-1", seq)
+        got.add((meta["who"], meta["k"]))
+        assert (layers["occupancy"].arr == meta["who"] * 1000 + meta["k"]).all(), seq
+        assert a.snap_path("rover", "room-1", seq, "png").read_bytes() == b"png%d-%d" % (meta["who"], meta["k"])
+    assert got == {(w, k) for w in (1, 2) for k in range(n)}
+    assert not list(a.map_dir("rover", "room-1").glob("*.tmp"))
+
+
+def test_import_revisions_leaves_the_newest_snapshot_and_reports_a_bad_revision(tmp_path, monkeypatch):
+    """Older revisions are `revision_only`: never the map's newest, even later than the bus's last snapshot (the
+    service missed the run's end), nor a revision saved after the map's import; a revision that fails is reported
+    and the rest go on; `--force` with `--revisions` is refused."""
+    src, a = tmp_path / "maps", Archive(tmp_path / "a")
+    mid = "map-20261210-170000"
+    make_rover_map(src, mid)
+    for n in (6, 7, 8):
+        (src / mid / f"rev-{n:09d}").mkdir()
+        for f in ("tiles.rvmap", "stuck.rvmap"):
+            (src / mid / f"rev-{n:09d}" / f).write_bytes((src / mid / "rev-000000005" / f).read_bytes())
+        raw = manifest_bytes(mid, [(0, 0), (0.5, 0.2)])
+        body = raw[:raw.rfind(b"crc32 ")].replace(b"\nseq 5\n", b"\nseq %d\n" % n)
+        (src / mid / f"rev-{n:09d}" / "manifest").write_bytes(body + f"crc32 {zlib.crc32(body):08x}\n".encode())
+    # the bus gave the map, and its last snapshot is older than every save
+    lay = {"occupancy": Layer(np.full((4, 4), -20, np.int8), 0, 0, dict(importer.SPECS["occupancy"]))}
+    a.write_snapshot("rover", mid, {"kind": "run_end", "time_ns": 1, "imported": False}, lay)
+    real_render = render.render_png
+
+    def flaky(meta, layers):
+        if meta["source"]["rover_revision_dir"] == "rev-000000007":
+            raise RuntimeError("drawing failed")
+        return real_render(meta, layers)
+
+    monkeypatch.setattr(render, "render_png", flaky)
+    res = importer.import_dir(a, src, all_revisions=True)
+    assert [(r["revision"], r["status"]) for r in res] == [(5, "imported"), (6, "imported"), (7, "skipped"),
+                                                          (8, "imported")]
+    assert "RuntimeError: drawing failed" in res[2]["why"]
+    assert a.latest_seq("rover", mid) == 1, "the bus's snapshot stays the newest, older though it is"
+    assert catalog.map_summaries(a)[0]["last_snapshot"] == 1
+    assert all(a.snapshot_meta("rover", mid, s)["revision_only"] for s in (2, 3, 4))
+    # a map imported before: a revision saved since is added for the staging, the newest stays the import's
+    b = Archive(tmp_path / "b")
+    assert importer.import_map(b, src / mid)["status"] == "imported"          # rev-8, the newest
+    monkeypatch.setattr(render, "render_png", real_render)
+    res = importer.import_revisions(b, src / mid)
+    assert [(r["revision"], r["status"]) for r in res] == [(5, "imported"), (6, "imported"), (7, "imported"), (8, "exists")]
+    assert b.latest_seq("rover", mid) == 1 and b.latest_seq("rover", mid, ("imported",)) == 1
+    with pytest.raises(SystemExit, match="do not go together"):
+        maps_main.main(["--archive", str(tmp_path / "c"), "import", str(src), "--revisions", "--force"])
+    assert not (tmp_path / "c").exists()
 
 
 # ------------------------------------------------------------------------------------------------ http and commands

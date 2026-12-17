@@ -94,7 +94,7 @@ def make_handler(archive: Archive, health: Callable[[], dict]):
             if not (valid_name(robot) and valid_name(map_id)) or map_id not in archive.maps(robot):
                 return self._error(404, f"no map {map_id}", head)
             snaps = [{k: s.get(k) for k in ("seq", "kind", "time_ns", "time_utc", "revision", "stats", "run", "png",
-                                            "imported", "stale", "lab_session")} |
+                                            "imported", "revision_only", "stale", "lab_session")} |
                      {"stations": len(s.get("stations", [])), "objects": len(s.get("objects", []))}
                      for s in archive.snapshots(robot, map_id)]
             self._json({"map": archive.map_meta(robot, map_id), "snapshots": snaps, "runs": archive.runs(robot, map_id),

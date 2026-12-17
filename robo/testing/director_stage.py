@@ -26,6 +26,7 @@ import math
 import os
 import struct
 import sys
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -79,12 +80,11 @@ def load(map_id: str, rev: int, root: Path | None = None, archive: Path | None =
              f"map archive: {ROVER_COPY_NOTE}")
         return m
     archive = Path(archive) if archive is not None else ARCHIVE
-    m = load_archive(map_id, rev, archive)
+    m, why = _from_archive(map_id, rev, archive)
     if m is not None:
         return m
     m = load_pulled(map_id, rev, MAPS)
-    note(f"{map_id} rev-{rev}: not in the lab's map archive ({archive}); read from {m.origin}, a copy of the rover's map "
-         f"store (pull-maps): {ROVER_COPY_NOTE}")
+    note(f"{map_id} rev-{rev}: {why}; read from {m.origin}, a copy of the rover's map store (pull-maps): {ROVER_COPY_NOTE}")
     note(f"{map_id}: to put its revisions in the archive: python -m robo.maps --archive {archive} import "
          f"{MAPS / map_id} --revisions")
     return m
@@ -92,34 +92,42 @@ def load(map_id: str, rev: int, root: Path | None = None, archive: Path | None =
 
 def load_archive(map_id: str, rev: int, archive: Path | None = None, robot: str = ROBOT) -> SavedMap | None:
     """Revision `rev` as the lab's map archive keeps it (the `imported` snapshot of the rover's `rev-N`), or None when
-    the archive has no snapshot of that revision."""
+    the archive has no snapshot of that revision, or one it cannot read."""
+    return _from_archive(map_id, rev, Path(archive) if archive is not None else ARCHIVE, robot)[0]
+
+
+def _from_archive(map_id: str, rev: int, archive: Path, robot: str = ROBOT) -> tuple[SavedMap | None, str]:
+    """(the revision from the archive, or None and why not)."""
     from robo.maps.importer import TILE, revision_snapshots
     from robo.maps.store import Archive, valid_name
 
-    arch = Archive(Path(archive) if archive is not None else ARCHIVE)
+    missing = f"not in the lab's map archive ({archive})"
+    arch = Archive(archive)
     if not valid_name(map_id) or not arch.map_dir(robot, map_id).is_dir():
-        return None
+        return None, missing
     seq = revision_snapshots(arch, robot, map_id).get(rev)
     if seq is None:
-        return None
-    meta, layers = arch.read_snapshot(robot, map_id, seq)
-    occ = layers.get("occupancy")
-    if occ is None:
-        return None
-    # the archive keeps the grid cut to its known cells; put it back on the tiles the rover's file had, so the finder
-    # (a cell past the array's edge counts as neither free nor unknown) sees what it saw there. A tile with nothing
-    # known in it is not kept, so not put back; the picture draws known cells only and is the same either way
-    side = int(meta.get("tile_cells") or TILE)
-    h, w = occ.arr.shape
-    x0, y0 = (occ.x0 // side) * side, (occ.y0 // side) * side
-    x1, y1 = -(-(occ.x0 + w) // side) * side, -(-(occ.y0 + h) // side) * side
-    cells = np.zeros((y1 - y0, x1 - x0), dtype=np.int8)
-    cells[occ.y0 - y0:occ.y0 - y0 + h, occ.x0 - x0:occ.x0 - x0 + w] = occ.arr.astype(np.int8)
-    pose = meta.get("pose") or {}
-    stations = [(int(s["id"]), float(s["x"]), float(s["y"]), float(s["yaw"])) for s in meta.get("stations", [])]
-    return SavedMap(map_id, rev, float(meta["cell_m"]), cells, x0, y0, stations,
-                    (float(pose.get("x", 0.0)), float(pose.get("y", 0.0)), float(pose.get("yaw", 0.0))),
-                    SOURCE_ARCHIVE, f"{robot}/{map_id}@{seq}")
+        return None, missing
+    try:
+        meta, layers = arch.read_snapshot(robot, map_id, seq)
+        occ = layers["occupancy"]
+        # the archive keeps the grid cut to its known cells; put it back on the tiles the rover's file had, so the
+        # finder (a cell past the array's edge counts as neither free nor unknown) sees what it saw there. A tile with
+        # nothing known in it is not kept, so not put back; the picture draws known cells only and is the same either way
+        side = int(meta.get("tile_cells") or TILE)
+        h, w = occ.arr.shape
+        x0, y0 = (occ.x0 // side) * side, (occ.y0 // side) * side
+        x1, y1 = -(-(occ.x0 + w) // side) * side, -(-(occ.y0 + h) // side) * side
+        cells = np.zeros((y1 - y0, x1 - x0), dtype=np.int8)
+        cells[occ.y0 - y0:occ.y0 - y0 + h, occ.x0 - x0:occ.x0 - x0 + w] = occ.arr.astype(np.int8)
+        pose = meta.get("pose") or {}
+        stations = [(int(s["id"]), float(s["x"]), float(s["y"]), float(s["yaw"])) for s in meta.get("stations", [])]
+        last = (float(pose.get("x", 0.0)), float(pose.get("y", 0.0)), float(pose.get("yaw", 0.0)))
+        cell_m = float(meta["cell_m"])
+    except (OSError, ValueError, KeyError, TypeError, EOFError, zipfile.BadZipFile) as e:
+        return None, (f"the lab's map archive has it ({robot}/{map_id}@{seq}) but it cannot be read "
+                      f"({type(e).__name__}: {e})")
+    return SavedMap(map_id, rev, cell_m, cells, x0, y0, stations, last, SOURCE_ARCHIVE, f"{robot}/{map_id}@{seq}"), ""
 
 
 def archive_revisions(map_id: str, archive: Path | None = None, robot: str = ROBOT) -> list[int]:

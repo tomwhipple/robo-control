@@ -1,6 +1,7 @@
 """The staging's stand-in for the rover's explorer (robo/testing/director_stage.py), on a small saved map written here in the
 rover's map-store format (rover-bot pi/slam/map_store.hpp, map_dir.hpp): the file reads, the frontiers are where the floor meets
 the unknown, the way is longer round an obstacle, a walled-off frontier is not reachable."""
+import json
 import struct
 import zlib
 
@@ -149,6 +150,29 @@ def test_a_revision_the_archive_lacks_is_read_from_the_pulled_maps_and_says_so(t
     scs = [stage.scenario(mid, r, archive=arch_dir) for r in (34, 35, 36)]
     assert stage.sources(scs) == {stage.SOURCE_PULLED: [f"{mid}/rev-34", f"{mid}/rev-35"],
                                   stage.SOURCE_ARCHIVE: [f"{mid}/rev-36"]}
+
+
+def test_a_snapshot_the_archive_lists_but_cannot_read_falls_back_to_the_pulled_maps_and_says_so(tmp_path, capsys,
+                                                                                                 monkeypatch):
+    pulled, arch_dir = tmp_path / "maps", tmp_path / "archive"
+    three_revisions(pulled)
+    mid = "map-20261209-204438"
+    arch = Archive(arch_dir)
+    have = {r["revision"]: r["snapshot"] for r in importer.import_revisions(arch, pulled / mid)}
+    monkeypatch.setattr(stage, "MAPS", pulled)
+    monkeypatch.setattr(stage, "_said", set())
+    arch.snap_path("rover", mid, have[34], "npz").write_bytes(b"not a zip")        # cells damaged
+    arch.snap_path("rover", mid, have[35], "npz").unlink()                         # cells gone
+    meta = arch.snapshot_meta("rover", mid, have[36])
+    del meta["cell_m"]                                                             # metadata short of a field
+    arch.snap_path("rover", mid, have[36], "json").write_text(json.dumps(meta))
+    for rev, err in ((34, "ValueError"), (35, "FileNotFoundError"), (36, "KeyError")):
+        m = stage.load(mid, rev, archive=arch_dir)
+        assert m.source == stage.SOURCE_PULLED and m.origin.endswith(f"rev-{rev:09d}")
+        said = capsys.readouterr().err
+        assert f"{mid} rev-{rev}: the lab's map archive has it (rover/{mid}@{have[rev]}) but it cannot be read ({err}" in said
+        assert "rover-bot#163" in said
+        assert stage.load_archive(mid, rev, arch_dir) is None
 
 
 def test_revisions_of_a_map_the_bus_gave_the_archive_add_snapshots_and_change_nothing_else(tmp_path):

@@ -7,6 +7,7 @@
     <root>/<robot>/<map_id>/snap-0007.npz   its cells, one array per layer
     <root>/<robot>/<map_id>/snap-0007.png   its picture (run-end, new-map, load, shutdown and imported snapshots)
     <root>/<robot>/<map_id>/keyframes.jsonl the map's `Keyframe` messages, one JSON line each, appended (the first of an id counts)
+    <root>/<robot>/<map_id>/.snap.lock      locked while a snapshot is written (empty)
 
 Every file is written to a temporary name and renamed into place, and a snapshot exists once its `.json` does (the
 cells and the picture are written first), so a crash leaves either the whole snapshot or none of it. Names that reach
@@ -14,6 +15,7 @@ a path are plain (`valid_name`); nothing here takes a path from a message or a r
 """
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -33,6 +35,7 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 SNAP_RE = re.compile(r"snap-([0-9]{4,6})\.json")
 KEEP_KINDS = ("run_end", "new_map", "load", "shutdown", "imported")   # never thinned
 KEYFRAMES = "keyframes.jsonl"
+SNAP_LOCK = ".snap.lock"        # flock'd while a snapshot's number is chosen and its files written (write_snapshot)
 KEEP_RECENT = {"interval": 8,   # the newest interval snapshots of a map are all kept ...
                "saved": 5}      # (and the newest saves: the rover keeps its newest 5 saved revisions, saving up to every 30 s)
 THIN_BUCKET_S = 3600            # ... of the older ones one an hour
@@ -156,20 +159,28 @@ class Archive:
 
     def write_snapshot(self, robot: str, map_id: str, meta: dict, layers: dict[str, Layer],
                        png: bytes | None = None) -> int:
-        """Write a snapshot, the next sequence number of the map; `meta` is completed with `seq` and `layers`."""
+        """Write a snapshot, the next sequence number of the map; `meta` is completed with `seq` and `layers`.
+        The number is chosen and the files written under a lock on the map's SNAP_LOCK file as well as the in-process
+        one, so another process writing the same map (the service and an import) never takes the same number or
+        shares a `.tmp` file."""
         with self._lock:
             d = self.map_dir(robot, map_id)
             d.mkdir(parents=True, exist_ok=True)
-            seqs = self.seqs(robot, map_id)
-            seq = (seqs[-1] + 1) if seqs else 1
-            npz, info = encode_layers(layers)
-            write_atomic(self.snap_path(robot, map_id, seq, "npz"), npz)
-            if png:
-                write_atomic(self.snap_path(robot, map_id, seq, "png"), png)
-            write_json(self.snap_path(robot, map_id, seq, "json"),
-                       {**meta, "seq": seq, "robot": robot, "map_id": map_id, "layers": info,
-                        "png": bool(png)})
-            return seq
+            with open(d / SNAP_LOCK, "a+b") as lockf:
+                fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)     # released when the file closes
+                return self._write_snapshot_locked(robot, map_id, meta, layers, png)
+
+    def _write_snapshot_locked(self, robot: str, map_id: str, meta: dict, layers: dict[str, Layer],
+                               png: bytes | None) -> int:
+        seqs = self.seqs(robot, map_id)
+        seq = (seqs[-1] + 1) if seqs else 1
+        npz, info = encode_layers(layers)
+        write_atomic(self.snap_path(robot, map_id, seq, "npz"), npz)
+        if png:
+            write_atomic(self.snap_path(robot, map_id, seq, "png"), png)
+        write_json(self.snap_path(robot, map_id, seq, "json"),
+                   {**meta, "seq": seq, "robot": robot, "map_id": map_id, "layers": info, "png": bool(png)})
+        return seq
 
     def snapshot_meta(self, robot: str, map_id: str, seq: int) -> dict:
         return read_json(self.snap_path(robot, map_id, seq, "json"))
@@ -189,11 +200,13 @@ class Archive:
 
     def latest_seq(self, robot: str, map_id: str, kinds: tuple[str, ...] | None = None) -> int | None:
         """The newest snapshot by the time it shows (a merge replay writes earlier ones after later ones, so the
-        sequence number alone is not the order); an imported one yields to a bus one made at or after its time."""
+        sequence number alone is not the order); an imported one yields to a bus one made at or after its time. A
+        snapshot of one saved revision (`revision_only`: `import --revisions` wrote it for a tool that asks for that
+        revision) is never the newest while the map has any other."""
         best = None
         for m in self.snapshots(robot, map_id):
             if kinds is None or m.get("kind") in kinds:
-                key = (m.get("time_ns", 0), not m.get("imported"), int(m["seq"]))
+                key = (not m.get("revision_only"), m.get("time_ns", 0), not m.get("imported"), int(m["seq"]))
                 if best is None or key > best[0]:
                     best = (key, int(m["seq"]))
         return best[1] if best else None

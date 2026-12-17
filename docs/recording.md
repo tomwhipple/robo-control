@@ -664,10 +664,14 @@ maps of the same id share a directory; "the newest snapshot" is by the time it s
 `import --revisions DIR` takes every saved revision (`rev-N`) of each map instead, each an `imported` snapshot of its own
 with the rover's save time and `source.rover_revision_dir`, so a tool can ask for a particular revision
 (`importer.revision_snapshots`: `rev-N` → snapshot). A map the archive lacks gets its newest revision as above first;
-the older revisions add snapshots only (no index line, `map.json` untouched, also for a map the bus gave), and a
-revision already there is left alone. The `saved` snapshots cannot stand in for these: they carry the grid's revision,
-not the rover's directory number, and are thinned. The director's staging reads its revisions this way (director.md,
-"Evidence").
+every other revision adds a snapshot marked `revision_only`: no index line, `map.json` untouched (also for a map the bus
+gave), and never the map's newest snapshot while it has another, whatever its time, so the list, `latest` and compare
+see the map as before (also when the bus's last snapshot is older than the rover's last save). A revision already there
+is left alone (`--force` does not go with `--revisions`), and one that fails is reported and the rest go on. The `saved`
+snapshots cannot stand in for these: they carry the grid's revision, not the rover's directory number, and are thinned.
+The director's staging reads its revisions this way (director.md, "Evidence"). A snapshot's number is chosen and its
+files written under a lock on the map's `.snap.lock` (flock), so an import and the running service never take the
+same number.
 
 **Things the mapper could publish that it does not** (follow-ups for rover-bot; the archive works without them):
 `MapStatus` fields for whether the map began on the home marker (the manifest's `home` flag), for the mapper's own build
