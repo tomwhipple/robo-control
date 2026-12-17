@@ -25,7 +25,7 @@ def main(argv: list[str]) -> int:
     out.write_bytes(png)
     print(brief.brief_text(sc.msg, sc.objects, sc.past))
     print(f"\n{len(png)} bytes; nearest by way: #{sc.nearest}; known cells {int(np.count_nonzero(m.occ))}; "
-          f"{len(sc.msg.candidates)} candidates; {slam.CELL_M} m cells")
+          f"{len(sc.msg.candidates)} candidates; {slam.CELL_M} m cells; read from {m.source} {m.origin}")
     return 0
 
 

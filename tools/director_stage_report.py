@@ -25,6 +25,8 @@ def main(argv: list[str]) -> int:
         data = json.load(open(path))
         rows = data["rows"]
         print(f"## {path}: {data['model']} @ {data['host']}, think {data['think']}, {len(rows)} requests ({data['date']})\n")
+        srcs = collections.Counter(r.get("source", "pulled-map (before robo-control#137)") for r in rows)
+        print("Maps read from: " + ", ".join(f"{k} ({v} requests)" for k, v in srcs.items()) + "\n")
         print("| mode | n | valid | min | median | p90 | max | mean out tokens | mean prompt tokens |")
         print("|---|---|---|---|---|---|---|---|---|")
         for mode in ("picture", "text"):

@@ -59,6 +59,9 @@ def parser() -> argparse.ArgumentParser:
     im.add_argument("dir", type=Path)
     im.add_argument("--robot", default="rover")
     im.add_argument("--force", action="store_true", help="import again maps already imported")
+    im.add_argument("--revisions", action="store_true",
+                    help="every saved revision (rev-N) of each map, a snapshot each, not only the newest; revisions "
+                         "already there are left alone (what the director's staging reads)")
 
     rp = sub.add_parser("replay", help="feed recorded lab sessions (bus.mcap) through the archiver, in the order given")
     rp.add_argument("sessions", nargs="+", type=Path)
@@ -161,12 +164,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "import":
         if not args.dir.is_dir():
             sys.exit(f"{args.dir}: not a directory")
-        res = importer.import_dir(arch, args.dir, args.robot, args.force)
+        res = importer.import_dir(arch, args.dir, args.robot, args.force, all_revisions=args.revisions)
         n = {k: sum(1 for r in res if r["status"] == k) for k in ("imported", "exists", "skipped")}
         for r in res:
             if r["status"] == "skipped":
-                print(f"skipped {r['map_id']}: {r.get('why')}")
-        print(f"imported {n['imported']}, already there {n['exists']}, skipped {n['skipped']}")
+                print(f"skipped {r['map_id']}" + (f" rev-{r['revision']:09d}" if "revision" in r else "") + f": {r.get('why')}")
+        print(f"imported {n['imported']}, already there {n['exists']}, skipped {n['skipped']}"
+              + (" (revisions)" if args.revisions else ""))
         return 0
     if args.cmd == "replay":
         from robo.maps.replay import replay

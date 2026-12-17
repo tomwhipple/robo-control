@@ -28,7 +28,8 @@ from robo.testing import director_stage as stage
 pytestmark = [pytest.mark.timeout(900),
               pytest.mark.skipif(os.environ.get("ROBO_DIRECTOR_LIVE") != "1",
                                  reason="opt-in: ROBO_DIRECTOR_LIVE=1 (needs a reachable Ollama: the Mac's by default)"),
-              pytest.mark.skipif(not stage.MAPS.is_dir(), reason="the rover's saved maps are not on this machine")]
+              pytest.mark.skipif(not stage.available(), reason="the staged revisions are neither in the map archive nor "
+                                                                "in pulled maps on this machine")]
 
 ENV = ollama.env_settings()
 WAIT_S = 8.0

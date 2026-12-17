@@ -19,6 +19,7 @@ def main(argv: list[str]) -> int:
     want = argv[1] if len(argv) > 1 else "stopped 3x"
     sc = next(s for s in stage.all_scenarios() if want in s.name)
     print("SYSTEM:\n" + brief.system_text() + "\n")
+    print(f"(read from {sc.saved.source} {sc.saved.origin})\n")
     print(f"USER ({sc.name}):\n" + brief.brief_text(sc.msg, sc.objects, sc.past, brief.Settings()) + "\n")
     print("FORMAT:\n" + json.dumps(brief.answer_schema([c.id for c in brief.offered(sc.msg)], False), indent=1))
     return 0

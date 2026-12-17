@@ -1,7 +1,6 @@
 """Staged decisions for the explore director, from the maps the rover saved (docs/director.md, "Evidence").
 
-The rover does not publish candidates yet, so this stands in for its explorer: it reads a saved map revision
-(`<maps>/<map id>/rev-N/{manifest,tiles.rvmap}`, rover-bot pi/slam/map_dir.hpp and map_store.hpp), finds the frontiers
+The rover does not publish candidates yet, so this stands in for its explorer: it reads a saved map revision, finds the frontiers
 (free floor next to unknown) with a simple finder over the tiles, plans a way to each over the floor kept clear of the
 body, and builds the `ExploreCandidates` the mapper would offer. The way is the finder's own (a Dijkstra over the
 cleared cells), not the rover's planner; the rover's "own choice" is taken as the nearest by way, which is what its
@@ -10,12 +9,23 @@ explorer does (rover-bot docs/slam.md, "Exploring").
 What is real: the tiles, the stations (the path driven) and the rover's last pose of each revision. What is made up,
 and labelled so in `Scenario.made_up`: the tries and stops of the earlier legs, and the objects (the saved maps hold no
 labelled objects).
+
+Where a revision is read (robo-control#137, "Streams, not file copies"): from the lab's map archive by default
+(`$ROBO_MAPS_DIR`, else `~/rover-data/map-archive`), the `imported` snapshot of the rover's `rev-N`
+(`robo.maps.importer.revision_snapshots`; `python -m robo.maps import <maps>/<map id> --revisions` puts every revision
+there). The archive's own `saved` snapshots are not used: they carry the grid's revision, not the rover's `rev-N`, and are
+thinned. A revision the archive lacks is read from a copy of the rover's map store (`pull-maps`' `~/rover-data/maps`,
+`<maps>/<map id>/rev-N/{manifest,tiles.rvmap}`, rover-bot pi/slam/map_dir.hpp and map_store.hpp), and a line on stderr
+says so; so does a copy named (`root=`). The two give the same staging: the snapshot's grid is put back on the tile grid
+the rover's file had, the stations and last pose are the manifest's.
 """
 from __future__ import annotations
 
 import heapq
 import math
+import os
 import struct
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,7 +34,11 @@ import numpy as np
 import robo_v1_pb2 as pb
 from robo.director.brief import Obj, Past
 
-MAPS = Path.home() / "rover-data" / "maps"
+MAPS = Path.home() / "rover-data" / "maps"          # a copy of the rover's map store (pull-maps): the fallback
+ARCHIVE = Path(os.environ.get("ROBO_MAPS_DIR") or Path.home() / "rover-data" / "map-archive")   # the lab's map archive
+ROBOT = "rover"
+SOURCE_ARCHIVE, SOURCE_PULLED = "archive", "pulled-map"
+ROVER_COPY_NOTE = "the fallback until rover-bot#163 step 10 retires pull-maps (robo-control#137)"
 FREE_RAW, OCC_RAW = -8, 24
 BODY_CLEAR_M = 0.15            # a cell the way may use is at least this far from an occupied cell (rover: 0.10 + 0.08)
 MIN_FRONTIER_CELLS = 6         # a frontier shorter than this (0.3 m) is noise
@@ -42,9 +56,94 @@ class SavedMap:
     y0: int
     stations: list[tuple[int, float, float, float]]      # id, x, y, heading
     last_pose: tuple[float, float, float]
+    source: str = SOURCE_PULLED                          # SOURCE_ARCHIVE or SOURCE_PULLED
+    origin: str = ""                                     # rover/<map>@<snapshot>, or the revision's directory
 
 
-def load(map_id: str, rev: int, root: Path = MAPS) -> SavedMap:
+_said: set[tuple] = set()
+
+
+def note(text: str) -> None:
+    """Say once (per process) on stderr where a revision came from when it is not the lab's map archive."""
+    if text not in _said:
+        _said.add(text)
+        print(f"director staging: {text}", file=sys.stderr, flush=True)
+
+
+def load(map_id: str, rev: int, root: Path | None = None, archive: Path | None = None) -> SavedMap:
+    """Saved revision `rev` of `map_id`: from the lab's map archive (`archive`, default ARCHIVE), else from the pulled
+    maps (MAPS), saying so. `root` names a copy of the rover's map store to read instead of the archive (said too)."""
+    if root is not None:
+        m = load_pulled(map_id, rev, Path(root))
+        note(f"{map_id} rev-{rev}: from {m.origin}, a copy of the rover's map store (pull-maps) named, not the lab's "
+             f"map archive: {ROVER_COPY_NOTE}")
+        return m
+    archive = Path(archive) if archive is not None else ARCHIVE
+    m = load_archive(map_id, rev, archive)
+    if m is not None:
+        return m
+    m = load_pulled(map_id, rev, MAPS)
+    note(f"{map_id} rev-{rev}: not in the lab's map archive ({archive}); read from {m.origin}, a copy of the rover's map "
+         f"store (pull-maps): {ROVER_COPY_NOTE}")
+    note(f"{map_id}: to put its revisions in the archive: python -m robo.maps --archive {archive} import "
+         f"{MAPS / map_id} --revisions")
+    return m
+
+
+def load_archive(map_id: str, rev: int, archive: Path | None = None, robot: str = ROBOT) -> SavedMap | None:
+    """Revision `rev` as the lab's map archive keeps it (the `imported` snapshot of the rover's `rev-N`), or None when
+    the archive has no snapshot of that revision."""
+    from robo.maps.importer import TILE, revision_snapshots
+    from robo.maps.store import Archive, valid_name
+
+    arch = Archive(Path(archive) if archive is not None else ARCHIVE)
+    if not valid_name(map_id) or not arch.map_dir(robot, map_id).is_dir():
+        return None
+    seq = revision_snapshots(arch, robot, map_id).get(rev)
+    if seq is None:
+        return None
+    meta, layers = arch.read_snapshot(robot, map_id, seq)
+    occ = layers.get("occupancy")
+    if occ is None:
+        return None
+    # the archive keeps the grid cut to its known cells; put it back on the tiles the rover's file had, so the finder
+    # (a cell past the array's edge counts as neither free nor unknown) sees what it saw there. A tile with nothing
+    # known in it is not kept, so not put back; the picture draws known cells only and is the same either way
+    side = int(meta.get("tile_cells") or TILE)
+    h, w = occ.arr.shape
+    x0, y0 = (occ.x0 // side) * side, (occ.y0 // side) * side
+    x1, y1 = -(-(occ.x0 + w) // side) * side, -(-(occ.y0 + h) // side) * side
+    cells = np.zeros((y1 - y0, x1 - x0), dtype=np.int8)
+    cells[occ.y0 - y0:occ.y0 - y0 + h, occ.x0 - x0:occ.x0 - x0 + w] = occ.arr.astype(np.int8)
+    pose = meta.get("pose") or {}
+    stations = [(int(s["id"]), float(s["x"]), float(s["y"]), float(s["yaw"])) for s in meta.get("stations", [])]
+    return SavedMap(map_id, rev, float(meta["cell_m"]), cells, x0, y0, stations,
+                    (float(pose.get("x", 0.0)), float(pose.get("y", 0.0)), float(pose.get("yaw", 0.0))),
+                    SOURCE_ARCHIVE, f"{robot}/{map_id}@{seq}")
+
+
+def archive_revisions(map_id: str, archive: Path | None = None, robot: str = ROBOT) -> list[int]:
+    """The rover's revisions of `map_id` the archive holds (`rev-N`), in order."""
+    from robo.maps.importer import revision_snapshots
+    from robo.maps.store import Archive, valid_name
+
+    arch = Archive(Path(archive) if archive is not None else ARCHIVE)
+    if not valid_name(map_id) or not arch.map_dir(robot, map_id).is_dir():
+        return []
+    return sorted(revision_snapshots(arch, robot, map_id))
+
+
+def saved_revisions(map_id: str, archive: Path | None = None, root: Path | None = None) -> list[int]:
+    """The revisions of `map_id` to stage: the archive's and, for any it lacks, the pulled maps' (`root` alone when
+    named); load() says where each one is read from."""
+    pulled = sorted(int(p.name[4:]) for p in ((root or MAPS) / map_id).glob("rev-*") if p.name[4:].isdigit())
+    if root is not None:
+        return pulled
+    return sorted(set(archive_revisions(map_id, archive)) | set(pulled))
+
+
+def load_pulled(map_id: str, rev: int, root: Path = MAPS) -> SavedMap:
+    """Revision `rev` from a copy of the rover's map store (`<root>/<map id>/rev-N`)."""
     d = root / map_id / f"rev-{rev:09d}"
     raw = (d / "tiles.rvmap").read_bytes()
     magic, version, cell_m, side, count, _saved = HEADER.unpack_from(raw, 0)
@@ -66,7 +165,7 @@ def load(map_id: str, rev: int, root: Path = MAPS) -> SavedMap:
             stations.append((int(p[1]), float(p[2]), float(p[3]), float(p[4])))
         elif p and p[0] == "last_pose":
             last = (float(p[1]), float(p[2]), float(p[3]))
-    return SavedMap(map_id, rev, float(cell_m), occ, min(txs) * side, min(tys) * side, stations, last)
+    return SavedMap(map_id, rev, float(cell_m), occ, min(txs) * side, min(tys) * side, stations, last, SOURCE_PULLED, str(d))
 
 
 def _dilate(mask: np.ndarray, r: int) -> np.ndarray:
@@ -179,8 +278,8 @@ class Scenario:
 def scenario(map_id: str, rev: int, *, name: str = "", wait_s: float = 8.0, time_limit_s: float = 600.0,
              tries: dict[int, tuple[int, int]] | None = None, objects: list[Obj] | None = None,
              past: list[Past] | None = None, made_up: str = "", elapsed_s: float | None = None,
-             root: Path = MAPS) -> Scenario:
-    m = load(map_id, rev, root)
+             root: Path | None = None, archive: Path | None = None) -> Scenario:
+    m = load(map_id, rev, root, archive)
     fr = frontiers(m)
     reach = [i for i, f in enumerate(fr, 1) if f.reachable]
     nearest = min(reach, key=lambda i: fr[i - 1].path_m) if reach else 0
@@ -209,23 +308,27 @@ def _past(*rows: tuple[int, float, int, str, str, str]) -> list[Past]:
             enumerate(((r[1], r[2], r[3], r[4], r[5]) for r in rows), 1)]
 
 
-def all_scenarios(root: Path = MAPS) -> list[Scenario]:
+STAGED = ((MAP_A, range(34, 39)), (MAP_B, range(28, 33)), (MAP_C, range(23, 28)))     # the revisions staged
+
+
+def all_scenarios(root: Path | None = None, archive: Path | None = None) -> list[Scenario]:
     """The staged decisions: every saved revision of three maps as the rover left it (real tiles, stations and pose;
-    nothing made up beyond the stand-in finder), then variants of three of them with a made-up history or objects."""
-    out = [scenario(mid, rev, root=root) for mid, revs in ((MAP_A, range(34, 39)), (MAP_B, range(28, 33)),
-                                                           (MAP_C, range(23, 28))) for rev in revs]
+    nothing made up beyond the stand-in finder), then variants of three of them with a made-up history or objects.
+    Read from the lab's map archive (`archive`), else the pulled maps, saying so; `root`: a copy named (load())."""
+    where = {"root": root, "archive": archive}
+    out = [scenario(mid, rev, **where) for mid, revs in STAGED for rev in revs]
     # The nearest candidate has stopped the rover three times: does the model leave it alone?
     for mid, rev in ((MAP_B, 28), (MAP_A, 35), (MAP_C, 23)):
-        near = scenario(mid, rev, root=root).nearest
+        near = scenario(mid, rev, **where).nearest
         out.append(scenario(mid, rev, name=f"{mid[4:]}/rev{rev} #{near} stopped 3x", tries={near: (3, 3)},
                             past=_past((1, 140.0, near, "on-board because late", "", "tried 1 -> 2, stopped 1 -> 2: stopped short"),
                                        (2, 95.0, near, "director", "closest and wide", "tried 2 -> 3, stopped 2 -> 3: stopped short"),
                                        (3, 40.0, near, "director", "closest", "tried 3, stopped 3: stopped short")),
-                            made_up=MADE_UP_HISTORY, root=root))
+                            made_up=MADE_UP_HISTORY, **where))
     # Objects the labeller might have found (made up: the saved maps hold none): one beside the nearest frontier, one
     # beside a far one.
     for mid, rev in ((MAP_B, 28), (MAP_C, 23), (MAP_A, 35)):
-        base = scenario(mid, rev, root=root)
+        base = scenario(mid, rev, **where)
         reach = [c for c in base.msg.candidates if c.reachable]
         if len(reach) < 2:
             continue
@@ -235,7 +338,24 @@ def all_scenarios(root: Path = MAPS) -> list[Scenario]:
                             objects=[Obj("office chair", near.x_m + 0.25, near.y_m + 0.1, 0.9),
                                      Obj("rolled-up rug", near.x_m - 0.2, near.y_m + 0.3, 0.7),
                                      Obj("open doorway", far.x_m + 0.2, far.y_m, 0.8)],
-                            made_up="the three labelled objects are made up", root=root))
+                            made_up="the three labelled objects are made up", **where))
     # Late in the run.
-    out.append(scenario(MAP_B, 28, name=f"{MAP_B[4:]}/rev28 40 s left", elapsed_s=560.0, made_up="the time used is made up", root=root))
+    out.append(scenario(MAP_B, 28, name=f"{MAP_B[4:]}/rev28 40 s left", elapsed_s=560.0, made_up="the time used is made up",
+                        **where))
     return out
+
+
+def sources(scenarios: list[Scenario]) -> dict[str, list[str]]:
+    """Where the staged revisions were read from: {source: ["<map>/rev-N", ...]} (SOURCE_ARCHIVE, SOURCE_PULLED)."""
+    out: dict[str, list[str]] = {}
+    for sc in scenarios:
+        key = f"{sc.map_id}/rev-{sc.rev}"
+        if sc.saved is not None and key not in out.get(sc.saved.source, []):
+            out.setdefault(sc.saved.source, []).append(key)
+    return out
+
+
+def available(archive: Path | None = None) -> bool:
+    """Whether the staged revisions can be read here at all (the archive or the pulled maps)."""
+    return all(rev in set(archive_revisions(mid, archive)) or (MAPS / mid / f"rev-{rev:09d}").is_dir()
+               for mid, revs in STAGED for rev in revs)

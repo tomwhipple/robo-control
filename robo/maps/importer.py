@@ -1,7 +1,9 @@
 """Import maps saved in the rover's own on-disk format (rover-bot `pi/slam/map_dir.hpp`, `map_store.hpp`), read only.
 
 `<root>/<map_id>/rev-NNNNNNNNN/{manifest, tiles.rvmap, surface.rvmap, stuck.rvmap}` as `make pull-maps` brings them to
-`~/rover-data/maps`. The newest revision whose manifest CRC and tile records check out is imported; older ones are not.
+`~/rover-data/maps`. The newest revision whose manifest CRC and tile records check out is imported; older ones are not,
+unless every revision is asked for (`import_revisions`, `import --revisions`): then each `rev-N` is a snapshot of its own,
+found again by `revision_snapshots` (what the director's staging reads, robo-control#137).
 
 Read: the cells of the three layers (occupancy = tiles.rvmap, surface_gain, stuck: the same record format, every
 record CRC-checked), the station graph (stations from the manifest, "odometry" edges between consecutive stations,
@@ -123,30 +125,58 @@ def revisions(map_dir: Path) -> list[Path]:
     return sorted(out, reverse=True)
 
 
+def load_revision(rev: Path) -> tuple[dict, dict[str, Layer]]:
+    """(manifest, layers) of one revision directory; ImportError_ (or OSError, ValueError) when it does not check out."""
+    man = parse_manifest(rev / "manifest")
+    layers: dict[str, Layer] = {}
+    cell = man.get("cell_m", 0.05)
+    for name, fname, dt in LAYER_FILES:
+        p = rev / fname
+        if not p.exists():
+            if name == "occupancy":
+                raise ImportError_("no tiles.rvmap")
+            continue
+        tiles, cm, _ = read_tiles(p, dt)
+        lay = layer_from_tiles(tiles, dt, SPECS[name])
+        if lay is not None:
+            layers[name] = lay
+        cell = cm or cell
+    man["cell_m"] = cell
+    return man, layers
+
+
 def load_map(map_dir: Path) -> tuple[dict, dict[str, Layer], str]:
     """(manifest, layers, revision directory name) of the newest revision that checks out."""
     errs = []
     for rev in revisions(map_dir):
         try:
-            man = parse_manifest(rev / "manifest")
-            layers: dict[str, Layer] = {}
-            cell = man.get("cell_m", 0.05)
-            for name, fname, dt in LAYER_FILES:
-                p = rev / fname
-                if not p.exists():
-                    if name == "occupancy":
-                        raise ImportError_("no tiles.rvmap")
-                    continue
-                tiles, cm, _ = read_tiles(p, dt)
-                lay = layer_from_tiles(tiles, dt, SPECS[name])
-                if lay is not None:
-                    layers[name] = lay
-                cell = cm or cell
-            man["cell_m"] = cell
+            man, layers = load_revision(rev)
             return man, layers, rev.name
         except (ImportError_, OSError, ValueError) as e:
             errs.append(f"{rev.name}: {e}")
     raise ImportError_("no usable revision" + (": " + "; ".join(errs[:2]) if errs else ""))
+
+
+def rover_revision(snapshot: dict) -> int | None:
+    """The rover's saved revision (its `rev-N` directory) an imported snapshot was taken from; None for any other."""
+    if not snapshot.get("imported"):
+        return None
+    src = snapshot.get("source") or {}
+    m = re.fullmatch(r"rev-([0-9]{9})", str(src.get("rover_revision_dir") or ""))
+    if m:
+        return int(m.group(1))
+    return int(src["rover_seq"]) if isinstance(src.get("rover_seq"), int) else None
+
+
+def revision_snapshots(archive: Archive, robot: str, map_id: str) -> dict[int, int]:
+    """The rover's `rev-N` → the archive's snapshot of it (an imported one: the `saved` snapshots from the bus carry the
+    grid's revision, not the rover's directory number, and are thinned). The first snapshot of a revision counts."""
+    out: dict[int, int] = {}
+    for s in archive.snapshots(robot, map_id):
+        n = rover_revision(s)
+        if n is not None and n not in out:
+            out[n] = int(s["seq"])
+    return out
 
 
 def map_time_ns(map_id: str) -> int | None:
@@ -174,6 +204,72 @@ def import_map(archive: Archive, map_dir: Path, robot: str = "rover", namespace:
         man, layers, rev = load_map(map_dir)
     except ImportError_ as e:
         return {"map_id": map_id, "status": "skipped", "why": str(e)}
+    meta, first, poly = imported_meta(map_dir, map_id, man, layers, rev, namespace)
+    cell, sts, saved, last, stats = meta["cell_m"], meta["stations"], meta["time_ns"], man.get("last_pose"), meta["stats"]
+    home = meta["home"]["began_at_home"]
+    seq_next = archive.next_seq(robot, map_id)
+    png = render.render_png({**meta, "robot": robot, "map_id": map_id, "seq": seq_next}, layers)
+    seq = archive.write_snapshot(robot, map_id, meta, layers, png)
+    archive.update_map_meta(robot, map_id, map_name="", namespace=namespace, first_seen_ns=first, began_at_home=home,
+                            home_evidence=meta["home"]["evidence"], cell_m=cell, imported=True)
+    line = {
+        "v": 1, "robot": robot, "namespace": namespace, "map_id": map_id, "map_name": "", "run": None,
+        "kind": "imported", "imported": True, "start_ns": first, "start_utc": utc(first), "end_ns": saved,
+        "end_utc": utc(saved), "duration_s": round(max(0, saved - first) / 1e9, 1), "end_reason": "IMPORTED",
+        "end_text": f"saved by the rover as {rev}; the runs themselves are not in the saved map", "complete": False,
+        "joined_late": False, "archive_restarts": 0, "path_m": None, "station_path_m": round(poly, 2),
+        "explore_time_s": None, "stations": len(sts), "objects": None,
+        "area": {k: stats[k] for k in ("free_m2", "occupied_m2", "known_m2", "unknown_border_m2")},
+        "frontiers_left": None, "frontier_cells": stats["frontier_cells"], "director": None, "limits": None,
+        "pose_end": ({"x": last[0], "y": last[1], "yaw": last[2], "state": "", "map_revision": man.get("map_revision", 0)}
+                     if last else None), "build": None, "lab_session": None, "snapshot": seq,
+        "revision": man.get("map_revision", 0), "home": None, "returned_home": False, "began_at_home": home,
+    }
+    archive.append_run(robot, line)
+    return {"map_id": map_id, "status": "imported", "snapshot": seq, "stations": len(sts),
+            "known_m2": stats["known_m2"], "revision_dir": rev}
+
+
+def import_revisions(archive: Archive, map_dir: Path, robot: str = "rover", namespace: str = "imported") -> list[dict]:
+    """Every saved revision of one map (`rev-N`), each an `imported` snapshot of its own, for what reads a particular
+    revision (the director's staging, robo-control#137); `revision_snapshots` maps `rev-N` to it. A revision the
+    archive already holds (`source.rover_revision_dir`) is not written again, one that does not check out is skipped.
+
+    A map the archive lacks is first imported as `import_map` does (its newest revision, the map's metadata and one
+    index line); the older revisions add snapshots only: no index line (they are saves, not runs), no change to the
+    map's metadata, and their time is the rover's save time, so the newest snapshot (`Archive.latest_seq`) stays the
+    newest revision's. One summary per revision: `status` "imported", "exists" or "skipped", with `revision`."""
+    map_id = map_dir.name
+    if not valid_name(map_id):
+        return [{"map_id": map_id, "status": "skipped", "why": "not a plain map id"}]
+    out: list[dict] = []
+    if not archive.snapshots(robot, map_id):
+        first = import_map(archive, map_dir, robot, namespace)
+        if first["status"] != "imported":
+            return [first]
+    have = revision_snapshots(archive, robot, map_id)
+    for rev in sorted(revisions(map_dir)):
+        n = int(rev.name[4:])
+        if n in have:
+            out.append({"map_id": map_id, "revision": n, "status": "exists", "snapshot": have[n]})
+            continue
+        try:
+            man, layers = load_revision(rev)
+        except (ImportError_, OSError, ValueError) as e:
+            out.append({"map_id": map_id, "revision": n, "status": "skipped", "why": f"{rev.name}: {e}"})
+            continue
+        meta, _, _ = imported_meta(map_dir, map_id, man, layers, rev.name, namespace)
+        png = render.render_png({**meta, "robot": robot, "map_id": map_id, "seq": archive.next_seq(robot, map_id)}, layers)
+        seq = archive.write_snapshot(robot, map_id, meta, layers, png)
+        have[n] = seq
+        out.append({"map_id": map_id, "revision": n, "status": "imported", "snapshot": seq, "stations": len(meta["stations"]),
+                    "known_m2": meta["stats"]["known_m2"]})
+    return out
+
+
+def imported_meta(map_dir: Path, map_id: str, man: dict, layers: dict[str, Layer], rev: str,
+                  namespace: str) -> tuple[dict, int, float]:
+    """(the snapshot metadata of one rover revision, the map's first time, the station-to-station path)."""
     cell = man["cell_m"]
     sts = man["stations"]
     edges = [{"from_id": a["id"], "to_id": b["id"], "kind": "odometry", "sigma_m": 0.0, "relative": {}}
@@ -201,31 +297,13 @@ def import_map(archive: Archive, map_dir: Path, robot: str = "rover", namespace:
         "source": {"rover_revision_dir": rev, "rover_seq": man.get("seq"), "clean": bool(man.get("clean")),
                    "keyframes": man["keyframes"], "boot_id": man.get("boot_id", ""), "from": str(map_dir)},
     }
-    seq_next = archive.next_seq(robot, map_id)
-    png = render.render_png({**meta, "robot": robot, "map_id": map_id, "seq": seq_next}, layers)
-    seq = archive.write_snapshot(robot, map_id, meta, layers, png)
-    archive.update_map_meta(robot, map_id, map_name="", namespace=namespace, first_seen_ns=first, began_at_home=home,
-                            home_evidence=meta["home"]["evidence"], cell_m=cell, imported=True)
-    line = {
-        "v": 1, "robot": robot, "namespace": namespace, "map_id": map_id, "map_name": "", "run": None,
-        "kind": "imported", "imported": True, "start_ns": first, "start_utc": utc(first), "end_ns": saved,
-        "end_utc": utc(saved), "duration_s": round(max(0, saved - first) / 1e9, 1), "end_reason": "IMPORTED",
-        "end_text": f"saved by the rover as {rev}; the runs themselves are not in the saved map", "complete": False,
-        "joined_late": False, "archive_restarts": 0, "path_m": None, "station_path_m": round(poly, 2),
-        "explore_time_s": None, "stations": len(sts), "objects": None,
-        "area": {k: stats[k] for k in ("free_m2", "occupied_m2", "known_m2", "unknown_border_m2")},
-        "frontiers_left": None, "frontier_cells": stats["frontier_cells"], "director": None, "limits": None,
-        "pose_end": ({"x": last[0], "y": last[1], "yaw": last[2], "state": "", "map_revision": man.get("map_revision", 0)}
-                     if last else None), "build": None, "lab_session": None, "snapshot": seq,
-        "revision": man.get("map_revision", 0), "home": None, "returned_home": False, "began_at_home": home,
-    }
-    archive.append_run(robot, line)
-    return {"map_id": map_id, "status": "imported", "snapshot": seq, "stations": len(sts),
-            "known_m2": stats["known_m2"], "revision_dir": rev}
+    return meta, first, poly
 
 
-def import_dir(archive: Archive, root: Path, robot: str = "rover", force: bool = False) -> list[dict]:
-    """Every map directory directly under `root` (one that holds a `rev-*` directory); `root` itself if it is one."""
+def import_dir(archive: Archive, root: Path, robot: str = "rover", force: bool = False,
+               all_revisions: bool = False) -> list[dict]:
+    """Every map directory directly under `root` (one that holds a `rev-*` directory); `root` itself if it is one.
+    `all_revisions`: every saved revision of each map, one summary per revision (`import_revisions`)."""
     root = Path(root).expanduser()
     dirs = [root] if revisions(root) else sorted(p for p in root.iterdir() if p.is_dir())
     out = []
@@ -234,9 +312,11 @@ def import_dir(archive: Archive, root: Path, robot: str = "rover", force: bool =
             out.append({"map_id": d.name, "status": "skipped", "why": "no rev-* directory (not a saved map)"})
             continue
         try:
-            res = import_map(archive, d, robot, force=force)
+            res = import_revisions(archive, d, robot) if all_revisions else [import_map(archive, d, robot, force=force)]
         except Exception as e:          # one bad map never stops the rest
-            res = {"map_id": d.name, "status": "skipped", "why": f"{type(e).__name__}: {e}"}
-        log(f"import {d.name}: {res['status']}" + (f" ({res.get('why')})" if res.get("why") else ""))
-        out.append(res)
+            res = [{"map_id": d.name, "status": "skipped", "why": f"{type(e).__name__}: {e}"}]
+        for r in res:
+            log(f"import {d.name}" + (f" rev-{r['revision']:09d}" if "revision" in r else "") + f": {r['status']}" +
+                (f" ({r.get('why')})" if r.get("why") else ""))
+        out.extend(res)
     return out

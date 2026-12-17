@@ -575,7 +575,7 @@ the archive holds, cropped to the cells that are known (`x0`, `y0` and `shape` p
 | `new_map`, `load` | the robot moved to another map (a new map, or `MAP_COMMAND_LOAD_MAP`): the map it left | always |
 | `shutdown` | the service stops: every map it holds | always |
 | `interval` | every 3 minutes while the map changes (new revision, station, object or off-limits), the first 30 s after a map is seen | the newest 8 per map, of the older ones the first of each hour |
-| `imported` | `python -m robo.maps import` | always |
+| `imported` | `python -m robo.maps import` (`--revisions`: one per saved revision) | always |
 
 A snapshot is written only when something changed since the last one of the map (except `run_end` and `saved`). A map that never had a
 station, a run or 2 m2 of known floor (a restarted mapper's empty map) is not archived.
@@ -661,6 +661,13 @@ the lab session (and none of the keyframe features and sweeps, which no comparis
 imported again without `--force`. A map the archive already holds from the bus is not imported at all (its runs, name
 and objects are richer than the rover's saved copy, and importing used to overwrite its `map.json`). Imported and live
 maps of the same id share a directory; "the newest snapshot" is by the time it shows, an imported one yielding to a bus one.
+`import --revisions DIR` takes every saved revision (`rev-N`) of each map instead, each an `imported` snapshot of its own
+with the rover's save time and `source.rover_revision_dir`, so a tool can ask for a particular revision
+(`importer.revision_snapshots`: `rev-N` → snapshot). A map the archive lacks gets its newest revision as above first;
+the older revisions add snapshots only (no index line, `map.json` untouched, also for a map the bus gave), and a
+revision already there is left alone. The `saved` snapshots cannot stand in for these: they carry the grid's revision,
+not the rover's directory number, and are thinned. The director's staging reads its revisions this way (director.md,
+"Evidence").
 
 **Things the mapper could publish that it does not** (follow-ups for rover-bot; the archive works without them):
 `MapStatus` fields for whether the map began on the home marker (the manifest's `home` flag), for the mapper's own build

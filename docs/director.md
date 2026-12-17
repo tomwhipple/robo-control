@@ -354,6 +354,14 @@ with 1 to 4 candidates to choose from (the maps are small rooms, mapped nearly t
 `tools/director_stage_run.py` asks them, `tools/director_stage_report.py` makes the tables, `tools/director_show.py` prints a brief,
 `tools/director_look.py` a picture.
 
+**Where the revisions are read** (robo-control#137). The evidence below was staged from `pull-maps`' copy in
+`~/rover-data/maps`. The staging now reads the lab's map archive by default (`$ROBO_MAPS_DIR`, `--archive`): the `imported`
+snapshot of each `rev-N`, which `python -m robo.maps import ~/rover-data/maps/<map> --revisions` puts there
+(recording.md, "Import"). A revision the archive lacks is read from the pulled copy, the fallback until `pull-maps` goes
+(rover-bot#163 step 10), and stderr says so; so does `director_stage_run.py --pulled DIR`, its rows' `source` and the
+report's "Maps read from" line. From an archive holding every revision, the 22 decisions and their pictures are the same
+as from the copy (`tests/test_director_stage.py`, on the real maps where they are pulled).
+
 **Latency and validity** (`think` off, `num_predict` 160, `num_ctx` 8192, temperature 0, seed 42, `keep_alive` 10 m, the 22 decisions
 three times each, with and without the picture, as the caller waited, including building the brief and the picture; 132 requests):
 
