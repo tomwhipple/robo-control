@@ -49,6 +49,26 @@ def pytest_unconfigure(config):
     shutil.rmtree(_scratch, ignore_errors=True)
 
 
+
+@pytest.fixture
+def qtbot(qtbot):
+    """pytest-qt's, which also holds the widgets it is given until the test is torn down. pytest-qt itself keeps only weak
+    references and paints what is shown after the test function has returned, when the test's own variables are gone: a
+    garbage collection during that paint then deleted the tab being painted, and the worker died of a segfault in Qt
+    (robo-control#103). Teardown closes the widgets before this lets go of them; one that the
+    test itself had Qt delete is let go of then, for teardown cannot close it."""
+    kept, add = {}, qtbot.addWidget
+
+    def add_and_keep(widget, **kw) -> None:
+        key = id(widget)
+        kept[key] = widget
+        widget.destroyed.connect(lambda *_: kept.pop(key, None))
+        add(widget, **kw)
+    qtbot.addWidget = add_and_keep
+    yield qtbot
+    kept.clear()
+
+
 # --- pytest-xdist: tests that must share one worker (make pytest: --dist loadgroup) ---
 # Test modules whose tests cannot run on two workers at once, by module name. Everything else is
 # isolated per test (tmp_path, a private bus namespace on a loopback port of the worker's slice).
