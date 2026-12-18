@@ -294,6 +294,8 @@ its parts combined), and (`BAD_REQUEST`) when the parts are not in two objects n
 Checked on the four recorded maps (2026-12-18; up to six true combines half way through the run under the earlier rule, which
 made five splits on three of them): each split's undo put its parts in one object, with no new split after four more passes, two
 restarts, or the last quarter of the run arriving after the undo; the undo of each undo gave the same objects with the same ids.
+Known limit: that holds for an undo of an undo made without a restart in between. After a restart the objects are the same but some ids can be
+new, so a console that still has an object selected by its id may be pointing at another one.
 An undo is the operator's word, right or wrong: those splits had cut off bystanders, so undoing them all took purity from 0.962 to
 0.663 and from 0.823 to 0.752 on two of the maps, and from 0.918 to 1.000 on the third.
 
@@ -336,7 +338,7 @@ forbids), runs consolidation passes until no pair waits, and
 had, the larger share first; a new object gets a new id, never a reused one; an edit keeps the ids it took from sightings
 (`Edit.was`), and its undo gives them back). What a combine joined stays one object whatever comes later. A later sighting
 joins it or not by the rule for any sighting, at most one of a keyframe; one that does not is an object beside it, which the
-operator can combine too. The rebuild takes about a second a hundred keyframes and runs on the worker thread, so no keyframe is labelled
+operator can combine too. The rebuild takes about four seconds a hundred keyframes (15.5 s for 405 on mira) and runs on the worker thread, so no keyframe is labelled
 meanwhile. An object an edit in force touches is `MapObject.operator_edited`; a combined object lists the ids it took
 over in `merged_from`. A combine of two objects that a separate in force keeps apart is refused until that is undone;
 without a history (`--no-history`) every edit is refused.
