@@ -143,6 +143,42 @@ def test_an_operators_combine_outranks_the_split_and_a_split_never_cuts_a_combin
     assert len(log.cannot()) == 1 and log.cannot([frozenset(a.refs | b.refs)]) == []
 
 
+def test_a_split_does_not_cut_what_an_operator_joined_when_a_keyframe_names_it_with_a_third():
+    s = merge.Store("m")
+    s.add_keyframe([sight(0.0, 0.0, 1), sight(1.5, 0.0, 1), sight(3.0, 0.0, 1)], 1, 1)
+    s.add_keyframe([sight(1.48, 0.0, 2)], 2, 2)
+    for other in (2, 3):
+        s._absorb(s.tracks[1], s.tracks[other])
+    s.must = [frozenset({(1, 0), (1, 1)})]       # the operator: the first two are one thing (of the third he said nothing)
+    s.split_contradicted()
+    assert {frozenset(t.refs) for t in s.tracks.values()} == {frozenset({(1, 0), (1, 1), (2, 0)}), frozenset({(1, 2)})}
+
+
+def test_a_sighting_an_operator_placed_goes_before_another_of_its_keyframe():
+    s = merge.Store("m")
+    s.must = [frozenset({(1, 0), (2, 1)})]
+    s.add_keyframe([sight(0.0, 0.0, 1)], 1, 1)
+    s.add_keyframe([sight(0.01, 0.0, 2), sight(0.4, 0.0, 2)], 2, 2)          # the first is nearer to what is there
+    assert {frozenset(t.refs) for t in s.tracks.values()} == {frozenset({(1, 0), (2, 1)}), frozenset({(2, 0)})}
+    assert s.split_contradicted() == []
+
+
+def test_operators_sets_that_share_a_sighting_are_one_unless_he_separated_them():
+    a, b, c, d = ((i, 0) for i in range(4))
+    ab, bc, d_ = frozenset({a, b}), frozenset({b, c}), frozenset({d})
+    assert splits.join_sets([ab, d_, bc]) == [d_, ab | bc]
+    assert splits.join_sets([ab, bc], [(frozenset({a}), frozenset({c}))]) == [ab, bc]
+
+
+def test_a_split_into_three_is_undone_when_no_two_of_its_parts_are_kept_apart():
+    log = splits.SplitLog()
+    g = [(1, 0)], [(1, 1)], [(1, 2)]
+    log.record({"reason": "same_keyframe", "keyframes": [1], "from": 1, "ids": [1, 2, 3], "groups": g})
+    last_two = frozenset({(1, 1), (1, 2)})
+    assert not log.to_pb([last_two], {})[0].undone and len(log.cannot([last_two])) == 2
+    assert log.to_pb([last_two | {(1, 0)}], {})[0].undone
+
+
 def test_the_split_log_is_a_file_beside_the_edits_and_survives_a_restart(tmp_path):
     s = two_boxes_in_one_object()
     s.split_contradicted()

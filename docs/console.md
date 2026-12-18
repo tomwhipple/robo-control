@@ -267,7 +267,7 @@ nothing to the robot.
   *The list:* the **Edits of the objects** panel above *Selected* shows the labeller's `ObjectEditLog` in order (time,
   who, what), an undone edit struck through, and **Undo** on each edit in force. The splits the labeller made by itself are in
   the same list ("labeller: automatic split into #17, #52 (both in keyframe 41)"), each with its own **Undo**, which makes the
-  parts one object for good; *Undo last edit* (Ctrl+Z) takes back operators' edits only, such an undo included. An object an operator made or changed
+  parts one object until that undo is itself undone or the operator separates them; *Undo last edit* (Ctrl+Z) takes back operators' edits only, such an undo included. An object an operator made or changed
   has a small blue diamond and says so in its details and in the hover (`operator_edited`, `merged_from`). The status
   line also says "labelling: N waiting, M named" while the labeller has keyframes to name
   (`MapObjects.keyframes_waiting` / `keyframes_named`; hidden when both are 0). Tests:

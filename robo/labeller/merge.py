@@ -62,6 +62,7 @@ import robo_v1_pb2 as pb
 from robo import slam
 from robo.labeller import appearance, geometry, pairscore
 from robo.labeller import judge as judge_mod
+from robo.labeller.splits import join_sets
 
 GATE_MIN_M = 0.30
 GATE_SIGMAS = 2.5
@@ -395,6 +396,8 @@ class Store:
                 else:
                     moved.append(s2)
             sightings = moved
+        if self.must:         # those an operator placed go first: another sighting of this keyframe cannot take their object
+            sightings = sorted(sightings, key=lambda s: not any(s.ref in g for g in self.must))
         for s in sightings:
             words = normalise(s.label)
             if not words:
@@ -492,8 +495,10 @@ class Store:
                 return True
         return False
 
-    def _forced(self, s: Sighting, taken: dict[int, str]) -> Track | None:
-        """The object a `must` set says this sighting belongs to: the one holding the set's other sightings."""
+    def _forced(self, s: Sighting) -> Track | None:
+        """The object a `must` set says this sighting belongs to: the one holding the set's other sightings, also when that
+        one has a sighting of this keyframe already (what the operator made one, a keyframe may name twice). Left to the
+        free choice instead, the second sighting could go to a bystander, and `apply_must` would fold that in whole."""
         if s.ref is None or not self.must:
             return None
         for g in self.must:
@@ -501,7 +506,7 @@ class Store:
                 owners = sorted({self._owner[r] for r in g if r in self._owner})
                 for o in owners:
                     t = self.tracks.get(o)
-                    if t is not None and t.id not in taken and s.keyframe_id not in t.kfs and not self._blocked({s.ref}, t.refs, operator_only=True):
+                    if t is not None and not self._blocked({s.ref}, t.refs, operator_only=True):
                         return t
         return None
 
@@ -571,7 +576,7 @@ class Store:
         return went
 
     def _best_track(self, s: Sighting, words: tuple[str, ...], taken: dict[int, str]) -> Track | None:
-        forced = self._forced(s, taken)
+        forced = self._forced(s)
         if forced is not None:
             self.stats["merged_by_operator"] += 1
             return forced
@@ -865,9 +870,10 @@ class Store:
         and the incremental rule never gives an object two sightings of one keyframe. (A veto of 0 is off.)"""
         return bool(self.coseen_veto) and len(a.kfs & b.kfs) >= self.coseen_veto
 
-    def _held_together(self, refs) -> bool:
-        """Whether one `must` set (an operator's combine) holds all of `refs`."""
-        return any(all(r in g for r in refs) for g in self.must)
+    def _atoms(self, refs) -> dict[tuple, int]:
+        """What an operator made one among `refs`, which no split cuts: ref -> a number shared by the sightings of one `must`
+        set (or of sets that overlap). A sighting no operator placed is not in it."""
+        return {r: i for i, g in enumerate(join_sets([g.intersection(refs) for g in self.must])) for r in g}
 
     def split_contradicted(self) -> list[tuple[int, list[int]]]:
         """The purity check of an object's own members: an object that holds two sightings of one keyframe is two things
@@ -887,39 +893,40 @@ class Store:
         return out
 
     def _contradiction_groups(self, t: Track) -> list[list[tuple]]:
-        """[refs of each group] when `t` holds two sightings of one keyframe that no combine holds together, else [t's refs].
-        The sightings of the first such keyframe start a group each; every other member joins the group whose first
-        sighting is nearest (a combine's sightings stay together); a group that still holds two sightings of one keyframe
-        is split again."""
+        """[refs of each group] when `t` holds two sightings of one keyframe that no operator made one, else [t's refs].
+        The sightings of the first such keyframe start a group each (those of one `must` set start one together); every
+        other member joins the group of the nearest of them (a `must` set's sightings stay together); a group that still
+        holds two sightings of one keyframe is split again."""
+        atom = self._atoms(t.members)
         by_kf: dict[int, list[tuple]] = collections.defaultdict(list)
         for r in t.members:
             by_kf[r[0]].append(r)
         for kf in sorted(by_kf):
             seeds = sorted(by_kf[kf])
-            if len(seeds) > 1 and not self._held_together(seeds):
+            if len({atom.get(s, s) for s in seeds}) > 1:
                 break
         else:
             return [sorted(t.members)]
-        # a combine's sightings move as one
-        atom: dict[tuple, int] = {}
-        for g in self.must:
-            inside = [r for r in g if r in t.members]
-            if len(inside) > 1:
-                key = min(atom.get(r, id(g)) for r in inside)
-                for r in inside:
-                    atom[r] = key
-        groups: list[list[tuple]] = [[s] for s in seeds]
-        seed_xy = [(t.members[s].x_m, t.members[s].y_m) for s in seeds]
-        placed = set(seeds)
-        by_atom: dict[int, int] = {atom[s]: i for i, s in enumerate(seeds) if s in atom}
+        groups: list[list[tuple]] = []
+        by_atom: dict[int, int] = {}
+        group_of: dict[tuple, int] = {}              # seed -> its group
+        for s in seeds:
+            if s in atom and atom[s] in by_atom:
+                group_of[s] = by_atom[atom[s]]
+                groups[group_of[s]].append(s)
+                continue
+            group_of[s] = len(groups)
+            if s in atom:
+                by_atom[atom[s]] = len(groups)
+            groups.append([s])
         for r in sorted(t.members):
-            if r in placed:
+            if r in group_of:
                 continue
             m = t.members[r]
             if r in atom and atom[r] in by_atom:
                 i = by_atom[atom[r]]
             else:
-                i = min(range(len(seeds)), key=lambda k: (math.hypot(m.x_m - seed_xy[k][0], m.y_m - seed_xy[k][1]), k))
+                i = group_of[min(seeds, key=lambda s: (math.hypot(m.x_m - t.members[s].x_m, m.y_m - t.members[s].y_m), s))]
                 if r in atom:
                     by_atom[atom[r]] = i
             groups[i].append(r)

@@ -644,7 +644,7 @@ enum ObjectEditKind {
                                   // or when they name every keyframe of the object: nothing would be left)
   OBJECT_EDIT_UNDO = 3;           // undo_edit_id: take that edit back (0: the newest edit in force)
   OBJECT_EDIT_UNDO_SPLIT = 4;     // undo_split_id: take back a split the labeller made by itself (ObjectEditLog.splits): the
-                                  // objects it made are one thing again, and the labeller does not split them again. It is an
+                                  // parts it made are one thing again, and the labeller does not separate them again. It is an
                                   // edit like a combine: an UNDO of it brings the split back
 }
 
@@ -701,7 +701,8 @@ message ObjectEditRecord {
 message ObjectSplitRecord {
   uint32 split_id = 1;                // rising within a map, from 1
   uint64 time_ns = 2;                 // when it was made, UTC
-  repeated uint32 object_ids = 3;     // the objects that hold its parts now (one when it is undone)
+  repeated uint32 object_ids = 3;     // the objects that hold its parts now: as a rule one when it is undone, more when a
+                                      // piece of a part was separated since
   repeated uint32 keyframe_ids = 4;   // the keyframes that named the object twice
   bool undone = 5;                    // an operator's edit in force (UNDO_SPLIT, or a COMBINE of its parts) outranks it
 }

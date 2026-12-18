@@ -174,7 +174,7 @@ def test_edits_survive_a_restart(tmp_path):
     with lab2._lock:
         lab2._store_of(rb2, MAP)
     t = rb2.store.tracks[a.id]
-    assert refs <= t.refs and t.edited and b.id not in rb2.store.tracks
+    assert refs <= t.refs and t.edited                 # (the numbers of the others are the replay's own)
     assert len(rb2.edits.edits) == 1
 
 
@@ -296,6 +296,167 @@ def test_the_undo_of_a_split_does_not_undo_an_operators_separate(tmp_path):
     lab._handle_edit("rover", undo_split(1, 11))
     assert last_ack(lab).accepted and len(rb.store.tracks) == 2
     assert rb.store._owner[(1, 1)] != rb.store._owner[(3, 0)]                 # still apart: the split's undo joined one of them only
+
+
+def see(rb, k, xs, label="box"):
+    """Keyframe `k` names things at these places: into the store and the history, as the labeller does."""
+    ss = [merge.Sighting(label, x, 0.0, 0.15, 0.3, 0.3, 0.2, 0.0, k, 1000 + k) for x in xs]
+    rb.store.add_keyframe([dataclasses.replace(s) for s in ss], 1000 + k, k)
+    rb.history.record(pb.Keyframe(map_id="m", id=k), fixture.load(MAP).camera, ss, 1000 + k, None, True, "{}", "stub")
+
+
+def combine(ids, id_):
+    return pb.ObjectEdit(map_id="m", sender="console test", edit_id=id_, kind=K.OBJECT_EDIT_COMBINE, object_ids=ids)
+
+
+def objects(rb):
+    return {t.id: sorted(t.refs) for t in rb.store.tracks.values()}
+
+
+WHOLE = [(1, 0), (1, 1), (2, 0), (3, 0), (4, 0)]       # the sightings of labeller_with_split's one object
+
+
+@pytest.mark.parametrize("join", [undo_split(1, 10), combine([1, 3], 10)], ids=["undo of the split", "combine"])
+def test_what_an_operator_made_one_stays_one_when_later_keyframes_name_both_parts(tmp_path, join):
+    lab, rb = labeller_with_split(tmp_path)
+    lab._handle_edit("rover", join)
+    for k in (10, 11):
+        see(rb, k, [0.0, 1.5])
+    see(rb, 12, [5.0], "chair")
+    see(rb, 13, [7.0], "lamp")
+
+    def holds(lab, rb):
+        lab.consolidate()
+        lab._publish_edits("rover")
+        (s,) = lab.bus.of("map/object_edits")[-1].splits                      # the old split, undone; and no new one
+        assert s.undone and len({rb.store._owner[r] for r in WHOLE}) == 1, objects(rb)
+    holds(lab, rb)
+    holds(*restarted(tmp_path))
+    chair, lamp = rb.store._owner[(12, 0)], rb.store._owner[(13, 0)]
+    lab._handle_edit("rover", combine([chair, lamp], 11))                     # an edit elsewhere: the store is built again
+    assert last_ack(lab).accepted
+    holds(lab, rb)
+    holds(*restarted(tmp_path))
+
+
+def test_the_undo_of_a_split_joins_its_parts_and_not_what_their_objects_took_since(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    for k in (20, 21):
+        see(rb, k, [3.0], "lamp")
+    rb.store._absorb(rb.store.tracks[3], rb.store.tracks[rb.store._owner[(20, 0)]])
+    lab._handle_edit("rover", undo_split(1, 10))
+    assert last_ack(lab).accepted and objects(rb)[1] == WHOLE
+    assert rb.store._owner[(20, 0)] == rb.store._owner[(21, 0)] != 1
+    (e,) = rb.edits.edits
+    v = json.loads((rb.history.dir / "verdicts.jsonl").read_text())
+    assert e.must == [WHOLE] and v["refs"] == [list(r) for r in WHOLE]        # the ground truth gets no more than the parts
+
+
+def test_the_undo_of_a_split_takes_the_piece_that_holds_most_of_a_part(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    see(rb, 20, [3.0], "lamp")
+    # the second part is in two objects by now: one of its sightings in the older object 1, two in the lamp's; and an
+    # operator's separate runs between the two pieces
+    log, own = rb.splits, rb.store._owner
+    log.splits[0]["b"].append([20, 0])
+    lamp = rb.store.tracks[own[(20, 0)]]
+    three = rb.store.tracks.pop(3)
+    rb.store.tracks[1].refs |= {(3, 0)}
+    lamp.refs |= {(1, 1)}
+    own[(3, 0)], own[(1, 1)] = 1, lamp.id
+    assert three.refs == {(1, 1), (3, 0)} and lamp.id > 1
+    rb.edits.edits.append(edits_mod.Edit("console test", 9, K.OBJECT_EDIT_SEPARATE, cannot=[([(3, 0)], [(1, 1), (20, 0)])]))
+    (s,) = log.to_pb([], own)
+    assert list(s.object_ids) == [1, lamp.id]
+    e = rb.edits.plan(rb.store, undo_split(1, 10), log)
+    assert e.object_ids == [1, lamp.id] and e.must == [[(1, 0), (1, 1), (2, 0), (4, 0), (20, 0)]]
+
+
+def test_the_undo_of_a_split_takes_back_a_sighting_of_a_part_that_went_elsewhere(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    see(rb, 20, [3.0], "lamp")
+    lamp = rb.store.tracks[rb.store._owner[(20, 0)]]
+    first = rb.store.tracks[1]
+    for t, refs in ((first, first.refs - {(4, 0)}), (lamp, lamp.refs | {(4, 0)})):       # no edit and no split said so
+        t.refs = refs
+    rb.store._owner[(4, 0)] = lamp.id
+    lab._handle_edit("rover", undo_split(1, 10))
+    assert objects(rb)[1] == WHOLE and list(rb.edits.edits[0].object_ids) == [1, 3]
+
+
+def test_the_undo_of_a_split_whose_parts_are_one_object_already_is_refused(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    rb.store._absorb(rb.store.tracks[1], rb.store.tracks[3])
+    lab._handle_edit("rover", undo_split(1, 10))
+    ack = last_ack(lab)
+    assert ack.refusal == pb.OBJECT_EDIT_REFUSAL_BAD_REQUEST and "not two objects" in ack.detail and not rb.edits.edits
+
+
+def test_the_split_an_edit_took_back_is_named_in_the_log_after_a_restart(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    lab._handle_edit("rover", undo_split(1, 10))
+    lab2, rb2 = restarted(tmp_path)
+    lab2._publish_edits("rover")
+    (e,) = lab2.bus.of("map/object_edits")[-1].edits
+    assert (e.kind, e.undo_split_id, list(e.object_ids)) == (K.OBJECT_EDIT_UNDO_SPLIT, 1, [1, 3])
+    assert rb2.edits.edits[0].was == rb.edits.edits[0].was == [(3, [(1, 1), (3, 0)])]
+
+
+def feed(lab, rb, fm, kfs):
+    for kf in kfs:
+        rb.store.note_pose(kf["id"], kf["x"], kf["y"])
+        rb.history.pose(kf["id"], kf["x"], kf["y"])
+        ss = fm.sightings.get(kf["id"])
+        if ss is not None:
+            rb.store.add_keyframe([dataclasses.replace(s) for s in ss], kf["t_ns"], kf["id"], fm.visible(kf["id"]))
+            m = pb.Keyframe()
+            m.ParseFromString(base64.b64decode(kf["pb"]))
+            rb.history.record(m, fm.camera, ss, kf["t_ns"], fm._occ[kf["occ"]], kf.get("length", False), "{}", "stub")
+
+
+def test_the_undo_of_a_split_holds_on_a_recorded_map_and_its_undo_restores_the_objects(tmp_path, monkeypatch):
+    """The splits are real ones: the run's first keyframes with the same-keyframe veto off, so that the passes merge things
+    named together and then have to cut them."""
+    fm = fixture.load(MAP)
+
+    def opened():
+        lab = Labeller(FakeBus(), Settings(state_dir=tmp_path, snapshot_period_s=3600))
+        rb = lab._robot("rover")
+        with lab._lock:
+            lab._store_of(rb, MAP)
+        return lab, rb
+
+    def settle(lab, rb):
+        while lab.consolidate() or rb.store.last_pass["deferred"]:
+            pass
+
+    def send(lab, **kw):
+        lab._handle_edit("rover", pb.ObjectEdit(map_id=MAP, sender="console test", **kw))
+        return last_ack(lab)
+    lab, rb = opened()
+    monkeypatch.setattr(merge, "COSEEN_VETO", 0)
+    rb.store.coseen_veto = 0
+    feed(lab, rb, fm, fm.kfs[:60])
+    lab.consolidate()
+    monkeypatch.undo()
+    lab, rb = opened()
+    settle(lab, rb)
+    made = [s.split_id for s in rb.splits.to_pb([], rb.store._owner)]
+    assert made
+    before = objects(rb)
+    sid = made[0]
+    parts = set().union(*rb.splits.parts(sid, []))
+    assert send(lab, edit_id=1, kind=K.OBJECT_EDIT_UNDO_SPLIT, undo_split_id=sid).accepted
+    assert set(rb.edits.edits[0].must[0]) <= parts
+    assert send(lab, edit_id=2, kind=K.OBJECT_EDIT_UNDO).accepted
+    assert objects(rb) == before                                              # the same objects, with the same ids
+    assert send(lab, edit_id=3, kind=K.OBJECT_EDIT_UNDO_SPLIT, undo_split_id=sid).accepted
+    (whole,) = rb.edits.edits[-1].must
+    feed(lab, rb, fm, fm.kfs[60:90])                                          # the run goes on
+    for lab, rb in ((lab, rb), opened()):
+        settle(lab, rb)
+        assert len({rb.store._owner[r] for r in whole}) == 1
+        assert [s.split_id for s in rb.splits.to_pb([], rb.store._owner)] == made, "a new split"
 
 
 # --- the backlog ------------------------------------------------------------------------------------------------

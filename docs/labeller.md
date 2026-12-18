@@ -264,9 +264,11 @@ The one contradiction it acts on is the same-keyframe one: an object that holds 
 operator's combine holds together, is two things. Each object keeps its member sightings (`Track.members`: the sighting as
 taken, without its view; the views stay with the group whose keyframe they were made from). The first such keyframe's
 sightings start a group each, every other member joins the group of the nearest of them (a combine's sightings move as
-one), a group that still holds a keyframe twice is cut again; the group with most sightings keeps the id and the others get
+one, also when that keyframe names them twice), a group that still holds a keyframe twice is cut again; the group with most sightings keeps the id and the others get
 new ones (never a reused one), and each is rebuilt from its members (position, rays, views, names, size). With the veto on
-it does not fire in the replays (the veto prevents what it repairs); with the veto off (`coseen_veto=0`) it does: on the four
+it does not fire in the replays of the four recorded maps: 0 splits with no edits (the veto prevents what it repairs). On
+those maps an automatic split only ever followed an operator's combine, where a sighting of a combined object had been given to
+a bystander and brought it in; placing those sightings by the combine ("Operator edits", below) leaves 0 there too. With the veto off (`coseen_veto=0`) it does: on the four
 maps 52 splits give purity 0.831 and completeness 0.291 over all four (before: 0.712 and 0.427), no hand-checked pair merged
 although two (before 2 of 83), 39 of 57 missed (before 35).
 
@@ -282,11 +284,18 @@ against the operator's separates only: `Store._blocked(..., operator_only=True)`
 **The operator takes a split back** with `OBJECT_EDIT_UNDO_SPLIT` and its `split_id`. The labeller tells the console of its
 splits in `ObjectEditLog.splits` (the objects that hold the parts now, the keyframes that named the object twice, undone or not),
 as soon as a pass makes one. The undo is kept as a combine is, a line of `edits.jsonl` with a `must` set: the sightings of the
-objects that hold the parts when it is asked. Dropping the split's `cannot` pair instead would change nothing: the parts share
+split's parts, and no others (what their objects took since is placed again by the rebuild; a piece of a part that the operator
+or another split in force has cut off since stays off). Dropping the split's `cannot` pair instead would change nothing: the parts share
 a keyframe, so the veto keeps them apart, and an object that held both would be split by the next pass. With the `must` set the
-object is whole again, no later pass or restart splits it (`Store._held_together`), and an UNDO of that edit brings the split
-back, the parts with the ids they had. It is refused (`UNKNOWN_EDIT`) for a split that does not exist or is not in force (undone already, or
-its parts combined), and, as a combine is, when an operator's separate in force runs between the objects.
+parts are one object again and no later pass, edit or restart separates them, until an UNDO of that edit (the split is back, the
+objects and their ids as they were) or a SEPARATE. It is refused (`UNKNOWN_EDIT`) for a split that does not exist or is not in force (undone already, or
+its parts combined), and (`BAD_REQUEST`) when the parts are not in two objects now or, as a combine is, when an operator's separate in force runs between the objects.
+
+Checked on the four recorded maps (2026-12-18; up to six true combines half way through the run under the earlier rule, which
+made five splits on three of them): each split's undo put its parts in one object, with no new split after four more passes, two
+restarts, or the last quarter of the run arriving after the undo; the undo of each undo gave the same objects with the same ids.
+An undo is the operator's word, right or wrong: those splits had cut off bystanders, so undoing them all took purity from 0.962 to
+0.663 and from 0.823 to 0.752 on two of the maps, and from 0.918 to 1.000 on the third.
 
 ## History: what a restart keeps
 
@@ -319,11 +328,15 @@ publishes the map's edits, undone ones marked, on `map/object_edits`.
 An edit is kept as a **constraint on sightings** (`Sighting.ref`, the keyframe id and the sighting's index in it), not on
 ids, because ids change when the store is rebuilt: COMBINE a `must` set (the sightings of the named objects are one
 object), SEPARATE a `cannot` pair of sets. The labeller then **rebuilds the store from the history** under the
-constraints in force (the same sightings in the same order; `Store.apply_must` merges the objects that hold one `must`
-set; the incremental merge and consolidation refuse a pair that a `cannot` forbids), runs a consolidation pass, and
+constraints in force (the same sightings in the same order; the sightings of a `must` set go to one object, before the
+others of their keyframe and also when that keyframe names the object twice, so none is left to fall to a bystander; sets that
+share a sighting count as one, `splits.join_sets`; the incremental merge and consolidation refuse a pair that a `cannot`
+forbids), runs consolidation passes until no pair waits, and
 **gives the objects the ids their sightings had** (`Store.adopt_ids`: the lowest old id among those an object's sightings
-had, the larger share first; a new object gets a new id, never a reused one; an undone combine gives the folded ids
-back). The rebuild takes about a second a hundred keyframes and runs on the worker thread, so no keyframe is labelled
+had, the larger share first; a new object gets a new id, never a reused one; an edit keeps the ids it took from sightings
+(`Edit.was`), and its undo gives them back). What a combine joined stays one object whatever comes later. A later sighting
+joins it or not by the rule for any sighting, at most one of a keyframe; one that does not is an object beside it, which the
+operator can combine too. The rebuild takes about a second a hundred keyframes and runs on the worker thread, so no keyframe is labelled
 meanwhile. An object an edit in force touches is `MapObject.operator_edited`; a combined object lists the ids it took
 over in `merged_from`. A combine of two objects that a separate in force keeps apart is refused until that is undone;
 without a history (`--no-history`) every edit is refused.
@@ -360,7 +373,8 @@ view, `restore()` finds the rest once and keeps it), so a rebuild no longer extr
 
 - **Clutter** (names whose head is cable, tag, paper or tape): in one keyframe, clutter of one kind within 0.6 m of one
   already taken is the same thing (the better placed one stays; a long cable is boxed in pieces), and at most three of a
-  kind are taken from a keyframe (`clutter_joined`, `clutter_capped`).- **The driven line.** The service notes the pose of every keyframe it is sent (also those it drops), and the line the
+  kind are taken from a keyframe (`clutter_joined`, `clutter_capped`).
+- **The driven line.** The service notes the pose of every keyframe it is sent (also those it drops), and the line the
   rover drove is the segments between consecutive poses less than 1.2 m apart, and the poses. A sighting whose position is
   within 0.20 m of it is moved along its own bearing by up to twice its range sigma (at least 0.3 m) to the nearest
   position that is not (`snapped_off_path`), else refused (`rejected_on_driven_path`). An object the line later runs

@@ -357,10 +357,9 @@ class Labeller:
                             refuse(R.OBJECT_EDIT_REFUSAL_BAD_REQUEST, f"{type(e).__name__}: {e}")
         if committed is not None:
             try:
-                self._rebuild(rb)               # the lock is not held while the crops are read and matched
+                before = self._rebuild(rb, plan)      # the lock is not held while the crops are read and matched
                 with self._lock:
-                    plan.result_ids = self._result_ids(rb, plan)
-                    rb.edits.set_result(plan, plan.result_ids)
+                    rb.edits.set_result(plan, self._result_ids(rb, plan), before, rb.store._owner)
                     rb.edits.persist(plan)
                     rb.edits.verdicts(plan, rb.store.map_id)
                     ack.accepted = True
@@ -386,18 +385,22 @@ class Labeller:
         self._publish_edits(rid)
 
     REBUILD_TRIES = 3
+    REBUILD_PASSES = 8          # consolidation passes of a rebuild, at most
 
-    def _rebuild(self, rb: _Robot) -> None:
+    def _rebuild(self, rb: _Robot, edit: edits_mod.Edit | None = None) -> dict:
         """The store again from the history, under the constraints now in force, with the ids it had. Call it WITHOUT the
         service lock: it takes the lock for what it needs and for the swap, and does the long part (reading every crop
         again, matching, consolidating: 5 s for 150 keyframes) outside it, so the tiles callback, `status()` and the
         publication of the objects go on. A keyframe labelled meanwhile (the history grew) or a store replaced meanwhile
-        is not lost: the build is then done again from the longer history, up to REBUILD_TRIES times."""
+        is not lost: the build is then done again from the longer history, up to REBUILD_TRIES times. `edit`: the one it is
+        for. Returns the objects' sightings as they were (ref -> object id)."""
         for _ in range(self.REBUILD_TRIES):
             with self._lock:
                 old = rb.store
+                before = dict(old._owner)
                 inp = _RebuildInputs(
-                    old=old, map_id=old.map_id, marker=rb.history.marker(), previous=dict(old._owner), nxt=old._next,
+                    old=old, map_id=old.map_id, marker=rb.history.marker(),
+                    previous=rb.edits.ids_before(edit, before) if edit is not None else before, nxt=old._next,
                     old_retired=dict(old.retired), hints=rb.edits.id_hints(),
                     constraints=rb.constraints(),
                     combines=[(e.must[0], set(e.object_ids)) for e in rb.edits.in_force()
@@ -415,7 +418,7 @@ class Labeller:
                     rb.store = new
                     rb.rebuilding = False
                     rb.persist_splits()
-                    return
+                    return before
         with self._lock:
             rb.rebuilding = False
         raise RuntimeError("the history kept growing while the store was rebuilt")
@@ -425,7 +428,9 @@ class Labeller:
         new = merge.Store(inp.map_id, pair_check=self._pair_check)
         new.set_constraints(*inp.constraints)
         rb.history.restore(new)
-        new.consolidate()
+        for _ in range(self.REBUILD_PASSES):          # (a pass scores a bounded number of pairs: until none waits for the next)
+            if not new.consolidate() and not new.last_pass["deferred"]:
+                break
         new.adopt_ids(inp.previous, inp.nxt, inp.hints)
         new.retired.update({k: v for k, v in inp.old_retired.items() if k not in new.retired})
         new.mark_edited()

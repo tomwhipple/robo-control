@@ -73,10 +73,10 @@ class SplitLog:
             out.append((s, a, b, not any(not g.isdisjoint(a) and not g.isdisjoint(b) for g in must)))
         return out
 
-    def cannot(self, must: list[frozenset] | None = None) -> list[tuple[frozenset, frozenset]]:
+    def cannot(self, must: list[frozenset] | None = None, but: int = 0) -> list[tuple[frozenset, frozenset]]:
         """The `cannot` pairs in force: those not outranked by an operator's combine or undo (a `must` set that holds
-        sightings of both sides)."""
-        return [(a, b) for _, a, b, on in self._pairs(must or []) if on]
+        sightings of both sides). `but`: without those of this split."""
+        return [(a, b) for s, a, b, on in self._pairs(must or []) if on and s["split_id"] != but]
 
     def parts(self, split_id: int, must: list[frozenset]) -> list[frozenset]:
         """The sighting sets a split in force keeps apart; [] when there is no such split or it is not in force."""
@@ -96,6 +96,22 @@ class SplitLog:
         for sid, rec in out.items():
             rec.object_ids[:] = sorted(ids[sid])
         return list(out.values())
+
+
+def join_sets(sets, cannot=()) -> list[frozenset]:
+    """`must` sets that share a sighting as one set (A with B and B with C: A, B and C are one thing), except where that would
+    put both sides of a `cannot` pair of the operator's in one: then they stay as they are."""
+    out: list[frozenset] = []
+    for g in sets:
+        g, keep = frozenset(g), []
+        for h in out:
+            u = g | h
+            if g.isdisjoint(h) or any(not u.isdisjoint(x) and not u.isdisjoint(y) for x, y in cannot):
+                keep.append(h)
+            else:
+                g = u
+        out = keep + [g]
+    return out
 
 
 def holder(owner: dict[tuple, int], refs) -> int | None:

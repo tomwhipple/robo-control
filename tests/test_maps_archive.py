@@ -19,7 +19,7 @@ import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo.maps import __main__ as maps_main
 from robo.maps import catalog, compare, grid, importer, render
-from robo.maps.archiver import RUN_SILENT_S, SAVED_WAIT_S, Archiver, keyframe_message
+from robo.maps.archiver import RUN_SILENT_S, SAVED_WAIT_S, Archiver, edit_dict, keyframe_message
 from robo.maps.grid import Layer
 from robo.maps.replay import replay
 from robo.maps.server import Server
@@ -126,6 +126,12 @@ def test_a_run_gives_one_index_line_and_a_run_end_snapshot_with_a_picture(arch):
     # the grid is the mapper's: every cell it published, assembled
     mirror_cells = grid.stats(layers, 0.05)
     assert mirror_cells["occupied_m2"] == a["occupied_m2"]
+
+
+def test_a_kept_edit_names_the_split_it_took_back():
+    rec = pb.ObjectEditRecord(sender="c", edit_id=5, kind=pb.OBJECT_EDIT_UNDO_SPLIT, object_ids=[1, 3], undo_split_id=7)
+    assert edit_dict(rec)["undo_split_id"] == 7 and edit_dict(rec)["kind"] == "OBJECT_EDIT_UNDO_SPLIT"
+    assert "undo_split_id" not in edit_dict(pb.ObjectEditRecord(sender="c", edit_id=6, kind=pb.OBJECT_EDIT_COMBINE))
 
 
 def test_interval_snapshots_come_while_the_map_changes_and_not_when_it_does_not(arch):

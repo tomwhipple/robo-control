@@ -6,7 +6,7 @@ import dataclasses
 import threading
 
 import robo_v1_pb2 as pb
-from robo.labeller import appearance, fixture
+from robo.labeller import appearance, fixture, merge
 from tests.test_labeller_edits import K, MAP, edit, labeller_with_map, last_ack, multi
 
 
@@ -88,6 +88,17 @@ def test_two_edits_back_to_back_both_apply(tmp_path):
     assert want_ab <= rb.store.tracks[a.id].refs and want_cd <= rb.store.tracks[c.id].refs
     assert b.id not in rb.store.tracks and d.id not in rb.store.tracks
     assert [e.undone for e in lab.bus.of("map/object_edits")[-1].edits] == [False, False]
+
+
+def test_a_rebuild_leaves_no_pair_waiting_for_the_next_pass(tmp_path, monkeypatch):
+    lab, rb = labeller_with_map(tmp_path)
+    a, b = multi(rb)[:2]
+    passes = []
+    real = merge.Store.consolidate
+    monkeypatch.setattr(merge.Store, "consolidate", lambda s: (real(s), passes.append(s.last_pass["deferred"]))[0])
+    monkeypatch.setattr(merge, "CONSOLIDATE_NEW_PAIRS", 5)
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [a.id, b.id]))
+    assert last_ack(lab).accepted and passes[0] > 0 and passes[-1] == 0, passes
 
 
 def test_a_failing_rebuild_refuses_the_edit_and_frees_the_lock_and_the_flag(tmp_path):
