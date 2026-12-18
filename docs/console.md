@@ -251,7 +251,7 @@ nothing to the robot.
   zoomed out (3 + scale / 10, at most 30), established objects first, then chosen by sightings (keyframes), then footprint size, then confidence; more appear as
   the view zooms in. A footprint is drawn as a thin unfilled box only when it is not square: the labeller gives most
   objects a square footprint of a guessed size, and those get a round marker instead. Grouping identical labels is
-  left to the labeller. ![the archived 175-object map, established objects only](img/objects-recorded-1220x760.png)
+  left to the labeller. ![the archived 175-object map: established objects in full, the rest faint dots](img/objects-recorded-1220x760.png)
   <a id="editing-the-objects"></a>**Editing the objects** (robo-control#99, [labeller.md](labeller.md#operator-edits-combine-separate-undo)).
   *Select:* a click selects one object, Ctrl+click (⌘ on macOS) adds it to the selection or takes it out, Shift+drag draws
   a rubber band that selects the objects inside (with Ctrl: adds them; a plain drag still pans). Selected objects are

@@ -294,8 +294,8 @@ its parts combined), and (`BAD_REQUEST`) when the parts are not in two objects n
 Checked on the four recorded maps (2026-12-18; up to six true combines half way through the run under the earlier rule, which
 made five splits on three of them): each split's undo put its parts in one object, with no new split after four more passes, two
 restarts, or the last quarter of the run arriving after the undo; the undo of each undo gave the same objects with the same ids.
-Known limit: that holds for an undo of an undo made without a restart in between. After a restart the objects are the same but some ids can be
-new, so a console that still has an object selected by its id may be pointing at another one.
+That holds across a restart too: the objects keep their ids (`ids.json`, "History", below), so the ids an edit took
+(`Edit.was`) are those of the numbering the undo finds, and a console that has an object selected by its id still has the same object.
 An undo is the operator's word, right or wrong: those splits had cut off bystanders, so undoing them all took purity from 0.962 to
 0.663 and from 0.823 to 0.752 on two of the maps, and from 0.918 to 1.000 on the third.
 
@@ -305,11 +305,24 @@ An undo is the operator's word, right or wrong: those splits had cut off bystand
 `~/.local/state/robo-control/labeller/<namespace>`; `--no-history` turns it off) the labeller keeps, per map, every
 keyframe's sightings (as made), their crops, the model's reply (text), the keyframe message without its picture, the
 occupancy it was checked against and the driven line, as append-only files (`poses.jsonl`, `keyframes.jsonl`, `crops/`,
-`occ-*.json`). When a keyframe of a map arrives and the history holds that map, the store is **rebuilt from it before
+`occ-*.json`) and the numbering of the objects (`ids.json`, below). When a keyframe of a map arrives and the history holds that map, the store is **rebuilt from it before
 anything else** (same sightings, same order, same visibility tests) and one consolidation pass runs over all of it: a
 restart no longer forgets the map, and a better merge rule is replayed over the stored sightings, a better parser over
 the stored replies, with no call to the model. Keyframes the labeller dropped (the queue holds 8) are not in it. A damaged
 history is logged and the map starts afresh.
+
+**Ids.** A replay numbers the objects its own way, not as they were numbered when the console was told of them, so the
+numbering is kept too: `<state dir>/<map>/ids.json` holds the next id, for each object id the sightings it holds (as refs,
+grouped) and the retired ids (`Store.retired`). The labeller rewrites it, through a temporary file moved over the old one, whenever
+the numbering changed and before the objects that carry it are published: after a keyframe, after a consolidation pass that
+changed something, after an operator's edit has been rebuilt, and after a restore. After the restore and its first
+pass the objects take those ids (`Store.adopt_ids` with no hints: the file is the exact state), the retired ids it
+holds are kept, and the next id is the one it holds, past every id ever used, so a new object never takes an id that
+was used, retired ones included. The ids that `edits.jsonl` names are of the same numbering (those in `splits.jsonl` are
+for a reader only: a split made by the first pass after a restart is written with the replay's). A file that
+is missing, torn or does not hold what it should is read as no file: the objects then have the ids of the replay, as
+a history written before `ids.json` was kept has them, and the file is written from then on. A write that fails (a full disk) is
+logged once and tried again at the next change; labelling and edits go on without it.
 
 **Size.** The state directory is bounded across maps: when a map starts, the oldest maps' directories (by their newest
 file) are removed whole until at most `history_max_maps` (20) maps remain, the current one counted, and they hold at most

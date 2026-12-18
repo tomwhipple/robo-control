@@ -8,9 +8,15 @@ Per map, in `<state dir>/<map id>/`:
                    model's list was cut short, the model's reply (text) and name, and the sightings that were made of it
   crops/<kf>-<i>.jpg   the crop of sighting i of keyframe kf
   occ-<hash>.json      an occupancy grid (sparse), written once
+  ids.json             the numbering of the objects as last published (`write_ids`): the next id, the sightings each id
+                       holds and the retired ids. Rewritten whole, through a temporary file, whenever it changes
+  edits.jsonl, splits.jsonl, verdicts.jsonl   the operator's edits, the store's own splits, the ground truth (edits.py, splits.py)
 
 A restart replays these through merge.Store (`restore`): the same sightings, in the same order, with the same
 visibility tests, so the objects come back as they were, and the next consolidation pass runs over all of them. The
+replay numbers the objects its own way, so the numbering that was published is read back from `ids.json` and given to the
+objects (`merge.Store.adopt_ids`): an id a console holds still names the same object, and an id is never used twice. A
+history without that file (written before it was kept) restarts with the replay's numbers. The
 model's reply is kept as text, so a better placement or a better parser can be replayed over it without the model;
 the sightings are kept as made, so a better merge rule can be replayed without either. Writes are append-only and
 tolerate a torn last line.
@@ -168,6 +174,37 @@ class History:
             "reply": reply, "model": model, "sightings": rows})
         self.records += 1
         self.labelled.add(kf.id)
+
+    def write_ids(self, next_id: int, owner: dict[tuple, int], retired: dict[int, int]) -> None:
+        """Keep the numbering of the objects: `owner` (sighting ref -> object id) as the objects' sightings, grouped, so that
+        the file stays small. Written to a temporary file in the directory and moved over the old one: a crash leaves the
+        old numbering or the new one, never half of one. Raises OSError when it cannot be written."""
+        held: dict[int, list] = {}
+        for ref, oid in owner.items():
+            held.setdefault(oid, []).append(list(ref))
+        doc = {"next": next_id, "objects": {str(o): sorted(refs) for o, refs in sorted(held.items())},
+               "retired": {str(a): b for a, b in sorted(retired.items())}}
+        tmp = self.dir / "ids.json.tmp"
+        try:
+            tmp.write_text(json.dumps(doc, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.dir / "ids.json")
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def read_ids(self) -> tuple[int, dict[tuple, int], dict[int, int]] | None:
+        """The numbering `write_ids` kept: (the next id, sighting ref -> object id, retired id -> the id that took its place);
+        None when there is no such file or it is torn or does not hold what it should (the objects are then numbered as the
+        replay numbers them). The next id is at least one past every id the file names."""
+        try:
+            doc = json.loads((self.dir / "ids.json").read_text(encoding="utf-8"))
+            owner = {(int(r[0]), int(r[1])): int(oid) for oid, refs in doc["objects"].items() for r in refs}
+            retired = {int(a): int(b) for a, b in doc["retired"].items()}
+            nxt = int(doc["next"])
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            return None
+        used = [*owner.values(), *retired, *retired.values()]
+        return max([nxt, *(i + 1 for i in used)]), owner, retired
 
     # -- reading -----------------------------------------------------------------------------------------
     def _lines(self, name: str):

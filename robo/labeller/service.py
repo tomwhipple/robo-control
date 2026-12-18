@@ -109,6 +109,8 @@ class _Robot:
         self.history: history.History | None = None
         self.edits: edits_mod.EditLog | None = None
         self.splits: splits_mod.SplitLog | None = None
+        self._ids_kept: tuple | None = None      # the numbering `history.write_ids` last wrote: (map id, next id, owner, retired)
+        self._ids_failing = False
 
     def constraints(self) -> tuple[list, list, list]:
         """(must, the operator's cannot, the store's own splits in force): what a store is given before it takes a keyframe."""
@@ -122,6 +124,25 @@ class _Robot:
             if self.splits is not None:
                 self.splits.record(e)
         return bool(made)
+
+    def save_ids(self) -> None:
+        """Keep the numbering of the objects in `ids.json` (history.py) if it is not what was kept last, so that a restart gives
+        the objects the ids a console was told of. Call with the lock held, before the objects that carry the ids are published.
+        A write that fails (a full disk) is logged once and tried again at the next change: labelling and edits go on."""
+        store = self.store
+        if self.history is None or self.history.map_id != store.map_id:
+            return
+        now = (store.map_id, store._next, dict(store._owner), dict(store.retired))
+        if now == self._ids_kept:
+            return
+        try:
+            self.history.write_ids(*now[1:])
+        except Exception as e:
+            if not self._ids_failing:
+                Labeller.log(f"map {store.map_id}: ids not kept: {type(e).__name__}: {e}")
+            self._ids_failing = True
+            return
+        self._ids_kept, self._ids_failing = now, False
 
     def occupancy(self) -> placement.OccupancyView | None:
         """The occupancy as placement wants it, rebuilt only when the mirror's revision changed."""
@@ -289,6 +310,8 @@ class Labeller:
                         retired = len(rb.store.consolidate()) if self.s.appearance else 0
                         rb.persist_splits()
                         rb.store.mark_edited()
+                        self._adopt_kept_ids(rb)
+                        rb.save_ids()
                         self._named[map_id] = n
                         self._stations_named |= {(map_id, st) for st in rb.store.seen_stations}
                         self.log(f"map {map_id}: restored {n} keyframes ({len(rb.store.tracks)} objects, "
@@ -297,6 +320,20 @@ class Labeller:
                     self.log(f"map {map_id}: history not restored: {type(e).__name__}: {e}")
                     rb.store = merge.Store(map_id, pair_check=self._pair_check)
         return rb.store
+
+    def _adopt_kept_ids(self, rb: _Robot) -> None:
+        """After a restore: the objects take the ids they were published with (history.read_ids), which the replay does not
+        know. The kept numbering is the exact state, so no hints; the retired ids it kept that the store lacks stay, and the next
+        id is the kept one (past every id ever used), so a new object never takes an id that was. Call with the lock held."""
+        kept = rb.history.read_ids()
+        if kept is None:
+            return
+        nxt, owner, retired = kept
+        rb.store.adopt_ids(owner, nxt, None)
+        rb.store.retired.update({k: v for k, v in retired.items() if k not in rb.store.retired})
+        for t in rb.store.tracks.values():
+            t.dirty = True
+        rb._ids_kept = (rb.store.map_id, nxt, dict(owner), dict(retired))
 
     # -- the operator's edits ----------------------------------------------------------------------------
     def _on_edit_msg(self, key: str, msg: pb.ObjectEdit) -> None:
@@ -372,6 +409,7 @@ class Labeller:
                 self.log(f"edit {msg.sender}/{msg.edit_id} failed: {type(e).__name__}: {e}")
                 with self._lock:
                     rb.edits.discard(plan)
+                    rb.save_ids()               # (what is kept is the store in use: the swap, if it happened, kept its numbering)
                     refuse(R.OBJECT_EDIT_REFUSAL_BAD_REQUEST, f"{type(e).__name__}: {e}")
         with self._lock:
             objects = rb.store.snapshot()
@@ -418,6 +456,7 @@ class Labeller:
                     rb.store = new
                     rb.rebuilding = False
                     rb.persist_splits()
+                    rb.save_ids()
                     return before
         with self._lock:
             rb.rebuilding = False
@@ -595,6 +634,7 @@ class Labeller:
             if rb.history is not None and rb.history.map_id == kf.map_id:
                 rb.history.record(kf, cam, sightings, t_ns, occ, answer.done_reason == "length", answer.content,
                                   self.model.model)
+            rb.save_ids()                   # before the objects that carry these ids are published
             self._view_ms = (self._view_ms + [t_views * 1000.0])[-200:]
             self._counts["labelled"] += 1
             self._named[kf.map_id] += 1
@@ -646,6 +686,7 @@ class Labeller:
                     retired += len(rb.store.consolidate())
                     if rb.persist_splits():
                         split.append(rid)
+                    rb.save_ids()
             todo = [(rid, rb.store.map_id, rb.revision, rb.store.snapshot()) for rid, rb in self._robots.items()
                     if rb.store.map_id and rb.store.tracks and rb.store.take_dirty()]
         for rid, map_id, revision, objects in todo:

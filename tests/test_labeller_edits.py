@@ -214,12 +214,12 @@ def undo(edit_id, id_):
     return pb.ObjectEdit(map_id="m", sender="console test", edit_id=id_, kind=K.OBJECT_EDIT_UNDO, undo_edit_id=edit_id)
 
 
-def restarted(tmp_path):
+def restarted(tmp_path, map_id="m"):
     """A new service on the same state directory."""
     lab = Labeller(FakeBus(), Settings(state_dir=tmp_path, snapshot_period_s=3600))
     rb = lab._robot("rover")
     with lab._lock:
-        lab._store_of(rb, "m")
+        lab._store_of(rb, map_id)
     return lab, rb
 
 
@@ -448,6 +448,9 @@ def test_the_undo_of_a_split_holds_on_a_recorded_map_and_its_undo_restores_the_o
     parts = set().union(*rb.splits.parts(sid, []))
     assert send(lab, edit_id=1, kind=K.OBJECT_EDIT_UNDO_SPLIT, undo_split_id=sid).accepted
     assert set(rb.edits.edits[0].must[0]) <= parts
+    joined = objects(rb)
+    lab, rb = opened()                                                # a restart between the undo of the split and its undo
+    assert objects(rb) == joined
     assert send(lab, edit_id=2, kind=K.OBJECT_EDIT_UNDO).accepted
     assert objects(rb) == before                                              # the same objects, with the same ids
     assert send(lab, edit_id=3, kind=K.OBJECT_EDIT_UNDO_SPLIT, undo_split_id=sid).accepted
@@ -457,6 +460,145 @@ def test_the_undo_of_a_split_holds_on_a_recorded_map_and_its_undo_restores_the_o
         settle(lab, rb)
         assert len({rb.store._owner[r] for r in whole}) == 1
         assert [s.split_id for s in rb.splits.to_pb([], rb.store._owner)] == made, "a new split"
+
+
+# --- the ids a restart keeps (ids.json) -------------------------------------------------------------------------
+def separated_map(tmp_path):
+    """The held-out map's first keyframes with one object cut in two by the operator: the new part takes a new id, which a
+    replay (that numbers objects as their first sightings come) gives to another object."""
+    lab, rb = labeller_with_map(tmp_path)
+    t = multi(rb, 3)[0]
+    first = sorted({r[0] for r in t.refs})[:1]
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_SEPARATE, [t.id], first, id_=1))
+    assert last_ack(lab).accepted
+    return lab, rb
+
+
+def test_a_restart_gives_the_objects_the_ids_they_were_published_with(tmp_path):
+    lab, rb = separated_map(tmp_path)
+    before = objects(rb)
+    assert (rb.history.dir / "ids.json").exists()
+    lab2, rb2 = restarted(tmp_path, MAP)
+    assert objects(rb2) == before
+    assert rb2.store.retired == rb.store.retired
+    lab2.consolidate()
+    assert objects(rb2) == before
+    # a replay alone numbers them otherwise (the case the test is about)
+    (rb.history.dir / "ids.json").unlink()
+    assert objects(restarted(tmp_path, MAP)[1]) != before
+
+
+def test_an_undo_after_a_restart_gives_the_objects_the_ids_they_had(tmp_path):
+    """The edit log keeps ids (`Edit.was`) that the undo gives back: they are those of the numbering the restart restores."""
+    lab, rb = labeller_with_map(tmp_path)
+    t = multi(rb, 3)[0]
+    first = sorted({r[0] for r in t.refs})[:1]
+    start = objects(rb)
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_SEPARATE, [t.id], first, id_=1))
+    assert last_ack(lab).accepted
+    cut = objects(rb)
+    lab2, rb2 = restarted(tmp_path, MAP)
+    assert objects(rb2) == cut != start
+    lab2._handle_edit("rover", edit(K.OBJECT_EDIT_UNDO, id_=2))
+    assert last_ack(lab2).accepted
+    assert objects(rb2) == start
+
+
+def test_a_missing_or_damaged_ids_file_restores_as_a_replay_does(tmp_path):
+    lab, rb = separated_map(tmp_path)
+    path = rb.history.dir / "ids.json"
+    good = path.read_text()
+    (rb.history.dir / "ids.json").unlink()
+    plain = objects(restarted(tmp_path, MAP)[1])
+    assert plain
+    for damaged in (good[: len(good) // 2], "", "[]", '{"next": 3}', '{"next": "x", "objects": {}, "retired": {}}',
+                    '{"next": 3, "objects": {"1": [[1]]}, "retired": {}}',
+                    '{"next": 3, "objects": {"a": [[1, 0]]}, "retired": {}}'):
+        path.write_text(damaged)
+        lab2, rb2 = restarted(tmp_path, MAP)
+        assert objects(rb2) == plain, damaged
+        assert rb2.history.read_ids() is not None             # and the numbering is kept from then on
+
+
+def test_a_new_object_after_a_restart_never_takes_an_id_that_was_used(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    lab._handle_edit("rover", undo_split(1, 10))                               # object 3 is retired into 1
+    used = set(rb.store.tracks) | set(rb.store.retired)
+    assert used == {1, 2, 3} and rb.store.retired == {2: 1, 3: 1}
+    lab2, rb2 = restarted(tmp_path)
+    assert rb2.store.retired == {2: 1, 3: 1}
+    see(rb2, 5, [9.0])                                                         # nothing near it: a new object
+    (new,) = set(rb2.store.tracks) - {1}
+    assert new not in used and new > max(used)
+
+
+def test_ids_are_kept_when_a_keyframe_is_labelled_and_when_a_pass_changes_them(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    assert rb.history.read_ids() == (4, rb.store._owner, {2: 1})
+    path = rb.history.dir / "ids.json"
+    stamp = path.stat().st_mtime_ns
+    lab.consolidate()                                                          # nothing changed: nothing written
+    assert path.stat().st_mtime_ns == stamp and not (rb.history.dir / "ids.json.tmp").exists()
+
+
+def test_a_second_map_that_begins_like_the_first_keeps_its_own_ids(tmp_path):
+    lab = Labeller(FakeBus(), Settings(state_dir=tmp_path, snapshot_period_s=3600))
+    rb = lab._robot("rover")
+    for map_id in ("m1", "m2"):
+        with lab._lock:
+            lab._store_of(rb, map_id)
+        see(rb, 1, [0.0])                                                      # the same keyframe id and sighting on both
+        rb.save_ids()
+        assert rb.history.map_id == map_id and rb.history.read_ids() == (2, {(1, 0): 1}, {})
+
+
+def test_a_failing_write_of_the_ids_stops_neither_an_edit_nor_a_keyframe(tmp_path, monkeypatch, capsys):
+    lab, rb = separated_map(tmp_path)
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(history.History, "write_ids", full)
+    a, b = multi(rb)[:2]
+    lab._handle_edit("rover", edit(K.OBJECT_EDIT_COMBINE, [a.id, b.id], id_=2))
+    assert last_ack(lab).accepted and len(rb.edits.edits) == 2
+    see(rb, 999, [9.0])
+    rb.save_ids()                                                              # (what `label` calls after a keyframe)
+    lab.consolidate()
+    assert rb._ids_failing and capsys.readouterr().err.count("ids not kept") == 1       # said once
+    monkeypatch.undo()
+    rb.save_ids()                                                              # the disk has room again: it catches up
+    assert not rb._ids_failing and rb.history.read_ids()[1] == rb.store._owner
+
+
+def test_a_keyframe_keeps_its_ids_and_a_full_disk_does_not_stop_the_labelling(tmp_path, monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    from robo.labeller import ollama
+
+    class Model:
+        model, host, num_ctx = "stub", "none", 8192
+
+        def ask(self, jpeg, w, h):
+            return ollama.Answer('{"objects": [{"label": "box", "box": [400, 500, 600, 800]}]}', "stop", 1.0, 10, 10, 0.0)
+
+        def unload(self):
+            pass
+    jpeg = cv2.imencode(".jpg", np.full((486, 648, 3), 120, np.uint8))[1].tobytes()
+    lab = Labeller(FakeBus(), Settings(state_dir=tmp_path, snapshot_period_s=3600), model=Model(), fetch=lambda url: jpeg)
+    cam = pb.CameraModel(name="mast", width=648, height=486, fx=632, fy=632, cx=324, cy=243, mount_x_m=0.08, mount_height_m=0.165)
+
+    def keyframe(i):
+        return pb.Keyframe(map_id="m", id=i, station_id=i, pose=pb.Pose2D(x_m=float(i), y_m=0.0), capture_ns=10**9 + i,
+                           camera=cam, image_url="x", map_revision=1)
+    (o,) = lab.label("rover", keyframe(1))                       # (the ids are kept inside `label`, before its caller publishes)
+    rb = lab._robot("rover")
+    assert rb.history.read_ids()[1] == {r: o.id for r in rb.store._owner}
+    monkeypatch.setattr(history.History, "write_ids", lambda *a: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    assert lab.label("rover", keyframe(2)) and len(rb.store.tracks) == 2 and lab._counts["labelled"] == 2
+    assert rb.history.labelled == {1, 2}                       # the keyframe is in the history, the ids are not (yet) in ids.json
+    monkeypatch.undo()
+    lab.label("rover", keyframe(3))
+    assert rb.history.read_ids()[1] == rb.store._owner and len(rb.store._owner) == 3
 
 
 # --- the backlog ------------------------------------------------------------------------------------------------

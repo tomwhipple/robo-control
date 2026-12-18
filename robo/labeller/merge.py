@@ -567,6 +567,7 @@ class Store:
         self._owner = {r: t.id for t in tracks.values() for r in t.refs}
         self._next = nxt
         self._verdicts.clear()
+        self._split_checked.clear()         # (keyed by object id: the ids are others now)
         went = {}
         for old in {o for o in previous.values()} - set(tracks):
             share = collections.Counter(self._owner[r] for r, o in previous.items() if o == old and r in self._owner)
