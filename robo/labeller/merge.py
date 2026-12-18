@@ -59,6 +59,7 @@ from typing import Callable
 import numpy as np
 
 import robo_v1_pb2 as pb
+from robo import slam
 from robo.labeller import appearance, geometry, pairscore
 from robo.labeller import judge as judge_mod
 
@@ -97,11 +98,11 @@ COLOUR_EXEMPT_D2 = 1.5 ** 2   # inside this (squared sigmas) the positions agree
 CLUTTER = frozenset({"cable", "tag", "paper", "tape"})   # flat or thin things: parts, background colour, one crop per segment
 CLUTTER_JOIN_M = 0.6          # clutter of one kind in one keyframe this near each other is one thing
 CLUTTER_PER_KEYFRAME = 3      # and at most this many of one kind are taken from one keyframe
-CLUTTER_MIN_KEYFRAMES = 3     # a clutter object needs this many keyframes to be established, others ESTABLISH_KEYFRAMES
-ESTABLISH_KEYFRAMES = 2       # sightings (in different keyframes) before an object is established
+ESTABLISH_KEYFRAMES = 3       # sightings (in different keyframes) before an object is established: chosen on the hand-checked
+                              # maps (docs/2026-12-18-object-marks.md); triangulation is no part of it, it decided nothing there
 ESTABLISH_STATIONS = 2        # ... and from this many different stations when the keyframes say which (Keyframe.station_id)
-TENTATIVE_MAX_CONF = 0.4      # a tentative object is published with at most this confidence (established: from 0.5)
-ESTABLISHED_MIN_CONF = 0.5
+TENTATIVE_MAX_CONF = 0.4      # a tentative object is published with at most this confidence
+ESTABLISHED_MIN_CONF = slam.ESTABLISHED_MIN_CONF      # and an established one with at least this: what a reader goes by (slam.established)
 DRIVEN_CLEAR_M = 0.20         # an object this near the line the robot drove is contradicted by the driving
 DRIVEN_MAX_STEP_M = 1.2       # two consecutive keyframe poses further apart than this are a jump, not a drive
 SNAP_STEP_M = 0.05
@@ -225,8 +226,7 @@ class Track:
     def established(self) -> bool:
         """Seen in enough different keyframes (and from enough different stations, where the keyframes say which)
         and not lost again since."""
-        need = CLUTTER_MIN_KEYFRAMES if self.clutter else ESTABLISH_KEYFRAMES
-        if len(self.kfs) < need:
+        if len(self.kfs) < ESTABLISH_KEYFRAMES:
             return False
         if self.use_stations and len(self.stations) < ESTABLISH_STATIONS:
             return False
@@ -235,7 +235,7 @@ class Track:
     @property
     def confidence(self) -> float:
         """What is published: the sightings' confidence, but at most TENTATIVE_MAX_CONF until the object is
-        established (the console tells the two apart by `confidence >= 0.5`)."""
+        established (a reader tells the two apart with `slam.established`)."""
         c = self.raw_confidence
         return c if self.established else min(c, TENTATIVE_MAX_CONF)
 

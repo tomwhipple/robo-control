@@ -20,6 +20,7 @@ TILES_PERIOD_S = 1.0          # at most one MapTiles revision per this
 FULL_PERIOD_S = 60.0          # the whole map again, so a late recording or subscriber settles without asking
 SNAPSHOT_PERIOD_S = 30.0      # MapStations and MapObjects again
 POSE_HZ = 15.0
+ESTABLISHED_MIN_CONF = 0.5    # MapObject.confidence from here up: the labeller calls the object established (below)
 
 _DTYPES = {pb.CELL_INT8: np.dtype("i1"), pb.CELL_UINT8: np.dtype("u1"), pb.CELL_INT16: np.dtype("<i2"),
            pb.CELL_UINT16: np.dtype("<u2"), pb.CELL_FLOAT32: np.dtype("<f4")}
@@ -129,6 +130,12 @@ def object_messages(map_id: str, revision: int, objects: list[pb.MapObject], lab
                     stamp_clock: int = pb.TIME_BASE_UTC, max_bytes: int = MAX_MESSAGE_BYTES) -> list[pb.MapObjects]:
     base = pb.MapObjects(map_id=map_id, revision=revision, labeller=labeller, stamp_clock=stamp_clock)
     return snapshot_messages(base, "objects", objects, max_bytes)
+
+
+def established(o: pb.MapObject) -> bool:
+    """Whether the labeller has seen this object enough to stand by it. The labeller decides (`merge.Track.established`) and
+    says it in the confidence it publishes: 0.5 and over when it has, at most 0.4 when not (docs/labeller.md)."""
+    return o.confidence >= ESTABLISHED_MIN_CONF
 
 
 class SnapshotAssembler:

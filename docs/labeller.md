@@ -94,16 +94,27 @@ should have shown the object (inside its field of view, within 6 m, not hidden b
 its id and comes back with it if it is seen again. **Ids** rise from 1 within a map, are never reused and never change; a
 new `map_id` starts a new set.
 
-**Established and tentative** (robo-control#99). An object is *established* when it has been named in at least two
-different keyframes (three for clutter: cable, tag, paper, tape), from at least two different stations when the
+**Established and tentative** (robo-control#99). An object is *established* when it has been named in at least three
+different keyframes, from at least two different stations when the
 keyframes say which (`Keyframe.station_id`; a sender that leaves every station 0 is read as not saying), and it has not
 been looked for and missed since (the sighting confidence above is at least 0.5). Anything else is *tentative*, and a
-tentative object is published with `confidence` at most **0.4** (what a single sighting gives; two sightings from one
-spot would give 0.64 and are held down to 0.4 until the object is seen from elsewhere). **What the console should read:
-`confidence >= 0.5` is established, below that tentative** (`keyframe_ids` of an established object has at least two
-entries as a cross-check, but it keeps only the latest 12, so do not use it for more). A tentative object is worth
-drawing faintly and without its name, or not at all. The status counts both: `objects` (published) and
-`objects_established`. Nothing about the wire changed.
+tentative object is published with `confidence` at most **0.4** (what a single sighting gives; more sightings from one
+spot are held down to 0.4 until the object is seen from elsewhere). The rule is the labeller's alone
+(`merge.Track.established`); a reader asks `slam.established(o)`, which is **`confidence >= 0.5`**. The console draws an
+established object in full and a tentative one as a faint dot ([console.md](console.md), "Objects choice"). The status
+counts both: `objects` (published) and `objects_established`.
+
+Why three keyframes, and why triangulation is not part of it, over the four hand-checked maps
+([the record](2026-12-18-object-marks.md), `python tools/object_marks.py`; well observed: 4 or more keyframes, 0.5 m apart):
+
+| rule | objects drawn in full | well observed things kept |
+|---|---|---|
+| every published object | 357 | 77 of 77 |
+| established at 2 keyframes | 225 | 74 of 77 |
+| **established at 3 keyframes** | **208** | **74 of 77** |
+| established at 4 keyframes | 184 | 72 of 77 |
+| established at 3, or triangulated | 216 | 74 of 77 |
+| triangulated | 115 | 46 of 77 |
 
 ## Seeing the same thing twice
 
@@ -342,8 +353,7 @@ view, `restore()` finds the rest once and keeps it), so a rebuild no longer extr
 
 - **Clutter** (names whose head is cable, tag, paper or tape): in one keyframe, clutter of one kind within 0.6 m of one
   already taken is the same thing (the better placed one stays; a long cable is boxed in pieces), and at most three of a
-  kind are taken from a keyframe (`clutter_joined`, `clutter_capped`). Clutter needs three keyframes to be established.
-- **The driven line.** The service notes the pose of every keyframe it is sent (also those it drops), and the line the
+  kind are taken from a keyframe (`clutter_joined`, `clutter_capped`).- **The driven line.** The service notes the pose of every keyframe it is sent (also those it drops), and the line the
   rover drove is the segments between consecutive poses less than 1.2 m apart, and the poses. A sighting whose position is
   within 0.20 m of it is moved along its own bearing by up to twice its range sigma (at least 0.3 m) to the nearest
   position that is not (`snapped_off_path`), else refused (`rejected_on_driven_path`). An object the line later runs

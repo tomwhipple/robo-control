@@ -737,7 +737,9 @@ keyframe_ids}` and `StationEdge{from_id, to_id, kind, relative, sigma_m}` (`kind
 so a late subscriber waits at most 30 s and a correction redraws the path. `revision` is the map revision the poses
 were corrected against. **`MapObjects`** (`robot/<id>/map/objects`), from the labeller on the lab server: the whole
 list, `MapObject{id, label, confidence, x_m, y_m, size_x_m, size_y_m, yaw_rad, height_m, keyframe_ids, first_seen_ns,
-last_seen_ns}`, the footprint a box at (x, y) of that size turned by `yaw_rad`; on change and every 30 s. A snapshot
+last_seen_ns}`, the footprint a box at (x, y) of that size turned by `yaw_rad`; on change and every 30 s. `confidence` says
+whether the labeller stands by the object: 0.5 and over when it has seen it often enough, at most 0.4 when not
+(`slam.established`; the rule is the labeller's, [labeller.md](labeller.md#merging)). A snapshot
 too big for one message is sent in `parts`, as above (`SnapshotAssembler`).
 
 **`MapTrail`** (`robot/<id>/map/trail`; rover-bot#163, robo-control#148): the path the robot drove on this map, thinned, so a

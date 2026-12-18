@@ -25,6 +25,7 @@ completeness and nowhere in purity.
 from __future__ import annotations
 
 import collections
+import math
 from dataclasses import dataclass, field
 
 Ref = tuple[int, int]
@@ -166,6 +167,19 @@ def measure(th: Things, owner: dict[Ref, int]) -> Measure:
 def owner_of(store) -> dict[Ref, int]:
     """ref -> object id, from a merge.Store's objects."""
     return {r: t.id for t in store.tracks.values() for r in t.refs}
+
+
+def well_observed(fm, keyframes: int = 4, apart_m: float = 0.5) -> tuple[list[set[Ref]], list[set[Ref]]]:
+    """(every hand-checked thing of a `fixture.FixtureMap`, those well observed), each as its hand-checked sightings. Well
+    observed: named in at least `keyframes` keyframes, two of them taken at least `apart_m` from each other."""
+    th = things(fm.pairs)
+    by: dict[int, set[Ref]] = collections.defaultdict(set)
+    for r in th.side_of:
+        by[th.thing(r)].add(r)
+    at = {(k, i): (s.cam_x, s.cam_y) for k, ss in fm.sightings.items() for i, s in enumerate(ss)}
+    every = list(by.values())
+    return every, [refs for refs in every if len({r[0] for r in refs}) >= keyframes
+                   and max(math.dist(at[a], at[b]) for a in refs for b in refs) >= apart_m]
 
 
 def impure_members(th: Things, owner: dict[Ref, int]) -> dict[int, dict[int, int]]:

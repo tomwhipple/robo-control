@@ -28,7 +28,8 @@ SPEED_MPS = 0.35
 STOP_S = 1.2                                        # the sweep at each station
 VIEW_M = 1.0
 OBJECTS = [("crate", 0.93, "crate", BOXES["crate"]), ("bin", 0.81, "bin", BOXES["bin"]),
-           ("rug", 0.66, "rug", (0.75, -0.75, 1.5, 0.5, 0.0))]
+           ("rug", 0.66, "rug", (0.75, -0.75, 1.5, 0.5, 0.0)),
+           ("leg", 0.40, "table leg", (0.35, 1.25, 0.08, 0.08, 0.0))]      # not established: a faint dot on the map
 CAMERA = pb.CameraModel(name="mast", width=640, height=480, fx=520.0, fy=520.0, cx=320.0, cy=240.0,
                         distortion_model="plumb_bob", distortion=[-0.08, 0.01, 0.0, 0.0, 0.0],
                         mount_x_m=0.06, mount_height_m=0.22, mount_pitch_rad=0.3)

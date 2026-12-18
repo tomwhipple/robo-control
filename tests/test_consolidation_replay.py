@@ -6,6 +6,7 @@ import platform
 
 import pytest
 
+from robo import slam
 from robo.labeller import fixture, merge, pairscore, purity
 
 MAPS = ["map-20261209-204438", "map-20261209-233059", "map-20261210-001119", "map-20261211-163337"]
@@ -152,6 +153,27 @@ def test_the_objects_are_as_pure_and_as_complete_as_measured(fm):
     assert m.completeness >= comp - MARGIN, m.row()
     assert m.impure <= impure, m.row()
     assert m.dropped == 0 and m.things == len(set(purity.things(fm.pairs).thing_of_side.values())) and m.conflicts <= 1
+
+
+# map -> (published objects that are established at most, well observed hand-checked things an established one holds at
+# least, of how many): what the map draws in full (docs/2026-12-18-object-marks.md, tools/object_marks.py), on x86-64
+ESTABLISHED = {
+    "x86_64": {
+        "map-20261209-204438": (61, 21, 21),
+        "map-20261209-233059": (46, 12, 13),
+        "map-20261210-001119": (53, 21, 21),
+        "map-20261211-163337": (48, 20, 22),
+    },
+}
+
+
+def test_the_established_objects_are_fewer_and_keep_the_well_observed_things(fm):
+    most, least, of = floor(ESTABLISHED, fm.name)
+    st = store(fm, "calibrated")
+    firm = [st.tracks[o.id] for o in st.snapshot() if slam.established(o)]
+    _, well = purity.well_observed(fm)
+    kept = sum(1 for refs in well if any(refs & t.refs for t in firm))
+    assert len(firm) <= most and kept >= least and len(well) == of, (len(firm), kept, len(well))
 
 
 def test_the_veto_makes_the_objects_purer_than_without_it():

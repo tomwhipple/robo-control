@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import robo_v1_pb2 as pb
+from robo import slam
 from robo.labeller import appearance, merge, ollama, placement
 from robo.labeller.service import Labeller, Settings
 
@@ -112,7 +113,7 @@ def test_an_object_the_robot_later_drives_through_is_held_back_and_comes_back():
     assert [o.label for o in st.snapshot()] == ["chair"] and st.stats["restored_off_driven_path"] == 1
 
 
-def test_established_needs_keyframes_from_two_stations_and_clutter_needs_three():
+def test_established_needs_three_keyframes_from_two_stations():
     st = merge.Store("m")
     k = 0
 
@@ -125,24 +126,26 @@ def test_established_needs_keyframes_from_two_stations_and_clutter_needs_three()
     see("chair", 2.0, 2.0, 1)                       # a second station exists: stations now count
     (box,) = [t for t in st.tracks.values() if t.name == ("box",)]
     assert not box.established and box.confidence <= merge.TENTATIVE_MAX_CONF
-    see("box", 1.02, 1.0, 0)                        # again, from the same station: still one vantage
-    assert not box.established and box.confidence <= merge.TENTATIVE_MAX_CONF < box.raw_confidence
+    for _ in range(2):
+        see("box", 1.02, 1.0, 0)                    # again, from the same station: still one vantage
+        assert not box.established and box.confidence <= merge.TENTATIVE_MAX_CONF < box.raw_confidence
     see("box", 1.0, 1.02, 1)                        # from another one
     assert box.established and box.confidence >= merge.ESTABLISHED_MIN_CONF
     for station in (0, 1):
         see("cable", 3.0, 0.0, station)
     (cable,) = [t for t in st.tracks.values() if t.name == ("cable",)]
-    assert not cable.established                    # two keyframes of clutter are not enough
+    assert not cable.established and cable.raw_confidence >= 0.5      # two keyframes are not enough, whatever the stations
     see("cable", 3.0, 0.0, 0)
     assert cable.established
-    pub = {o.id: o.confidence for o in st.snapshot()}
+    pub = {o.id: o for o in st.snapshot()}
     tentative_max = merge.TENTATIVE_MAX_CONF + 1e-6        # (a float32 on the wire)
-    assert pub[box.id] >= 0.5 and all(c <= tentative_max for i, c in pub.items() if i not in (box.id, cable.id))
+    assert {i for i, o in pub.items() if slam.established(o)} == {box.id, cable.id}         # what a reader is told
+    assert all(o.confidence <= tentative_max for i, o in pub.items() if i not in (box.id, cable.id))
 
 
 def test_stations_that_are_not_given_do_not_hold_objects_back():
     st = merge.Store("m")
-    for k in (1, 2):
+    for k in (1, 2, 3):
         st.add_keyframe([sight("box", 1.0, 1.0, k, station=0)], k, k)        # a sender that leaves every station 0
     (t,) = st.tracks.values()
     assert t.established and t.confidence >= 0.5
@@ -214,7 +217,7 @@ def test_a_slice_of_the_real_map_is_readable():
     assert len(objs) <= 9 * stations and len(established) <= 5 * stations      # 44 and 22 for these 6 stations; 9.7 a station before
     assert all(st.driven_clearance(o.x_m, o.y_m) >= merge.DRIVEN_CLEAR_M - 1e-9 for o in objs), "none on driven floor"
     assert all(o.confidence >= 0.5 or o.confidence <= merge.TENTATIVE_MAX_CONF + 1e-6 for o in objs)   # float32 on the wire
-    assert all(len(o.keyframe_ids) >= 2 for o in established)
+    assert all(len(o.keyframe_ids) >= 3 for o in established)
     assert st.stats["clutter_joined"] > 10, "the cables boxed in pieces are joined"
     cables = [o for o in objs if merge.head(merge.normalise(o.label)) == "cable"]
     assert len(cables) <= 3 * stations

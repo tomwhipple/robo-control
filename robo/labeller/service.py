@@ -706,8 +706,7 @@ class Labeller:
                 "counts": dict(self._counts), "refused": dict(self._refused),
                 "seconds_median": secs[len(secs) // 2] if secs else None,
                 "objects": sum(len(s.snapshot()) for s in stores),
-                "objects_established": sum(1 for s in stores for o in s.snapshot()
-                                           if o.confidence >= merge.ESTABLISHED_MIN_CONF),
+                "objects_established": sum(slam.established(o) for s in stores for o in s.snapshot()),
                 "names_reconciled": sum(s.reconciled for s in stores),
                 "names_exact": sum(s.exact for s in stores)}
 

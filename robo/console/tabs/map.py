@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (QGraphicsOpacityEffect, QMenu, QToolTip,QCheckBox, 
                              QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 import robo_v1_pb2 as pb
-from robo import directorcontrol, mapcontrol, sensorstate
+from robo import directorcontrol, mapcontrol, sensorstate, slam
 from robo.director import questions
 from robo.frontiers import Frontier, FrontierBoard
 from robo.console import camera_why, theme, tof
@@ -65,8 +65,8 @@ INSET_HYSTERESIS = 12          # pixels: it turns opaque again only once the mar
 INSET_DRAG_PX = 5              # a press that moves less than this is a click, not a drag
 PEEK_MAX_W, PEEK_MAX_H, PEEK_MIN_W = 280, 200, 180   # the hovered object's picture, at most (pixels)
 MAX_LABELS = 30            # object names written at once at most; fewer when zoomed out; the rest are dots
-ESTABLISHED_CONFIDENCE = 0.5   # the labeller's convention: >= 0.5 is an established object, at most 0.4 is tentative
-OBJECTS_MODES = ("established", "all", "none")
+OBJECTS_MODES = ("established", "all", "none")     # which objects are drawn in full; in "established" the others are faint dots
+FAINT_NAMES_SCALE = 200.0      # pixels per metre: zoomed in this far (a fitted room is at about half of it) a faint dot may have its name
 FRONTIER_COLOUR = "#22d3ee"        # a frontier the mapper offers (robo-control#124): diamond, its number beside it
 FRONTIER_FAINT = "#1c6b78"         # the legend's swatch for one offered earlier and not now
 HOME_MARKER_COLOUR = "#facc15"     # the home marker's yellow tape
@@ -669,7 +669,7 @@ class MapCanvas(QWidget):
         """The objects drawn whose centre is inside the rectangle a-b (screen points) become the selection (or join it)."""
         r = QRectF(a, b).normalized()
         got = {o.id for o in self.model.objects.values()
-               if (self.object_drawn(o) or self.objects_mode == "all") and r.contains(self.to_screen(o.x_m, o.y_m))}
+               if (self.object_drawn(o) or self.object_faint(o)) and r.contains(self.to_screen(o.x_m, o.y_m))}
         self.set_selection((self.selection | got) if add else got)
 
     def set_selection(self, ids) -> None:
@@ -1031,26 +1031,24 @@ class MapCanvas(QWidget):
         f.setBold(True)
         return f
 
-    def established(self, o: pb.MapObject) -> bool:
-        """The labeller's convention: confidence >= 0.5 is an established object, below it (at most 0.4) is tentative."""
-        return o.confidence >= ESTABLISHED_CONFIDENCE
-
     def object_drawn(self, o: pb.MapObject) -> bool:
-        """Whether this object gets a marker or box and may have a name: established ones (not in "none"), and the one
-        under the mouse or selected. Tentative ones are faint dots in "all" and absent in "established"."""
-        if self.emphasised(o.id):
-            return True
-        return self.objects_mode != "none" and self.established(o)
+        """Whether this object is drawn in full (a marker or box, and a name where there is room): the one under the mouse or
+        selected always, every one in "all", and in "established" those the labeller stands by (`slam.established`)."""
+        return self.emphasised(o.id) or self.objects_mode == "all" or (self.objects_mode == "established" and slam.established(o))
+
+    def object_faint(self, o: pb.MapObject) -> bool:
+        """Whether it is a small faint dot instead, with no name until the view is zoomed in: it can still be hovered, clicked
+        and selected for an edit."""
+        return self.objects_mode == "established" and not self.object_drawn(o)
 
     def emphasised(self, oid: int) -> bool:
         """The object is selected (one of the selection), or under the mouse."""
         return oid in self.selection or oid in (self.selected, self.hovered)
 
     def object_counts(self) -> tuple[int, int]:
-        """(shown in any form, all): what the count line says."""
+        """(drawn in full, all): what the count line says."""
         objs = list(self.model.objects.values())
-        shown = sum(1 for o in objs if self.object_drawn(o) or (self.objects_mode == "all" and not self.established(o)))
-        return shown, len(objs)
+        return sum(self.object_drawn(o) for o in objs), len(objs)
 
     @staticmethod
     def footprint_measured(o: pb.MapObject) -> bool:
@@ -1064,9 +1062,10 @@ class MapCanvas(QWidget):
 
     def object_labels(self) -> dict[int, tuple[QPointF, str]]:
         """Which objects have their name written, and where its baseline starts: the one selected or under the mouse
-        always; then those seen in most keyframes, then the surest, then the nearest to the robot (or the middle of the
-        view), each only if its text overlaps no name already placed and is on the picture, at most MAX_LABELS. The
-        rest are dots (and their box) until the view is zoomed in enough to give them room, or the mouse is over one."""
+        always; then the established ones; then those seen in most keyframes, then the surest, then the nearest to the robot
+        (or the middle of the view), each only if its text overlaps no name already placed and is on the picture, at most
+        MAX_LABELS. The rest are dots (and their box) until the view is zoomed in enough to give them room, or the mouse is
+        over one; a faint one has its name only from FAINT_NAMES_SCALE on."""
         fm = QFontMetrics(self._label_font())
         if self.model.pose is not None:
             ax, ay = self.model.pose.map_pose.x_m, self.model.pose.map_pose.y_m
@@ -1075,7 +1074,7 @@ class MapCanvas(QWidget):
         whole = QRectF(0, 0, self.width(), self.height())
         view = whole.adjusted(-20, -20, 20, 20)
         order = sorted(self.model.objects.values(),
-                       key=lambda o: (not self.emphasised(o.id), -len(o.keyframe_ids),
+                       key=lambda o: (not self.emphasised(o.id), not slam.established(o), -len(o.keyframe_ids),
                                       -o.size_x_m * o.size_y_m, -o.confidence, math.hypot(o.x_m - ax, o.y_m - ay), o.id))
         placed: list[QRectF] = [self._compass_rect(), self._legend_rect(), *self.home_rects()]   # no name under what lies over the map
         if self.inset.isVisible():
@@ -1086,7 +1085,9 @@ class MapCanvas(QWidget):
             if not view.contains(c):
                 continue
             always = self.emphasised(o.id)
-            if not always and (len(out) >= self.label_budget() or not self.object_drawn(o) or not self.established(o)):
+            if not always and len(out) >= self.label_budget():
+                continue
+            if not self.object_drawn(o) and not (self.object_faint(o) and self.scale >= FAINT_NAMES_SCALE):
                 continue
             text = o.label or "?"
             tw = fm.horizontalAdvance(text)
@@ -1109,8 +1110,8 @@ class MapCanvas(QWidget):
             c = self.to_screen(o.x_m, o.y_m)
             sel = self.emphasised(o.id)
             picked = o.id in self.selection
-            if not self.object_drawn(o):                      # tentative: a small faint dot, no name (only in "all")
-                if self.objects_mode == "all":
+            if not self.object_drawn(o):
+                if self.object_faint(o):                      # not established: a small faint dot
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(theme.qc(OBJECT_COLOUR, 90))
                     p.drawEllipse(c, 1.8, 1.8)
@@ -2085,8 +2086,9 @@ class MapTab(QWidget):
         for mode in OBJECTS_MODES:
             self.objects_combo.addItem(f"Objects: {mode}", mode)
         self.objects_combo.setCurrentIndex(OBJECTS_MODES.index(self.canvas.objects_mode))
-        self.objects_combo.setToolTip("established: objects the labeller is at least 50% sure of get a marker and a name. "
-                                      "all: the tentative ones too, as faint dots without a name (hover for it). none: no objects.")
+        self.objects_combo.setToolTip("established: objects the labeller has seen often enough get a marker and a name, the others "
+                                      "are faint dots (hover one, or zoom in, for its name). all: every object gets a marker and a "
+                                      "name where there is room. none: no objects.")
         self.objects_combo.currentIndexChanged.connect(self._objects_mode_changed)
         ll.addWidget(self.objects_combo, frow + 1, 0, 1, 2)
         self.explore_box_check = QCheckBox("Explore box")       # not a map layer: the box in force, or the one typed
@@ -3304,7 +3306,8 @@ class MapTab(QWidget):
             self.pose_text.setText("")
         shown, total = self.canvas.object_counts()
         bits = [f"map {m.map_id or '?'}", f"revision {m.revision}", f"{len(m.stations)} stations",
-                f"{shown} shown of {total} objects" if shown != total else f"{total} objects"]
+                f"{total} objects" if shown == total else f"{shown} shown of {total} objects"
+                + (", the rest faint" if self.canvas.objects_mode == "established" else "")]
         if restart == "restarting":
             bits.append(f"mapper restarting ({restart_s:.0f} s): the pose and map come back with it")
         elif restart == "overdue":

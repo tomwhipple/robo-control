@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import robo_v1_pb2 as pb
-from robo.console.tabs.map import ESTABLISHED_CONFIDENCE, MapTab
+from robo.console.tabs.map import FAINT_NAMES_SCALE, MapTab
 from robo.testing.slam_fake import MAP_ID
 from tests.test_console_frontiers import SHOTS, T0, DOCS_IMG, make_tab, run  # noqa: F401  (run is a fixture)
 
@@ -28,24 +28,78 @@ def give(tab: MapTab, objs) -> None:
     tab.show_objects(pb.MapObjects(map_id=MAP_ID, revision=10**6, objects=objs, stamp_clock=pb.TIME_BASE_UTC))
 
 
+def drawn(tab: MapTab) -> tuple[list[int], list[int]]:
+    """The ids drawn in full and those that are faint dots."""
+    objs, c = tab.model.objects.values(), tab.canvas
+    return [o.id for o in objs if c.object_drawn(o)], [o.id for o in objs if c.object_faint(o)]
+
+
 def test_established_objects_get_names_and_the_rest_are_faint_dots(qtbot, run):
     tab = make_tab(qtbot, (1220, 760), run)
     give(tab, [obj(1, "chair", 1.0, 0.5, 3), obj(2, "sure", -1.0, 0.5, 1, conf=0.95), obj(3, "once", 0.0, -0.8, 1, conf=0.4)])
     c = tab.canvas
+    c.auto_fit, c.scale, c.centre = False, 100.0, (0.0, 0.0)
     assert c.objects_mode == "established"
-    assert [o.id for o in tab.model.objects.values() if c.established(o)] == [1, 2]
-    assert c.object_counts() == (2, 3)
+    assert drawn(tab) == ([1, 2], [3]) and c.object_counts() == (2, 3)
     assert set(c.object_labels()) == {1, 2}                      # the one seen once gets no name
     assert all("%" not in t for _, t in c.object_labels().values())   # the confidence is in the tooltip, not the label
-    assert "2 shown of 3 objects" in tab.info_text.text()
-    tab.objects_combo.setCurrentIndex(1)
-    assert c.object_counts() == (3, 3) and set(c.object_labels()) == {1, 2}   # all: a marker each, still no name for the unsure
+    assert "2 shown of 3 objects, the rest faint" in tab.info_text.text()
+    tab.objects_combo.setCurrentIndex(1)                         # all: a marker and a name for each
+    assert drawn(tab) == ([1, 2, 3], []) and set(c.object_labels()) == {1, 2, 3}
     assert "3 objects" in tab.info_text.text() and "shown of" not in tab.info_text.text()
     tab.objects_combo.setCurrentIndex(2)
-    assert c.object_counts()[0] == 0 and not c.object_labels()
-    assert ESTABLISHED_CONFIDENCE == 0.5               # the labeller's convention: >= 0.5 established, at most 0.4 tentative
+    assert drawn(tab) == ([], []) and not c.object_labels()
+    assert "0 shown of 3 objects" in tab.info_text.text() and "faint" not in tab.info_text.text()
+    tab.objects_combo.setCurrentIndex(0)
     give(tab, [obj(1, "edge", 0.0, 0.0, 1, conf=0.5), obj(2, "weak", 1.0, 0.0, 5, conf=0.4)])
-    assert [o.id for o in tab.model.objects.values() if c.established(o)] == [1]   # sightings do not matter, confidence does
+    assert drawn(tab) == ([1], [2])                              # the labeller's word (the confidence) decides, not the pictures
+
+
+def test_a_faint_object_is_a_small_dot_that_the_mouse_and_the_zoom_name(qtbot, run):
+    tab = make_tab(qtbot, (1220, 760), run)
+    c = tab.canvas
+    c.auto_fit, c.scale, c.centre = False, 100.0, (0.0, 0.0)
+    give(tab, [obj(1, "chair", -1.0, 0.5, 3), obj(3, "once", 0.0, -0.8, 1, conf=0.4)])
+
+    def ink() -> int:
+        """Pixels near the faint object that differ from the picture with no objects."""
+        at = c.to_screen(0.0, -0.8)
+        with_, c.objects_mode = c.grab().toImage(), "none"
+        without, c.objects_mode = c.grab().toImage(), "established"
+        return sum(with_.pixel(x, y) != without.pixel(x, y) for x in range(int(at.x()) - 40, int(at.x()) + 40)
+                   for y in range(int(at.y()) - 40, int(at.y()) + 40))
+    assert 4 <= ink() <= 40                                       # there, and small
+    c.hover_at(c.to_screen(0.0, -0.8))
+    assert c.hovered == 3 and 3 in c.object_labels() and drawn(tab) == ([1, 3], [])      # under the mouse: in full, with its name
+    c.hover_at(None)
+    assert 3 not in c.object_labels()
+    c.scale = FAINT_NAMES_SCALE
+    c.centre = (-0.5, 0.0)
+    assert set(c.object_labels()) == {1, 3} and drawn(tab) == ([1], [3])        # zoomed in: named, still a faint dot
+
+
+def test_the_established_names_come_before_the_faint_ones(qtbot, run):
+    tab = make_tab(qtbot, (1220, 760), run)
+    c = tab.canvas
+    c.auto_fit, c.scale, c.centre = False, FAINT_NAMES_SCALE, (0.0, 0.0)
+    give(tab, [obj(1, "weak", 0.0, 0.0, 9, conf=0.4), obj(2, "sure", 0.02, 0.0, 3)])      # names that cannot both be written
+    assert set(c.object_labels()) == {2}
+
+
+def test_a_faint_object_can_be_combined_and_separated(qtbot, run):
+    tab = make_tab(qtbot, (1220, 760), run)
+    c = tab.canvas
+    c.auto_fit, c.scale, c.centre = False, 100.0, (0.0, 0.0)
+    give(tab, [obj(1, "chair", -0.5, 0.0, 3), obj(3, "once", 0.5, 0.0, 2, conf=0.4)])
+    sent = []
+    tab.edit_requested.connect(sent.append)
+    c.select_in_band(c.to_screen(-1.0, 0.5), c.to_screen(1.0, -0.5))
+    assert c.selection == {1, 3} and tab.combine_action.isEnabled()
+    c.click_at(c.to_screen(0.5, 0.0))
+    assert c.selection == {3} and drawn(tab) == ([1, 3], []) and tab.separate_action.isEnabled()      # selected: in full
+    c.click_at(c.to_screen(-0.5, 0.0), toggle=True)
+    tab.combine_action.trigger()
+    assert list(sent[0].object_ids) == [1, 3]
 
 
 def test_the_choice_is_remembered_and_applied_at_start(qtbot, run):
