@@ -170,6 +170,25 @@ publish. `HostClock` carries the detail: method, source, stratum, offset and its
 `python -m robo.clock [--server HOST]` prints the same, and this host's offset from another NTP server.
 The lab's time source is the lab server (plan.md §2, Time).
 
+**Nothing moved the robot.** Two `State` fields answer "did anything that could have moved the robot get through since
+an earlier `State`?" for a process that was not listening all the while (the rover's mapper after a restart, rover-bot#164):
+
+- `adapter_instance`: this run of the adapter process. A random non-zero number drawn at each start, so a restart always shows,
+  however short either run was.
+- `motion_commands`: 1 at the adapter's start, and one more for each command the adapter gives the robot that can move
+  or stop an actuator, whoever or whatever caused it: an `Intent` from any controller (one of all zeros too), a `Home`, the
+  stop sent for a `Stop`, a release, a take-over or an expired lease, and what the adapter repeats on its own. It is counted
+  as the command is handed to the robot's link. What never gets there does not count: an `Intent` or `Home` that is
+  refused or dropped, anything while the link is closed, and questions that command nothing.
+
+When both are the same as in the earlier `State`, and neither is 0, the adapter gave the robot no command in between: no
+clock, rate or `Header.seq` is needed to say so. Any difference means "something may have". A hand that moved the robot,
+and a motion already under way at the earlier `State`, are not seen. `last_intent_seq` does not answer this: it is the
+sender's own number, so two senders can show the same one, and a `Stop` or a `Home` leaves it as it was.
+
+0 in either field (absent, on the wire) means that this adapter does not say, never "no commands": a reader then has no
+evidence from it. An adapter fills both or neither; the biped's `bipedd` fills neither.
+
 ## 2. Control
 
 The adapter owns the robot's control lease. The rules are implemented once, in `core/` (C++), and used
@@ -432,6 +451,10 @@ size_t rc_host_tx(void* rc, uint8_t* buf, size_t cap);           /* bytes to the
   carrying the home pan sends no `P`). `HOMED` follows on the first `T` line with both sides' applied
   PWM 0 and the pan at home; the `T` line reports where the pan is, so the pan has arrived (from an
   edge it takes about 1.2 s). `State.at_home` is that same test on the latest `T` line.
+- `State.motion_commands` (§1) counts every `V`, `P` and `S` line written to the serial port, so an `Intent` that moves
+  the pan counts two and a `Home` two. The pan counts although it turns no wheel: it moves the camera, and what compares
+  two views needs to know; it seldom comes alone (a `Home`, or the pan sent again after a firmware restart). `S` counts
+  although it only stops: it ends a motion that was under way. `?` does not count.
 
 ## 5a. Biped adapter (`bipedd`)
 

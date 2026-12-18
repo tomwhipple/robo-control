@@ -245,6 +245,27 @@ def test_home_from_a_controller_without_control_is_denied_by_the_adapter(wire):
     assert wire.adapter.firmware.count(("S",)) == 0
 
 
+def test_state_says_whether_a_command_got_through(wire):
+    """State.adapter_instance and motion_commands (docs/interfaces.md §1): same numbers, nothing was commanded."""
+    c = connected(wire)
+    first = c.state
+    assert first.adapter_instance != 0 and first.motion_commands == 1
+    rogue = wire.bus()
+    for topic, msg in (("cmd/intent", pb.Intent(controller_id="rogue", channels={"linear": 1.0})),
+                       ("cmd/home", pb.Home(controller_id="rogue"))):
+        rogue.publish(c._keys[topic], msg)
+        assert wait(lambda: wire.adapter.messages(topic))
+    time.sleep(0.2)                              # a few States later
+    assert c.state.motion_commands == 1, "refused commands do not count"
+    take(c)
+    c.tick()                                     # motion zero: it is a command all the same
+    assert wait(lambda: c.state.motion_commands > 1)
+    before = c.state.motion_commands
+    c.stop("test")
+    assert wait(lambda: c.state.motion_commands > before), "a Stop counts"
+    assert c.state.adapter_instance == first.adapter_instance
+
+
 def test_human_preempts_and_agent_is_denied(wire):
     human = connected(wire, label="human console")
     agent = connected(wire, role=pb.ROLE_AGENT, label="agent")

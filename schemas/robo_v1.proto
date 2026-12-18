@@ -67,6 +67,10 @@ message State {
   float firmware_link_age_ms = 9;  // since the adapter last heard the firmware
   uint64 last_intent_seq = 10;     // seq of the last Intent relayed
   bool at_home = 11;               // the robot is in its HOME state (docs/interfaces.md section 2)
+  // Did anything that could have moved the robot get through since an earlier State? Not when both are the same and not 0
+  // (docs/interfaces.md section 1, "Nothing moved the robot"). 0 = this adapter does not say.
+  uint64 adapter_instance = 12;    // this run of the adapter process: a new random number at each start
+  uint64 motion_commands = 13;     // 1 at the adapter's start, one more for each command it gives the robot that can move or stop an actuator
 }
 
 enum Severity {

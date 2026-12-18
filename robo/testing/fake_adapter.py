@@ -155,6 +155,8 @@ class FakeAdapter:
         self._heartbeat = 0.0
         self._channels: dict[str, float] = {c.name: c.default for c in description.channels}
         self._last_intent_seq = 0
+        self.adapter_instance = random.SystemRandom().randrange(1, 1 << 64)   # State's two (docs/interfaces.md §1)
+        self.motion_commands = 1
 
         self.range_cm: float | None = range_cm
         self.pack_v = pack_v
@@ -263,6 +265,7 @@ class FakeAdapter:
     def _fw(self, *cmd) -> None:
         with self._lock:
             self.firmware.append(cmd)
+        self.motion_commands += 1
         if cmd[0] == "S":
             self._cmd = [0.0, 0.0]
             self._target = [0.0, 0.0]
@@ -442,7 +445,8 @@ class FakeAdapter:
         st = pb.State(mode=self.mode(), pack_v=self.pack_v, flags=sorted(self.flags),
                       loop_time_ms=1.1 + random.random() * 0.4, deadline_misses=0,
                       firmware_link_age_ms=8 + random.random() * 30, last_intent_seq=self._last_intent_seq,
-                      at_home=self.at_home())
+                      at_home=self.at_home(), adapter_instance=self.adapter_instance,
+                      motion_commands=self.motion_commands)
         for i, name in enumerate(("left_wheel", "right_wheel")):
             st.actuators.add(name=name, commanded=self._cmd[i], applied=round(self.applied[i]),
                              active=abs(self.applied[i]) > 0.5)

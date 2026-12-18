@@ -71,6 +71,8 @@ def test_existing_messages_are_untouched():
     """Additive only: the fields of the first messages keep their numbers."""
     assert pb.Header.DESCRIPTOR.fields_by_name["source_time_ns"].number == 1
     assert pb.State.DESCRIPTOR.fields_by_name["at_home"].number == 11
+    assert pb.State.DESCRIPTOR.fields_by_name["adapter_instance"].number == 12    # rover-bot#164: read by number in roverslam
+    assert pb.State.DESCRIPTOR.fields_by_name["motion_commands"].number == 13
     assert pb.LabPose.DESCRIPTOR.fields_by_name["timestamp_source"].number == 18
 
 
