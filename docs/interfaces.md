@@ -30,7 +30,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/objects` | `MapObjects` | the labeller (lab server) | on change and every 30 s; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/object_edit` | `ObjectEdit` | a console (an operator) | on demand, reliable, never dropped; the labeller acts on each (sender, edit_id) once (robo-control#99) |
 | `<ns>/robot/<id>/map/object_edit_ack` | `ObjectEditAck` | the labeller | one per `ObjectEdit`, also for a repeat; reliable, never dropped |
-| `<ns>/robot/<id>/map/object_edits` | `ObjectEditLog` | the labeller | the map's edits in order, undone ones marked; on change and every 30 s; reliable, dropped on congestion |
+| `<ns>/robot/<id>/map/object_edits` | `ObjectEditLog` | the labeller | the map's edits in order and the labeller's own splits (`splits`), undone ones marked; on change and every 30 s; reliable, dropped on congestion |
 | `<ns>/robot/<id>/map/command` | `MapCommand` | the console (or any controller of the map) | on demand, reliable, never dropped (§10) |
 | `<ns>/robot/<id>/map/status` | `MapStatus` | the robot's mapper | on change, 1 Hz while exploring, every 2 s otherwise; reliable, dropped on congestion (§10) |
 | `<ns>/robot/<id>/map/candidates` | `ExploreCandidates` | the robot's mapper, in a run whose director is external (and, `for_information`, in an on-board run of a mapper that offers them) | before each choice of the run; reliable, dropped on congestion (§11) |
@@ -741,6 +741,14 @@ last_seen_ns}`, the footprint a box at (x, y) of that size turned by `yaw_rad`; 
 whether the labeller stands by the object: 0.5 and over when it has seen it often enough, at most 0.4 when not
 (`slam.established`; the rule is the labeller's, [labeller.md](labeller.md#merging)). A snapshot
 too big for one message is sent in `parts`, as above (`SnapshotAssembler`).
+
+**Editing the objects** (`map/object_edit`, `map/object_edit_ack`, `map/object_edits`; [labeller.md](labeller.md#operator-edits-combine-separate-undo)).
+`ObjectEdit.kind` is COMBINE, SEPARATE, UNDO (of an edit) or, additive, `OBJECT_EDIT_UNDO_SPLIT` (4) with `undo_split_id`
+(field 9): take back a split the labeller made by itself. Those are in `ObjectEditLog.splits` (field 4): `ObjectSplitRecord{split_id, time_ns,
+object_ids, keyframe_ids, undone}`, `object_ids` being the objects that hold the parts now and `keyframe_ids` the keyframes
+that named the one object twice. In the edit log such an undo is an `ObjectEditRecord` with `undo_split_id` (field 10) and the
+objects it joined, and an ordinary UNDO takes it back. `undo_split_id` is required: 0 is refused, it does not mean the newest.
+A labeller from before this publishes no `splits` and refuses the kind with `BAD_REQUEST`.
 
 **`MapTrail`** (`robot/<id>/map/trail`; rover-bot#163, robo-control#148): the path the robot drove on this map, thinned, so a
 console that opens mid-run draws the history it never heard. `map_id`; `revision`, which rises with every change of the trail

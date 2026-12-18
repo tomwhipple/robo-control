@@ -265,7 +265,9 @@ nothing to the robot.
   actions are off and the status line says so ("combine sent, waiting for the labeller"); a refusal shows the ack's
   detail ("combine refused: ..."); BUSY is sent once more; no answer in 12 s gives it up ("no answer from the labeller").
   *The list:* the **Edits of the objects** panel above *Selected* shows the labeller's `ObjectEditLog` in order (time,
-  who, what), an undone edit struck through, and **Undo** on each edit in force. An object an operator made or changed
+  who, what), an undone edit struck through, and **Undo** on each edit in force. The splits the labeller made by itself are in
+  the same list ("labeller: automatic split into #17, #52 (both in keyframe 41)"), each with its own **Undo**, which makes the
+  parts one object for good; *Undo last edit* (Ctrl+Z) takes back operators' edits only, such an undo included. An object an operator made or changed
   has a small blue diamond and says so in its details and in the hover (`operator_edited`, `merged_from`). The status
   line also says "labelling: N waiting, M named" while the labeller has keyframes to name
   (`MapObjects.keyframes_waiting` / `keyframes_named`; hidden when both are 0). Tests:
@@ -717,6 +719,8 @@ both animations.
 `make console-fake [DEMO=1]` opens the console against a fake rover (`robo/testing/fake_adapter.py`)
 with generated camera streams; `DEMO=1` adds an agent that drives until you take control. From any window,
 New Connection → **+ New simulator** starts the robot's simulated twin in a window of its own.
+With `ARGS=--slam` (or `--mapper`, then Explore) it drives the fake room (`robo/testing/slam_fake.py`), whose objects include one that
+is not established (the table leg, a faint dot) and two bins a fake labeller has split by itself, with the undo in the edits list.
 `make console-shots` writes screenshots of the tabs to `build/console-shots/`, the Map tab (a fake pose and map
 from `robo/testing/slam_fake.py`, `fake_session --slam`) at the window's smallest and largest size, its surface-gain
 layer alone (`--tick map_tab.layer_boxes.surface_gain:3`: the screenshot options `--press`, `--fill` and `--tick` reach a

@@ -7,6 +7,8 @@ change when the store is rebuilt from the history:
   SEPARATE  the sightings from some keyframes leave the object and the two parts are never merged again
                                                                           -> a `cannot` pair of sets
   UNDO      takes an earlier edit back (it stays in the log, marked undone)
+  UNDO_SPLIT  takes back a split the labeller made itself (splits.py): the objects that hold its parts are one object,
+            a `must` set like a combine's, so no later pass splits them again
 
 The log is append-only (`edits.jsonl` in the map's history directory); the constraints in force are those of the
 edits not undone. Every combine and separate is also a hand-checked pair for the ground truth: `verdicts.jsonl`
@@ -20,9 +22,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import robo_v1_pb2 as pb
+from robo.labeller.splits import SplitLog, holder
 
 K = pb.ObjectEditKind
 R = pb.ObjectEditRefusal
+JOINS = (K.OBJECT_EDIT_COMBINE, K.OBJECT_EDIT_UNDO_SPLIT)      # the kinds that make objects one: a `must` set
 
 
 @dataclass
@@ -38,7 +42,8 @@ class Edit:
     result_ids: list[int] = field(default_factory=list)
     must: list[list[tuple]] = field(default_factory=list)                    # refs of each set
     cannot: list[tuple[list[tuple], list[tuple]]] = field(default_factory=list)
-    parts: list[tuple[int, list[tuple]]] = field(default_factory=list)       # COMBINE: each object's id and refs before
+    parts: list[tuple[int, list[tuple]]] = field(default_factory=list)       # JOINS: each object's id and refs before
+    undo_split_id: int = 0
 
     @property
     def key(self) -> tuple[str, int]:
@@ -50,7 +55,7 @@ class Edit:
                 "time_ns": self.time_ns, "result_ids": self.result_ids,
                 "must": [[list(r) for r in g] for g in self.must],
                 "cannot": [[[list(r) for r in a], [list(r) for r in b]] for a, b in self.cannot],
-                "parts": [[i, [list(r) for r in refs]] for i, refs in self.parts]}
+                "parts": [[i, [list(r) for r in refs]] for i, refs in self.parts], "undo_split_id": self.undo_split_id}
 
     @classmethod
     def from_json(cls, d: dict) -> "Edit":
@@ -58,12 +63,12 @@ class Edit:
                    d.get("undo_edit_id", 0), d.get("time_ns", 0), False, d.get("result_ids", []),
                    [[tuple(r) for r in g] for g in d.get("must", [])],
                    [([tuple(r) for r in a], [tuple(r) for r in b]) for a, b in d.get("cannot", [])],
-                   [(i, [tuple(r) for r in refs]) for i, refs in d.get("parts", [])])
+                   [(i, [tuple(r) for r in refs]) for i, refs in d.get("parts", [])], d.get("undo_split_id", 0))
 
     def to_pb(self) -> pb.ObjectEditRecord:
         return pb.ObjectEditRecord(sender=self.sender, edit_id=self.edit_id, kind=self.kind, object_ids=self.object_ids,
                                    keyframe_ids=self.keyframe_ids, undo_edit_id=self.undo_edit_id, time_ns=self.time_ns,
-                                   undone=self.undone, result_ids=self.result_ids)
+                                   undone=self.undone, result_ids=self.result_ids, undo_split_id=self.undo_split_id)
 
 
 @dataclass
@@ -137,12 +142,22 @@ class EditLog:
         return out
 
     # -- planning ----------------------------------------------------------------------------------------
-    def plan(self, store, msg: pb.ObjectEdit) -> Edit | Refusal:
-        """The edit a message asks for, with its constraints worked out against the store as it is now; or why not."""
+    def plan(self, store, msg: pb.ObjectEdit, splits: SplitLog | None = None) -> Edit | Refusal:
+        """The edit a message asks for, with its constraints worked out against the store as it is now (`splits`: those the
+        labeller made of this map); or why not."""
         e = Edit(msg.sender, msg.edit_id, msg.kind, list(msg.object_ids), list(msg.keyframe_ids), msg.undo_edit_id,
                  time.time_ns())
-        if msg.kind == K.OBJECT_EDIT_COMBINE:
+        if msg.kind in JOINS:
             ids = sorted(set(msg.object_ids))
+            if msg.kind == K.OBJECT_EDIT_UNDO_SPLIT:
+                parts = splits.parts(msg.undo_split_id, self.constraints()[0]) if splits is not None else []
+                if not parts:
+                    return Refusal(R.OBJECT_EDIT_REFUSAL_UNKNOWN_EDIT, "no such automatic split in force")
+                # the objects that hold the parts now are one thing: from here on a combine of them
+                e.undo_split_id = msg.undo_split_id
+                e.object_ids = ids = sorted({holder(store._owner, g) for g in parts} & store.tracks.keys())
+                if len(ids) < 2:
+                    return Refusal(R.OBJECT_EDIT_REFUSAL_BAD_REQUEST, "the parts of that split are not two objects on the map now")
             if len(ids) < 2:
                 return Refusal(R.OBJECT_EDIT_REFUSAL_BAD_REQUEST, "a combine names two or more objects")
             missing = [i for i in ids if i not in store.tracks]
@@ -205,11 +220,12 @@ class EditLog:
         # (result ids are for the console's status line; they are not needed to rebuild, so not rewritten)
 
     def verdicts(self, e: Edit, map_id: str) -> None:
-        """Append the edit to the ground truth: a combine says S, a separate D; an undo withdraws its edit's lines."""
+        """Append the edit to the ground truth: a combine, or the undo of an automatic split, says S, a separate D; an undo
+        withdraws its edit's lines."""
         if self.dir is None:
             return
         base = {"map": map_id, "sender": e.sender, "edit_id": e.edit_id, "time_ns": e.time_ns}
-        if e.kind == K.OBJECT_EDIT_COMBINE:
+        if e.kind in JOINS:
             self._append("verdicts.jsonl", dict(base, verdict="S", objects=e.object_ids, refs=[list(r) for r in e.must[0]]))
         elif e.kind == K.OBJECT_EDIT_SEPARATE:
             a, b = e.cannot[0]

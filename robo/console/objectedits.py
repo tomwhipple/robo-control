@@ -22,7 +22,8 @@ from robo.console import theme
 ACK_TIMEOUT_S = 12.0            # an edit with no answer this long is given up: the labeller is down or the bus is
 THUMB_W = 160
 UNDO_W = 64
-KIND_WORDS = {pb.OBJECT_EDIT_COMBINE: "combine", pb.OBJECT_EDIT_SEPARATE: "separate", pb.OBJECT_EDIT_UNDO: "undo"}
+KIND_WORDS = {pb.OBJECT_EDIT_COMBINE: "combine", pb.OBJECT_EDIT_SEPARATE: "separate", pb.OBJECT_EDIT_UNDO: "undo",
+              pb.OBJECT_EDIT_UNDO_SPLIT: "undo of the split"}
 REFUSAL_WORDS = {
     pb.OBJECT_EDIT_REFUSAL_BAD_REQUEST: "the labeller did not accept the request",
     pb.OBJECT_EDIT_REFUSAL_OTHER_MAP: "the labeller is labelling another map",
@@ -31,7 +32,7 @@ REFUSAL_WORDS = {
 
 
 def undoable(rec: pb.ObjectEditRecord) -> bool:
-    return rec.kind in (pb.OBJECT_EDIT_COMBINE, pb.OBJECT_EDIT_SEPARATE) and not rec.undone
+    return rec.kind in (pb.OBJECT_EDIT_COMBINE, pb.OBJECT_EDIT_SEPARATE, pb.OBJECT_EDIT_UNDO_SPLIT) and not rec.undone
 
 
 def newest_in_force(log: pb.ObjectEditLog | None) -> pb.ObjectEditRecord | None:
@@ -52,7 +53,14 @@ def describe(rec: pb.ObjectEditRecord, times: dict[int, str] | None = None) -> s
         return f"combine {ids}"
     if rec.kind == pb.OBJECT_EDIT_SEPARATE:
         return f"separate {len(rec.keyframe_ids)} picture(s) from {ids}"
+    if rec.kind == pb.OBJECT_EDIT_UNDO_SPLIT:
+        return f"undo of the automatic split of {ids}"
     return f"undo of the edit of {(times or {}).get(rec.undo_edit_id, '?')}"
+
+
+def describe_split(rec: pb.ObjectSplitRecord) -> str:
+    kfs = ", ".join(str(k) for k in rec.keyframe_ids)
+    return f"automatic split into {', '.join(f'#{i}' for i in rec.object_ids)} (both in keyframe {kfs})"
 
 
 class EditClient(QObject):
@@ -85,7 +93,7 @@ class EditClient(QObject):
     def newest(self) -> pb.ObjectEditRecord | None:
         return newest_in_force(self.log)
 
-    # -- the three actions ---------------------------------------------------------------------------------
+    # -- the actions ---------------------------------------------------------------------------------------
     def combine(self, object_ids: list[int]) -> bool:
         if len(set(object_ids)) < 2:
             return False
@@ -104,13 +112,17 @@ class EditClient(QObject):
             edit_id = rec.edit_id
         return self._send(pb.OBJECT_EDIT_UNDO, undo_edit_id=edit_id)
 
-    def _send(self, kind: int, object_ids=(), keyframe_ids=(), undo_edit_id: int = 0) -> bool:
+    def undo_split(self, split_id: int) -> bool:
+        """Take back a split the labeller made by itself (ObjectEditLog.splits)."""
+        return self._send(pb.OBJECT_EDIT_UNDO_SPLIT, undo_split_id=split_id)
+
+    def _send(self, kind: int, object_ids=(), keyframe_ids=(), undo_edit_id: int = 0, undo_split_id: int = 0) -> bool:
         if not self.can_send():
             return False
         eid = max(self._clock() // 1000, self._last_id + 1)        # rising, in microseconds
         self._last_id = eid
         msg = pb.ObjectEdit(map_id=self.map_id, sender=self.sender, edit_id=eid, kind=kind, object_ids=object_ids,
-                            keyframe_ids=keyframe_ids, undo_edit_id=undo_edit_id)
+                            keyframe_ids=keyframe_ids, undo_edit_id=undo_edit_id, undo_split_id=undo_split_id)
         self.pending, self._retried = msg, False
         self.status = f"{KIND_WORDS[kind]} sent, waiting for the labeller"
         self._timer.start()
@@ -161,8 +173,10 @@ class EditClient(QObject):
 
 
 class EditsPanel(QWidget):
-    """The edit log in order: who and when, an undone edit struck through, "Undo" on each edit in force."""
+    """The operators' edits and the labeller's own splits in the order they were made: who and when, an undone one struck
+    through, "Undo" on each in force."""
     undo_clicked = pyqtSignal(object)   # an edit id (64 bits: not an int signal)
+    undo_split_clicked = pyqtSignal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -178,9 +192,9 @@ class EditsPanel(QWidget):
         self.empty = QLabel("none yet: select objects, then right-click")
         self.empty.setStyleSheet(f"color:{theme.MUTED};")
         lay.addWidget(self.empty)
-        self.buttons: dict[int, QPushButton] = {}
+        self.buttons: dict[int, QPushButton] = {}            # edit id -> its Undo
+        self.split_buttons: dict[int, QPushButton] = {}      # split id -> its Undo
         self.labels: list[QLabel] = []
-        self._ids: dict[QObject, int] = {}
         self.enabled_now = True
 
     def show_log(self, log: pb.ObjectEditLog | None, enabled: bool) -> None:
@@ -190,31 +204,35 @@ class EditsPanel(QWidget):
             if item.widget() is not None:
                 item.widget().deleteLater()
         self.buttons.clear()
+        self.split_buttons.clear()
         self.labels.clear()
-        self._ids.clear()
         edits = list(log.edits) if log is not None else []
-        self.empty.setVisible(not edits)
+        splits = list(log.splits) if log is not None else []
+        self.empty.setVisible(not edits and not splits)
         times = {r.edit_id: clock_text(r.time_ns) for r in edits}
-        for rec in edits:
+        for rec in sorted([*edits, *splits], key=lambda r: r.time_ns):
+            split = isinstance(rec, pb.ObjectSplitRecord)
             row = QWidget()
             h = QHBoxLayout(row)
             h.setContentsMargins(0, 0, 0, 0)
             when = clock_text(rec.time_ns)
-            text = f"{when}  {rec.sender or '?'}: {describe(rec, times)}"
+            text = f"{when}  " + (f"labeller: {describe_split(rec)}" if split else f"{rec.sender or '?'}: {describe(rec, times)}")
             lab = QLabel(f"<s>{text}</s>" if rec.undone else text)
             lab.setTextFormat(Qt.TextFormat.RichText)
             lab.setStyleSheet(f"color:{theme.MUTED if rec.undone else theme.TEXT};")
             lab.setWordWrap(True)
             lab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)   # never widens the side panel
             self.labels.append(lab)
-            if undoable(rec):               # the button is first: it is never the part the narrow side panel cuts off
+            if not rec.undone if split else undoable(rec):      # the button is first: never the part the narrow side panel cuts off
                 b = QPushButton("Undo")
                 b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 b.setFixedWidth(UNDO_W)
                 b.setEnabled(enabled)
-                self._ids[b] = int(rec.edit_id)          # not a Qt property: an edit id is 64 bits
                 b.clicked.connect(self._clicked)
-                self.buttons[int(rec.edit_id)] = b
+                if split:
+                    self.split_buttons[rec.split_id] = b
+                else:
+                    self.buttons[int(rec.edit_id)] = b
                 h.addWidget(b)
             else:
                 h.addSpacing(UNDO_W + h.spacing())
@@ -222,9 +240,11 @@ class EditsPanel(QWidget):
             self.rows.addWidget(row)
 
     def _clicked(self, _checked: bool = False) -> None:
-        eid = self._ids.get(self.sender())
-        if eid:
-            self.undo_clicked.emit(eid)
+        for buttons, signal in ((self.buttons, self.undo_clicked), (self.split_buttons, self.undo_split_clicked)):
+            for i, b in buttons.items():
+                if b is self.sender():
+                    signal.emit(i)
+                    return
 
 
 class SeparateDialog(QDialog):

@@ -29,7 +29,9 @@ STOP_S = 1.2                                        # the sweep at each station
 VIEW_M = 1.0
 OBJECTS = [("crate", 0.93, "crate", BOXES["crate"]), ("bin", 0.81, "bin", BOXES["bin"]),
            ("rug", 0.66, "rug", (0.75, -0.75, 1.5, 0.5, 0.0)),
-           ("leg", 0.40, "table leg", (0.35, 1.25, 0.08, 0.08, 0.0))]      # not established: a faint dot on the map
+           ("leg", 0.40, "table leg", (0.35, 1.25, 0.08, 0.08, 0.0)),      # not established: a faint dot on the map
+           ("bin 2", 0.70, "bin", (-0.5, 1.1, 0.3, 0.3, 0.0))]
+SPLIT = (2, 5)                                      # the two bins (ids: places in OBJECTS): FakeLabeller's automatic split
 CAMERA = pb.CameraModel(name="mast", width=640, height=480, fx=520.0, fy=520.0, cx=320.0, cy=240.0,
                         distortion_model="plumb_bob", distortion=[-0.08, 0.01, 0.0, 0.0, 0.0],
                         mount_x_m=0.06, mount_height_m=0.22, mount_pitch_rad=0.3)
@@ -250,6 +252,7 @@ class FakeSlam:
 
     def publish_live(self, bus: robo_bus.Bus, seconds: float, speed: float = 1.0) -> None:
         """Run `messages(seconds)` on `bus` in real time (speed x), each on its key. Blocks until done."""
+        labeller = FakeLabeller(bus, self.robot)
         t0 = time.time_ns()
         wall0 = time.monotonic()
         for key, msg, t_ns in self.messages(seconds, t0):
@@ -257,7 +260,77 @@ class FakeSlam:
             if delay > 0:
                 time.sleep(delay)
             msg.header.Clear()
-            bus.publish(key, msg)
+            if isinstance(msg, pb.MapObjects):
+                labeller.publish(msg)
+            else:
+                bus.publish(key, msg)
+
+
+class FakeLabeller:
+    """The labeller's end of a console's edits over the fake room (docs/labeller.md, "Operator edits"): it has split the two
+    bins (SPLIT) by itself, says so in its `ObjectEditLog`, takes the split back when asked (OBJECT_EDIT_UNDO_SPLIT) and brings it
+    back on an UNDO of that. Any other edit is refused, in words. `publish` sends the room's objects as the edits leave them."""
+
+    def __init__(self, bus: robo_bus.Bus, robot: str) -> None:
+        import threading
+        self.bus, self.robot = bus, robot
+        self.room: pb.MapObjects | None = None          # the newest objects of the room's script
+        self.edits: list[pb.ObjectEditRecord] = []
+        self.split_ns = 0
+        self._lock = threading.Lock()                   # the script's thread publishes, the bus's takes the edits
+        bus.subscribe(robo_bus.map_object_edit_key(robot), self._on_edit, pb.ObjectEdit)
+
+    def _in_force(self) -> pb.ObjectEditRecord | None:
+        return next((e for e in self.edits if e.kind == pb.OBJECT_EDIT_UNDO_SPLIT and not e.undone), None)
+
+    def publish(self, msg: pb.MapObjects) -> None:
+        with self._lock:
+            if self.room is None or self.room.map_id != msg.map_id:
+                self.edits, self.split_ns = [], 0
+            self.room = msg
+            self._send()
+
+    def _send(self) -> None:
+        out = pb.MapObjects()
+        out.CopyFrom(self.room)
+        by_id = {o.id: o for o in out.objects}
+        log = pb.ObjectEditLog(map_id=out.map_id, edits=self.edits)
+        if all(i in by_id for i in SPLIT):
+            self.split_ns = self.split_ns or time.time_ns()
+            a, b = (by_id[i] for i in SPLIT)
+            undone = self._in_force() is not None
+            log.splits.add(split_id=1, time_ns=self.split_ns, object_ids=[a.id] if undone else SPLIT,
+                           keyframe_ids=sorted(set(a.keyframe_ids) & set(b.keyframe_ids))[:1], undone=undone)
+            if undone:
+                a.y_m = (a.y_m + b.y_m) / 2
+                a.keyframe_ids[:] = sorted({*a.keyframe_ids, *b.keyframe_ids})
+                a.operator_edited, a.merged_from[:] = True, [b.id]
+                kept = [o for o in out.objects if o.id != b.id]
+                del out.objects[:]
+                out.objects.extend(kept)
+        self.bus.publish(robo_bus.map_objects_key(self.robot), out)
+        self.bus.publish(robo_bus.map_object_edits_key(self.robot), log)
+
+    def _on_edit(self, _key: str, msg: pb.ObjectEdit) -> None:
+        with self._lock:
+            ack = pb.ObjectEditAck(map_id=msg.map_id, sender=msg.sender, edit_id=msg.edit_id)
+            undo = self._in_force()
+            rec = pb.ObjectEditRecord(sender=msg.sender, edit_id=msg.edit_id, kind=msg.kind, time_ns=time.time_ns())
+            if msg.kind == pb.OBJECT_EDIT_UNDO_SPLIT and msg.undo_split_id == 1 and self.split_ns and undo is None:
+                rec.undo_split_id, rec.object_ids[:], rec.result_ids[:] = 1, SPLIT, SPLIT[:1]
+                ack.accepted, ack.detail, ack.object_ids[:] = True, "the split is undone", SPLIT[:1]
+            elif msg.kind == pb.OBJECT_EDIT_UNDO and undo is not None and msg.undo_edit_id in (0, undo.edit_id):
+                undo.undone = True
+                rec.undo_edit_id, rec.result_ids[:] = undo.edit_id, SPLIT
+                ack.accepted, ack.detail, ack.object_ids[:] = True, "undone", SPLIT
+            elif msg.kind in (pb.OBJECT_EDIT_UNDO, pb.OBJECT_EDIT_UNDO_SPLIT):
+                ack.refusal, ack.detail = pb.OBJECT_EDIT_REFUSAL_UNKNOWN_EDIT, "nothing to undo"
+            else:
+                ack.refusal, ack.detail = pb.OBJECT_EDIT_REFUSAL_BAD_REQUEST, "the fake labeller only undoes its own split"
+            if ack.accepted:
+                self.edits.append(rec)
+                self._send()
+            self.bus.publish(robo_bus.map_object_edit_ack_key(self.robot), ack)
 
 
 class FakeTrail:
@@ -423,6 +496,7 @@ class FakeMapper:
         self._trail_published = (-1, "")                          # (revision, map id) last sent
         self._trail_next_t = 0.0
         self._maps = 1
+        self.labeller = FakeLabeller(bus, self.robot)
         self._reset_world(MAP_ID)
         self.state = pb.EXPLORE_IDLE
         self.activity = pb.ACTIVITY_NONE
@@ -1113,7 +1187,10 @@ class FakeMapper:
             out = type(msg)()
             out.CopyFrom(msg)
             out.header.Clear()
-            self.bus.publish(key, out)
+            if isinstance(out, pb.MapObjects):
+                self.labeller.publish(out)
+            else:
+                self.bus.publish(key, out)
             if isinstance(msg, pb.MapTiles):
                 self.map_revision = max(self.map_revision, msg.revision)
                 with self._mirror_lock:

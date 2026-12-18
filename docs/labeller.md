@@ -273,14 +273,20 @@ although two (before 2 of 83), 39 of 57 missed (before 35).
 **The constraint is stored as the operator's separate is**: a pair of sets of sighting refs (`Sighting.ref` = keyframe id and
 index, which survive a rebuild; ids do not), the store's `cannot` list (the same tuples also in `Store.auto_cannot`), and on
 disk one line per pair of groups in `<state dir>/<map>/splits.jsonl` beside `edits.jsonl` (`splits.py`): `{"op":"split",
-"split_id", "time_ns", "reason":"same_keyframe", "keyframes", "from", "ids", "a":[refs], "b":[refs]}`; an undo is a line of
-its own, `{"op":"undo","split_id"}`, honoured when the file is read. A rebuild from the history gives the store these pairs
+"split_id", "time_ns", "reason":"same_keyframe", "keyframes", "from", "ids", "a":[refs], "b":[refs]}`. A rebuild from the history gives the store these pairs
 (`Store.set_constraints(must, operator cannot, splits in force)`) before the first keyframe, so the next pass, a restart and
 an edit's rebuild do not merge the groups again. Compatible with Combine / Separate / Undo: a **combine outranks** a split
 (`SplitLog.cannot` drops a split that a `must` set holds sightings of both sides of, and `EditLog.plan` checks a combine
-against the operator's separates only: `Store._blocked(..., operator_only=True)`); a separate is the same shape; an
-undo of a split needs only a console control and a message in `schemas/` to send it (`SplitLog.undo` writes the line), which
-is the later change. No schema changed here.
+against the operator's separates only: `Store._blocked(..., operator_only=True)`); a separate is the same shape.
+
+**The operator takes a split back** with `OBJECT_EDIT_UNDO_SPLIT` and its `split_id`. The labeller tells the console of its
+splits in `ObjectEditLog.splits` (the objects that hold the parts now, the keyframes that named the object twice, undone or not),
+as soon as a pass makes one. The undo is kept as a combine is, a line of `edits.jsonl` with a `must` set: the sightings of the
+objects that hold the parts when it is asked. Dropping the split's `cannot` pair instead would change nothing: the parts share
+a keyframe, so the veto keeps them apart, and an object that held both would be split by the next pass. With the `must` set the
+object is whole again, no later pass or restart splits it (`Store._held_together`), and an UNDO of that edit brings the split
+back, the parts with the ids they had. It is refused (`UNKNOWN_EDIT`) for a split that does not exist or is not in force (undone already, or
+its parts combined), and, as a combine is, when an operator's separate in force runs between the objects.
 
 ## History: what a restart keeps
 
@@ -304,7 +310,8 @@ directories one by one under the state directory (never a shell `rm`, never foll
 `edits.py`, `schemas/robo_v1.proto` (`ObjectEdit`, `ObjectEditAck`, `ObjectEditLog`; docs/interfaces.md), robo-control#99.
 An operator who sees one thing as two objects says COMBINE (two or more object ids; the lowest id survives); one thing
 that holds two says SEPARATE (one object id and the keyframes whose sightings leave it; they become a new object and the
-two are never merged again); UNDO takes an earlier edit back (an edit id, or the newest in force). A console publishes an
+two are never merged again); UNDO takes an earlier edit back (an edit id, or the newest in force); UNDO_SPLIT takes back a split the labeller made
+itself ("Splitting", above). A console publishes an
 `ObjectEdit` on `<ns>/robot/<id>/map/object_edit`; the labeller acts on each (sender, edit_id) once, answers on
 `map/object_edit_ack` (`accepted`, a `refusal` code and `detail` in words, the ids the edit made or changed), and
 publishes the map's edits, undone ones marked, on `map/object_edits`.

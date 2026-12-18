@@ -81,7 +81,7 @@ def edit_dict(e: pb.ObjectEditRecord) -> dict:
     """One line of the labeller's edit log (docs/labeller.md, operator edits), as a snapshot keeps it."""
     return {"sender": e.sender, "edit_id": e.edit_id, "kind": pb.ObjectEditKind.Name(e.kind), "object_ids": list(e.object_ids),
             "keyframe_ids": list(e.keyframe_ids), "undo_edit_id": e.undo_edit_id, "time_ns": e.time_ns, "undone": e.undone,
-            "result_ids": list(e.result_ids)}
+            "result_ids": list(e.result_ids), **({"undo_split_id": e.undo_split_id} if e.undo_split_id else {})}
 
 
 def keyframe_line(kf: pb.Keyframe, t_ns: int) -> dict:

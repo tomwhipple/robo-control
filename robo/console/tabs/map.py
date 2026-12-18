@@ -2188,6 +2188,7 @@ class MapTab(QWidget):
         self.edits_panel = EditsPanel()          # the edits of the objects, above the selected one's picture
         self.edits_panel.setMaximumWidth(SIDE_W - 36)       # inside the viewport (the panel behind it is a little wider than it)
         self.edits_panel.undo_clicked.connect(self._undo_edit_clicked)
+        self.edits_panel.undo_split_clicked.connect(self._undo_split_clicked)
         side.addWidget(self.edits_panel)
 
         sel = QGroupBox("Selected")
@@ -2395,6 +2396,9 @@ class MapTab(QWidget):
 
     def _undo_edit_clicked(self, edit_id: int) -> None:
         self.edits.undo(edit_id)
+
+    def _undo_split_clicked(self, split_id: int) -> None:
+        self.edits.undo_split(split_id)
 
     def show_objects(self, msg: pb.MapObjects) -> None:
         before = self.model.map_id

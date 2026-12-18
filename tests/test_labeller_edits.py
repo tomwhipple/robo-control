@@ -186,6 +186,118 @@ def test_no_history_means_no_edits():
     assert not last_ack(lab).accepted and "history" in last_ack(lab).detail
 
 
+# --- the labeller's own splits, and their undo --------------------------------------------------------------------
+def labeller_with_split(tmp_path):
+    """A Labeller that has just split an object by itself: two boxes 1.5 m apart, both named in keyframe 1, in one object (what
+    a chain of merges can make), cut by the pass. The history on disk is that of the sightings and the split."""
+    lab = Labeller(FakeBus(), Settings(state_dir=tmp_path, snapshot_period_s=3600))
+    rb = lab._robot("rover")
+    with lab._lock:
+        lab._store_of(rb, "m")
+    cam = fixture.load(MAP).camera
+    for k, xs in ((1, [0.0, 1.5]), (2, [0.02]), (3, [1.48]), (4, [0.0])):
+        ss = [merge.Sighting("box", x, 0.0, 0.15, 0.3, 0.3, 0.2, 0.0, k, 1000 + k) for x in xs]
+        rb.store.add_keyframe([dataclasses.replace(s) for s in ss], 1000 + k, k)
+        rb.history.record(pb.Keyframe(map_id="m", id=k), cam, ss, 1000 + k, None, True, "{}", "stub")
+    rb.store._absorb(rb.store.tracks[1], rb.store.tracks[2])
+    assert list(rb.store.tracks) == [1]
+    lab.consolidate()
+    assert sorted(rb.store.tracks) == [1, 3]
+    return lab, rb
+
+
+def undo_split(split_id, id_):
+    return pb.ObjectEdit(map_id="m", sender="console test", edit_id=id_, kind=K.OBJECT_EDIT_UNDO_SPLIT, undo_split_id=split_id)
+
+
+def undo(edit_id, id_):
+    return pb.ObjectEdit(map_id="m", sender="console test", edit_id=id_, kind=K.OBJECT_EDIT_UNDO, undo_edit_id=edit_id)
+
+
+def restarted(tmp_path):
+    """A new service on the same state directory."""
+    lab = Labeller(FakeBus(), Settings(state_dir=tmp_path, snapshot_period_s=3600))
+    rb = lab._robot("rover")
+    with lab._lock:
+        lab._store_of(rb, "m")
+    return lab, rb
+
+
+def test_an_automatic_split_is_published_as_it_is_made(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    (s,) = lab.bus.of("map/object_edits")[-1].splits
+    assert (s.split_id, list(s.object_ids), list(s.keyframe_ids), s.undone) == (1, [1, 3], [1], False) and s.time_ns
+
+
+def test_the_undo_of_an_automatic_split_makes_one_object_that_no_later_pass_splits(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    lab._handle_edit("rover", undo_split(1, 10))
+    ack = last_ack(lab)
+    assert ack.accepted and ack.detail == "the split is undone" and list(ack.object_ids) == [1]
+    (o,) = lab.bus.of("map/objects")[-1].objects
+    assert o.id == 1 and o.operator_edited and list(o.merged_from) == [3]
+    log = lab.bus.of("map/object_edits")[-1]
+    assert [(s.split_id, s.undone, list(s.object_ids)) for s in log.splits] == [(1, True, [1])]
+    (e,) = log.edits
+    assert (e.kind, e.undo_split_id, list(e.object_ids), e.undone) == (K.OBJECT_EDIT_UNDO_SPLIT, 1, [1, 3], False)
+    v = json.loads((rb.history.dir / "verdicts.jsonl").read_text())
+    assert v["verdict"] == "S" and len(v["refs"]) == 5                       # an operator said: one thing
+    # neither the next pass, nor one that looks at every object again, nor a restart from the files splits it
+    lab.consolidate()
+    rb.store._split_checked.clear()
+    lab.consolidate()
+    assert list(rb.store.tracks) == [1]
+    lab2, rb2 = restarted(tmp_path)
+    assert list(rb2.store.tracks) == [1] and len(rb2.store.tracks[1].refs) == 5 and rb2.store.tracks[1].edited
+    rb2.store._split_checked.clear()
+    lab2.consolidate()
+    assert list(rb2.store.tracks) == [1] and len(rb2.splits.splits) == 1
+
+
+def test_an_undone_undo_brings_the_split_back_also_after_a_restart(tmp_path):
+    lab, _ = labeller_with_split(tmp_path)
+    lab._handle_edit("rover", undo_split(1, 10))
+    lab, rb = restarted(tmp_path)
+    lab._handle_edit("rover", undo(0, 11))                                    # the newest edit in force: the undo of the split
+    assert last_ack(lab).accepted and sorted(rb.store.tracks) == [1, 3]       # with the ids they had
+    log = lab.bus.of("map/object_edits")[-1]
+    assert [e.undone for e in log.edits] == [True, False] and not log.splits[0].undone
+    lab.consolidate()
+    _, rb2 = restarted(tmp_path)
+    assert sorted(len(t.refs) for t in rb.store.tracks.values()) == sorted(len(t.refs) for t in rb2.store.tracks.values()) == [2, 3]
+
+
+def test_the_undo_of_a_split_is_refused_when_there_is_nothing_to_undo(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+
+    def refused(msg, code, words):
+        n = len(rb.edits.edits)
+        lab._handle_edit("rover", msg)
+        ack = last_ack(lab)
+        assert not ack.accepted and ack.refusal == code and words in ack.detail, ack
+        assert len(rb.edits.edits) == n
+    unknown = pb.OBJECT_EDIT_REFUSAL_UNKNOWN_EDIT
+    refused(undo_split(0, 20), unknown, "no such automatic split")            # none named: never 'the newest'
+    refused(undo_split(7, 21), unknown, "no such automatic split")
+    lab._handle_edit("rover", undo_split(1, 22))
+    refused(undo_split(1, 23), unknown, "no such automatic split")            # already undone
+    lab._handle_edit("rover", undo(22, 24))
+    combine = pb.ObjectEdit(map_id="m", sender="console test", edit_id=25, kind=K.OBJECT_EDIT_COMBINE, object_ids=[1, 3])
+    lab._handle_edit("rover", combine)
+    assert last_ack(lab).accepted
+    refused(undo_split(1, 26), unknown, "no such automatic split")            # a combine has taken it back already
+
+
+def test_the_undo_of_a_split_does_not_undo_an_operators_separate(tmp_path):
+    lab, rb = labeller_with_split(tmp_path)
+    sep = pb.ObjectEdit(map_id="m", sender="console test", edit_id=10, kind=K.OBJECT_EDIT_SEPARATE, object_ids=[3], keyframe_ids=[3])
+    lab._handle_edit("rover", sep)                                            # one of the two parts is itself two things
+    assert last_ack(lab).accepted and len(rb.store.tracks) == 3
+    lab._handle_edit("rover", undo_split(1, 11))
+    assert last_ack(lab).accepted and len(rb.store.tracks) == 2
+    assert rb.store._owner[(1, 1)] != rb.store._owner[(3, 0)]                 # still apart: the split's undo joined one of them only
+
+
 # --- the backlog ------------------------------------------------------------------------------------------------
 def kf(i, station, map_id="m1"):
     return pb.Keyframe(map_id=map_id, id=i, station_id=station, pose=pb.Pose2D(), capture_ns=i, image_url="http://x/%d.jpg" % i)
@@ -307,6 +419,11 @@ def test_messages_round_trip_and_old_readers_still_parse_objects():
     log = pb.ObjectEditLog(map_id="m", edits=[pb.ObjectEditRecord(sender="s", edit_id=3, kind=K.OBJECT_EDIT_UNDO,
                                                                    undone=True, result_ids=[5])])
     assert pb.ObjectEditLog.FromString(log.SerializeToString()) == log
+    log.splits.add(split_id=2, time_ns=7, object_ids=[1, 5], keyframe_ids=[41], undone=True)
+    assert pb.ObjectEditLog.FromString(log.SerializeToString()) == log
+    assert pb.ObjectEdit.FromString(undo_split(2, 3).SerializeToString()).undo_split_id == 2
+    assert [pb.ObjectEdit.DESCRIPTOR.fields_by_name["undo_split_id"].number, pb.ObjectEditRecord.DESCRIPTOR.fields_by_name["undo_split_id"].number,
+            pb.ObjectEditLog.DESCRIPTOR.fields_by_name["splits"].number, K.OBJECT_EDIT_UNDO_SPLIT] == [9, 10, 4, 4]
     o = pb.MapObject(id=3, label="chair", operator_edited=True, merged_from=[8, 9])
     objs = pb.MapObjects(map_id="m", objects=[o], keyframes_waiting=12, keyframes_named=30)
     back = pb.MapObjects.FromString(objs.SerializeToString())

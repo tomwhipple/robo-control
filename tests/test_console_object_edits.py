@@ -318,6 +318,100 @@ def test_an_ack_for_another_consoles_edit_is_ignored(room):
     assert tab.edits.waiting
 
 
+# -- the labeller's own splits -------------------------------------------------------------------------------
+def split_log(undone=False, edits=()):
+    return pb.ObjectEditLog(map_id=MAP_ID, edits=edits, splits=[
+        pb.ObjectSplitRecord(split_id=3, time_ns=T0 + 10**9, object_ids=[1] if undone else [1, 2], keyframe_ids=[41], undone=undone)])
+
+
+def test_an_automatic_split_is_listed_with_its_own_undo(room):
+    tab, lab = room
+    lab.hold = True
+    early = pb.ObjectEditRecord(sender="console a", edit_id=5, kind=K.OBJECT_EDIT_COMBINE, object_ids=[4, 5], time_ns=T0)
+    late = pb.ObjectEditRecord(sender="console a", edit_id=6, kind=K.OBJECT_EDIT_COMBINE, object_ids=[6, 7], time_ns=T0 + 2 * 10**9)
+    tab.show_edit_log(split_log(edits=[early, late]))
+    panel = tab.edits_panel
+    assert [("automatic split" in x.text(), "#4, #5" in x.text()) for x in panel.labels] == [(False, True), (True, False), (False, False)]
+    assert "labeller: automatic split into #1, #2 (both in keyframe 41)" in panel.labels[1].text()
+    assert set(panel.buttons) == {5, 6} and set(panel.split_buttons) == {3}
+    panel.split_buttons[3].click()
+    msg = lab.seen[-1]
+    assert (msg.kind, msg.undo_split_id, msg.undo_edit_id, msg.map_id) == (K.OBJECT_EDIT_UNDO_SPLIT, 3, 0, MAP_ID) and msg.edit_id
+    assert "undo of the split sent, waiting for the labeller" in tab.info_text.text()
+    assert not panel.split_buttons[3].isEnabled() and not panel.buttons[5].isEnabled()       # none while one is out
+    tab.show_edit_ack(pb.ObjectEditAck(map_id=MAP_ID, sender=msg.sender, edit_id=msg.edit_id, accepted=True, detail="the split is undone"))
+    mine = pb.ObjectEditRecord(sender=msg.sender, edit_id=msg.edit_id, kind=msg.kind, object_ids=[1, 2], undo_split_id=3, time_ns=T0 + 3 * 10**9)
+    tab.show_edit_log(split_log(undone=True, edits=[early, late, mine]))
+    assert not panel.split_buttons and "<s>" in panel.labels[1].text() and "undo of the automatic split of #1, #2" in panel.labels[3].text()
+    assert set(panel.buttons) == {5, 6, msg.edit_id}                  # that undo is an edit: it has an Undo, and Ctrl+Z takes it back
+    tab.undo_action.trigger()
+    assert (lab.seen[-1].kind, lab.seen[-1].undo_edit_id) == (K.OBJECT_EDIT_UNDO, msg.edit_id)
+
+
+def test_undo_last_edit_is_never_an_automatic_split_and_a_refusal_is_said(room):
+    tab, lab = room
+    tab.show_edit_log(split_log())
+    assert not tab.undo_action.isEnabled() and not tab.edits_panel.empty.isVisibleTo(tab.edits_panel)
+    lab.refuse = (pb.OBJECT_EDIT_REFUSAL_UNKNOWN_EDIT, "no such automatic split in force")
+    tab.edits_panel.split_buttons[3].click()
+    assert "undo of the split refused: no such automatic split in force" in tab.info_text.text()
+    assert tab.edits_panel.split_buttons[3].isEnabled()
+
+
+def test_the_real_labellers_split_is_undone_from_the_list(qtbot, run, tmp_path):
+    from tests.test_labeller_edits import labeller_with_split
+    lab, rb = labeller_with_split(tmp_path)
+    tab = make_tab(qtbot, (1220, 760), run, keyframe_mirror="")
+    handlers = {"map/objects": tab.show_objects, "map/object_edit_ack": tab.show_edit_ack, "map/object_edits": tab.show_edit_log}
+
+    def feed_back() -> None:
+        for key, msg in lab.bus.published:
+            handlers[key.split("robot/rover/")[-1]](msg)
+        lab.bus.published.clear()
+
+    def to_labeller(msg: pb.ObjectEdit) -> None:
+        lab._handle_edit("rover", msg)
+        feed_back()
+    tab.edit_requested.connect(to_labeller)
+    feed_back()
+    assert set(tab.model.objects) == {1, 3}
+    tab.edits_panel.split_buttons[1].click()
+    assert set(tab.model.objects) == {1} and tab.model.objects[1].operator_edited
+    assert "undo of the split: the split is undone" in tab.info_text.text()
+    tab.undo_action.trigger()
+    assert set(tab.model.objects) == {1, 3} and set(tab.edits_panel.split_buttons) == {1}
+
+
+def test_the_fake_rooms_labeller_has_a_split_to_undo(qtbot, run):
+    """What `make console-fake ARGS=--slam` shows: the two bins the fake labeller split, the undo, and the undo of that."""
+    from robo.testing.slam_fake import SPLIT, FakeLabeller
+    from tests.test_labeller_edits import FakeBus
+    tab = make_tab(qtbot, (1220, 760), run, keyframe_mirror="")
+    bus = FakeBus()
+    fake = FakeLabeller(bus, "rover")
+    handlers = {"map/objects": tab.show_objects, "map/object_edit_ack": tab.show_edit_ack, "map/object_edits": tab.show_edit_log}
+
+    def feed_back(msg=None) -> None:
+        if msg is not None:
+            fake._on_edit("", msg)
+        for key, m in bus.published:
+            handlers[key.split("robot/rover/")[-1]](m)
+        bus.published.clear()
+    tab.edit_requested.connect(feed_back)
+    fake.publish(next(m for _, m, _ in reversed(run) if isinstance(m, pb.MapObjects)))
+    feed_back()
+    n = len(tab.model.objects)
+    assert set(SPLIT) <= set(tab.model.objects)
+    assert tab.canvas.object_counts() == (n - 1, n)                   # and one object it does not stand by: a faint dot
+    tab.edits_panel.split_buttons[1].click()
+    assert len(tab.model.objects) == n - 1 and tab.model.objects[SPLIT[0]].merged_from == [SPLIT[1]]
+    tab.undo_action.trigger()
+    assert len(tab.model.objects) == n and set(tab.edits_panel.split_buttons) == {1}
+    tab.canvas.set_selection({1, 3})
+    tab.combine_action.trigger()
+    assert "combine refused" in tab.info_text.text()
+
+
 # -- what the objects and the status line say ----------------------------------------------------------------
 def test_the_backlog_shows_while_there_is_one_and_is_hidden_at_zero(room):
     tab, lab = room

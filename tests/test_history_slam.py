@@ -89,7 +89,7 @@ def test_the_map_path_stations_and_objects_are_drawn(session):
     assert len(stations) == len(final.stations) >= 5
     assert len(_data(rows["/map/rover/edges"])[-1]["LineStrips3D:strips"]) == len(final.edges)
     objs = _data(rows["/map/rover/objects"])[-1]
-    assert sorted(objs["LineStrips3D:labels"]) == ["bin 0.81", "crate 0.93", "rug 0.66", "table leg 0.40"]
+    assert sorted(objs["LineStrips3D:labels"]) == ["bin 0.70", "bin 0.81", "crate 0.93", "rug 0.66", "table leg 0.40"]
     assert all(len(s) == 5 for s in objs["LineStrips3D:strips"])
 
 

@@ -152,9 +152,12 @@ def test_the_split_log_is_a_file_beside_the_edits_and_survives_a_restart(tmp_pat
     again = splits.SplitLog(tmp_path)
     assert again.cannot() == log.cannot() == s.auto_cannot
     assert (tmp_path / "splits.jsonl").read_text().count("\n") == 1
-    assert again.undo(1) and not again.undo(1) and not again.undo(9)
-    assert splits.SplitLog(tmp_path).cannot() == []        # an undo is a line of its own; the split stays in the log
-    assert (tmp_path / "splits.jsonl").read_text().count("\n") == 2
+    a, b = again.parts(1, [])
+    assert a | b == frozenset({(1, 0), (2, 0), (4, 0), (1, 1), (3, 0)}) and again.parts(9, []) == []
+    assert again.parts(1, [a | b]) == [] == again.cannot([a | b])      # outranked by a combine or an undo: not in force
+    (on,), (off,) = again.to_pb([], s._owner), again.to_pb([a | b], {r: 1 for r in a | b})
+    assert (on.split_id, list(on.object_ids), list(on.keyframe_ids), on.undone) == (1, [1, 3], [1], False)
+    assert (list(off.object_ids), off.undone) == ([1], True)
     next_log = splits.SplitLog(tmp_path)
     next_log.record({"reason": "same_keyframe", "keyframes": [], "from": 1, "ids": [1, 2], "groups": [[(1, 0)], [(2, 0)]]})
     assert [r["split_id"] for r in next_log.splits] == [1, 2]

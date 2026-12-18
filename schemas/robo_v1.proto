@@ -643,13 +643,16 @@ enum ObjectEditKind {
                                   // and the two are never merged again; keyframe_ids is required (BAD_REQUEST when empty,
                                   // or when they name every keyframe of the object: nothing would be left)
   OBJECT_EDIT_UNDO = 3;           // undo_edit_id: take that edit back (0: the newest edit in force)
+  OBJECT_EDIT_UNDO_SPLIT = 4;     // undo_split_id: take back a split the labeller made by itself (ObjectEditLog.splits): the
+                                  // objects it made are one thing again, and the labeller does not split them again. It is an
+                                  // edit like a combine: an UNDO of it brings the split back
 }
 
 enum ObjectEditRefusal {
   OBJECT_EDIT_REFUSAL_NONE = 0;
   OBJECT_EDIT_REFUSAL_UNKNOWN_OBJECT = 1;   // an id is not on the map (any more)
   OBJECT_EDIT_REFUSAL_BAD_REQUEST = 2;      // too few objects, no keyframes to separate, an unknown kind
-  OBJECT_EDIT_REFUSAL_UNKNOWN_EDIT = 3;     // UNDO of an edit that does not exist or is already undone
+  OBJECT_EDIT_REFUSAL_UNKNOWN_EDIT = 3;     // UNDO of an edit, or UNDO_SPLIT of a split, that does not exist or is already undone
   OBJECT_EDIT_REFUSAL_OTHER_MAP = 4;        // map_id is not the map the labeller is labelling
   OBJECT_EDIT_REFUSAL_BUSY = 5;             // a rebuild is running; send again
 }
@@ -665,6 +668,7 @@ message ObjectEdit {
   repeated uint32 object_ids = 6;
   repeated uint32 keyframe_ids = 7;
   uint64 undo_edit_id = 8;
+  uint32 undo_split_id = 9;       // UNDO_SPLIT: the ObjectSplitRecord.split_id (required)
 }
 
 // robot/<id>/map/object_edit_ack: the labeller's answer to one ObjectEdit. Reliable, never dropped.
@@ -684,12 +688,22 @@ message ObjectEditRecord {
   string sender = 1;
   uint64 edit_id = 2;
   ObjectEditKind kind = 3;
-  repeated uint32 object_ids = 4;     // as the sender named them
+  repeated uint32 object_ids = 4;     // as the sender named them; for UNDO_SPLIT the objects it made one
   repeated uint32 keyframe_ids = 5;
   uint64 undo_edit_id = 6;
   uint64 time_ns = 7;                 // when the labeller took it, UTC
   bool undone = 8;                    // an UNDO took this edit back
   repeated uint32 result_ids = 9;     // the objects it made or changed, as published then
+  uint32 undo_split_id = 10;          // UNDO_SPLIT: the split it took back
+}
+
+// A split the labeller made by itself: an object held two sightings of one keyframe, which are two things.
+message ObjectSplitRecord {
+  uint32 split_id = 1;                // rising within a map, from 1
+  uint64 time_ns = 2;                 // when it was made, UTC
+  repeated uint32 object_ids = 3;     // the objects that hold its parts now (one when it is undone)
+  repeated uint32 keyframe_ids = 4;   // the keyframes that named the object twice
+  bool undone = 5;                    // an operator's edit in force (UNDO_SPLIT, or a COMBINE of its parts) outranks it
 }
 
 // robot/<id>/map/object_edits: the edits of this map in order, undone ones marked; on change and every 30 s so a console
@@ -698,6 +712,7 @@ message ObjectEditLog {
   Header header = 1;
   string map_id = 2;
   repeated ObjectEditRecord edits = 3;
+  repeated ObjectSplitRecord splits = 4;   // the labeller's own splits of this map, in order
 }
 
 // ---- Driving a robot's mapper from the console (docs/interfaces.md section 10; design: rover-bot docs/slam.md) ----

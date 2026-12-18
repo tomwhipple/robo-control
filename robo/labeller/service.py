@@ -115,11 +115,13 @@ class _Robot:
         must, cannot = self.edits.constraints()
         return must, cannot, self.splits.cannot(must) if self.splits is not None else []
 
-    def persist_splits(self) -> None:
-        """Keep the splits the store made since the last call (it forgets them with the history off)."""
-        for e in self.store.drain_splits():
+    def persist_splits(self) -> bool:
+        """Keep the splits the store made since the last call (it forgets them with the history off); whether there were any."""
+        made = self.store.drain_splits()
+        for e in made:
             if self.splits is not None:
                 self.splits.record(e)
+        return bool(made)
 
     def occupancy(self) -> placement.OccupancyView | None:
         """The occupancy as placement wants it, rebuilt only when the mirror's revision changed."""
@@ -308,9 +310,14 @@ class Labeller:
         self.bus.publish(robo_bus.map_object_edit_ack_key(rid), ack)
 
     def _publish_edits(self, rid: str) -> None:
-        rb = self._robots.get(rid)
-        if rb is not None and rb.edits is not None and rb.store.map_id:
-            self.bus.publish(robo_bus.map_object_edits_key(rid), rb.edits.to_pb(rb.store.map_id))
+        with self._lock:
+            rb = self._robots.get(rid)
+            if rb is None or rb.edits is None or not rb.store.map_id:
+                return
+            log = rb.edits.to_pb(rb.store.map_id)
+            if rb.splits is not None:
+                log.splits.extend(rb.splits.to_pb(rb.edits.constraints()[0], rb.store._owner))
+        self.bus.publish(robo_bus.map_object_edits_key(rid), log)
 
     def _handle_edit(self, rid: str, msg: pb.ObjectEdit) -> None:
         """One edit: plan it against the objects as they are, keep it, rebuild the store from the history with the
@@ -338,7 +345,7 @@ class Labeller:
                     ack.accepted, ack.object_ids[:] = True, known.result_ids
                     ack.detail = "already applied"
                 else:
-                    plan = rb.edits.plan(store, msg)
+                    plan = rb.edits.plan(store, msg, rb.splits)
                     if isinstance(plan, edits_mod.Refusal):
                         refuse(plan.code, plan.detail)
                     else:
@@ -359,7 +366,8 @@ class Labeller:
                     ack.accepted = True
                     ack.object_ids[:] = plan.result_ids
                     ack.detail = {pb.OBJECT_EDIT_COMBINE: "combined", pb.OBJECT_EDIT_SEPARATE: "separated",
-                                  pb.OBJECT_EDIT_UNDO: "undone"}.get(msg.kind, "done")
+                                  pb.OBJECT_EDIT_UNDO: "undone",
+                                  pb.OBJECT_EDIT_UNDO_SPLIT: "the split is undone"}.get(msg.kind, "done")
                     self._counts["edits_applied"] += 1
             except Exception as e:
                 self.log(f"edit {msg.sender}/{msg.edit_id} failed: {type(e).__name__}: {e}")
@@ -393,7 +401,7 @@ class Labeller:
                     old_retired=dict(old.retired), hints=rb.edits.id_hints(),
                     constraints=rb.constraints(),
                     combines=[(e.must[0], set(e.object_ids)) for e in rb.edits.in_force()
-                              if e.kind == pb.OBJECT_EDIT_COMBINE and e.must])
+                              if e.kind in edits_mod.JOINS and e.must])
                 rb.rebuilding = True
             try:
                 new = self._build_store(rb, inp)
@@ -625,16 +633,20 @@ class Labeller:
         """Merge the objects already held that now match by the rule for sightings (merge.Store.consolidate); the
         older id survives. Returns how many objects were retired. Held for as long as the pass takes (milliseconds)."""
         retired = 0
+        split = []
         with self._lock:
             self._last_consolidation = time.monotonic()
             for rid, rb in self._robots.items():
                 if not rb.rebuilding:               # the store is being replaced: its pass would be thrown away
                     retired += len(rb.store.consolidate())
-                    rb.persist_splits()
+                    if rb.persist_splits():
+                        split.append(rid)
             todo = [(rid, rb.store.map_id, rb.revision, rb.store.snapshot()) for rid, rb in self._robots.items()
                     if rb.store.map_id and rb.store.tracks and rb.store.take_dirty()]
         for rid, map_id, revision, objects in todo:
             self._publish(rid, map_id, revision, objects)
+        for rid in split:                           # a console can undo a split once it is told of it
+            self._publish_edits(rid)
         if retired:
             self.log(f"consolidated: {retired} objects merged into older ids")
         return retired
