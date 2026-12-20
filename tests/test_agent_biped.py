@@ -59,7 +59,7 @@ def agents(wire, agent, topic="cmd/intent"):
             and (getattr(r.msg, "controller_id", None) or getattr(r.msg, "sender_id", None)) == rid]
 
 
-def armed_by_a_person(wire) -> Controller:
+def armed_by_a_person(wire, agent) -> Controller:
     """A person takes control in a console, arms the robot and lets go: it stands, armed."""
     c = Controller(wire.bus(), wire.description, role=pb.ROLE_HUMAN, label="console")
     assert wait(lambda: c.control_state is not None and c.state is not None, 5)
@@ -77,6 +77,10 @@ def armed_by_a_person(wire) -> Controller:
     assert wire.adapter.L
     c.release()
     assert wait(lambda: wire.adapter.holder_id == "")
+    # The agent judges by its own copy of the robot's word, which comes over the bus after the adapter has changed: a drive asked
+    # before then is refused as held by the console.
+    seen = agent.link("biped").controller
+    assert wait(lambda: seen.control_state.holder_id == "" and seen.arm_status().robot_armed)
     return c
 
 
@@ -87,7 +91,7 @@ def test_a_benched_biped_is_refused_and_nothing_is_sent(wire, agent):
 
 
 def test_arm_is_never_the_agents(wire, agent):
-    armed_by_a_person(wire)
+    armed_by_a_person(wire, agent)
     for args in ({"channels": {"arm": 1}}, {"channels": {"arm": 0, "vx": 0.1}}):
         r = call(agent, "drive", {"robot": "biped", "seconds": 0.3, **args})
         assert r.is_error and "arm" in body(r) and "person" in body(r), body(r)
@@ -95,7 +99,7 @@ def test_arm_is_never_the_agents(wire, agent):
 
 
 def test_the_agent_walks_an_armed_biped_on_its_channels_capped_and_never_touches_arm(wire, agent):
-    armed_by_a_person(wire)
+    armed_by_a_person(wire, agent)
     r = call(agent, "drive", {"robot": "biped", "seconds": 1.0,
                               "channels": {"vx": 0.6, "vy": -0.1, "wz": 0.9, "crouch": 0.8}})
     assert not r.is_error and r.structured["outcome"] == "done", body(r)
@@ -114,14 +118,14 @@ def test_the_agent_walks_an_armed_biped_on_its_channels_capped_and_never_touches
 
 
 def test_an_unknown_channel_is_refused_with_the_robots_channels(wire, agent):
-    armed_by_a_person(wire)
+    armed_by_a_person(wire, agent)
     r = call(agent, "drive", {"robot": "biped", "seconds": 0.3, "linear": 0.3})
     assert r.is_error and "no `linear` channel" in body(r) and "vx" in body(r) and "arm" not in body(r).split(
         "channels are")[1], body(r)
 
 
 def test_a_fall_ends_the_agents_walk(wire, agent):
-    armed_by_a_person(wire)
+    armed_by_a_person(wire, agent)
     import threading
     threading.Timer(0.4, lambda: wire.adapter.bench_self("DISARMED_FALL", "torso past 45 deg")).start()
     r = call(agent, "drive", {"robot": "biped", "seconds": 4.0, "channels": {"vx": 0.2}})
