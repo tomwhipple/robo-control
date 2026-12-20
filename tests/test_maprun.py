@@ -321,13 +321,14 @@ def test_join_with_an_alignment_says_whether_it_decided_and_how_far_b_ended_from
     code, out = Tool(wire, "join", "lab", "lab later", "--dry-run").finish(60)
     assert code == 2 and "too little evidence" in out and "operator's alignment" not in out, out
     code, out = Tool(wire, "join", "lab", "lab later", "--align", "0.4", "-0.3", "10").finish(60)
-    assert code == 0 and "heading +10.00 deg, decided" in out and "saved as 'join-lab-lab later'" in out, out
+    assert code == 0 and "heading +10.00 deg, decided (the matches alone were refused: look at the walls)" in out and "saved as 'join-lab-lab later'" in out, out
 
 
 def test_join_refuses_a_wrong_or_unusable_alignment(wire, mapper):
     _two_saved(wire)
     code, out = Tool(wire, "join", "lab", "lab later", "--align", "1.6", "0", "0").finish(60)
     assert code == 2 and "the operator's alignment is contradicted" in out and "the limit 14.2" in out, out
+    assert "deg, not used: the join was refused" in out and "decided" not in out, out
     assert "B in A's frame: x +0.120 m" in out and "from it" in out, out     # where the evidence puts B, to place it again
     assert not any(n.startswith("join-") for n in mapper.saved)
     for bad in (("nan", "0", "0"), ("0", "inf", "0"), ("101", "0", "0"), ("0", "0", "400")):

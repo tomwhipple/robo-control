@@ -26,10 +26,11 @@ them with `mapcontrol.align_problem` first. No placement made: `align=None`, not
 | the report | show |
 |---|---|
 | `joined`, `align_decided` false | the evidence places B without the operator and agrees: draw the robot's placement |
-| `joined`, `align_decided` true | the matches alone were not enough; with the operator's placement they are |
+| `joined`, `align_decided` true | the matches alone were not enough; with the operator's placement they are. Ask the operator to look at the walls: a wrong placement near a wrong match can pass |
 | `has_align_off`, `align_off_m`, `align_off_heading_rad` | how far B's origin ended from where the operator put it |
 | not joined, `has_transform` | contradicted: the transform is where the evidence puts B. Offer to take it as the placement |
 | not joined, no transform | `reply_text` says which: "contradicted ...", "place B more closely" (two answers fit: ask for a finer placement), "NOT checked ..." (no match, or too few: placing it better does not help) |
+| not joined, `reply_text` the same as without a placement | the matches contradict each other, and the placement was never judged: placing B again does not help |
 | reply `REFUSAL_BAD_ALIGNMENT` | the numbers were not usable: a fault of the control |
 | `has_align` false though one was sent | a mapper from before alignments: it joined without it. Say so, and do not offer *Join* on that preview as if the placement had counted |
 
