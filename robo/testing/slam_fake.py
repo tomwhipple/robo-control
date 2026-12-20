@@ -429,7 +429,8 @@ class FakeMapper:
       (as on the rover, a continued map is not explored from until the robot's place on it has been checked).
     * join (rover-bot#164): two saved maps into a new saved one, or with `dry_run` only the verdict; refused while a run
       or another join is on, for a name never saved; `MapStatus.join` says it runs for `join_s`, then carries the verdict
-      of `join_plan` (B's transform into A's frame, the matches, the home), which is the reply. See `_join`.
+      of `join_plan` (B's transform into A's frame, the matches, the home), which is the reply. An operator's alignment is
+      checked against that plan (`_judge_alignment`), and ignored with `knows_align` False (an older mapper). See `_join`.
 
     * the explore director (docs/interfaces.md section 11): a run whose limits ask for `DIRECTOR_EXTERNAL` stops before each
       leg of the route and offers an `ExploreCandidates` (one candidate for each leg of the route still to drive, the
@@ -518,7 +519,8 @@ class FakeMapper:
         # with those words (the rover's carry slam-join's numbers)
         self.join_s = 0.0
         self.join_plan: dict[str, Any] = {"x": 0.12, "y": -0.04, "heading": math.radians(3.0), "used": 14, "left_out": 3,
-                                          "home": True, "refuse": ""}
+                                          "home": True, "refuse": "", "needs_align": False}
+        self.knows_align = True        # False: a mapper from before an operator's alignment, which ignores one
         self.join_report: pb.MapJoinReport | None = None
         self._join_pending: tuple[pb.MapCommand, float] | None = None
         self.map_name = ""
@@ -737,6 +739,10 @@ class FakeMapper:
             refusal = (pb.REFUSAL_NO_MAP_STORE, "the robot keeps no saved maps")
         elif bad:
             refusal = (pb.REFUSAL_BAD_NAME, bad[0])
+        elif cmd.has_align and self.knows_align and mapcontrol.align_problem(
+                (cmd.align_x_m, cmd.align_y_m, cmd.align_heading_rad)):
+            refusal = (pb.REFUSAL_BAD_ALIGNMENT,
+                       mapcontrol.align_problem((cmd.align_x_m, cmd.align_y_m, cmd.align_heading_rad)))
         elif missing:
             refusal = (pb.REFUSAL_NO_SUCH_MAP, f"no saved map called {missing[0]!r}")
         if refusal is not None:
@@ -745,7 +751,42 @@ class FakeMapper:
         result = name or mapcontrol.join_default_name(a, b)
         self.join_report = pb.MapJoinReport(request_id=cmd.request_id, running=True, dry_run=cmd.dry_run, map_a=a,
                                             map_b=b, result_name=result)
+        if cmd.has_align and self.knows_align:
+            r = self.join_report
+            r.has_align, r.align_x_m, r.align_y_m = True, cmd.align_x_m, cmd.align_y_m
+            r.align_heading_rad = math.remainder(cmd.align_heading_rad, 2 * math.pi)
         self._join_pending = (cmd, now + self.join_s)
+
+    @staticmethod
+    def _judge_alignment(r: pb.MapJoinReport, plan: dict[str, Any], solved: tuple[float, float, float]) -> None:
+        """An operator's alignment against the plan, as the rover's join judges one (its map_join.hpp align_check): over 0.94 m or 19
+        degrees (a chi-square of 14.2 at 0.25 m and 5 degrees) from where the evidence puts B, the join is refused. A plan with
+        "needs_align" is one the matches alone are too thin for: refused without an alignment, and with one it decides."""
+        needs = bool(plan.get("needs_align"))
+        if plan.get("refuse"):
+            return
+        if not r.has_align:
+            if needs:
+                plan["refuse"] = "too little evidence: matches: 3 matches (1 of them one place) from 1 stations of B; too thin alone"
+                r.has_transform = False
+                r.ClearField("t_x_m"), r.ClearField("t_y_m"), r.ClearField("t_heading_rad")
+            return
+        off = math.hypot(plan["x"] - r.align_x_m, plan["y"] - r.align_y_m)
+        turn = math.remainder(plan["heading"] - r.align_heading_rad, 2 * math.pi)
+        chi2 = (off / 0.25) ** 2 + (math.degrees(turn) / 5.0) ** 2
+        refused = chi2 > 14.2
+        if refused:
+            plan["refuse"] = (f"the operator's alignment is contradicted: the evidence puts B at ({plan['x']:.3f}, {plan['y']:.3f}) m, "
+                              f"{off:.2f} m and {math.degrees(turn):.1f} deg from where the operator put it "
+                              f"(chi-square {chi2:.1f}, the limit 14.2)")
+            if needs:                                        # (the evidence alone places nothing: no transform to show)
+                r.has_transform = False
+                r.ClearField("t_x_m"), r.ClearField("t_y_m"), r.ClearField("t_heading_rad")
+                return
+        x, y, heading = (plan["x"], plan["y"], plan["heading"]) if refused else solved
+        r.align_decided = needs
+        r.has_align_off, r.align_off_m = True, math.hypot(x - r.align_x_m, y - r.align_y_m)
+        r.align_off_heading_rad = math.remainder(heading - r.align_heading_rad, 2 * math.pi)
 
     def _join_step(self, now: float) -> None:
         if self._join_pending is None or now < self._join_pending[1]:
@@ -761,6 +802,7 @@ class FakeMapper:
         r.stations_a, r.stations_b, r.seconds = 12, 9, round(self.join_s, 2)
         # where the joined graph's solve put B's origin: near the claim's (the plan's "solved", else a few mm from it)
         sx, sy, sh = plan.get("solved", (plan["x"] + 0.008, plan["y"] - 0.005, plan["heading"] + math.radians(0.2)))
+        self._judge_alignment(r, plan, (sx, sy, sh))
         if not plan.get("refuse"):
             r.has_solved_origin, r.b_origin_x_m, r.b_origin_y_m, r.b_origin_heading_rad = True, sx, sy, sh
         if plan.get("refuse"):

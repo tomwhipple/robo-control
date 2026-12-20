@@ -3,6 +3,7 @@ a run to its end, a refusal, SIGTERM in the middle of a run, a robot that goes s
 which also proves that it ends by itself (a hang fails `proc.wait`, there is no `timeout` round it)."""
 from __future__ import annotations
 
+import math
 import os
 import queue
 import signal
@@ -310,10 +311,58 @@ def test_join_refusals(wire, mapper):
     assert Tool(wire, "stop").finish(60)[0] == 0
 
 
+def test_join_with_an_alignment_says_whether_it_decided_and_how_far_b_ended_from_it(wire, mapper):
+    _two_saved(wire)
+    code, out = Tool(wire, "join", "lab", "lab later", "--dry-run", "--align", "0.4", "-0.3", "10").finish(60)
+    assert code == 0, out
+    assert "operator's alignment: x +0.400 m, y -0.300 m, heading +10.00 deg, checked against the evidence" in out, out
+    assert "B's origin ended 0.37 m and -6.8 deg from it" in out, out       # from (0.128, -0.045), +3.2 deg: where the solve put B
+    mapper.join_plan.update(needs_align=True, used=3, left_out=0, home=False)  # the matches alone are too thin
+    code, out = Tool(wire, "join", "lab", "lab later", "--dry-run").finish(60)
+    assert code == 2 and "too little evidence" in out and "operator's alignment" not in out, out
+    code, out = Tool(wire, "join", "lab", "lab later", "--align", "0.4", "-0.3", "10").finish(60)
+    assert code == 0 and "heading +10.00 deg, decided" in out and "saved as 'join-lab-lab later'" in out, out
+
+
+def test_join_refuses_a_wrong_or_unusable_alignment(wire, mapper):
+    _two_saved(wire)
+    code, out = Tool(wire, "join", "lab", "lab later", "--align", "1.6", "0", "0").finish(60)
+    assert code == 2 and "the operator's alignment is contradicted" in out and "the limit 14.2" in out, out
+    assert "B in A's frame: x +0.120 m" in out and "from it" in out, out     # where the evidence puts B, to place it again
+    assert not any(n.startswith("join-") for n in mapper.saved)
+    for bad in (("nan", "0", "0"), ("0", "inf", "0"), ("101", "0", "0"), ("0", "0", "400")):
+        code, out = Tool(wire, "join", "lab", "lab later", "--align", *bad).finish()
+        assert code == 64 and "the alignment is not usable" in out, out
+    assert len({s.join.request_id for s in mapper.status_log if s.HasField("join")}) == 1      # none of them was sent
+
+
+def test_join_says_when_the_mapper_does_not_know_alignments(wire, mapper):
+    _two_saved(wire)
+    mapper.knows_align = False
+    code, out = Tool(wire, "join", "lab", "lab later", "--dry-run", "--align", "0.1", "0", "0").finish(60)
+    assert code == 0 and "from before alignments: it answered without yours" in out, out
+
+
+def test_an_alignment_on_the_wire_is_told_from_none():
+    from robo import mapcontrol
+    sent: list[pb.MapCommand] = []
+    mc = mapcontrol.MapControl(sent.append)
+    plain = mc.join_maps("lab", "porch")
+    assert not plain.has_align and not any(13 <= f.number <= 16 for f, _ in plain.ListFields())   # the bytes of before
+    zero = pb.MapCommand.FromString(mc.join_maps("lab", "porch", align=(0.0, 0.0, 0.0)).SerializeToString())
+    assert zero.has_align and (zero.align_x_m, zero.align_y_m, zero.align_heading_rad) == (0, 0, 0)
+    # a preview's answer sent back as it came: the same convention as the report's transform
+    report = pb.MapJoinReport(request_id=1, has_transform=True, t_x_m=1.5, t_y_m=-0.25, t_heading_rad=0.5)
+    cmd = mc.join_maps("lab", "porch", align=mapcontrol.join_transform(report))
+    assert (cmd.align_x_m, cmd.align_y_m, cmd.align_heading_rad) == (1.5, -0.25, 0.5)
+    assert mapcontrol.align_problem((100.0, -100.0, -2 * math.pi)) == "" and "finite" in mapcontrol.align_problem((0.0, 0.0, math.nan))
+
+
 def test_join_arguments_are_checked_before_anything_is_sent(wire, mapper):
     assert Tool(wire, "join", "lab", "lab").finish()[0] == 64
     assert Tool(wire, "join", "lab", "   ").finish()[0] == 64
     assert Tool(wire, "join", "lab", "porch", "--dry-run", "--load").finish()[0] == 64
+    assert Tool(wire, "join", "lab", "porch", "--align", "1", "2").finish()[0] != 0
     assert not any(s.HasField("join") for s in mapper.status_log)
 
 

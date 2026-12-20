@@ -4,7 +4,7 @@
                           [--speed MPS] [--director onboard|external] [--wait]
     python -m robo.maprun [--robot rover] [--connect HOST] home [--time-limit S] [--speed MPS] [--wait]
     python -m robo.maprun stop | new-map | save NAME | load NAME [--at-home] | confirm-pose [--at-home] | off-limits [X0 Y0 X1 Y1 ...] | status
-    python -m robo.maprun join A B [--name NAME] [--dry-run | --load] [--wait S]
+    python -m robo.maprun join A B [--name NAME] [--dry-run | --load] [--align X Y DEG] [--wait S]
                                                                        (two saved maps into a new one; rover-bot#164)
     python -m robo.maprun goal "TEXT" | hint "TEXT" | clear-goal      (to the explore director; docs/director.md)
     python -m robo.maprun explore --goal "TEXT" ...                    (the goal first, then the run, with the external director)
@@ -19,7 +19,8 @@ end ("parked at home, marker seen, about 6 cm from its centre"); a run that ends
 say the run is over, so the robot is never left exploring because this tool died. `join A B` asks the robot's mapper to
 join two of its saved maps into a new one and waits for the verdict (the join runs on the robot and takes some seconds):
 B's transform into A's frame, the matches used and left out, whether the home marker was used, or the refusal with its
-numbers; `--dry-run` computes it and saves nothing, which is how to look before joining.
+numbers; `--dry-run` computes it and saves nothing, which is how to look before joining. `--align X Y DEG` says about where
+B lies in A, for two maps the matches alone cannot place; the verdict says whether it decided and how far B ended from it.
 
 Exit status: 0 done (a run that ended by finishing, a stop, or a limit it was given; a command the robot accepted);
 1 the run ended some other way (blocked, pose lost, a person took over, ...); 2 the robot refused; 3 the mapper is
@@ -311,12 +312,13 @@ class MapRun:
         return OK if reply[0] else REFUSED
 
     def join(self, a: str, b: str, name: str = "", dry_run: bool = False, load: bool = False,
-             wait_s: float = JOIN_WAIT_S) -> int:
+             wait_s: float = JOIN_WAIT_S, align: tuple[float, float, float] | None = None) -> int:
         """Joins two saved maps (or with `dry_run` says what the join would do) and prints the verdict: B's transform into A's
-        frame, the matches used and left out, whether the home marker was used. The robot answers when the join is done, which
+        frame, the matches used and left out, whether the home marker was used. `align`: the operator's alignment (x, y, heading
+        in radians), and the verdict says what became of it. The robot answers when the join is done, which
         may take a while: this waits up to `wait_s` while the mapper keeps speaking. Exit status: 0 joined (or would join); 2
         refused; 3 no answer, or the mapper fell silent."""
-        cmd = self.control.join_maps(a, b, name, dry_run=dry_run, load=load)
+        cmd = self.control.join_maps(a, b, name, dry_run=dry_run, load=load, align=align)
         said_running = False
         end = time.monotonic() + wait_s
         while cmd.request_id in self.control.sent:
@@ -337,6 +339,8 @@ class MapRun:
         if report is not None:
             for text in mapcontrol.join_lines(report):
                 self.say(text)
+            if align is not None and not report.has_align:
+                self.say("the robot's mapper is from before alignments: it answered without yours (the matches alone)")
         return OK if accepted else REFUSED
 
     def stop(self) -> int:
@@ -495,6 +499,10 @@ def _parser() -> argparse.ArgumentParser:
     jn.add_argument("--dry-run", action="store_true", help="compute the join and say what it would do; save nothing")
     jn.add_argument("--load", action="store_true", help="go on with the joined map once it is saved (the mapper restarts; "
                                                        "the position is unverified until checked)")
+    jn.add_argument("--align", nargs=3, type=float, metavar=("X", "Y", "DEG"),
+                    help="about where B lies in A, by hand to decimetres and several degrees: B's origin at X, Y (m) in A's frame, "
+                         "turned DEG counterclockwise, as the verdict prints B in A's frame. The robot's matches refine it and must "
+                         "agree with it, else the join is refused; it helps where the matches alone are too few or leave two answers")
     jn.add_argument("--wait", type=float, default=JOIN_WAIT_S, metavar="S",
                     help="how long to wait for the robot to finish the join (default %(default)s)")
     cp = sub.add_parser("confirm-pose", help="say the robot is where the map says (ends 'unverified'; a person may have driven it by hand; "
@@ -522,6 +530,7 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
         print(line, file=out, flush=True)
 
     limits = pb.ExploreLimits()
+    align: tuple[float, float, float] | None = None      # join --align, its heading in radians
     if args.cmd == "explore" and args.goal is not None:
         if args.director == "onboard":
             print("maprun: --goal needs the external director: the robot's own rule never reads it", file=sys.stderr)
@@ -549,6 +558,11 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
         if args.dry_run and args.load:
             print("maprun: --load with --dry-run: a dry run saves nothing to load", file=sys.stderr)
             return USAGE
+        if args.align is not None:
+            align = (args.align[0], args.align[1], math.radians(args.align[2]))
+            if mapcontrol.align_problem(align):
+                print(f"maprun: --align: {mapcontrol.align_problem(align)}", file=sys.stderr)
+                return USAGE
     views: list[int] = []
     if args.cmd == "ask":
         try:
@@ -614,7 +628,7 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
             if args.cmd == "load":
                 return run.plain(lambda: run.control.load_map(args.name, at_home=args.at_home))
             if args.cmd == "join":
-                return run.join(args.a, args.b, args.name, args.dry_run, args.load, args.wait)
+                return run.join(args.a, args.b, args.name, args.dry_run, args.load, args.wait, align)
             if args.cmd == "confirm-pose":
                 return run.plain(lambda: run.control.confirm_pose(at_home=args.at_home))
             if args.cmd == "off-limits":
