@@ -9,7 +9,6 @@ import pytest
 from PyQt6.QtCore import QPoint, Qt
 
 import robo_v1_pb2 as pb
-from robo import bus as busmod
 from robo import mapcontrol
 from robo.console.settings import Settings
 from robo.console.tabs.map import MapTab

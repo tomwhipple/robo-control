@@ -27,7 +27,6 @@ IMU_HZ = 324                            # IMU reports a second (three sensors at
 STATE_HZ = 20
 INTENT_HZ = 20
 FRAME_HZ = 15
-TRACE_HZ = 10                           # explore-trace rows while a run is on
 KIND_IMU, KIND_STATE, KIND_INTENT = 1, 2, 3   # the fake's record kinds (the rover's own are in its recording.hpp)
 _REC_HEAD = struct.Struct("<qHHI")      # boot_ns, kind, 0, payload length
 ODOM_COLUMNS = "frame_seq,sensor_boot_ns,x_m,y_m,yaw_rad,v_mps,w_radps,gyro_z,vision_ok,match_px,cov_xx,cov_yy,cov_tt"

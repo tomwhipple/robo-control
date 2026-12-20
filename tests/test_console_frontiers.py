@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import QToolTip
 
 import robo_v1_pb2 as pb
 from robo.console.tabs import map as maptab
-from robo.console.tabs.map import FRONTIER_COLOUR, MapTab
+from robo.console.tabs.map import MapTab
 from robo.logger import reader
 from robo.testing.slam_fake import MAP_ID, FakeSlam
 from tests.test_console_map import feed

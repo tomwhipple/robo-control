@@ -260,7 +260,6 @@ class Controller:
         self._arm_seq: tuple[int, int] | None = None   # (first, last) seq of this hold's Intents carrying arm
         self._arm_recorded = False                 # a State says the adapter relayed one of them
         self._arm_mismatch_since: float | None = None   # ARMED while the setpoint is 0 and nothing asked
-        self._listeners: list[Callable[[str, Any], None]] = []
         if subscribe:
             topics = ["control/state", "state", "info"]
             if self._arm_ch is not None:
@@ -270,15 +269,9 @@ class Controller:
                 bus.subscribe(self._keys[topic], self._on_message)
 
     # -- bus input ---------------------------------------------------------------------------------
-    def add_listener(self, fn: Callable[[str, Any], None]) -> None:
-        """fn(topic, message) after the controller has taken the message in; runs on the bus thread."""
-        self._listeners.append(fn)
-
     def _on_message(self, key: str, msg: Any) -> None:
         topic = busmod.topic_of(key)[1]
         self.handle(topic, msg)
-        for fn in list(self._listeners):
-            fn(topic, msg)
 
     def handle(self, topic: str, msg: Any) -> None:
         now = self._clock()
@@ -532,9 +525,6 @@ class Controller:
                         return a.applied
             ch = self.description.channel(channel)
             return ch.default if ch else 0.0
-
-    def position_set(self, channel: str) -> bool:
-        return self._positions.get(channel) is not None
 
     def nudge_position(self, channel: str, delta: float) -> None:
         with self._lock:

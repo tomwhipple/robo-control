@@ -15,7 +15,7 @@ from robo import mapcontrol
 from robo.director import __main__ as director_main
 from robo.director import ollama
 from robo.director.service import Director, Settings
-from robo.testing.director_stub import StubOllama, pick_last
+from robo.testing.director_stub import StubOllama
 from robo.testing.slam_fake import FakeMapper
 from robo.testing.wire import Wire
 

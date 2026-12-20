@@ -520,10 +520,6 @@ class HistoryTab(QWidget):
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
         return self._rows[rows[0].row()] if rows and rows[0].row() < len(self._rows) else None
 
-    def selected_session(self) -> reader.SessionInfo | RemoteSession | None:
-        r = self.selected_row()
-        return None if r is None else (r.local or r.remote)
-
     def _update_buttons(self) -> None:
         r = self.selected_row()
         idle = self._fetch is None

@@ -4,7 +4,6 @@ The geometry is the message's: these tests build a message with a pinhole model 
 check that what the overlay draws and labels is what the message says, whatever the widget's size; that a message is
 drawn only over the frame it describes (or a still head's, fading); and, offscreen, that the picture really changes.
 """
-import math
 import os
 from pathlib import Path
 

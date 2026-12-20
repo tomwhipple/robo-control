@@ -1,7 +1,6 @@
 """Reply handling (robo/labeller/reply.py): what the model said, made safe to use."""
 import json
 
-import pytest
 
 from robo.labeller import reply
 from robo.testing import labeller_bench as bench

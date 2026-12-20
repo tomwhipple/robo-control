@@ -182,8 +182,3 @@ class SameItemJudge:
         va = max(a_views, key=lambda v: v.area)
         vb = max(b_views, key=lambda v: v.area)
         return self.judge(va, vb, budget)
-
-
-def logit_of_probability(p: float) -> float:
-    p = max(1e-6, min(1 - 1e-6, p))
-    return math.log(p / (1 - p))

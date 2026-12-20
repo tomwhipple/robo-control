@@ -64,9 +64,6 @@ class WanderRun:
     def count_notes(self, prefix: str) -> int:
         return sum(1 for _, n in self.notes if n.startswith(prefix))
 
-    def count_events(self, code: str) -> int:
-        return sum(1 for _, c, _ in self.events if c == code)
-
     def on_info(self, m: pb.Info) -> None:
         raw = m.limits.get("slow_cm")
         if not raw:

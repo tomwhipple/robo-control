@@ -3,13 +3,11 @@ Writes OUTDIR/<id>.jpg (the recording's own JPEG), <id>_o.jpg (copy with the str
 OUTDIR/candidates.json (id, rec, t, class guess, source, note) and contact sheets OUTDIR/sheet_<class>_<n>.jpg (20 frames each, the outlined copy).
 Read only on the recordings."""
 import json
-import math
 import os
 import random
 import sys
 
 import cv2
-import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from floor_opinion_lib import Rec, corridor_crop, draw_corridor  # noqa: E402
@@ -50,10 +48,6 @@ def stops(rec):
             res.append((float(tr["stop_frame_ms"][k]) / 1000.0, str(tr["stop_by"][k]), float(tr["stop_range_cm"][k])))
         prev = n
     return res
-
-
-def stop_in(rec, a, b):
-    return any(a <= s[0] <= b for s in stops(rec))
 
 
 # ---- OBSTACLE

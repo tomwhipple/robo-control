@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 
-import robo_v1_pb2 as pb
 from robo.console.tabs.state import StateTab
 from tests.test_schematic import description, state
 

@@ -29,7 +29,6 @@ FRESH_FADE_S = 0.15       # a steady-head overlay of this age or less is drawn a
 TICKS_MM = (600, 1000, 1500, 2000)    # the corridor's range ticks that are labelled
 STOP_SHOWN_MS = 4000      # the verdict stays in its corner this long after the decision
 
-BAND_NOT_DECIDED = pb.CAMERA_BAND_NOT_DECIDED
 BAND_UNKNOWN = pb.CAMERA_BAND_UNKNOWN
 BAND_CLEAR = pb.CAMERA_BAND_CLEAR
 BAND_FOOT = pb.CAMERA_BAND_FOOT

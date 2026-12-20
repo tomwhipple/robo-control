@@ -15,7 +15,7 @@ from robo import mapcontrol, slam
 from robo.console.mapmodel import OCC_EDGE_RGB, MapModel
 from robo.console.settings import Settings
 from robo.console.tabs import map as maptab
-from robo.console.tabs.map import ORIENTATIONS, MapTab
+from robo.console.tabs.map import MapTab
 from robo.console.usb_scan import UsbScanner
 from robo.console.window import ConsoleWindow
 from robo.testing.fake_pad import FakePadBackend

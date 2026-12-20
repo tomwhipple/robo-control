@@ -11,7 +11,7 @@ from typing import Callable
 
 import robo_v1_pb2 as pb
 from robo.director import goal as goal_rules
-from robo.director.instructions import GOAL_MAX, HINT_MAX, HINTS_MAX    # the bounds the director applies
+from robo.director.instructions import GOAL_MAX, HINT_MAX    # the bounds the director applies
 
 STATE_STALE_S = 15.0           # the director publishes its state at least every 5 s: nothing for this long = no director heard
 
