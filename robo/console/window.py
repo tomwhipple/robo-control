@@ -568,6 +568,8 @@ class ConsoleWindow(QMainWindow):
             return False
         if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier
                    | Qt.KeyboardModifier.AltModifier):
+            if not down and key in self.motion_keys:       # a driving key let go while Alt is down is let go all the same
+                self.keyboard.release(self.motion_keys[key])
             return False
         if key == K.Key_Space:
             if down and not ev.isAutoRepeat():
