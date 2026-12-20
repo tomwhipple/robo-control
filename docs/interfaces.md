@@ -835,7 +835,7 @@ RELEASE), `NONE`. `end_reason`: `DONE` (nothing reachable left to see), `STOPPED
 Also `frontiers_known`/`frontiers_left`, `explore_time_s`, `path_m`, `limits` (the values in force, defaults filled
 in), `map_id`, `map_name` and `saved_revision` (what the last save did). `MapRefusal`: `CONTROL_HELD`,
 `STOP_LATCHED`, `POSE_LOST`, `MAP_UNVERIFIED`, `ROBOT_UNFIT`, `ALREADY_EXPLORING`, `BAD_LIMITS`, `BAD_NAME`,
-`NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`, `BAD_OFF_LIMITS`, `NO_SUCH_MAP`, `JOIN_REFUSED`. A robot that does not
+`NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`, `BAD_OFF_LIMITS`, `NO_SUCH_MAP`, `JOIN_REFUSED`, `BAD_ALIGNMENT`. A robot that does not
 know a command answers `NOT_SUPPORTED`. Also `off_limits` and `saved_maps` (below), and `director`,
 `last_choice_source`, `last_choice_reason`, `last_choice_decision_id` and `last_choice_candidate_id` (§11).
 
@@ -935,6 +935,18 @@ sends it and prints the verdict. The transform is the claim that placed B; the j
 little: `has_solved_origin` (21) and `b_origin_x_m`, `b_origin_y_m`, `b_origin_heading_rad` (22 to 24) say where B's origin is in A's
 frame after that solve (also with `dry_run`; not set for a refusal before the solve, nor by a mapper from before them). The Map tab's
 Join control previews a join with them ([console.md](console.md)).
+
+A join can carry an operator's alignment, about where B lies in A: `has_align` (13) with `align_x_m`, `align_y_m` and `align_heading_rad` (14 to
+16), B's origin in A's frame and its heading, the convention of the report's transform. Without `has_align` the three are ignored, so zeros with it
+(B's origin on A's) are told from no alignment. The robot judges the maps without it first. Then it checks the alignment: it agrees, it decides
+between two answers the matches leave open or makes a few matches enough, or the join is refused (`JOIN_REFUSED`) because the evidence contradicts it
+or no match checks it. It never moves a join the evidence makes alone. One that is not finite, over 100 m or over a turn is
+`REFUSAL_BAD_ALIGNMENT` (16; `mapcontrol.align_problem` is the same rule). The report repeats it (`has_align` 25, `align_x_m`, `align_y_m`,
+`align_heading_rad` 26 to 28), says whether it decided (`align_decided` 29) and how far B's origin ended from it (`has_align_off` 30, `align_off_m`,
+`align_off_heading_rad` 31 and 32). A join refused because strong evidence contradicts the alignment still has its transform: where the evidence puts
+B. A mapper that does not know alignments joins without it, and its report has no `has_align`: a sender must look. `maprun join --align X Y DEG`
+sends one (degrees there, radians on the bus). The Map tab has no control for it: [2026-12-20-join-alignment-ui.md](2026-12-20-join-alignment-ui.md)
+says what one sends and gets back.
 
 The mapper's judgment of its sensors (robo-control#205; additive): `sensors` (field 38), one `SensorStatus` per sensor the mapper judges
 (`kind` gyro, time-of-flight or camera; `state` not configured, present, absent or failed; `reason`, short words), in every status, idle

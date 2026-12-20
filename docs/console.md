@@ -141,13 +141,15 @@ nothing to the robot.
   is picked or marked, and the live view's zoom, Follow and fit are left alone; *Close preview* brings the live map back as it was
 (Follow switched meanwhile is taken up then). A grid that does not come is fetched again up to 4 times, counting only fetches begun. *Join* saves the joined map (A and B stay), *Join and load* also goes
   on with it (the mapper restarts, and the preview closes). All three are off, saying why, while a run or another join is on, with
-  fewer than two saved maps, for A = B, and (Join) for a name that is taken.
+  fewer than two saved maps, for A = B, and (Join) for a name that is taken. The preview has no control to place B by hand;
+  `maprun join --align` sends such a placement, and [2026-12-20-join-alignment-ui.md](2026-12-20-join-alignment-ui.md) is the brief for one.
   **The same without a window:** `make map-run CMD="explore --wait --time-limit 300" HOST=rover.local` (or
   `python -m robo.maprun --connect rover.local explore --wait`) sends the same `MapCommand`s through the same
   `MapControl` (`robo/maprun.py`; `CMD` is `explore [--box X0 Y0 X1 Y1] [--time-limit S] [--speed MPS] [--director onboard|external] [--wait]`
   (`--director external` asks for the explore director, [director.md](director.md); `status` and the followed lines then say who chose last and why),
-  `stop`, `new-map`, `save NAME`, `load NAME`, `join A B [--name N] [--dry-run | --load]` (two saved maps into a new one on the
-  robot, or with `--dry-run` only the verdict: B's transform into A's frame and the matches; rover-bot#164), `off-limits [X0 Y0 X1 Y1 ...]` (the whole list; none clears it),
+  `stop`, `new-map`, `save NAME`, `load NAME`, `join A B [--name N] [--dry-run | --load] [--align X Y DEG]` (two saved maps into a new one on the
+  robot, or with `--dry-run` only the verdict: B's transform into A's frame and the matches; `--align` says about where B lies in A, for maps the
+  matches alone cannot place, and the verdict says whether it decided and how far B ended from it; rover-bot#164), `off-limits [X0 Y0 X1 Y1 ...]` (the whole list; none clears it),
   `goal "TEXT"`, `hint "TEXT"`, `clear-goal` (to the explore director; each waits for the director's state to say it holds the
   instruction, exit 3 when no director is heard) or `status`, which also says the director's goal and hints when one is heard;
   `explore --goal "TEXT"` sends the goal first, uses the external director and does not start if none takes the goal;
