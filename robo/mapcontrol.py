@@ -94,7 +94,9 @@ def join_lines(report: pb.MapJoinReport) -> list[str]:
         out.append(f"B's origin after the solve: x {report.b_origin_x_m:+.3f} m, y {report.b_origin_y_m:+.3f} m, heading "
                    f"{math.degrees(report.b_origin_heading_rad):+.2f} deg")
     if report.has_align:
-        what = "decided" if report.align_decided else "checked against the evidence" if report.joined else "not enough, or contradicted"
+        what = ("not used: the join was refused (the robot's reason says whether a better placement helps)" if not report.joined
+                else "decided (the matches alone were refused: look at the walls)" if report.align_decided
+                else "checked against the evidence")
         ended = (f"; B's origin ended {report.align_off_m:.2f} m and {math.degrees(report.align_off_heading_rad):+.1f} deg from it"
                  if report.has_align_off else "")
         out.append(f"operator's alignment: x {report.align_x_m:+.3f} m, y {report.align_y_m:+.3f} m, heading "

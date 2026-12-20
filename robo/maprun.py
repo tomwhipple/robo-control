@@ -502,7 +502,8 @@ def _parser() -> argparse.ArgumentParser:
     jn.add_argument("--align", nargs=3, type=float, metavar=("X", "Y", "DEG"),
                     help="about where B lies in A, by hand to decimetres and several degrees: B's origin at X, Y (m) in A's frame, "
                          "turned DEG counterclockwise, as the verdict prints B in A's frame. The robot's matches refine it and must "
-                         "agree with it, else the join is refused; it helps where the matches alone are too few or leave two answers")
+                         "agree with it, else the join is refused; it helps where the matches alone are too few or leave two answers. "
+                         "Where it decides, a wrong placement near a wrong match can pass: look at the walls before you use the map")
     jn.add_argument("--wait", type=float, default=JOIN_WAIT_S, metavar="S",
                     help="how long to wait for the robot to finish the join (default %(default)s)")
     cp = sub.add_parser("confirm-pose", help="say the robot is where the map says (ends 'unverified'; a person may have driven it by hand; "
