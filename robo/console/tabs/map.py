@@ -13,6 +13,7 @@ import math
 import os
 import textwrap
 import time
+from dataclasses import dataclass
 from html import escape as html_escape
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QStringListModel, Qt, QTimer, pyqtSignal
@@ -25,7 +26,7 @@ import robo_v1_pb2 as pb
 from robo import directorcontrol, mapcontrol, sensorstate, slam
 from robo.director import questions
 from robo.frontiers import Frontier, FrontierBoard
-from robo.console import camera_why, theme, tof
+from robo.console import camera_why, join_place, theme, tof
 from robo.console.camera import CameraView
 from robo.console.join_preview import A_RGB, B_RGB, OLD_MAPPER_TEXT, JoinPreview, SavedGrids, occupancy_rgba
 from robo.console.keyframe_images import KeyframeImages, mirror_address
@@ -75,7 +76,12 @@ HOME_MIN_R_PX = 5.0
 STAGE_R_PX = 8.0                   # the staging spot's ring (a Go home run's first stop, rover-bot#149)
 TRAIL_REQUEST_EVERY_S = 10.0       # a console that holds no MapTrail asks the robot for one this often ...
 TRAIL_REQUESTS_MAX = 6             # ... this many times for a map (a robot that publishes none is not asked for ever)
-FRONTIER_HALF = 7.0                # px: the diamond's half-diagonal (5 for an earlier one)
+TURN_MIN_PX = 12.0                 # placing map B: this close to the point it turns about, the mouse has no direction from it
+PLACE_KEYS = (("Alt+Left", (-join_place.NUDGE_M, 0.0, 0.0)), ("Alt+Right", (join_place.NUDGE_M, 0.0, 0.0)),     # (right, down, turn)
+              ("Alt+Up", (0.0, -join_place.NUDGE_M, 0.0)), ("Alt+Down", (0.0, join_place.NUDGE_M, 0.0)),
+              ("Alt+Shift+Left", (0.0, 0.0, join_place.NUDGE_RAD)), ("Alt+Shift+Right", (0.0, 0.0, -join_place.NUDGE_RAD)))
+PLACE_HINT ="drag B: move it   ·   Shift+drag: turn it   ·   beside B: pan   ·   Alt+arrows: 2 cm   ·   Alt+Shift+left, right: 0.5 deg"
+FRONTIER_HALF = 7.0              # px: the diamond's half-diagonal (5 for an earlier one)
 FRONTIER_HIT_PX = 11.0             # a hover or click this close to a frontier is on it
 HOME_TIP_MAP = "The home marker (the yellow tape triangle): this map's origin, where the mapper says its map begins."
 HOME_TIP_NONE = ("The home marker is drawn only for a map whose mapper says its origin is the home marker (MapStatus.home_map). "
@@ -449,9 +455,21 @@ class FramePanel(QWidget):
         p.end()
 
 
+@dataclass
+class Grab:
+    """A drag of map B in a join's preview."""
+    before: join_place.Pose | None            # the placement before it (None: there was none), which a right click gives back
+    start: join_place.Pose                    # B's pose as drawn at the press: the drag is applied to it whole, so no step adds an error
+    at: QPointF                               # the press on the screen ...
+    at_m: join_place.Point                    # ... and in A's frame
+    pivot: join_place.Point | None            # turning: about this point (None: moving)
+    from_rad: float | None = None             # turning: the mouse's direction from the pivot that counts as no turn
+
+
 class MapCanvas(QWidget):
     """The picture: grid, path, objects, the robot. Pan by dragging, zoom with the wheel, click an object. In marking
-    mode (`marking`) a drag draws a rectangle instead, grown to whole cells, and `rect_marked` gives it on release."""
+    mode (`marking`) a drag draws a rectangle instead, grown to whole cells, and `rect_marked` gives it on release. In a join's
+    preview with `placing` on, a drag on B moves it and Shift+drag turns it (`b_placed`)."""
     view_moved_by_user = pyqtSignal()
     object_clicked = pyqtSignal(int)          # a MapObject id, 0 for a click on nothing (or on a station)
     station_clicked = pyqtSignal(int)         # a station's id, 0 for a click that is not on one
@@ -460,6 +478,7 @@ class MapCanvas(QWidget):
     frontier_clicked = pyqtSignal(int)        # a frontier's number (0: a click that is not on one)
     selection_changed = pyqtSignal()          # the set of selected objects (`selection`) changed
     context_requested = pyqtSignal(object)    # a right click: where on the screen (a QPoint), for the edit menu
+    b_placed = pyqtSignal()                   # the operator moved or turned B in a join's preview (every step of a drag: nothing is sent for it)
 
     def __init__(self, model: MapModel, body_radius_m: float, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -508,6 +527,10 @@ class MapCanvas(QWidget):
         self._preview_images: dict[str, QImage] = {}   # "a"/"b" -> its picture (made again by preview_changed)
         self._preview_fit = True                       # the preview is framed to A and B as they come, until the operator moves it
         self._live_view: tuple[float, tuple[float, float], bool, bool] | None = None   # (scale, centre, auto_fit, follow) to go back to
+        # Placing B by hand in the preview: on, a drag on B moves it and Shift+drag turns it (beside B a drag still pans)
+        self.placing = False
+        self._grab: Grab | None = None                 # the drag of B going on
+        self._pivot: join_place.Point | None = None    # what B turns about, kept from one key step to the next (None: found anew)
         self.setMinimumSize(360, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # keys keep driving the robot
@@ -553,7 +576,8 @@ class MapCanvas(QWidget):
 
     def fit(self) -> None:
         """Frame everything known (the grid, the stations, the robot); with a join's preview open, A and B as drawn."""
-        b = self.preview.bounds_m() if self.preview is not None else self.model.bounds_m()
+        b = self.preview.bounds_m(self.placing) if self.preview is not None else self.model.bounds_m()
+        self._pivot = None
         if b is None or self.width() < 20:
             return
         w, h = max(b[2] - b[0], 0.5), max(b[3] - b[1], 0.5)
@@ -600,7 +624,8 @@ class MapCanvas(QWidget):
         if ev.button() == Qt.MouseButton.LeftButton:
             self._press, self._dragged = ev.position(), False
             if self.preview is not None:
-                return                                            # a join's preview: a drag pans, nothing is marked or picked
+                self._grab_b(ev)                                  # a join's preview: a drag pans (or places B), nothing is marked or picked
+                return
             if self.marking:
                 self._mark_from = self.to_map(ev.position())
                 self.mark_preview = None
@@ -610,10 +635,18 @@ class MapCanvas(QWidget):
             self._mark_from = self.mark_preview = None            # a right click drops the rectangle being dragged
             self._press = None
             self.update()
+        elif ev.button() == Qt.MouseButton.RightButton and self._grab is not None and self.preview is not None:
+            before, self._grab, self._press = self._grab.before, None, None      # ... and the drag of B: it is back where it was
+            self._put_b(before)
 
     def mouseMoveEvent(self, ev) -> None:
         if self._press is None:
             self.hover_at(ev.position())
+            if self.placing:
+                self.setCursor(Qt.CursorShape.OpenHandCursor if self.over_b(ev.position()) else Qt.CursorShape.ArrowCursor)
+            return
+        if self._grab is not None:
+            self._drag_b(self._grab, ev.position())
             return
         if self._mark_from is not None:
             x, y = self.to_map(ev.position())
@@ -652,6 +685,9 @@ class MapCanvas(QWidget):
             if math.hypot(b.x() - a.x(), b.y() - a.y()) >= 4:
                 self.select_in_band(a, b, add=bool(ev.modifiers() & ADD_MODIFIERS))
             self.update()
+            return
+        if ev.button() == Qt.MouseButton.LeftButton and self._grab is not None:
+            self._grab = self._press = None                      # B stays where the last move put it (a click moved nothing)
             return
         if ev.button() == Qt.MouseButton.LeftButton and self._press is not None and not self._dragged:
             self.click_at(ev.position(), toggle=bool(ev.modifiers() & ADD_MODIFIERS))
@@ -742,6 +778,7 @@ class MapCanvas(QWidget):
 
     def _user_moved(self, pan: bool = False) -> None:
         self._preview_fit = False
+        self._pivot = None               # (B turns about what is in the view now)
         if self.preview is not None:
             return                       # the preview's own view: the live map's (fit, follow) comes back as it was on Close
         self.auto_fit = False
@@ -825,6 +862,7 @@ class MapCanvas(QWidget):
         self.preview = preview
         self._preview_images.clear()
         self._preview_fit = True
+        self.set_placing(False)
         if preview is None and self._live_view is not None:
             self.scale, self.centre, self.auto_fit, self.follow = self._live_view
             self._live_view = None
@@ -877,12 +915,122 @@ class MapCanvas(QWidget):
         return img, QTransform(c, 0, 0, -c, cx * c, (cy + img.height()) * c)   # pixel (u, v): (x0 + u c, y_top - v c)
 
     def preview_b_transform(self) -> QTransform | None:
-        """B's frame into A's as a QTransform (A's pose = T o B's pose), None while there is no transform."""
-        t = self.preview.transform() if self.preview is not None else None
+        """B's frame into A's as drawn (JoinPreview.shown), as a QTransform (A's pose = T o B's pose); None while B is nowhere."""
+        t = self.preview.shown(self.placing) if self.preview is not None else None
         if t is None:
             return None
         c, s = math.cos(t[2]), math.sin(t[2])
         return QTransform(c, s, -s, c, t[0], t[1])
+
+    # -- placing B by hand (rover-bot#164) -------------------------------------------------------------------
+    def set_placing(self, on: bool) -> None:
+        """Take hold of B (or let go of it): while on, B is always drawn somewhere, the press that finds it moves it, Shift+drag turns it."""
+        on = on and self.preview is not None
+        if self._grab is not None:
+            self._grab = self._press = None
+        self._pivot = None
+        if on == self.placing:
+            return
+        self.placing = on
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        if on and self._preview_fit:
+            self.fit()                        # (B may not have been drawn before)
+        self.update()
+
+    def over_b(self, p: QPointF) -> bool:
+        """The screen point is inside B's outline: the rectangle round what B knows, as it is drawn."""
+        t = self.preview.shown(self.placing) if self.preview is not None else None
+        r = self.preview.known("b") if self.preview is not None else None
+        if t is None or r is None:
+            return False
+        x, y = join_place.a_to_b(t, *self.to_map(p))
+        return r[0] <= x <= r[2] and r[1] <= y <= r[3]
+
+    def turn_pivot(self) -> join_place.Point:
+        """What B turns about, in A's frame: the middle of where the two maps overlap, when that is on the screen, else the middle of the
+        view. It stays put from one turn to the next, until B or the view is moved."""
+        if self._pivot is None:
+            pv = self.preview
+            t = pv.shown(self.placing) if pv is not None else None
+            a, b = (pv.known("a"), pv.known("b")) if pv is not None else (None, None)
+            got = join_place.overlap_middle(a, b, t) if a is not None and b is not None and t is not None else None
+            if got is None or not QRectF(self.rect()).contains(self.to_screen(*got)):
+                got = self.centre
+            self._pivot = got
+            return got
+        return self._pivot
+
+    def _put_b(self, t: join_place.Pose | None) -> None:
+        assert self.preview is not None
+        self.preview.placed = t
+        self._preview_fit = False             # the view stays as it is while B moves in it
+        self.update()
+        self.b_placed.emit()
+
+    def _grab_b(self, ev) -> None:
+        pv = self.preview
+        t = pv.shown(True) if pv is not None and self.placing else None
+        turn = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if pv is None or t is None or not (turn or self.over_b(ev.position())):
+            return                            # not on B: the drag pans
+        self._grab = Grab(pv.placed, t, ev.position(), self.to_map(ev.position()), self.turn_pivot() if turn else None)
+        if not turn:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def _drag_b(self, g: Grab, p: QPointF) -> None:
+        if not self._dragged and math.hypot(p.x() - g.at.x(), p.y() - g.at.y()) < 4:
+            return                            # a click is not a placement
+        self._dragged = True
+        x, y = self.to_map(p)
+        if g.pivot is None:
+            self._pivot = None
+            self._put_b(join_place.moved(g.start, x - g.at_m[0], y - g.at_m[1]))
+            return
+        at = self.to_screen(*g.pivot)
+        if g.from_rad is None:                # the turn counts from where the mouse is far enough from the pivot to have a direction
+            hx, hy = g.at_m if math.hypot(g.at.x() - at.x(), g.at.y() - at.y()) >= TURN_MIN_PX else (x, y)
+            if math.hypot(hx - g.pivot[0], hy - g.pivot[1]) * self.scale < TURN_MIN_PX:
+                return
+            g.from_rad = math.atan2(hy - g.pivot[1], hx - g.pivot[0])
+        if math.hypot(p.x() - at.x(), p.y() - at.y()) < TURN_MIN_PX:
+            return
+        self._put_b(join_place.turned_about(g.start, g.pivot, math.atan2(y - g.pivot[1], x - g.pivot[0]) - g.from_rad))
+
+    def nudge_b(self, right: float, down: float) -> None:
+        """B moved by this many metres along the SCREEN's axes (a key step), however the map is turned on it."""
+        t = self.preview.shown(True) if self.preview is not None and self.placing and self._grab is None else None
+        if t is None:
+            return
+        (ax, ay), (bx, by) = ORIENTATIONS[self.orientation]
+        self._pivot = None
+        self._put_b(join_place.moved(t, right * ax + down * ay, right * bx + down * by))
+
+    def turn_b(self, angle: float) -> None:
+        """B turned by this angle (counterclockwise, as on the screen) about `turn_pivot`: a key step."""
+        t = self.preview.shown(True) if self.preview is not None and self.placing and self._grab is None else None
+        if t is not None:
+            self._put_b(join_place.turned_about(t, self.turn_pivot(), angle))
+
+    def _placement(self, p: QPainter) -> None:
+        """B's outline while it can be taken hold of, the point it turns about, and (dashed) the other pose there is: the robot's answer beside
+        the operator's placement, or the placement beside the robot's answer to it."""
+        pv = self.preview
+        r = pv.known("b") if pv is not None else None
+        if pv is None or r is None:
+            return
+        b_col = theme.qc("#%02x%02x%02x" % B_RGB)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        shown, other = pv.shown(self.placing), pv.other(self.placing)
+        if self.placing and shown is not None:
+            p.setPen(QPen(b_col, 1.0))
+            p.drawPolygon(QPolygonF([self.to_screen(*c) for c in join_place.corners(r, shown)]))
+            at = self.to_screen(*self.turn_pivot())
+            p.setPen(QPen(theme.qc(theme.TEXT), 1.5))
+            p.drawEllipse(at, 5.0, 5.0)
+            p.drawPoint(at)
+        if other is not None:
+            p.setPen(QPen(b_col, 1.5, Qt.PenStyle.DashLine))
+            p.drawPolygon(QPolygonF([self.to_screen(*c) for c in join_place.corners(r, other)]))
 
     def _join_preview(self, p: QPainter) -> None:
         pv = self.preview
@@ -899,13 +1047,15 @@ class MapCanvas(QWidget):
             p.setTransform(b[1] * tb * view)
             p.drawImage(0, 0, b[0])
         p.restore()
-        # the origins: A's (a cross), B's as the verdict places it (a ring with its +x), and where the solve put it (dashed)
+        self._placement(p)
+        # the origins: A's (a cross), B's as drawn (a ring with its +x), and (dashed) where the solve put it or, with a placement, the other pose
         o = self.to_screen(0.0, 0.0)
         p.setPen(QPen(theme.qc("#%02x%02x%02x" % A_RGB), 2))
         p.drawLine(QPointF(o.x() - 8, o.y()), QPointF(o.x() + 8, o.y()))
         p.drawLine(QPointF(o.x(), o.y() - 8), QPointF(o.x(), o.y() + 8))
         b_col = theme.qc("#%02x%02x%02x" % B_RGB)
-        for t, dashed in ((pv.transform(), False), (pv.solved(), True)):
+        shown = pv.shown(self.placing)
+        for t, dashed in ((shown, False), (pv.solved() if pv.placed is None else pv.other(self.placing), True)):
             if t is None:
                 continue
             at = self.to_screen(t[0], t[1])
@@ -919,20 +1069,31 @@ class MapCanvas(QWidget):
         f.setPixelSize(12)
         f.setBold(True)
         p.setFont(f)
-        p.setPen(theme.qc(theme.WARN if pv.refused() else theme.MUTED if pv.computing() else theme.TEXT))
+        kind, words = pv.outcome()
+        p.setPen(theme.qc(theme.TEXT if pv.unchecked() else theme.WARN if pv.refused() or kind == join_place.IGNORED
+                          else theme.MUTED if pv.computing() else theme.TEXT))
         x0 = COMPASS_W + 20
-        top = QRectF(x0, 10, max(self.width() - x0 - 10, 50), 40)
-        p.drawText(top, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap), pv.headline())
-        if pv.note:
-            f.setBold(False)
-            p.setFont(f)
-            p.setPen(theme.qc(theme.WARN))
-            p.drawText(QRectF(x0, 52, top.width(), 40), int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap), pv.note)
+        inset = self.inset.geometry()           # (the words keep clear of the camera picture at the top right, when there is one)
+        x1 = inset.x() if self.inset.isVisible() and inset.y() < 60 and inset.x() > x0 + 300 else self.width()
+        width = max(x1 - x0 - 10, 50)
+        flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap)
+        y = 14.0 + p.drawText(QRectF(x0, 10, width, 80), flags, pv.headline()).height()
+        f.setBold(False)
+        p.setFont(f)
+        for text, colour in ((pv.note, theme.WARN), (words, theme.TEXT if kind == join_place.AGREED else theme.WARN),
+                             (PLACE_HINT if self.placing else "", theme.MUTED)):
+            if text:
+                p.setPen(theme.qc(colour))
+                y += p.drawText(QRectF(x0, y, width, 60), flags, text).height() + 4
+        drawn = ("(not placed)" if shown is None else "where the robot puts it" if pv.placed is None and pv.answer() is not None
+                 else "its middle on A's, to start from" if pv.placed is None
+                 else "where you put it" if shown == pv.placed else "where the robot puts it with your placement")
         rows = [("#%02x%02x%02x" % A_RGB, f"A  {pv.a}  (its own frame)"),
-                ("#%02x%02x%02x" % B_RGB, f"B  {pv.b}  " + ("moved by the dry run's transform" if pv.transform() is not None
-                                                             else "(not placed)"))]
-        if pv.solved() is not None:
+                ("#%02x%02x%02x" % B_RGB, f"B  {pv.b}  {drawn}")]
+        if pv.placed is None and pv.solved() is not None:
             rows.append(("#%02x%02x%02x" % B_RGB, "dashed ring: B's origin after the solve"))
+        elif pv.other(self.placing) is not None:
+            rows.append(("#%02x%02x%02x" % B_RGB, "dashed: where " + ("the robot puts it" if shown == pv.placed else "you put it")))
         f.setBold(False)
         f.setPixelSize(11)
         p.setFont(f)
@@ -2154,7 +2315,19 @@ class MapTab(QWidget):
         self.join_button.clicked.connect(self._join_only_clicked)
         self.join_load_button = QPushButton("Join and load")
         self.join_load_button.clicked.connect(self._join_and_load_clicked)
-        for row, pair in ((3, (self.preview_button, self.close_preview_button)), (4, (self.join_button, self.join_load_button))):
+        # Placing B by hand in the preview: shown only while one is open
+        self.place_button = QPushButton("Place B")
+        self.place_button.setCheckable(True)
+        self.place_button.toggled.connect(self._place_toggled)
+        self.check_button = QPushButton("Check")
+        self.check_button.clicked.connect(self._check_clicked)
+        self.robot_answer_button = QPushButton("Robot's answer")
+        self.robot_answer_button.clicked.connect(self._robot_answer_clicked)
+        self.clear_place_button = QPushButton("No placement")
+        self.clear_place_button.clicked.connect(self._clear_place_clicked)
+        self.place_buttons = (self.place_button, self.check_button, self.robot_answer_button, self.clear_place_button)
+        for row, pair in ((3, (self.preview_button, self.close_preview_button)), (4, (self.place_button, self.check_button)),
+                          (5, (self.robot_answer_button,)), (6, (self.clear_place_button,)), (8, (self.join_button, self.join_load_button))):
             box = QHBoxLayout()                  # the whole width: two buttons beside the labels' column would not fit SIDE_W
             box.setSpacing(4)
             for w in pair:
@@ -2164,11 +2337,30 @@ class MapTab(QWidget):
         self.join_text.setStyleSheet(f"color:{theme.MUTED};")
         self.join_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.join_text.hide()
-        jl.addWidget(self.join_text, 5, 0, 1, 3)
+        jl.addWidget(self.join_text, 9, 0, 1, 3)
+        self.place_text = QLabel("")            # the placement as numbers, and whether it was checked
+        self.place_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.place_text.hide()
+        jl.addWidget(self.place_text, 7, 0, 1, 3)
         side.addWidget(join)
         self.saved_grids = SavedGrids(clock)
         self._join_id = 0                       # this console's newest join (dry run or not)
         self._join_answer: tuple[bool, str] | None = None   # the robot's answer to it: (accepted, words)
+        self._join_refusal = 0                  # ... its MapRefusal
+        self._join_align: join_place.Pose | None = None     # the placement it was sent with
+        self._join_held: pb.MapJoinReport | None = None     # the report the words are about when the robot's newest is of another join
+        # Alt+arrows: the bare arrows drive the robot, and the window leaves any key with Alt alone
+        self.place_keys: list[QAction] = []
+        for key, step in PLACE_KEYS:
+            action = QAction("Place B", self)
+            action.setShortcut(QKeySequence(key))
+            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            action.setData(step)
+            action.setEnabled(False)            # only while B is being placed
+            action.triggered.connect(self._place_key)
+            self.addAction(action)
+            self.place_keys.append(action)
+        self.canvas.b_placed.connect(self._join_inputs_changed)
 
         lab = QGroupBox("Lab pose")
         lb = QVBoxLayout(lab)
@@ -2349,7 +2541,8 @@ class MapTab(QWidget):
         self.combine_action.setToolTip(wait or ("" if n >= 2 else "select two or more objects"))
         self.separate_action.setEnabled(can and one is not None and len(one.keyframe_ids) >= 2)
         self.separate_action.setToolTip(wait or ("" if one is not None else "select one object"))
-        self.undo_action.setEnabled(can and newest is not None)
+        # (Ctrl+Z while B is being placed would undo an object edit that is not on the screen)
+        self.undo_action.setEnabled(can and newest is not None and not self.canvas.placing)
         self.undo_action.setToolTip(wait or ("" if newest is not None else "no edit in force"))
         self.edits_panel.show_log(self.edits.log, can)
 
@@ -2658,7 +2851,7 @@ class MapTab(QWidget):
         self._ask_for_trail()           # not only from tick(): that runs only while this tab is the one shown
         self.control.apply_status(msg)
         if self._join_id and msg.reply_to == self._join_id:
-            self._join_answer = self.control.last_reply
+            self._join_answer, self._join_refusal = self.control.last_reply, msg.reply_refusal
         self._refresh_mapper()
         self._header()                  # a restart is in the header too
         self._available()
@@ -3090,17 +3283,26 @@ class MapTab(QWidget):
         a, b, name = self._join_picks()
         self.join_name.setPlaceholderText(mapcontrol.join_default_name(a, b) if a and b else "joined map's name")
         preview_can, join_can = self.control.join_can(a, b, name, online=online)
+        pv = self.canvas.preview
+        if pv is not None:
+            if (a, b) != (pv.a, pv.b):             # a placement is of one pair of maps: it goes with a change of A or B
+                self._drop_placement(pv)
+            self._refresh_preview(pv)
+            if pv.join_problem() and join_can.ok:
+                join_can = mapcontrol.Can(False, pv.join_problem())
+            elif pv.placed is not None and join_can.ok:
+                join_can = mapcontrol.Can(True, f"{join_can.why}; sent with your placement, {join_place.pose_text(pv.placed)}")
+        self._refresh_place(pv, (a, b), preview_can)
         for button, c in ((self.preview_button, preview_can), (self.join_button, join_can), (self.join_load_button, join_can)):
             button.setEnabled(c.ok and not self.control.pending)
             button.setToolTip(c.why if c.ok or not c.why else f"Not now: {c.why}")
         if join_can.ok:
             self.join_load_button.setToolTip(join_can.why + ", then go on with it (the mapper restarts)")
-        pv = self.canvas.preview
         self.close_preview_button.setVisible(pv is not None)
-        if pv is not None:
-            self._refresh_preview(pv)
         # The words: this console's join (its report, or the refusal that came without one), else the robot's newest join (anyone's).
         report = self.control.join_report(self._join_id) if self._join_id else None
+        if report is None:
+            report = self._join_held
         lines: list[str] = []
         if report is not None:
             lines = mapcontrol.join_lines(report)
@@ -3112,28 +3314,89 @@ class MapTab(QWidget):
             lines = ["join sent, waiting for the robot"]
         elif s is not None and s.HasField("join"):
             lines = mapcontrol.join_lines(s.join)
+        refused_at_once = report is None and self._join_answer is not None and not self._join_answer[0]
+        if self._join_align is not None and (refused_at_once or (report is not None and not report.running)):
+            own = pv.own[1] if pv is not None and pv.own is not None else ""
+            kind, words = join_place.outcome(report, self._join_refusal, self._join_answer[1] if self._join_answer is not None else "", own)
+            if kind not in join_place.WOULD_JOIN:           # (join_lines says those)
+                lines.append(words)
+            if pv is not None and pv.request_id == self._join_id and pv.unchecked():
+                lines.append("(B was moved since: this is the verdict of where it was)")
         if pv is not None and pv.note:
             lines.append(pv.note)
         text = self._wrapped("\n".join(lines), 30) if lines else ""
         if text != self.join_text.text():
             self.join_text.setText(text)
         self.join_text.setVisible(bool(text))
-        refused = (report is not None and not report.running and not report.joined) or \
-            (report is None and self._join_answer is not None and not self._join_answer[0])
+        refused = (report is not None and not report.running and not report.joined) or refused_at_once
         self.join_text.setStyleSheet(f"color:{theme.WARN if refused else theme.MUTED};")
+
+    def _refresh_place(self, pv: JoinPreview | None, pair: tuple[str, str], preview_can: mapcontrol.Can) -> None:
+        """The controls that place B by hand (shown with the preview), and the placement as numbers."""
+        placing = self.canvas.placing
+        self.place_button.blockSignals(True)
+        self.place_button.setChecked(placing)
+        self.place_button.blockSignals(False)
+        if any(k.isEnabled() != placing for k in self.place_keys):
+            for k in self.place_keys:
+                k.setEnabled(placing)
+            self.refresh_edit_actions()
+        for w in self.place_buttons:
+            w.setVisible(pv is not None)
+        if pv is None:
+            self.place_text.hide()
+            return
+        kind, _words = pv.outcome()
+        answer, placed = pv.answer(), pv.placed
+        none = "B was not placed by hand"
+        place = check = take = ""
+        if pair != (pv.a, pv.b):
+            place = check = take = f"the preview is of {pv.a!r} and {pv.b!r}: press Preview for the maps picked now"
+        else:
+            if pv.known("a") is None or pv.known("b") is None:
+                place = pv.note or "waiting for the grids of A and B"
+            if placed is None:
+                check = take = none
+            elif answer is None:
+                take = "the robot has no answer of its own for this pair"
+            elif kind in join_place.WOULD_JOIN or placed == answer:
+                take = "B is drawn there already"
+            if not preview_can.ok:
+                check = preview_can.why
+            elif placed is not None:
+                check = mapcontrol.align_problem(placed)
+        for button, why, tip in (
+                (self.place_button, place, f"Put B by hand where its walls lie on A's: {PLACE_HINT.replace('   ·   ', '; ')}; a right click "
+                                           "drops a drag. Decimetres and a few degrees are enough. Nothing is sent before Check or Join"),
+                (self.check_button, check, "a dry run with B where you put it: the robot checks it against the matches, saves nothing"),
+                (self.robot_answer_button, take, "Take the robot's answer (dashed) as the placement"),
+                (self.clear_place_button, none if placed is None else "", "Drop the placement: the robot's own verdict again, and a Join without one")):
+            button.setEnabled(not why and not (button is self.check_button and self.control.pending))
+            button.setToolTip(f"Not now: {why}" if why else tip)
+        shown = placed if placed is not None else pv.shown(True) if placing else None
+        if shown is None:
+            self.place_text.hide()
+            return
+        state = (("not moved yet: the robot's answer" if answer is not None else "not moved yet: its middle on A's") if placed is None
+                 else "placed by hand, not checked" if pv.unchecked() else "placed by hand, being checked" if pv.computing()
+                 else "placed by hand, would join" if kind in join_place.WOULD_JOIN else f"placed by hand, {kind}")
+        self.place_text.setText(f"B at x {shown[0]:+.2f} m, y {shown[1]:+.2f} m\nturned {math.degrees(shown[2]):+.1f} deg\n" + self._wrapped(state, 30))
+        self.place_text.setStyleSheet(f"color:{theme.MUTED if placed is None else theme.TEXT};")
+        self.place_text.show()
 
     def _refresh_preview(self, pv: JoinPreview) -> None:
         """The open preview takes the dry run's report and words as they come, and asks for A's and B's grids until they are whole."""
         changed = False
-        report = self.control.join_report(pv.request_id)
+        report = self.control.join_report(pv.request_id) if pv.request_id else None
         if report is not None and (pv.report is None or report.SerializeToString() != pv.report.SerializeToString()):
             pv.report = pb.MapJoinReport()
             pv.report.CopyFrom(report)
             changed = True
         if self._join_id == pv.request_id and self._join_answer is not None and not self._join_answer[0] \
                 and pv.refusal != self._join_answer[1]:
-            pv.refusal = self._join_answer[1]
+            pv.refusal, pv.refusal_code = self._join_answer[1], self._join_refusal
             changed = True
+        pv.note_own()
         note = ""
         if self.saved_grids.old_mapper:
             note = OLD_MAPPER_TEXT
@@ -3184,8 +3447,8 @@ class MapTab(QWidget):
         if not self.preview_button.isEnabled():
             return
         cmd = self.control.join_maps(a, b, dry_run=True)
-        self._join_id, self._join_answer = cmd.request_id, None
-        self.saved_grids.reset(a, b)            # asked again: either may have been saved again since
+        self._join_sent(cmd.request_id, None)
+        self.saved_grids.reset(a, b)           # asked again: either may have been saved again since
         self.saved_grids.old_mapper = False
         if self.mark_button.isChecked():
             self.mark_button.setChecked(False)
@@ -3195,6 +3458,65 @@ class MapTab(QWidget):
     def _close_preview(self) -> None:
         self.canvas.set_preview(None)
         self._refresh_mapper()
+
+    def _join_sent(self, request_id: int, align: join_place.Pose | None) -> None:
+        """A join (or a dry run) went out, with this placement of B or none: the words are about it from now on."""
+        self._join_id, self._join_align = request_id, align
+        self._join_answer, self._join_refusal, self._join_held = None, 0, None
+
+    # -- placing B by hand (rover-bot#164): the gestures are the canvas's, here are the buttons, the keys and what is sent --------------------
+    def _place_toggled(self, on: bool) -> None:
+        if on and self.join_name.hasFocus():
+            self.join_name.clearFocus()             # (a text field takes Alt+arrows on macOS)
+        self.canvas.set_placing(on)
+        self._refresh_join(self._ctx[0])
+
+    def _place_key(self, _checked: bool = False) -> None:
+        action = self.sender()
+        if isinstance(action, QAction):
+            right, down, turn = action.data()
+            if turn:
+                self.canvas.turn_b(turn)
+            else:
+                self.canvas.nudge_b(right, down)
+
+    def _check_clicked(self) -> None:
+        pv = self.canvas.preview
+        self._refresh_join(self._ctx[0])
+        if pv is None or pv.placed is None or not self.check_button.isEnabled():
+            return
+        cmd = self.control.join_maps(pv.a, pv.b, dry_run=True, align=pv.placed)
+        pv.check_sent(cmd.request_id)
+        self._join_sent(cmd.request_id, pv.placed)
+        self.canvas.preview_changed()
+        self._refresh_mapper()
+
+    def _robot_answer_clicked(self) -> None:
+        pv = self.canvas.preview
+        if pv is not None and pv.placed is not None and pv.answer() is not None:
+            pv.placed = pv.answer()
+            self.canvas.preview_changed()
+            self._refresh_join(self._ctx[0])
+
+    def _clear_place_clicked(self) -> None:
+        pv = self.canvas.preview
+        if pv is not None:
+            self._drop_placement(pv)
+            self._refresh_join(self._ctx[0])
+
+    def _drop_placement(self, pv: JoinPreview) -> None:
+        """No placement any more: the preview, the words and the next Join are the robot's own again."""
+        self.canvas.set_placing(False)
+        if pv.placed is None and pv.asked is None:
+            return
+        ours = pv.asked is not None and self._join_id == pv.request_id        # the words are about the check that is dropped
+        pv.clear_placement()
+        if ours:
+            self._join_sent(0, None)
+            self._join_held = pv.report
+            if pv.refusal:
+                self._join_answer, self._join_refusal = (False, pv.refusal), pv.refusal_code
+        self.canvas.preview_changed()
 
     def _join_only_clicked(self) -> None:
         self._join_clicked(load=False)
@@ -3206,8 +3528,10 @@ class MapTab(QWidget):
         a, b, name = self._join_picks()
         if not (self.join_load_button if load else self.join_button).isEnabled():
             return
-        cmd = self.control.join_maps(a, b, name, load=load)
-        self._join_id, self._join_answer = cmd.request_id, None
+        pv = self.canvas.preview
+        align = pv.placed if pv is not None and (pv.a, pv.b) == (a, b) else None     # (the numbers Check sent: join_problem)
+        cmd = self.control.join_maps(a, b, name, load=load, align=align)
+        self._join_sent(cmd.request_id, align)
         if load and self.canvas.preview is not None:
             self.canvas.set_preview(None)       # the joined map comes up as the live one
         self._refresh_mapper()
