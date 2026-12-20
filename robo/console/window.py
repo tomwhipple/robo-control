@@ -549,6 +549,10 @@ class ConsoleWindow(QMainWindow):
         if t in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and isinstance(obj, QWidget) \
                 and obj.window() is self:
             return self._key(ev, t == QEvent.Type.KeyPress)
+        if t == QEvent.Type.KeyRelease and isinstance(obj, QWidget) and ev.key() in self.motion_keys:
+            # An open drop-down, menu or dialog is a window of its own and gets the keys: a driving key let go there is let go.
+            self.keyboard.release(self.motion_keys[ev.key()])
+            return False
         if obj is self and t in (QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
             self.keyboard.clear()
         return False
@@ -566,15 +570,15 @@ class ConsoleWindow(QMainWindow):
             if not down and key in self.motion_keys:
                 self.keyboard.release(self.motion_keys[key])
             return False
+        if key == K.Key_Space:                             # before the modifiers: Stop also with the Alt of a nudge still down
+            if down and not ev.isAutoRepeat():
+                self.stop("Space key")
+            return True
         if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier
                    | Qt.KeyboardModifier.AltModifier):
             if not down and key in self.motion_keys:       # a driving key let go while Alt is down is let go all the same
                 self.keyboard.release(self.motion_keys[key])
             return False
-        if key == K.Key_Space:
-            if down and not ev.isAutoRepeat():
-                self.stop("Space key")
-            return True
         if key in self.motion_keys:
             if not ev.isAutoRepeat():
                 (self.keyboard.press if down else self.keyboard.release)(self.motion_keys[key])

@@ -549,3 +549,38 @@ def test_the_placing_keys_never_drive_the_robot_and_a_key_let_go_under_alt_is_le
     qtbot.waitUntil(lambda: intents(wire, win)[-1].channels["linear"] > 0, timeout=3000)
     qtbot.keyRelease(win, K.Key_W, ALT)                                # let go with Alt down: it must not go on driving
     qtbot.waitUntil(lambda: intents(wire, win)[-1].channels["linear"] == 0, timeout=3000)
+
+
+def test_a_driving_key_let_go_in_an_open_drop_down_is_let_go(qtbot, wire, rig):  # noqa: F811
+    win, _mapper, _commands = rig
+    win.take_control()
+    qtbot.waitUntil(lambda: win.controller.holds_control and len(intents(wire, win)) > 2, timeout=3000)   # (a key held from before drives nothing)
+    qtbot.keyPress(win, K.Key_W)
+    qtbot.waitUntil(lambda: any(m.channels["linear"] > 0 for m in intents(wire, win)), timeout=3000)
+    box = win.map_tab.join_b
+    box.showPopup()                                                    # a window of its own: the release goes to it
+    popup = box.view()
+    assert popup.window() is not win
+    qtbot.keyRelease(popup, K.Key_W)
+    qtbot.waitUntil(lambda: intents(wire, win)[-1].channels["linear"] == 0, timeout=3000)
+    box.hidePopup()
+
+
+def test_space_is_stop_with_alt_down_and_a_preview_button_focused(qtbot, wire, rig):  # noqa: F811
+    win, _mapper, commands = rig
+    t = win.map_tab
+    t.preview_button.click()
+    qtbot.waitUntil(t.place_button.isEnabled, timeout=10000)
+    t.place_button.click()
+    win.take_control()
+    qtbot.waitUntil(lambda: win.controller.holds_control and len(intents(wire, win)) > 2, timeout=3000)   # (a key held from before drives nothing)
+    qtbot.keyPress(win, K.Key_W)
+    qtbot.waitUntil(lambda: any(m.channels["linear"] > 0 for m in intents(wire, win)), timeout=3000)
+    for button in (t.place_button, t.check_button):
+        was = t.place_button.isChecked()
+        stops = []
+        win.stop = lambda why, stops=stops: stops.append(why)          # (the real one is tested where it lives)
+        qtbot.keyClick(button, K.Key_Space, ALT)
+        assert stops == ["Space key"] and t.place_button.isChecked() == was
+        del win.stop
+    qtbot.keyRelease(win, K.Key_W)
