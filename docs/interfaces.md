@@ -1234,7 +1234,7 @@ not received of the old stream is gone. A robot with a ring sets `stream` and `s
 |---|---|---|---|
 | `rec/events` | the robot's own event records in its recorder's order: IMU reports at full rate (the rover: game rotation vector, gyroscope and accelerometer at 100 Hz each, 324 a second), and the `State`, `Intent`, `Event` and `ControlState` its fusion took, with its arrival times; also IMU restarts, camera-stream notes and, once fitted, time-of-flight frames | a batch every 100 ms, about 1.7 KB (32 IMU reports, 2 States, 2 Intents) | 17 KB/s (24 KB/s with an 8x8 time-of-flight sensor at 15 Hz) |
 | `rec/frames` | one row per camera frame the fusion took: the server's frame seq, exposure and arrival times, size, CRC and the pan at exposure | a batch every second, 15 rows | 0.5 KB/s |
-| `rec/table/odom` | the filter's row per frame (rover-bot `odom_csv.hpp`, 34 columns) | a batch every second, 15 rows of about 226 B, with the header line | 3.8 KB/s |
+| `rec/table/odom` | the filter's row per frame (rover-bot `odom_csv.hpp`, 36 columns) | a batch every second, 15 rows of about 240 B, with the header line | 4.0 KB/s |
 | `rec/table/explore-trace` | the explorer's row every 100 ms while a run is on (37 columns) | a batch every second, 10 rows of about 168 B | 2.0 KB/s |
 | `rec/table/home`, `home-fixes`, `corrections`, `explore-decisions` | the home marker's finds and fixes, the corrector's matches, the director's decisions: one row per occurrence | a batch at most every second while rows come | under 0.2 KB/s together |
 | `rec/run` | a run's start and end: its id, map, limits, the lines of the rover's `run.txt` and `meta.txt` | 2 a run, 3 to 7 KB each | (none) |
