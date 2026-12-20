@@ -1,7 +1,7 @@
 # Brief: placing map B by hand in the join preview (2026-12-20, rover-bot#164)
 
-For whoever builds the drag-and-rotate control in the Map tab's join preview. The messages, the robot's side and `maprun join --align` are built;
-the control is not. The schema comments (`MapCommand` 13 to 16, `MapJoinReport` 25 to 32) are the contract.
+The brief for the drag-and-rotate control in the Map tab's join preview, and at its end what the control decides where the brief leaves it open.
+How it is used is in [console.md](console.md) ("Placing B by hand"). The schema comments (`MapCommand` 13 to 16, `MapJoinReport` 25 to 32) are the contract.
 
 **What the operator does.** In the preview, drag B's orange grid over A's grey one and turn it until the walls line up. Decimetres and a few degrees
 are enough: the robot's matches refine it.
@@ -38,3 +38,17 @@ Show the `reply_text` as it is: it has the distances and the chi-square. `mapcon
 
 **Testing without a robot.** `robo/testing/slam_fake.py` answers joins with an alignment: `join_plan["needs_align"] = True` is a pair the matches
 alone cannot place, a placement over about 0.94 m or 19 degrees from the plan is refused, and `knows_align = False` acts as an older mapper.
+
+**What the control decides** (`robo/console/join_place.py`, `JoinPreview`, and `MapCanvas.set_placing` and the buttons in `robo/console/tabs/map.py`):
+
+- *The gestures.* A drag on B moves it only with *Place B* on, and only inside B's outline (the rectangle round what B knows, not its tiles), so
+  a drag beside it still pans. Shift+drag turns, as Shift already marks the tab's second kind of drag. The keys are Alt+arrows: the bare arrows
+  drive the robot, and the window passes on every key with Alt.
+- *The turn's centre* is the middle of the overlap of the two known rectangles, or of the view when that is off the screen or there is none. It
+  stays put from one turn to the next until B or the view moves, so turning there and back gives the same placement.
+- *Join waits for a check* of exactly the numbers it would send, with a verdict that would join. A placement that was moved since, refused or
+  ignored by an older mapper does not go out with *Join*.
+- *Switching Place B on is not a placement.* Only a move, a turn or *Robot's answer* makes one; until then Join sends none.
+- *No placement* brings back the verdict of the dry run that was sent without one, which the preview keeps; the robot is not asked again. A check
+  still out then is ignored when it is answered.
+- *The same refusal as without a placement* is told by comparing the words with that first dry run's.
