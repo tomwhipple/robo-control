@@ -141,8 +141,20 @@ nothing to the robot.
   is picked or marked, and the live view's zoom, Follow and fit are left alone; *Close preview* brings the live map back as it was
 (Follow switched meanwhile is taken up then). A grid that does not come is fetched again up to 4 times, counting only fetches begun. *Join* saves the joined map (A and B stay), *Join and load* also goes
   on with it (the mapper restarts, and the preview closes). All three are off, saying why, while a run or another join is on, with
-  fewer than two saved maps, for A = B, and (Join) for a name that is taken. The preview has no control to place B by hand;
-  `maprun join --align` sends such a placement, and [2026-12-20-join-alignment-ui.md](2026-12-20-join-alignment-ui.md) is the brief for one.
+  fewer than two saved maps, for A = B, and (Join) for a name that is taken.
+  **Placing B by hand** (in the open preview, for maps the matches alone cannot place; `robo/console/join_place.py` has the geometry): with
+  *Place B* on, a drag on B (inside its thin outline) moves it, Shift+drag anywhere turns it about the small ring, which is the middle of where
+  the two maps overlap, or of the view when that is off the screen; a drag beside B pans and the wheel zooms as before, a right click drops the
+  drag. Alt+arrows move B by 2 cm the way the arrow points on the screen, Alt+Shift+left and right turn it by 0.5 degrees (Option on the Mac; the
+  bare arrows drive the robot). B starts where the robot's last answer puts it; with no answer its middle starts on A's, not turned. The panel shows
+  the placement as numbers (B's origin in A's frame and B's turn) and whether it was checked. Nothing is sent while B moves. *Check* sends a dry
+  run with the placement (`MapCommand.has_align`, `align_*`); *Join* and *Join and load* send the same numbers, and are off until a check of
+  exactly that placement says the maps would join. Then B is drawn where the robot puts it, and where you put it is dashed; otherwise B stays where
+  you put it, and the robot's answer, if it has one, is dashed. The words under the headline say what the answer means: it agrees; the placement
+  decided (look at the walls); it is contradicted; it was not judged; or an older mapper ignored it, and then Join is off until *No placement*.
+  *Robot's answer* takes the dashed pose as the placement (to be checked like any other); *No placement* drops it and brings back the robot's own
+  verdict, and Join then sends none. A placement is of one pair of maps: another A or B, a new *Preview* and *Close preview* drop it. While B is being
+  placed Ctrl+Z does not undo an object edit. Without a window: `maprun join --align`.
   **The same without a window:** `make map-run CMD="explore --wait --time-limit 300" HOST=rover.local` (or
   `python -m robo.maprun --connect rover.local explore --wait`) sends the same `MapCommand`s through the same
   `MapControl` (`robo/maprun.py`; `CMD` is `explore [--box X0 Y0 X1 Y1] [--time-limit S] [--speed MPS] [--director onboard|external] [--wait]`
@@ -428,6 +440,7 @@ None of it has been driven against the real rover: it was powered off for this a
 | Mark | a drag on the map is a rectangle, grown to whole cells, through `to_map` | `test_a_dragged_rectangle_comes_back_drawn_where_it_was_dragged` (4 orientations, from the drag to the painted pixels) | ok |
 | Undo, Clear | send the list as it was / none | `test_a_drag_in_marking_mode_marks_a_rectangle_and_undo_takes_it_back` | ok |
 | off-limits text and rectangles | what the robot holds (hatched), a list not yet answered (dashed) | `test_off_limits_the_robot_holds_are_drawn_at_their_map_place_in_every_orientation`, `test_a_console_that_starts_later_draws_the_rectangles_the_robot_holds_and_a_load_changes_them`, `test_a_rectangle_the_robot_could_not_take_is_not_sent` | ok; they survive a console restart and a Load because the list is the robot's, in every `MapStatus` |
+| Place B, Check, Robot's answer, No placement (open join preview) | move and turn map B by hand, ask the robot about it, take its answer, drop it; Join sends the checked numbers | `tests/test_console_join_place.py` (real mouse and key events, 4 orientations, to the `MapCommand` the fake mapper receives), render (`make console-shots-join`) | ok |
 | lab pose, Draw on the map | lists the lab cameras' pose; relates the lab frame to the map once | `test_the_lab_pose_draws_once_related_to_the_map`, `test_the_lab_pose_without_and_with_cameras_and_across_a_new_map` | fixed: after a new map the alignment was gone but the note and the button text still said it was on |
 | robot and heading | the pose, a heading arrow, red when LOST | `test_the_robot_is_drawn_where_the_pose_says`, orientation tests (heading) | ok |
 | position ellipse | the covariance, 2 sigma | `test_the_robot_is_drawn_where_the_pose_says` (it sets a covariance), render | ok |
@@ -727,6 +740,7 @@ is not established (the table leg, a faint dot) and two bins a fake labeller has
 from `robo/testing/slam_fake.py`, `fake_session --slam`) at the window's smallest and largest size, its surface-gain
 layer alone (`--tick map_tab.layer_boxes.surface_gain:3`: the screenshot options `--press`, `--fill` and `--tick` reach a
 widget through a dict by its key), two off-limits rectangles marked while the fake mapper explores (`--mark`), the
+join preview of two saved maps with map B placed by hand (`--place-b 'RIGHT DOWN DEG:S'`, `make console-shots-join` alone), the
 camera inset and the field-of-view wedge over the map on a range sensor that hears no echo (`--no-sonar`), the click
 on the crate showing the frame it was seen in (`--click 'X Y:S'`), the mouse over the crate showing its keyframe picture (`--hover 'X Y:S'`; with `--slam` or
 `--mapper` the fake session serves the fake room's keyframe pictures, `robo/testing/keyframe_server.py`), and the
