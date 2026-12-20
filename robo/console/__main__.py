@@ -3,7 +3,7 @@
     python -m robo.console --robot rover --description PATH [--screenshot OUT.png --screenshot-after S]
                            [--exit-after S] [--tab state|map|cli|history|events|setup] [--new-connection]
                            [--press WIDGET:S] [--fill WIDGET=TEXT:S] [--tick WIDGET[=0]:S] [--mark 'X0 Y0 X1 Y1:S']
-                           [--hover 'X Y:S'] [--click 'X Y:S']
+                           [--hover 'X Y:S'] [--click 'X Y:S'] [--place-b 'RIGHT DOWN DEG:S']
     python -m robo.console [--screenshot OUT.png --screenshot-after S] [--exit-after S]
 
 A window's bus session comes from its environment (ROBO_NS, ROBO_ZENOH_*), set by whoever started it: the
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import math
 import os
 import signal
 import socket
@@ -93,7 +94,18 @@ def _timers(widget, args, close) -> None:
             tab.canvas.rect_marked.emit(mapcontrol.snap_rect(x0, y0, x1, y1, tab.model.cell_m))
 
         QTimer.singleShot(int(float(after) * 1000), mark)
-    for spec in args.hover or []:        # "1.9 0.9:12": as if the mouse were over that map point in the Map tab
+    for spec in args.place_b or []:      # "0.3 -0.2 12:16": as if map B were moved and turned by hand in the join preview
+        left, _, after = spec.rpartition(":")
+
+        def place(text: str = left) -> None:
+            right, down, deg = (float(v) for v in text.replace(",", " ").split())
+            tab = widget.map_tab
+            tab.canvas.nudge_b(right, down)
+            tab.canvas.turn_b(math.radians(deg))
+            tab.side_scroll.ensureWidgetVisible(tab.join_button)
+
+        QTimer.singleShot(int(float(after) * 1000), place)
+    for spec in args.hover or []:       # "1.9 0.9:12": as if the mouse were over that map point in the Map tab
         left, _, after = spec.rpartition(":")
 
         def hover(text: str = left) -> None:
@@ -162,6 +174,8 @@ def main(argv: list[str] | None = None) -> int:
                     "(=0: untick it) after S seconds, e.g. map_tab.layer_boxes.surface_gain:4 (a dict by its key)")
     ap.add_argument("--mark", action="append", metavar="'X0 Y0 X1 Y1:S'", help="screenshots and demos: after S seconds, "
                     "mark that rectangle (map frame, metres) off limits in the Map tab, as a drag in marking mode does")
+    ap.add_argument("--place-b", action="append", metavar="'RIGHT DOWN DEG:S'", help="screenshots and demos: after S seconds, "
+                    "move map B this many metres along the screen and turn it, in the Map tab's join preview with Place B on")
     ap.add_argument("--tab", choices=sorted(TABS), default="state")
     ap.add_argument("--size", default="1440x900")
     ap.add_argument("--new-connection", action="store_true", help="open the New Connection dialog at start")

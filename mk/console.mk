@@ -1,5 +1,5 @@
 # Console helpers (still the Run section).
-.PHONY: console-fake console-shots console-shots-late console-shots-director tick-probe
+.PHONY: console-fake console-shots console-shots-late console-shots-director console-shots-join tick-probe
 CONSOLE_SHOTS := $(BUILD)/console-shots
 
 console-fake: proto ## the console against a fake rover, no robot repo (DEMO=1: with the demo agent)
@@ -103,6 +103,22 @@ console-shots: proto ## screenshots of the console's tabs (offscreen; the Map ta
 	done
 	$(MAKE) --no-print-directory console-shots-late
 	$(MAKE) --no-print-directory console-shots-director
+	$(MAKE) --no-print-directory console-shots-join
+
+# Two saved maps of the fake room in the join preview (rover-bot#164), B placed by hand: not checked yet (the robot's answer dashed),
+# then checked, then far off and contradicted.
+console-shots-join: proto ## screenshots of the Map tab's join preview with map B placed by hand into build/console-shots/
+	mkdir -p $(CONSOLE_SHOTS)
+	for shot in "placed 1220x760 0.5 0.3 12 99" "placed 2560x1440 0.5 0.3 12 99" "checked 1220x760 0.3 0.2 5 20" \
+	    "contradicted 1220x760 1.6 0.3 12 20"; do \
+	  set -- $$shot; \
+	  QT_QPA_PLATFORM=offscreen ROBO_CONFIG_DIR=$(CONSOLE_SHOTS)/cfg ROBO_CRASH_DIR=$(CONSOLE_SHOTS)/crashes \
+	  $(PY) -m robo.testing.fake_session --mapper --mapper-speed 3 -- --tab map --size $$2 \
+	    --press map_tab.explore_button:4 --press map_tab.stop_button:10 --fill map_tab.map_name=lab:11 --press map_tab.save_button:12 \
+	    --fill map_tab.map_name=hall:13.5 --press map_tab.save_button:14.5 --press map_tab.preview_button:16 \
+	    --press map_tab.place_button:18 --place-b "$$3 $$4 $$5:19" --press map_tab.check_button:$$6 \
+	    --screenshot $(CONSOLE_SHOTS)/join-$$1-$$2.png --screenshot-after 22 --exit-after 22.5 || exit 1; \
+	done
 
 # A console that joins 7 s into a run (21 s of the room's time): the home marker (MapStatus.home_map) and the path driven
 # before it existed, which the rover's MapTrail brings (robo-control#148, rover-bot#163).
