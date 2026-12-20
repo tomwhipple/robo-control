@@ -796,6 +796,18 @@ message MapCommand {
   bool dry_run = 11;              // compute the join and say what it would do (MapStatus.join), save nothing
   bool load_joined = 12;          // once the joined map is saved, go on with it as MAP_COMMAND_LOAD_MAP would (the mapper restarts;
                                   // the pose is unverified). Ignored with dry_run.
+  // Added for an operator's alignment (rover-bot#164); nothing above changed. MAP_COMMAND_JOIN_MAPS only: about where map B lies in map A,
+  // placed by hand (decimetres, several degrees), in the same convention as MapJoinReport's transform: A's pose = T o B's pose, so B's
+  // origin at (align_x_m, align_y_m) in A's frame, turned align_heading_rad (counterclockwise, radians). A console may send back what a
+  // preview showed, or what it was dragged to. The robot's own matches refine it and check it: it can choose between two answers the
+  // matches leave open and make a few matches enough, and a join whose evidence contradicts it, or that has no match to check it, is
+  // refused (JOIN_REFUSED). It never moves a join the evidence makes alone. has_align false (or a sender from before this): no
+  // alignment, and the three numbers are ignored; true with zeros: B's origin on A's. Not finite, over 100 m or over one turn:
+  // REFUSAL_BAD_ALIGNMENT. A mapper from before this joins without it: its MapJoinReport has no has_align.
+  bool has_align = 13;
+  float align_x_m = 14;
+  float align_y_m = 15;
+  float align_heading_rad = 16;
 }
 
 enum ExploreState {
@@ -851,6 +863,7 @@ enum MapRefusal {
   REFUSAL_NO_SUCH_MAP = 14;       // no saved map has that name
   // Added for joinable maps (rover-bot#164); nothing above changed.
   REFUSAL_JOIN_REFUSED = 15;      // the two maps' evidence is too thin or disagrees: `reply_text` says why, with the numbers
+  REFUSAL_BAD_ALIGNMENT = 16;     // a join's alignment (MapCommand 13 to 16) is not usable: `reply_text` says why
 }
 
 // What became of the newest MAP_COMMAND_JOIN_MAPS (rover-bot#164), in every MapStatus once one was asked for. The transform is what a
@@ -884,6 +897,20 @@ message MapJoinReport {
   float b_origin_x_m = 22;
   float b_origin_y_m = 23;
   float b_origin_heading_rad = 24;
+  // Added for an operator's alignment (rover-bot#164); nothing above changed. The alignment as the robot took it (MapCommand 13 to 16, the
+  // heading within half a turn), from the running report on; has_align false: none was sent, or the mapper is from before this.
+  bool has_align = 25;
+  float align_x_m = 26;
+  float align_y_m = 27;
+  float align_heading_rad = 28;
+  bool align_decided = 29;        // the matches alone were too few, or left two answers open, and the alignment decided. False: the evidence
+                                  // places B without it, and it was only checked (it agrees, or the join was refused)
+  // How far B's origin ended from where the alignment put it: after the joined graph's solve (has_solved_origin), or, refused once the
+  // transform was found, by the transform. A heading a few degrees off moves a far origin by decimetres: the check itself is made where
+  // the maps overlap (its numbers are in reply_text). has_align_off false: no answer to compare.
+  bool has_align_off = 30;
+  float align_off_m = 31;
+  float align_off_heading_rad = 32;  // the answer's heading less the alignment's
 }
 
 // The mapper's own judgment of one sensor (robo-control#205, rover-bot#240), in every MapStatus, also while idle.

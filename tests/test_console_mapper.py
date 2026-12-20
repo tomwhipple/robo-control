@@ -22,6 +22,7 @@ def _full_command() -> pb.MapCommand:
     return pb.MapCommand(
         requester="tom@mac console", request_id=1_700_000_000_123, kind=pb.MAP_COMMAND_EXPLORE, name="kitchen", at_home=True,
         join_a="lab", join_b="lab later", dry_run=True, load_joined=True,
+        has_align=True, align_x_m=0.4, align_y_m=-0.3, align_heading_rad=0.17,
         limits=pb.ExploreLimits(has_box=True, box_min_x_m=-2.5, box_min_y_m=-1.0, box_max_x_m=3.0, box_max_y_m=4.5,
                                 time_limit_s=300.0, speed_cap_mps=0.1, director=pb.DIRECTOR_EXTERNAL))
 
@@ -40,7 +41,9 @@ def _full_status() -> pb.MapStatus:
         sensors=[pb.SensorStatus(kind=pb.SENSOR_GYRO, state=pb.SENSOR_ABSENT, reason="no report in 1.5 s")], no_gyro_run=True,
         join=pb.MapJoinReport(request_id=1_700_000_000_124, map_a="lab", map_b="lab later", result_name="join-lab-lab later",
                               has_transform=True, t_x_m=0.12, t_y_m=-0.04, t_heading_rad=0.05, matches_used=14, matches_left_out=3,
-                              has_solved_origin=True, b_origin_x_m=0.13, b_origin_y_m=-0.045, b_origin_heading_rad=0.052))
+                              has_solved_origin=True, b_origin_x_m=0.13, b_origin_y_m=-0.045, b_origin_heading_rad=0.052,
+                              has_align=True, align_x_m=0.4, align_y_m=-0.3, align_heading_rad=0.17, align_decided=True,
+                              has_align_off=True, align_off_m=0.37, align_off_heading_rad=-0.12))
 
 
 def test_keys_types_and_delivery(monkeypatch):
@@ -86,7 +89,7 @@ def test_nothing_that_existed_changed():
     assert pb.ExploreCandidates.DESCRIPTOR.fields_by_name["for_information"].number == 10     # untouched (rover-bot#148)
     assert [f.number for f in pb.ExploreLimits.DESCRIPTOR.fields] == list(range(1, 9))   # 8: director
     # Off limits and loading (#98) only added: the earlier commands, refusals and fields are where they were.
-    assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 13))    # 8: at_home (rover-bot#46); 9 to 12: join (rover-bot#164)
+    assert [f.number for f in pb.MapCommand.DESCRIPTOR.fields] == list(range(1, 17))    # 8: at_home (rover-bot#46); 9 to 12: join, 13 to 16: its alignment (rover-bot#164)
     kinds = pb.DESCRIPTOR.enum_types_by_name["MapCommandKind"].values_by_name
     assert {k: kinds[k].number for k in ("MAP_COMMAND_SAVE_MAP", "MAP_COMMAND_SET_OFF_LIMITS", "MAP_COMMAND_LOAD_MAP")} == \
         {"MAP_COMMAND_SAVE_MAP": 4, "MAP_COMMAND_SET_OFF_LIMITS": 5, "MAP_COMMAND_LOAD_MAP": 6}
@@ -96,10 +99,11 @@ def test_nothing_that_existed_changed():
     # The join preview (rover-bot#164) only added: a saved map's grid by name, and B's origin after the solve.
     assert pb.MapRequest.DESCRIPTOR.fields_by_name["saved_map"].number == 4
     assert [f.number for f in pb.MapTiles.DESCRIPTOR.fields][-1] == pb.MapTiles.DESCRIPTOR.fields_by_name["saved_map"].number == 15
-    assert [f.number for f in pb.MapJoinReport.DESCRIPTOR.fields] == list(range(1, 25))   # 21 to 24: B's solved origin
+    assert [f.number for f in pb.MapJoinReport.DESCRIPTOR.fields] == list(range(1, 33))   # 21 to 24: B's solved origin; 25 to 32: the operator's alignment
     refusals = pb.DESCRIPTOR.enum_types_by_name["MapRefusal"].values_by_name
     assert (refusals["REFUSAL_CONTROL_NOT_GRANTED"].number, refusals["REFUSAL_BAD_OFF_LIMITS"].number,
-            refusals["REFUSAL_NO_SUCH_MAP"].number, refusals["REFUSAL_JOIN_REFUSED"].number) == (12, 13, 14, 15)
+            refusals["REFUSAL_NO_SUCH_MAP"].number, refusals["REFUSAL_JOIN_REFUSED"].number,
+            refusals["REFUSAL_BAD_ALIGNMENT"].number) == (12, 13, 14, 15, 16)
 
 
 # -- the console's model --------------------------------------------------------------------------------
