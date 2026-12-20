@@ -51,12 +51,26 @@ REFUSAL_TEXT = {pb.REFUSAL_NONE: "", pb.REFUSAL_CONTROL_HELD: "someone holds con
                 pb.REFUSAL_CONTROL_NOT_GRANTED: "control was not granted",
                 pb.REFUSAL_BAD_OFF_LIMITS: "the off-limits rectangles are not usable",
                 pb.REFUSAL_NO_SUCH_MAP: "no saved map has that name",
-                pb.REFUSAL_JOIN_REFUSED: "the maps' evidence does not hold for a join"}
+                pb.REFUSAL_JOIN_REFUSED: "the maps' evidence does not hold for a join",
+                pb.REFUSAL_BAD_ALIGNMENT: "the join's alignment is not usable"}
+ALIGN_MAX_M = 100.0            # a join's alignment: x and y at most this (the rover's align_problem), the heading within one turn
 
 
 def join_default_name(a: str, b: str) -> str:
     """The name a join is saved under when none is given (the robot's default too): "join-<A>-<B>", cut to NAME_MAX."""
     return f"join-{a.strip()}-{b.strip()}"[:NAME_MAX]
+
+
+def align_problem(align: tuple[float, float, float]) -> str:
+    """What is wrong with an operator's alignment (x, y in metres, heading in radians) for a join, or "": the robot's own rule."""
+    x, y, heading = align
+    if not all(math.isfinite(v) for v in align):
+        return "the alignment is not usable: x, y or the heading is not a finite number"
+    if abs(x) > ALIGN_MAX_M or abs(y) > ALIGN_MAX_M:
+        return f"the alignment is not usable: x and y must be within {ALIGN_MAX_M:g} m"
+    if abs(heading) > 2 * math.pi + 1e-6:
+        return "the alignment is not usable: the heading must be within one turn"
+    return ""
 
 
 def join_lines(report: pb.MapJoinReport) -> list[str]:
@@ -79,6 +93,12 @@ def join_lines(report: pb.MapJoinReport) -> list[str]:
     if report.has_solved_origin:
         out.append(f"B's origin after the solve: x {report.b_origin_x_m:+.3f} m, y {report.b_origin_y_m:+.3f} m, heading "
                    f"{math.degrees(report.b_origin_heading_rad):+.2f} deg")
+    if report.has_align:
+        what = "decided" if report.align_decided else "checked against the evidence" if report.joined else "not enough, or contradicted"
+        ended = (f"; B's origin ended {report.align_off_m:.2f} m and {math.degrees(report.align_off_heading_rad):+.1f} deg from it"
+                 if report.has_align_off else "")
+        out.append(f"operator's alignment: x {report.align_x_m:+.3f} m, y {report.align_y_m:+.3f} m, heading "
+                   f"{math.degrees(report.align_heading_rad):+.2f} deg, {what}{ended}")
     home = "home marker used" if report.home_used else "home marker not used"
     out.append(f"matches used {report.matches_used}, left out {report.matches_left_out}; {home}"
                + ("; the joined map is in B's frame (only B began on the home marker)" if report.frame_is_b else ""))
@@ -391,12 +411,19 @@ class MapControl:
         self._publish(cmd)
         return cmd
 
-    def join_maps(self, a: str, b: str, name: str = "", dry_run: bool = False, load: bool = False) -> pb.MapCommand:
+    def join_maps(self, a: str, b: str, name: str = "", dry_run: bool = False, load: bool = False,
+                  align: tuple[float, float, float] | None = None) -> pb.MapCommand:
         """Join the saved maps `a` and `b` into a NEW saved map called `name` (empty: the robot's default, "join-<A>-<B>"); A and B
         are left as they were. `dry_run`: compute it and say what it would do, save nothing (MapStatus.join carries B's transform
         into A's frame and the evidence). `load`: go on with the joined map once it is saved (the mapper restarts). The answer comes
-        when the join is done, which may take some seconds (MapStatus.join.running meanwhile)."""
+        when the join is done, which may take some seconds (MapStatus.join.running meanwhile). `align`: an operator's alignment, about
+        where B lies in A as (x, y, heading) in metres and radians, the convention of `join_transform` (so a preview's answer can be
+        sent back): the robot's matches refine it and must agree with it. A mapper from before it ignores it: its report has no
+        `has_align`."""
         cmd = self._command(pb.MAP_COMMAND_JOIN_MAPS)
+        if align is not None:
+            cmd.has_align = True
+            cmd.align_x_m, cmd.align_y_m, cmd.align_heading_rad = align
         cmd.join_a, cmd.join_b = a.strip(), b.strip()
         cmd.name = name.strip()
         if dry_run:
