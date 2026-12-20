@@ -1,4 +1,5 @@
-"""The Map tab's join preview (rover-bot#164): two saved maps' grids, B's moved into A's frame by the dry run's transform.
+"""The Map tab's join preview (rover-bot#164): two saved maps' grids, B's moved into A's frame by the dry run's transform, or to where the
+operator put it by hand (`JoinPreview.placed`; the geometry is in robo/console/join_place.py).
 
 The mapper publishes only the map it is on, so the console asks for each saved map's grid by name (a query on map/tiles with
 `MapRequest.saved_map`; the answer's MapTiles carry the name in `saved_map`). `SavedGrids` holds those answers, one MapMirror a name, apart
@@ -15,7 +16,8 @@ import numpy as np
 
 import robo_v1_pb2 as pb
 from robo import slam
-from robo.mapcontrol import b_to_a
+from robo.console.join_place import IGNORED, WOULD_JOIN, Pose, Rect, known_rect, middle_on_middle, outcome
+from robo.mapcontrol import b_to_a, join_transform
 
 ASK_AGAIN_S = 4.0           # a fetch of a saved map's grid that ended without it whole is tried again this long after ...
 ASK_MAX = 4                 # ... this many fetches at most for one preview (a fetch counts once the bridge has started it)
@@ -127,15 +129,105 @@ class JoinPreview:
     refusal: str = ""                     # the robot's words when it refused (the reply_text), "" otherwise
     pictures: dict[str, tuple[np.ndarray, int, int, float]] = field(default_factory=dict)   # "a"/"b" -> (rgba, cell x0, cell y0, cell_m)
     note: str = ""                        # why a picture is missing, in words
+    # The operator's placement of B (docs/console.md, "Placing B by hand"). None: none was made, which is not the same as zeros.
+    placed: Pose | None = None            # where the operator put B now
+    asked: Pose | None = None             # the placement the dry run `request_id` was sent with (None: the robot's own answer was asked for)
+    refusal_code: int = 0                 # the MapRefusal of `refusal`
+    own: tuple[pb.MapJoinReport | None, str, int] | None = None    # report, refusal, code of the dry run without a placement, once it is done
+    _last: pb.MapJoinReport | None = None      # the newest finished report, while the next is computed
+    _known: dict[str, tuple[np.ndarray, Rect]] = field(default_factory=dict)
 
-    def transform(self) -> tuple[float, float, float] | None:
-        r = self.report
-        return (r.t_x_m, r.t_y_m, r.t_heading_rad) if r is not None and not r.running and r.has_transform else None
+    def _done(self) -> pb.MapJoinReport | None:
+        """The newest finished report: this dry run's, or while it is computed the one before."""
+        if self.report is not None and not self.report.running:
+            return self.report
+        return self._last
 
-    def solved(self) -> tuple[float, float, float] | None:
-        r = self.report
-        return ((r.b_origin_x_m, r.b_origin_y_m, r.b_origin_heading_rad)
-                if r is not None and not r.running and r.has_solved_origin else None)
+    def transform(self) -> Pose | None:
+        r = self._done()
+        return join_transform(r) if r is not None else None
+
+    def solved(self) -> Pose | None:
+        r = self._done()
+        return join_transform(r, solved=True) if r is not None else None
+
+    # -- the operator's placement ---------------------------------------------------------------------------
+    def known(self, key: str) -> Rect | None:
+        """The rectangle round what is known of A or B, in its own frame (None: no picture of it yet)."""
+        pic = self.pictures.get(key)
+        if pic is None:
+            return None
+        got = self._known.get(key)
+        if got is None or got[0] is not pic[0]:
+            self._known[key] = got = (pic[0], known_rect(*pic))
+        return got[1]
+
+    def answer(self) -> Pose | None:
+        """Where the robot puts B: after the solve when it solved, else by the matches' transform."""
+        return self.solved() or self.transform()
+
+    def start(self) -> Pose | None:
+        """Where a placement starts from: the robot's answer, else B's middle on A's, not turned (None: a picture is missing)."""
+        if self.answer() is not None:
+            return self.answer()
+        a, b = self.known("a"), self.known("b")
+        return middle_on_middle(a, b) if a is not None and b is not None else None
+
+    def unchecked(self) -> bool:
+        """B was put somewhere the robot has not been asked about (the verdict shown is of something else)."""
+        return self.placed is not None and self.placed != self.asked
+
+    def outcome(self) -> tuple[str, str]:
+        """(kind, words) of the checked placement B still stands at (join_place.outcome); ("", "") with none, an unchecked one, or no verdict yet."""
+        if self.placed is None or self.unchecked() or self.computing():
+            return "", ""
+        own_words = self.own[1] if self.own is not None else ""
+        return outcome(self.report, self.refusal_code, self.refusal, own_words)
+
+    def join_problem(self) -> str:
+        """Why Join is not offered with the placement as it is, "" when it is (or there is no placement): it must have been checked, and would join."""
+        if self.placed is None:
+            return ""
+        if self.unchecked():
+            return "B was placed by hand: Check it first"
+        if self.computing():
+            return "the placement is being checked"
+        kind, words = self.outcome()
+        return "" if kind in WOULD_JOIN else words
+
+    def check_sent(self, request_id: int) -> None:
+        """A dry run with the placement went out: its verdict is waited for, the last answer stays in the picture meanwhile."""
+        self._last = self._done()
+        self.request_id, self.asked = request_id, self.placed
+        self.report, self.refusal, self.refusal_code = None, "", 0
+
+    def note_own(self) -> None:
+        """Keep the finished verdict of a dry run without a placement: what `clear_placement` goes back to."""
+        if self.asked is None and not self.computing():
+            self.own = (self.report, self.refusal, self.refusal_code)
+
+    def clear_placement(self) -> None:
+        """No placement: the robot's own verdict, the one without any, is the preview's again."""
+        self.placed = None
+        if self.asked is not None:
+            self.asked = self._last = None
+            self.request_id = 0                # (an answer to a check still out is no longer this preview's)
+            self.report, self.refusal, self.refusal_code = self.own if self.own is not None else \
+                (None, "no answer came to the dry run without a placement: press Preview again", 0)
+
+    def shown(self, placing: bool = False) -> Pose | None:
+        """Where B is drawn: where the operator put it, until a check says the maps would join with it; then where the robot puts it. While
+        `placing`, always somewhere (`start`), so that there is a B to take hold of."""
+        if self.placed is not None:
+            return (self.answer() or self.placed) if self.outcome()[0] in WOULD_JOIN else self.placed
+        return self.start() if placing else self.transform()
+
+    def other(self, placing: bool = False) -> Pose | None:
+        """The pose to outline beside B as drawn: the robot's answer while B is drawn where the operator put it, and the reverse. None with no
+        placement."""
+        if self.placed is None:
+            return None
+        return self.answer() if self.shown(placing) == self.placed else self.placed
 
     def computing(self) -> bool:
         """No verdict yet: not refused outright, and no report or a running one."""
@@ -153,6 +245,12 @@ class JoinPreview:
     def headline(self) -> str:
         """One line for the top of the picture."""
         what = f"JOIN PREVIEW  A {self.a!r} + B {self.b!r}"
+        if self.unchecked():
+            return what + ": B placed by hand, not checked (Check asks the robot, nothing is saved)"
+        if self.placed is not None:
+            what += " with your placement"
+            if self.outcome()[0] == IGNORED:
+                return what + ": the placement was IGNORED (an older mapper)"
         r = self.report
         if self.refused():
             return what + ": REFUSED" + (f": {self.refusal}" if self.refusal else "")
@@ -163,11 +261,11 @@ class JoinPreview:
                           f"{'used' if r.home_used else 'not used'}"
         return what + ": REFUSED" + (f": {self.refusal}" if self.refusal else "")
 
-    def bounds_m(self) -> tuple[float, float, float, float] | None:
-        """(x0, y0, x1, y1) in A's frame around A and B as drawn (B through the transform; B is not drawn while there is none)."""
+    def bounds_m(self, placing: bool = False) -> tuple[float, float, float, float] | None:
+        """(x0, y0, x1, y1) in A's frame around A and B as drawn (`shown`; B is not drawn while that is None)."""
         xs: list[float] = []
         ys: list[float] = []
-        t = self.transform()
+        t = self.shown(placing)
         for key in ("a", "b"):
             pic = self.pictures.get(key)
             if pic is None or (key == "b" and t is None):
