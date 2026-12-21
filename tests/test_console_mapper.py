@@ -2,6 +2,7 @@
 model (`robo.mapcontrol.MapControl`), and the fake robot's mapper (`FakeMapper`) answering them under the control rules."""
 from __future__ import annotations
 
+import math
 import threading
 import time
 
@@ -96,10 +97,11 @@ def test_nothing_that_existed_changed():
     assert kinds["MAP_COMMAND_GO_HOME"].number == 7
     assert kinds["MAP_COMMAND_CONFIRM_POSE"].number == 8
     assert kinds["MAP_COMMAND_JOIN_MAPS"].number == 9
+    assert kinds["MAP_COMMAND_JOIN_AND_CONTINUE"].number == 10              # continue a saved map from here (rover-bot#164)
     # The join preview (rover-bot#164) only added: a saved map's grid by name, and B's origin after the solve.
     assert pb.MapRequest.DESCRIPTOR.fields_by_name["saved_map"].number == 4
     assert [f.number for f in pb.MapTiles.DESCRIPTOR.fields][-1] == pb.MapTiles.DESCRIPTOR.fields_by_name["saved_map"].number == 15
-    assert [f.number for f in pb.MapJoinReport.DESCRIPTOR.fields] == list(range(1, 33))   # 21 to 24: B's solved origin; 25 to 32: the operator's alignment
+    assert [f.number for f in pb.MapJoinReport.DESCRIPTOR.fields] == list(range(1, 41))   # 21 to 24: B's solved origin; 25 to 32: the operator's alignment; 33 to 40: continuing from the join
     refusals = pb.DESCRIPTOR.enum_types_by_name["MapRefusal"].values_by_name
     assert (refusals["REFUSAL_CONTROL_NOT_GRANTED"].number, refusals["REFUSAL_BAD_OFF_LIMITS"].number,
             refusals["REFUSAL_NO_SUCH_MAP"].number, refusals["REFUSAL_JOIN_REFUSED"].number,
@@ -190,6 +192,52 @@ def test_a_join_is_still_waited_for_after_a_later_answer():
     s3 = m.save_map("z")
     m.apply_status(_status(reply_to=s3.request_id, reply_accepted=True))
     assert e.request_id not in m.sent
+
+
+def test_a_continue_from_a_join_is_waited_for_as_a_join_is():
+    # (rover-bot#164) MAP_COMMAND_JOIN_AND_CONTINUE is answered when its join is done, after a save sent meanwhile
+    m, sent, clock = _model()
+    j = m.join_and_continue("lab", "porch")
+    assert sent[-1].kind == pb.MAP_COMMAND_JOIN_AND_CONTINUE and m.joining
+    s = m.save_map("x")
+    m.apply_status(_status(reply_to=s.request_id, reply_accepted=True, reply_text="saved",
+                           join=pb.MapJoinReport(request_id=j.request_id, running=True, continue_here=True)))
+    assert m.last_reply == (True, "saved") and j.request_id in m.sent
+    clock.t += mapcontrol.ANSWER_WAIT_S + 1                         # the robot's report says it runs: still joining
+    m.apply_status(_status(join=pb.MapJoinReport(request_id=j.request_id, running=True, continue_here=True)))
+    assert m.joining and not m.join_can("lab", "porch", "", online=True)[0].ok
+    m.apply_status(_status(reply_to=j.request_id, reply_kind=pb.MAP_COMMAND_JOIN_AND_CONTINUE, reply_accepted=True,
+                           reply_text="joined", join=pb.MapJoinReport(request_id=j.request_id, joined=True, continue_here=True,
+                                                                      continued=True)))
+    assert m.last_reply == (True, "joined") and m.last_reply_kind == pb.MAP_COMMAND_JOIN_AND_CONTINUE and not m.sent
+    assert m.restarting and "restarting for the joined map" in m.status_line()
+    # one whose answer was missed is let go once its report says it is done
+    j2 = m.join_and_continue("lab")
+    s2 = m.save_map("y")
+    m.apply_status(_status(reply_to=s2.request_id, reply_accepted=True,
+                           join=pb.MapJoinReport(request_id=j2.request_id, joined=False, continue_here=True)))
+    assert not m.sent
+
+
+def test_join_lines_say_a_continue_and_where_the_robot_is_carried():
+    r = pb.MapJoinReport(request_id=7, running=True, map_a="lab", map_b="porch", result_name="join-lab-porch", continue_here=True)
+    assert mapcontrol.join_lines(r) == ["join 'lab' + 'porch' (continue 'lab' from here): computing"]
+    r.running, r.joined, r.continued, r.seconds = False, True, True, 2.5
+    r.has_carried_pose, r.carried_x_m, r.carried_y_m, r.carried_heading_rad = True, 1.25, -0.5, math.radians(90.0)
+    r.carried_sd_m, r.carried_sd_heading_rad = 0.05, math.radians(2.0)
+    lines = mapcontrol.join_lines(r)
+    assert lines[0] == "join 'lab' + 'porch' (continue 'lab' from here): joined, saved as 'join-lab-porch', 2.5 s"
+    assert lines[1] == ("the robot in the joined map: x +1.250 m, y -0.500 m, heading +90.0 deg (± 0.050 m, 2.0 deg); "
+                        "continuing: the mapper restarts on it")
+    r.dry_run, r.continued = True, False
+    lines = mapcontrol.join_lines(r)
+    assert "would join as 'join-lab-porch' (dry run: only B saved)" in lines[0] and lines[1].endswith("; not continued")
+    r.joined, r.dry_run, r.has_carried_pose = False, False, False
+    assert mapcontrol.join_lines(r)[:2] == ["join 'lab' + 'porch' (continue 'lab' from here): REFUSED, 2.5 s",
+                                            "the robot's pose was not carried into the joined map; not continued"]
+    plain = pb.MapJoinReport(request_id=8, map_a="lab", map_b="porch", joined=True, result_name="j")
+    assert mapcontrol.join_lines(plain)[0] == "join 'lab' + 'porch': joined, saved as 'j'"       # a plain join: as it was
+    assert not any("robot in the joined map" in ln for ln in mapcontrol.join_lines(plain))
 
 
 def test_a_command_nobody_answers_is_given_up_on():

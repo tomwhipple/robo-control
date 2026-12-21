@@ -431,6 +431,12 @@ class FakeMapper:
       or another join is on, for a name never saved; `MapStatus.join` says it runs for `join_s`, then carries the verdict
       of `join_plan` (B's transform into A's frame, the matches, the home), which is the reply. An operator's alignment is
       checked against that plan (`_judge_alignment`), and ignored with `knows_align` False (an older mapper). See `_join`.
+    * continue from here (rover-bot#164, MAP_COMMAND_JOIN_AND_CONTINUE): refused as a join is, and while the pose is lost or
+      unverified, for an A that is the map being built (`REFUSAL_BAD_NAME`); otherwise the map being built is saved (under
+      `join_b`, else its name, else its map id) and joined to A as above; the report carries the robot's pose through the plan's
+      transform (`continue_here`, `carried_*`), and unless a dry run the mapper restarts onto the joined map with that pose,
+      verified (`continued`). `join_moves=True`: the robot moved meanwhile, the joined map is saved and not gone on with.
+      See `_join_and_continue`.
 
     * the explore director (docs/interfaces.md section 11): a run whose limits ask for `DIRECTOR_EXTERNAL` stops before each
       leg of the route and offers an `ExploreCandidates` (one candidate for each leg of the route still to drive, the
@@ -521,6 +527,10 @@ class FakeMapper:
         self.join_plan: dict[str, Any] = {"x": 0.12, "y": -0.04, "heading": math.radians(3.0), "used": 14, "left_out": 3,
                                           "home": True, "refuse": "", "needs_align": False}
         self.knows_align = True        # False: a mapper from before an operator's alignment, which ignores one
+        # continuing from a join (MAP_COMMAND_JOIN_AND_CONTINUE): `join_moves` True is a robot that moved while the join was computed
+        # (the joined map is saved, not gone on with); the pose at B's save, in B's frame, is what the join carries
+        self.join_moves = False
+        self._carry_from = (0.0, 0.0, 0.0)
         self.join_report: pb.MapJoinReport | None = None
         self._join_pending: tuple[pb.MapCommand, float] | None = None
         self.map_name = ""
@@ -657,14 +667,7 @@ class FakeMapper:
             elif problem:
                 self._answer(cmd, False, pb.REFUSAL_BAD_NAME, problem)
             else:
-                self.map_name, self.saved_revision = cmd.name.strip(), self.saved_revision + 1
-                self.saved.pop(self.map_name, None)
-                self.saved[self.map_name] = (self.map_id, list(self.off_limits))
-                with self._mirror_lock:
-                    m = self._mirror
-                    grid = [(tx, ty, layer, cells.copy()) for (layer, tx, ty), cells in m.tiles.items()
-                            if layer == "occupancy" and m.map_id == self.map_id]
-                self.saved_grids[self.map_name] = (self.map_id, self.saved_revision, grid)
+                self._save_as(cmd.name.strip())
                 self._answer(cmd, True, text=f"saved {self.map_id} as {self.map_name!r}, revision {self.saved_revision}")
         elif cmd.kind == pb.MAP_COMMAND_SET_OFF_LIMITS:
             rects = mapcontrol.rects_of(cmd.off_limits)
@@ -704,6 +707,8 @@ class FakeMapper:
                 self._restart(begin, now)
         elif cmd.kind == pb.MAP_COMMAND_JOIN_MAPS:
             self._join(cmd, now, exploring)
+        elif cmd.kind == pb.MAP_COMMAND_JOIN_AND_CONTINUE:
+            self._join_and_continue(cmd, now, exploring)
         elif cmd.kind == pb.MAP_COMMAND_CONFIRM_POSE:
             if exploring:
                 self._answer(cmd, False, pb.REFUSAL_BUSY, "stop exploring first")
@@ -719,6 +724,18 @@ class FakeMapper:
         else:
             self._answer(cmd, False, pb.REFUSAL_NOT_SUPPORTED, "unknown command")
         self._publish_status(now, force=True)
+
+    def _save_as(self, name: str) -> None:
+        """The map being built kept under `name` (a save, and B of a continue from a join): `saved_revision` rises, the name is
+        listed in saved_maps, and its grid is kept for a query naming it."""
+        self.map_name, self.saved_revision = name, self.saved_revision + 1
+        self.saved.pop(self.map_name, None)
+        self.saved[self.map_name] = (self.map_id, list(self.off_limits))
+        with self._mirror_lock:
+            m = self._mirror
+            grid = [(tx, ty, layer, cells.copy()) for (layer, tx, ty), cells in m.tiles.items()
+                    if layer == "occupancy" and m.map_id == self.map_id]
+        self.saved_grids[self.map_name] = (self.map_id, self.saved_revision, grid)
 
     def _join(self, cmd: pb.MapCommand, now: float, exploring: bool) -> None:
         """MAP_COMMAND_JOIN_MAPS (rover-bot#164) as the rover's mapper answers it: refused at once while a run is on, while
@@ -748,14 +765,73 @@ class FakeMapper:
         if refusal is not None:
             self._answer(cmd, False, refusal[0], refusal[1])
             return
+        self._start_join(cmd, now, a, b, name)
+
+    def _start_join(self, cmd: pb.MapCommand, now: float, a: str, b: str, name: str) -> None:
+        """A join that is not refused at once: MapStatus.join says it runs (with the alignment as taken) for `join_s`."""
+        from robo import mapcontrol
         result = name or mapcontrol.join_default_name(a, b)
         self.join_report = pb.MapJoinReport(request_id=cmd.request_id, running=True, dry_run=cmd.dry_run, map_a=a,
-                                            map_b=b, result_name=result)
+                                            map_b=b, result_name=result,
+                                            continue_here=cmd.kind == pb.MAP_COMMAND_JOIN_AND_CONTINUE)
         if cmd.has_align and self.knows_align:
             r = self.join_report
             r.has_align, r.align_x_m, r.align_y_m = True, cmd.align_x_m, cmd.align_y_m
             r.align_heading_rad = math.remainder(cmd.align_heading_rad, 2 * math.pi)
         self._join_pending = (cmd, now + self.join_s)
+
+    def _join_and_continue(self, cmd: pb.MapCommand, now: float, exploring: bool) -> None:
+        """MAP_COMMAND_JOIN_AND_CONTINUE (rover-bot#164), "continue map A from here", as the rover's mapper answers it: refused at
+        once while a run is on or another join runs (BUSY), without a map store, while the pose is LOST or unverified (there is no
+        pose to carry), for a name that is not usable or an A that is the map being built (BAD_NAME), an alignment that is not
+        usable, an A never saved. Otherwise the map being built is saved under `join_b` (else the name it has, else its map id) as a
+        save does, the robot's pose at that moment is kept, and the join runs as `_join`'s does. `_join_step` carries the pose
+        through the plan's transform and, unless a dry run or `join_moves` (the robot moved while the join was computed), restarts
+        onto the joined map with the carried pose, verified."""
+        from robo import mapcontrol
+        a, here, name = cmd.join_a.strip(), cmd.join_b.strip(), cmd.name.strip()
+        b = here or self.map_name or self.map_id
+        bad = [f"{what}: {mapcontrol.name_problem(n)}" for what, n in (("A", a), ("B", here), ("the name", name))
+               if (n or what == "A") and mapcontrol.name_problem(n)]
+        align = (cmd.align_x_m, cmd.align_y_m, cmd.align_heading_rad)
+        refusal: tuple[int, str] | None = None
+        if exploring:
+            refusal = (pb.REFUSAL_BUSY, "stop exploring first: a join is refused while a run is on")
+        elif self._join_pending is not None:
+            refusal = (pb.REFUSAL_BUSY, "another join is being computed")
+        elif not self.has_map_store:
+            refusal = (pb.REFUSAL_NO_MAP_STORE, "the robot keeps no saved maps")
+        elif self.pose_lost:
+            refusal = (pb.REFUSAL_POSE_LOST, "the pose is lost: there is no pose to carry into the joined map")
+        elif self.map_unverified:
+            refusal = (pb.REFUSAL_MAP_UNVERIFIED, "the map was continued without a check of where the robot is: confirm the pose first")
+        elif bad:
+            refusal = (pb.REFUSAL_BAD_NAME, bad[0])
+        elif a == self.map_name:
+            refusal = (pb.REFUSAL_BAD_NAME, f"{a!r} is the map being built: continue another saved map")
+        elif b == a:
+            refusal = (pb.REFUSAL_BAD_NAME, f"the map being built cannot be saved under A's name {a!r}")
+        elif cmd.has_align and self.knows_align and mapcontrol.align_problem(align):
+            refusal = (pb.REFUSAL_BAD_ALIGNMENT, mapcontrol.align_problem(align))
+        elif a not in self.saved:
+            refusal = (pb.REFUSAL_NO_SUCH_MAP, f"no saved map called {a!r}")
+        if refusal is not None:
+            self._answer(cmd, False, refusal[0], refusal[1])
+            return
+        self._save_as(b)
+        p = self._last_pose.map_pose
+        self._carry_from = (p.x_m, p.y_m, p.yaw_rad)
+        self._start_join(cmd, now, a, b, name)
+
+    @staticmethod
+    def _carry(r: pb.MapJoinReport, plan: dict[str, Any], pose: tuple[float, float, float]) -> None:
+        """The robot's pose in B's frame carried into the joined map's (A's): A's pose = T o B's pose, T the plan's transform."""
+        x, y, heading = pose
+        c, s = math.cos(plan["heading"]), math.sin(plan["heading"])
+        r.has_carried_pose = True
+        r.carried_x_m, r.carried_y_m = plan["x"] + c * x - s * y, plan["y"] + s * x + c * y
+        r.carried_heading_rad = math.remainder(heading + plan["heading"], 2 * math.pi)
+        r.carried_sd_m, r.carried_sd_heading_rad = 0.05, math.radians(2.0)
 
     @staticmethod
     def _judge_alignment(r: pb.MapJoinReport, plan: dict[str, Any], solved: tuple[float, float, float]) -> None:
@@ -805,13 +881,19 @@ class FakeMapper:
         self._judge_alignment(r, plan, (sx, sy, sh))
         if not plan.get("refuse"):
             r.has_solved_origin, r.b_origin_x_m, r.b_origin_y_m, r.b_origin_heading_rad = True, sx, sy, sh
+        continuing = cmd.kind == pb.MAP_COMMAND_JOIN_AND_CONTINUE
         if plan.get("refuse"):
             r.joined = False
             r.stations_a = r.stations_b = 0
             self._answer(cmd, False, pb.REFUSAL_JOIN_REFUSED, plan["refuse"])
         elif cmd.dry_run:
             r.joined = True
-            self._answer(cmd, True, text=f"would join {r.map_a!r} and {r.map_b!r} as {r.result_name!r}: nothing saved")
+            if continuing:
+                self._carry(r, plan, self._carry_from)
+                self._answer(cmd, True, text=f"would join {r.map_a!r} and {r.map_b!r} as {r.result_name!r} with the robot at "
+                                             f"({r.carried_x_m:.2f}, {r.carried_y_m:.2f}) m: only {r.map_b!r} saved")
+            else:
+                self._answer(cmd, True, text=f"would join {r.map_a!r} and {r.map_b!r} as {r.result_name!r}: nothing saved")
         else:
             r.joined = True
             self._maps += 1
@@ -820,7 +902,24 @@ class FakeMapper:
             self.saved[r.result_name] = (map_id, [])
             a_grid = self.saved_grids.get(r.map_a)            # (a fake's join: A's grid; the rover's has both, in A's frame)
             self.saved_grids[r.result_name] = (map_id, 1, list(a_grid[2]) if a_grid else [])
-            if cmd.load_joined:
+            if continuing:
+                self._carry(r, plan, self._carry_from)
+                if self.join_moves:
+                    self._answer(cmd, False, pb.REFUSAL_NONE, f"joined as {r.result_name!r} ({map_id}); not continued: the robot "
+                                                               "moved while the join was computed")
+                else:
+                    r.continued = True
+                    name, carried = r.result_name, (r.carried_x_m, r.carried_y_m, r.carried_heading_rad)
+
+                    def begin_here(map_id=map_id, name=name, carried=carried) -> None:
+                        self._reset_world(map_id)
+                        self.map_name, self.off_limits, self.map_unverified = name, [], False   # verified by the join
+                        self._set_home_pose(carried, 0.0)
+                        self._publish_off_limits()
+
+                    self._answer(cmd, True, text=f"joined as {name!r} ({map_id}) and continuing from here: the mapper restarts")
+                    self._restart(begin_here, now)
+            elif cmd.load_joined:
                 name = r.result_name
 
                 def begin(map_id=map_id, name=name) -> None:

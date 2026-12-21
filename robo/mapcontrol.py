@@ -25,6 +25,9 @@ MIN_OFF_LIMITS_SIDE_M = 0.02   # an off-limits rectangle's shorter side is at le
 MAX_OFF_LIMITS_COORD_M = 1000.0
 MAX_SAVED_MAPS = 16            # names in MapStatus.saved_maps at most
 RESTART_KINDS = (pb.MAP_COMMAND_NEW_MAP, pb.MAP_COMMAND_LOAD_MAP)   # the commands roverslam answers by restarting
+# The joins (rover-bot#164): answered when the join is done, which may be after the answers to commands sent meanwhile. A join
+# that loads the joined map (JOIN_MAPS with load_joined) or continues it (JOIN_AND_CONTINUE, not a dry run) restarts the mapper too.
+JOIN_KINDS = (pb.MAP_COMMAND_JOIN_MAPS, pb.MAP_COMMAND_JOIN_AND_CONTINUE)
 RESTART_GAP_S = 2.5            # a status after a silence this long is the restarted mapper (it speaks every 0.5 to 2 s)
 RESTART_MAX_S = 60.0           # a restart takes some seconds; one longer than this is a mapper that did not come back
 
@@ -77,15 +80,23 @@ def join_lines(report: pb.MapJoinReport) -> list[str]:
     """What a MapJoinReport says, in lines a person reads: the verdict, the transform of B into A's frame and the evidence."""
     if not report.request_id:
         return []
-    what = f"{report.map_a!r} + {report.map_b!r}"
+    # A MAP_COMMAND_JOIN_AND_CONTINUE's report (continue_here): B is the map that was being built, saved under map_b.
+    what = f"{report.map_a!r} + {report.map_b!r}" + (f" (continue {report.map_a!r} from here)" if report.continue_here else "")
     if report.running:
         return [f"join {what}: computing{' (dry run)' if report.dry_run else ''}"]
     if report.joined:
-        head = (f"join {what}: would join as {report.result_name!r} (dry run: nothing saved)" if report.dry_run
+        nothing = "only B saved" if report.continue_here else "nothing saved"
+        head = (f"join {what}: would join as {report.result_name!r} (dry run: {nothing})" if report.dry_run
                 else f"join {what}: joined, saved as {report.result_name!r}")
     else:
         head = f"join {what}: REFUSED"
     out = [head + (f", {report.seconds:.1f} s" if report.seconds else "")]
+    if report.continue_here:
+        pose = (f"the robot in the joined map: x {report.carried_x_m:+.3f} m, y {report.carried_y_m:+.3f} m, heading "
+                f"{math.degrees(report.carried_heading_rad):+.1f} deg (± {report.carried_sd_m:.3f} m, "
+                f"{math.degrees(report.carried_sd_heading_rad):.1f} deg)" if report.has_carried_pose
+                else "the robot's pose was not carried into the joined map")
+        out.append(pose + ("; continuing: the mapper restarts on it" if report.continued else "; not continued"))
     if report.has_transform:
         out.append(f"B in A's frame: x {report.t_x_m:+.3f} m, y {report.t_y_m:+.3f} m, heading "
                    f"{math.degrees(report.t_heading_rad):+.2f} deg (sd {report.t_sd_m:.3f} m, "
@@ -314,11 +325,15 @@ class MapControl:
             # Older requests are given up on (the robot answers in order), except a join: its answer comes when it is
             # done, after the answers to what was asked meanwhile (a save); kept until answered or its report says done.
             self.sent = {k: v for k, v in self.sent.items()
-                         if k > sent.request_id or (v.kind == pb.MAP_COMMAND_JOIN_MAPS
+                         if k > sent.request_id or (v.kind in JOIN_KINDS
                                                     and not (msg.join.request_id == k and not msg.join.running))}
             self._sent_t = {k: t for k, t in self._sent_t.items() if k in self.sent}
-            restarts = sent.kind in RESTART_KINDS or (sent.kind == pb.MAP_COMMAND_JOIN_MAPS and sent.load_joined
-                                                      and not sent.dry_run)
+            # A continue from a join restarts the mapper unless its report says it was not gone on with (the robot moved while
+            # the join was computed: the joined map is saved, the mapper stays on the map it was building).
+            not_continued = msg.join.request_id == sent.request_id and msg.join.continue_here and not msg.join.continued
+            restarts = (sent.kind in RESTART_KINDS
+                        or (sent.kind == pb.MAP_COMMAND_JOIN_MAPS and sent.load_joined and not sent.dry_run)
+                        or (sent.kind == pb.MAP_COMMAND_JOIN_AND_CONTINUE and not sent.dry_run and not not_continued))
             if msg.reply_accepted and restarts:
                 self._restart = (now, msg.map_id, sent.kind)
                 answered_restart = True
@@ -333,9 +348,9 @@ class MapControl:
         return self._rx is not None and self._clock() - self._rx <= STATUS_STALE_S
 
     def restart(self) -> tuple[str, float, int]:
-        """After an accepted NEW_MAP or LOAD_MAP: ("restarting", seconds since it was accepted, which command) while
-        the mapper is expected back, ("overdue", ...) when it has been silent longer than RESTART_MAX_S, else
-        ("", 0, 0)."""
+        """After an accepted NEW_MAP, LOAD_MAP or a join that goes on with the joined map: ("restarting", seconds since it was
+        accepted, which command) while the mapper is expected back, ("overdue", ...) when it has been silent longer than
+        RESTART_MAX_S, else ("", 0, 0)."""
         if self._restart is None:
             return "", 0.0, 0
         age = self._clock() - self._restart[0]
@@ -435,6 +450,24 @@ class MapControl:
         self._publish(cmd)
         return cmd
 
+    def join_and_continue(self, a: str, here: str = "", name: str = "", dry_run: bool = False,
+                          align: tuple[float, float, float] | None = None) -> pb.MapCommand:
+        """"Continue map A from here" (MAP_COMMAND_JOIN_AND_CONTINUE): the map being built is saved as `here` (empty: the name it
+        has, or its map id when it has none), joined to the saved map `a` as join_maps joins, into a NEW saved map called `name`
+        (empty: "join-<A>-<B>"), and the mapper goes on with the joined map (it restarts) with the robot's pose carried through the
+        join and taken as verified. `dry_run`: B is saved and the join computed, nothing else is saved and the mapper does not
+        restart (MapStatus.join says where the robot would be). `align` as for join_maps. The answer comes when the join is done."""
+        cmd = self._command(pb.MAP_COMMAND_JOIN_AND_CONTINUE)
+        if align is not None:
+            cmd.has_align = True
+            cmd.align_x_m, cmd.align_y_m, cmd.align_heading_rad = align
+        cmd.join_a, cmd.join_b = a.strip(), here.strip()
+        cmd.name = name.strip()
+        if dry_run:
+            cmd.dry_run = True
+        self._publish(cmd)
+        return cmd
+
     def join_report(self, request_id: int) -> pb.MapJoinReport | None:
         """The robot's report on that join once it has one (running or done), else None."""
         s = self.status
@@ -449,7 +482,7 @@ class MapControl:
         if s is not None and self.present() and s.HasField("join") and s.join.running:
             return True
         now = self._clock()      # (sent and not yet said to run: the robot's first status after it says so, within ANSWER_WAIT_S)
-        return any(c.kind == pb.MAP_COMMAND_JOIN_MAPS and now - self._sent_t.get(i, now) < ANSWER_WAIT_S for i, c in self.sent.items())
+        return any(c.kind in JOIN_KINDS and now - self._sent_t.get(i, now) < ANSWER_WAIT_S for i, c in self.sent.items())
 
     def join_can(self, a: str, b: str, name: str, *, online: bool) -> tuple[Can, Can]:
         """Whether a join of the saved maps a and b (into `name`, empty: the default) can be asked for now: (preview, join). The preview is
@@ -630,7 +663,8 @@ class MapControl:
         s = self.status
         what, age, kind = self.restart()
         if what:
-            word = "the new map" if kind == pb.MAP_COMMAND_NEW_MAP else "the loaded map"
+            word = ("the new map" if kind == pb.MAP_COMMAND_NEW_MAP else "the joined map" if kind == pb.MAP_COMMAND_JOIN_AND_CONTINUE
+                    else "the loaded map")
             if what == "restarting":
                 return f"mapper: restarting for {word} ({age:.0f} s), back in a few seconds"
             return f"mapper: did not come back after {age:.0f} s (restart for {word})"

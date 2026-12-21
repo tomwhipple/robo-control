@@ -948,6 +948,27 @@ B. A mapper that does not know alignments joins without it, and its report has n
 sends one (degrees there, radians on the bus). The Map tab has no control for it: [2026-12-20-join-alignment-ui.md](2026-12-20-join-alignment-ui.md)
 says what one sends and gets back.
 
+**Continuing a saved map from here.** `MAP_COMMAND_JOIN_AND_CONTINUE` (10, added for rover-bot#164) is "continue map A from here": the
+map being built (B) is saved, joined to the saved map `join_a` as `JOIN_MAPS` joins, and the mapper goes on with the joined map (it
+restarts) with the robot's pose carried through the join into the joined map's frame and taken as verified by the join's evidence, so no
+`CONFIRM_POSE` is needed. `join_b` is the name B is saved under (empty: the name it has, or its map id when it has none), `name` the joined
+map's (empty: `join-<A>-<B>`), and the alignment (13 to 16) is as for `JOIN_MAPS`. With `dry_run` B is saved and the join computed, nothing
+else is saved and the mapper does not restart: the report says where the robot would be. Refused while a run is on or a join runs (`BUSY`),
+while the pose is LOST (`POSE_LOST`) or unverified (`MAP_UNVERIFIED`), when A is the map being built (`BAD_NAME`), for an A no saved map has
+(`NO_SUCH_MAP`), and on the evidence (`JOIN_REFUSED`); the answer comes when the join is done, as for `JOIN_MAPS`, and `MapStatus.join` is
+its report. The answer is accepted only when the mapper goes on with the joined map (or, with `dry_run`, would): if the robot moved or
+lost its pose while the join was computed, the joined map stays saved, is not gone on with, and the answer is refused with `reply_text`
+saying why (`POSE_LOST` for a lost pose). The
+report's own fields (33 to 40; a mapper from before them leaves them unset): `continue_here`, the report is of this kind (then `map_b` is
+the name B was saved under); `has_carried_pose` with `carried_x_m`, `carried_y_m`, `carried_heading_rad`, the robot's pose at B's save
+carried into the joined map's frame (A's pose = T o B's pose; also with `dry_run`), and `carried_sd_m`, `carried_sd_heading_rad`, its
+uncertainty as the next start takes it (the pose's own and the transform's, the larger axis); `continued`, the mapper goes on with the
+joined map (false with `dry_run`, a refusal, or a joined map not gone on with). `MapControl.join_and_continue` builds it and counts an
+accepted one that is not a dry run as a restart (unless its report says it was not continued); `python -m robo.maprun continue A
+[--here NAME] [--name N] [--dry-run] [--align X Y DEG]` sends it and prints the verdict and where the robot is in the joined map (exit 2
+when refused, also for a joined map not gone on with). The Map tab has no control for it. The design is rover-bot's
+`docs/2026-12-21-continue-from-join.md` and `docs/slam.md` ("Joining two maps").
+
 The mapper's judgment of its sensors (robo-control#205; additive): `sensors` (field 38), one `SensorStatus` per sensor the mapper judges
 (`kind` gyro, time-of-flight or camera; `state` not configured, present, absent or failed; `reason`, short words), in every status, idle
 too; and `no_gyro_run` (field 39), true while a run is on without the gyro. A mapper that sends no list reads as `SENSOR_STATE_UNKNOWN`

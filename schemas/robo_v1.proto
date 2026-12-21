@@ -742,6 +742,19 @@ enum MapCommandKind {
                                     // says what the join would do (MapStatus.join). Refused while a run is on (BUSY), for a name no saved
                                     // map has (NO_SUCH_MAP) and on weak or contradictory evidence (JOIN_REFUSED, the numbers in reply_text).
                                     // It may take seconds: the answer comes when it is done (MapStatus.join.running meanwhile).
+  // Added for continuing a map from a join (rover-bot#164); nothing above changed.
+  MAP_COMMAND_JOIN_AND_CONTINUE = 10;  // "continue map A from here": the map being built (B) is saved, joined to the saved map `join_a` as
+                                    // JOIN_MAPS joins, and the mapper goes on with the joined map (it restarts) with the robot's pose carried
+                                    // through the join into the joined map's frame, verified by the join's evidence (no CONFIRM_POSE needed).
+                                    // `join_b`: the name B is saved under (empty: the name it has, or its map id when it has none); `name`: the
+                                    // joined map's (empty: "join-<A>-<B>"); the alignment (13 to 16) as for JOIN_MAPS. With `dry_run` B is
+                                    // saved and the join computed, nothing else is saved and the mapper does not restart: MapStatus.join says
+                                    // where the robot would be. Refused while a run is on or a join runs (BUSY), while the pose is LOST
+                                    // (POSE_LOST) or unverified (MAP_UNVERIFIED), when A is the map being built (BAD_NAME), for an A no saved
+                                    // map has (NO_SUCH_MAP), and on the evidence (JOIN_REFUSED); the answer comes when the join is done. It is
+                                    // accepted only when the mapper goes on (or, with dry_run, would): if the robot moved or lost its pose while the
+                                    // join was computed, the joined map stays saved and the answer is refused, reply_text saying why (POSE_LOST for
+                                    // a lost pose).
 }
 
 // A rectangle in the map frame with its sides along the frame's axes (docs/interfaces.md section 10); min <= max.
@@ -911,6 +924,17 @@ message MapJoinReport {
   bool has_align_off = 30;
   float align_off_m = 31;
   float align_off_heading_rad = 32;  // the answer's heading less the alignment's
+  // Added for continuing a map from a join (rover-bot#164); nothing above changed. With MAP_COMMAND_JOIN_AND_CONTINUE map_b is the name the map
+  // being built was saved under. A mapper from before this leaves them unset.
+  bool continue_here = 33;        // the report is of a MAP_COMMAND_JOIN_AND_CONTINUE
+  bool has_carried_pose = 34;     // the robot's pose at B's save, carried into the joined map's frame (also with dry_run)
+  float carried_x_m = 35;
+  float carried_y_m = 36;
+  float carried_heading_rad = 37;
+  float carried_sd_m = 38;        // its uncertainty as the next start takes it: the pose's own and the join's transform's, the larger axis
+  float carried_sd_heading_rad = 39;
+  bool continued = 40;            // the mapper goes on with the joined map (it restarts). False with continue_here: dry_run, refused, or not
+                                  // gone on with (reply_text says why)
 }
 
 // The mapper's own judgment of one sensor (robo-control#205, rover-bot#240), in every MapStatus, also while idle.

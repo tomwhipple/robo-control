@@ -384,3 +384,122 @@ def test_join_command_fields_and_the_restart_it_asks_for():
     assert mc.restarting                                                  # a join that loads restarts the mapper, as a load does
     assert mc.join_report(cmd.request_id) is not None and mc.join_report(cmd.request_id + 1) is None
     assert mapcontrol.join_default_name("a" * 40, "b" * 40) == ("join-" + "a" * 40 + "-" + "b" * 40)[:64]
+
+
+# ---- continuing a saved map from here (rover-bot#164, MAP_COMMAND_JOIN_AND_CONTINUE) ----
+
+def _saved_then_new(wire, mapper) -> None:
+    """A saved map "lab", then a new map being built (unnamed, its map id), the robot standing at (1, 0.5) facing +y in it."""
+    assert Tool(wire, "save", "lab").finish()[0] == 0
+    assert Tool(wire, "new-map").finish()[0] == 0
+    wait(lambda: mapper.map_id != mapper.saved["lab"][0], what="the new map")
+    mapper._set_home_pose((1.0, 0.5, math.radians(90.0)), 0.0)
+
+
+def test_continue_saves_the_map_being_built_joins_it_and_goes_on_with_the_pose_carried(wire, mapper):
+    _saved_then_new(wire, mapper)
+    built = mapper.map_id
+    mapper.join_s = 1.0                                                    # the answer comes when the join is done
+    code, out = Tool(wire, "continue", "lab", "--here", "porch").finish(60)
+    assert code == 0, out
+    assert "join 'lab' + 'porch' (continue 'lab' from here): computing" in out, out
+    assert "joined, saved as 'join-lab-porch'" in out and "continuing from here: the mapper restarts" in out, out
+    # (1, 0.5) through B's transform into A's frame, (0.12, -0.04) turned 3 degrees
+    assert ("the robot in the joined map: x +1.092 m, y +0.512 m, heading +93.0 deg (± 0.050 m, 2.0 deg); "
+            "continuing: the mapper restarts on it") in out, out
+    assert mapper.saved["porch"][0] == built and "join-lab-porch" in mapper.saved  # B saved under its name, the join saved
+    wait(lambda: mapper.map_name == "join-lab-porch", what="the mapper goes on with the joined map")
+    assert not mapper.map_unverified, "the join's evidence verifies the carried pose"
+    p = mapper._last_pose.map_pose
+    assert (p.x_m, p.y_m, math.degrees(p.yaw_rad)) == pytest.approx((1.0925, 0.5117, 93.0), abs=1e-3)
+
+
+def test_continue_dry_run_saves_only_the_map_being_built_and_does_not_restart(wire, mapper):
+    _saved_then_new(wire, mapper)
+    built = mapper.map_id
+    code, out = Tool(wire, "continue", "lab", "--dry-run").finish(60)
+    assert code == 0, out
+    assert f"would join as 'join-lab-{built}' (dry run: only B saved)" in out, out
+    assert "heading +93.0 deg (± 0.050 m, 2.0 deg); not continued" in out, out
+    assert mapper.saved[built][0] == built                                 # B, unnamed, saved under its map id
+    assert f"join-lab-{built}" not in mapper.saved and mapper.map_id == built and mapper.map_name == built
+
+
+def test_continue_refusals(wire, mapper):
+    assert Tool(wire, "save", "lab").finish()[0] == 0
+    code, out = Tool(wire, "continue", "lab").finish()                    # "lab" is the map being built
+    assert code == 2 and "'lab' is the map being built" in out, out
+    assert Tool(wire, "new-map").finish()[0] == 0
+    code, out = Tool(wire, "continue", "attic").finish()
+    assert code == 2 and "no saved map called 'attic'" in out, out
+    mapper.join_plan["refuse"] = "too little evidence: matches: 3 matches from 1 stations of B; too thin alone"
+    built = mapper.map_id
+    code, out = Tool(wire, "continue", "lab", "--here", "porch").finish(60)
+    assert code == 2 and "refused: too little evidence" in out, out
+    assert "join 'lab' + 'porch' (continue 'lab' from here): REFUSED" in out and "not carried into the joined map; not continued" in out, out
+    assert not any(n.startswith("join-") for n in mapper.saved) and mapper.map_id == built
+    mapper.join_plan["refuse"] = ""
+    mapper.map_unverified = True
+    code, out = Tool(wire, "continue", "lab").finish()
+    assert code == 2 and "confirm the pose first" in out, out
+    mapper.map_unverified, mapper.pose_lost = False, True
+    code, out = Tool(wire, "continue", "lab").finish()
+    assert code == 2 and "the pose is lost" in out, out
+    mapper.pose_lost = False
+    mapper.speed = 1.0
+    assert Tool(wire, "explore", "--time-limit", "300").finish()[0] == 0
+    wait(lambda: mapper.state == pb.EXPLORE_EXPLORING, what="exploring")
+    code, out = Tool(wire, "continue", "lab").finish()
+    assert code == 2 and "while a run is on" in out, out
+    assert Tool(wire, "stop").finish(60)[0] == 0
+    assert mapper.map_id == built
+
+
+def test_continue_not_gone_on_with_when_the_robot_moved_is_refused(wire, mapper):
+    _saved_then_new(wire, mapper)
+    built = mapper.map_id
+    mapper.join_moves = True
+    code, out = Tool(wire, "continue", "lab", "--here", "porch", "--name", "both").finish(60)
+    assert code == 2 and "not continued: the robot moved" in out and "; not continued" in out, out
+    assert "both" in mapper.saved and mapper.map_id == built                # the joined map is saved, the mapper stays on B
+
+
+def test_continue_arguments_are_checked_before_anything_is_sent(wire, mapper):
+    assert Tool(wire, "continue", "   ").finish()[0] == 64
+    assert Tool(wire, "continue", "lab", "--here", "lab").finish()[0] == 64
+    assert Tool(wire, "continue", "lab", "--here", "  ").finish()[0] == 64
+    assert Tool(wire, "continue", "lab", "--name", "a\tb").finish()[0] == 64
+    assert Tool(wire, "continue", "lab", "--align", "101", "0", "0").finish()[0] == 64
+    assert not any(s.HasField("join") for s in mapper.status_log) and not mapper.saved
+
+
+def test_continue_command_fields_and_the_restart_it_asks_for():
+    from robo import mapcontrol
+    sent: list[pb.MapCommand] = []
+    t = [0.0]
+    mc = mapcontrol.MapControl(sent.append, clock=lambda: t[0])
+    cmd = mc.join_and_continue(" lab ", " porch ", name=" both ", dry_run=True, align=(0.1, 0.2, 0.3))
+    assert (cmd.kind, cmd.join_a, cmd.join_b, cmd.name, cmd.dry_run, cmd.load_joined, cmd.has_align) == (
+        pb.MAP_COMMAND_JOIN_AND_CONTINUE, "lab", "porch", "both", True, False, True) and sent[-1] is cmd
+    plain = mc.join_and_continue("lab")
+    assert (plain.join_b, plain.name, plain.dry_run, plain.has_align) == ("", "", False, False)   # B and the name: the robot's
+    assert mc.joining                                                     # sent and not yet answered: a join is on
+
+    def answer(c: pb.MapCommand, accepted: bool = True, **report) -> None:
+        mc.apply_status(pb.MapStatus(map_id="m1", reply_to=c.request_id, reply_kind=c.kind, reply_accepted=accepted,
+                                     join=pb.MapJoinReport(request_id=c.request_id, joined=accepted, continue_here=True, **report)))
+
+    answer(cmd)
+    assert not mc.restarting                                              # a dry run does not restart
+    answer(plain, continued=True)
+    assert mc.restarting and mc.restart()[2] == pb.MAP_COMMAND_JOIN_AND_CONTINUE
+    assert mc.status_line().startswith("mapper: restarting for the joined map")
+    t[0] += mapcontrol.RESTART_GAP_S + 1
+    mc.apply_status(pb.MapStatus(map_id="m2"))                            # the restarted mapper, on the joined map
+    assert not mc.restarting
+    moved = mc.join_and_continue("lab")
+    answer(moved, continued=False)                                        # saved but not gone on with: no restart
+    assert not mc.restarting
+    refused = mc.join_and_continue("lab")
+    answer(refused, accepted=False)
+    assert not mc.restarting and not mc.joining

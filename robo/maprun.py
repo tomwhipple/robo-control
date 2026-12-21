@@ -6,6 +6,8 @@
     python -m robo.maprun stop | new-map | save NAME | load NAME [--at-home] | confirm-pose [--at-home] | off-limits [X0 Y0 X1 Y1 ...] | status
     python -m robo.maprun join A B [--name NAME] [--dry-run | --load] [--align X Y DEG] [--wait S]
                                                                        (two saved maps into a new one; rover-bot#164)
+    python -m robo.maprun continue A [--here NAME] [--name NAME] [--dry-run] [--align X Y DEG] [--wait S]
+                                                                       (continue map A from here; rover-bot#164)
     python -m robo.maprun goal "TEXT" | hint "TEXT" | clear-goal      (to the explore director; docs/director.md)
     python -m robo.maprun explore --goal "TEXT" ...                    (the goal first, then the run, with the external director)
     python -m robo.maprun ask "TEXT" [--view rover|lab|map|keyframes|all] [--keyframes N]
@@ -21,9 +23,14 @@ join two of its saved maps into a new one and waits for the verdict (the join ru
 B's transform into A's frame, the matches used and left out, whether the home marker was used, or the refusal with its
 numbers; `--dry-run` computes it and saves nothing, which is how to look before joining. `--align X Y DEG` says about where
 B lies in A, for two maps the matches alone cannot place; the verdict says whether it decided and how far B ended from it.
+`continue A` is "continue map A from here": the robot saves the map it is building (`--here NAME`, else under the name it has or
+its map id), joins it to its saved map A, and goes on with the joined map (the mapper restarts), the robot's pose carried
+through the join and taken as verified; it prints the verdict as `join` does and where the robot is in the joined map.
+`--dry-run` saves the map being built and computes the join, nothing else.
 
 Exit status: 0 done (a run that ended by finishing, a stop, or a limit it was given; a command the robot accepted);
-1 the run ended some other way (blocked, pose lost, a person took over, ...); 2 the robot refused; 3 the mapper is
+1 the run ended some other way (blocked, pose lost, a person took over, ...); 2 the robot refused (for `continue`, also a
+join saved but not gone on with: the robot moved while it was computed); 3 the mapper is
 not heard from, or fell silent during the run (a Stop is sent anyway); 4 interrupted and the robot did not confirm the
 stop; 64 the arguments are not usable; 130 (Ctrl-C) or 143 (SIGTERM) interrupted and the robot confirmed the stop.
 """
@@ -319,15 +326,31 @@ class MapRun:
         may take a while: this waits up to `wait_s` while the mapper keeps speaking. Exit status: 0 joined (or would join); 2
         refused; 3 no answer, or the mapper fell silent."""
         cmd = self.control.join_maps(a, b, name, dry_run=dry_run, load=load, align=align)
+        return self._join_answer(cmd, wait_s, align)[0]
+
+    def continue_here(self, a: str, here: str = "", name: str = "", dry_run: bool = False,
+                      wait_s: float = JOIN_WAIT_S, align: tuple[float, float, float] | None = None) -> int:
+        """"Continue map A from here" (MAP_COMMAND_JOIN_AND_CONTINUE): the map being built is saved (as `here`, else under the name
+        it has or its map id), joined to the saved map A, and the mapper goes on with the joined map with the robot's pose carried
+        through the join. Prints the verdict as `join` does, and where the robot is in the joined map. Exit status: 0 joined and
+        continued (or with `dry_run`, would be); 2 refused, also when the join was saved but not gone on with (the robot moved while
+        it was computed: the reply says so); 3 no answer, or the mapper fell silent."""
+        cmd = self.control.join_and_continue(a, here, name, dry_run=dry_run, align=align)
+        return self._join_answer(cmd, wait_s, align)[0]
+
+    def _join_answer(self, cmd: pb.MapCommand, wait_s: float,
+                     align: tuple[float, float, float] | None) -> tuple[int, pb.MapJoinReport | None]:
+        """Waits for a join's answer, saying when the robot begins computing it, then prints the answer and the report: (the exit
+        status, 0 accepted, 2 refused, 3 no answer or the mapper fell silent; the robot's report on the join, or None)."""
         said_running = False
         end = time.monotonic() + wait_s
         while cmd.request_id in self.control.sent:
             if time.monotonic() >= end:
                 self.say(f"no answer to the join within {wait_s:g} s")
-                return LOST
+                return LOST, None
             if self.silent():
                 self.say(f"the mapper fell silent ({self.silent_s:g} s) before the join was answered")
-                return LOST
+                return LOST, None
             report = self.control.join_report(cmd.request_id)
             if report is not None and report.running and not said_running:
                 said_running = True
@@ -341,7 +364,7 @@ class MapRun:
                 self.say(text)
             if align is not None and not report.has_align:
                 self.say("the robot's mapper is from before alignments: it answered without yours (the matches alone)")
-        return OK if accepted else REFUSED
+        return (OK if accepted else REFUSED), report
 
     def stop(self) -> int:
         reply = self.ask(self.control.stop_exploring)
@@ -506,6 +529,18 @@ def _parser() -> argparse.ArgumentParser:
                          "Where it decides, a wrong placement near a wrong match can pass: look at the walls before you use the map")
     jn.add_argument("--wait", type=float, default=JOIN_WAIT_S, metavar="S",
                     help="how long to wait for the robot to finish the join (default %(default)s)")
+    co = sub.add_parser("continue", help="continue map A from here: save the map being built, join it to the saved map A and go on "
+                                         "with the joined map, the robot's pose carried through the join (no position check needed)")
+    co.add_argument("a", metavar="A", help="the saved map to continue (the joined map is in its frame)")
+    co.add_argument("--here", default="", metavar="NAME",
+                    help="the name the map being built is saved under (default: the name it has, else its map id)")
+    co.add_argument("--name", default="", help="the joined map's name (default the robot's: join-A-B)")
+    co.add_argument("--dry-run", action="store_true", help="save the map being built and compute the join, say where the robot "
+                                                          "would be in the joined map; save nothing else, do not restart")
+    co.add_argument("--align", nargs=3, type=float, metavar=("X", "Y", "DEG"),
+                    help="about where the map being built lies in A, as for join --align")
+    co.add_argument("--wait", type=float, default=JOIN_WAIT_S, metavar="S",
+                    help="how long to wait for the robot to finish the join (default %(default)s)")
     cp = sub.add_parser("confirm-pose", help="say the robot is where the map says (ends 'unverified'; a person may have driven it by hand; "
                                              "also finds a LOST pose again, with the robot standing still)")
     cp.add_argument("--at-home", action="store_true",
@@ -559,11 +594,19 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
         if args.dry_run and args.load:
             print("maprun: --load with --dry-run: a dry run saves nothing to load", file=sys.stderr)
             return USAGE
-        if args.align is not None:
-            align = (args.align[0], args.align[1], math.radians(args.align[2]))
-            if mapcontrol.align_problem(align):
-                print(f"maprun: --align: {mapcontrol.align_problem(align)}", file=sys.stderr)
+    elif args.cmd == "continue":
+        for what, name in (("A", args.a),) + tuple((w, n) for w, n in (("--here", args.here), ("--name", args.name)) if n):
+            if mapcontrol.name_problem(name):
+                print(f"maprun: {what}: {mapcontrol.name_problem(name)}", file=sys.stderr)
                 return USAGE
+        if args.here and args.here.strip() == args.a.strip():
+            print("maprun: --here: the map being built cannot be saved under A's name", file=sys.stderr)
+            return USAGE
+    if args.cmd in ("join", "continue") and args.align is not None:
+        align = (args.align[0], args.align[1], math.radians(args.align[2]))
+        if mapcontrol.align_problem(align):
+            print(f"maprun: --align: {mapcontrol.align_problem(align)}", file=sys.stderr)
+            return USAGE
     views: list[int] = []
     if args.cmd == "ask":
         try:
@@ -630,6 +673,8 @@ def main(argv: list[str] | None = None, out: TextIO | None = None) -> int:
                 return run.plain(lambda: run.control.load_map(args.name, at_home=args.at_home))
             if args.cmd == "join":
                 return run.join(args.a, args.b, args.name, args.dry_run, args.load, args.wait, align)
+            if args.cmd == "continue":
+                return run.continue_here(args.a, args.here, args.name, args.dry_run, args.wait, align)
             if args.cmd == "confirm-pose":
                 return run.plain(lambda: run.control.confirm_pose(at_home=args.at_home))
             if args.cmd == "off-limits":
