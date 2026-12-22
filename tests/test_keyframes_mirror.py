@@ -603,6 +603,132 @@ def run_workers(f):
         f._threads[-1].start()
 
 
+# -- asking the rover for the keyframes of a map nobody announced (rover-bot#164) --------------------------------------
+def told(map_id: str, n: int, base="http://rover.local:8081") -> pb.Keyframe:
+    return pb.Keyframe(map_id=map_id, id=n, station_id=n // 5, image_url=f"{base}/keyframes/{n}.jpg")
+
+
+def graph(map_id: str, ids, part=1, parts=1) -> pb.MapStations:
+    ids = sorted(ids)
+    return pb.MapStations(map_id=map_id, part=part, parts=parts,
+                          stations=[pb.Station(id=i // 5, keyframe_ids=ids[i:i + 5]) for i in range(0, len(ids), 5)])
+
+
+class Mapper:
+    """A mapper's answer to the query, and how often it was asked."""
+
+    def __init__(self, maps: dict[str, list[int]]):
+        self.maps, self.asked = maps, []
+
+    def __call__(self, rid: str, map_id: str) -> list[pb.Keyframe]:
+        self.asked.append(map_id)
+        return [told(map_id, n) for n in self.maps.get(map_id, [])]
+
+
+STATIONS_KEY = robo_bus.map_stations_key("rover")
+
+
+def test_the_pictures_of_a_joined_map_are_asked_of_the_rover_and_fetched_slowly(store, monkeypatch, capfd):
+    monkeypatch.setattr(service_mod, "ASKED_PER_PASS", 4)
+    ids = list(range(10))
+    rover = RoverMaps({"joined": {n: grey(10 * n) for n in ids}}, on="joined")
+    mapper, clock = Mapper({"joined": ids}), [1000.0]
+    f = Follower(None, store, fetch=rover, delays_s=(), clock=lambda: clock[0], ask=mapper)
+    store.put("rover", "joined", 0, grey(0))
+    f._on_stations(STATIONS_KEY, graph("joined", range(5), 1, 2))           # the graph in two parts
+    f._on_stations(STATIONS_KEY, graph("joined", range(5, 10), 2, 2))
+    f.ask_rover()
+    assert mapper.asked == []                                                # no status names the map: not asked
+    f.note_map("rover", "joined")
+    f.ask_rover()
+    assert mapper.asked == ["joined"] and [x[2] for x in f._queue] == [1, 2, 3, 4]     # 0 is held; a pass's worth
+    assert f.health()["catchup"]["asked_of_rover"]["rover/joined"] == {"named": 10, "missing": 9, "told": 9}
+    assert "names 9 keyframes not here: its mapper told of 10, 9 of them to fetch" in capfd.readouterr().err
+    for _ in range(3):
+        while f._queue:
+            assert f.try_once(f._queue.popleft())
+        f.ask_rover()
+    assert store.ids("rover", "joined") == ids and mapper.asked == ["joined"]          # asked once
+    clock[0] += 10 * service_mod.REASK_S
+    f.note_map("rover", "joined")
+    f.ask_rover()
+    assert mapper.asked == ["joined"] and not f._queue                      # nothing missing: never again
+    assert f.health()["catchup"]["asked_of_rover"]["rover/joined"]["missing"] == 0
+
+
+def test_an_ordinary_run_asks_nothing(store):
+    """Each keyframe is announced before its station joins the graph: it is held or waiting, so there is nothing to ask."""
+    mapper = Mapper({"map-1": [1, 2]})
+    f = Follower(None, store, fetch=lambda url: GOOD, delays_s=(1.0,), ask=mapper)
+    for n in (1, 2):
+        f._on_msg(robo_bus.map_keyframe_key("rover"), told("map-1", n))
+    f._on_stations(STATIONS_KEY, graph("map-1", (1, 2)))
+    f.ask_rover()
+    assert mapper.asked == [] and len(f._queue) == 2
+
+
+def test_a_mapper_that_does_not_answer_is_asked_seldom_and_a_map_left_is_not_fetched(store, capfd):
+    mapper, clock = Mapper({}), [1000.0]
+    rover = RoverMaps({"joined": {1: grey(10)}, "map-2": {1: grey(200)}}, on="map-2")
+    f = Follower(None, store, fetch=rover, delays_s=(), clock=lambda: clock[0], ask=mapper)
+    f._on_stations(STATIONS_KEY, graph("joined", (1,)))
+    f.note_map("rover", "joined")
+    for _ in range(5):
+        f.ask_rover()
+    assert mapper.asked == ["joined"] and not f._queue                      # an older mapper: as before, no picture
+    assert capfd.readouterr().err.count("did not answer the question") == 1
+    clock[0] += service_mod.REASK_S
+    f.ask_rover()
+    assert mapper.asked == ["joined"]                                       # its status is old: not known where it is
+    f.note_map("rover", "joined")
+    mapper.maps["joined"] = [1]                                              # deployed since
+    f._ask = lambda rid, m: (f.note_map("rover", "map-2"), mapper(rid, m))[1]           # it leaves the map meanwhile
+    f.ask_rover()
+    assert mapper.asked == ["joined", "joined"] and not f._queue and rover.asked == []
+    f._ask = mapper
+    f._on_stations(STATIONS_KEY, graph("map-2", ()))                        # on map-2; then back on the joined one
+    f.ask_rover()
+    f._on_stations(STATIONS_KEY, graph("joined", (1,)))
+    f.note_map("rover", "joined")
+    f.ask_rover()
+    assert mapper.asked == ["joined"] * 3 and [x[1:3] for x in f._queue] == [("joined", 1)]
+
+
+def test_an_answer_for_another_map_and_a_picture_gone_for_good_are_left(store):
+    clock = [1000.0]
+    f = Follower(None, store, fetch=RoverMaps({"joined": {}}, on="joined"), delays_s=(0.0,) * 3, clock=lambda: clock[0],
+                 ask=lambda rid, m: [told("map-1", 1), told("joined", 2)])
+    f._on_stations(STATIONS_KEY, graph("joined", (2,)))
+    f.note_map("rover", "joined")
+    f.ask_rover()
+    assert [x[1:3] for x in f._queue] == [("joined", 2)]
+    assert f.try_once(f._queue.popleft()) is None and f.try_once(f._later.pop()[2]) is False     # 404 twice: gone
+    f.ask_rover()
+    assert f.counts["gone"] == 1 and not f._queue and f.counts["rover_asked"] == 1
+
+
+def test_the_question_goes_over_the_bus(monkeypatch, rover, store):
+    wire = Wire(monkeypatch).start()
+    try:
+        mapper = wire.bus()
+        asked = []
+
+        def answer(req):
+            asked.append(req.map_id)
+            return [told("joined", n, rover.base) for n in (1, 2)]
+
+        mapper.serve(robo_bus.map_keyframe_key("rover"), answer, pb.MapRequest)
+        f = Follower(wire.bus(), store, delays_s=(0.01,), catchup_s=0.1).start()          # with no archive
+        time.sleep(0.5)
+        mapper.publish(robo_bus.map_status_key("rover"), pb.MapStatus(map_id="joined"))
+        mapper.publish(robo_bus.map_stations_key("rover"), graph("joined", (1, 2)))     # (the key in this test's namespace)
+        wait_until(lambda: store.ids("rover", "joined") == [1, 2])
+        assert asked == ["joined"]
+        f.stop()
+    finally:
+        wire.close()
+
+
 def test_the_mirror_fetches_what_the_archive_has_only_while_the_rover_is_on_that_map(store, capfd):
     rover = RoverMaps({"map-1": {n: grey(10 * n) for n in (1, 2, 3)}, "map-2": {n: grey(200 + n) for n in (1, 2, 3, 4)}},
                       on="map-2")

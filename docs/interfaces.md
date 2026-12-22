@@ -26,7 +26,7 @@ Key expressions, all under a namespace `<ns>` (default `robo`; environment `ROBO
 | `<ns>/robot/<id>/map/stations` | `MapStations` | the same | on change and every 30 s; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/trail` | `MapTrail` | the same | when the path driven changed, at most every 10 s; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/trail` | `MapRequest` → `MapTrail` | anyone (a Zenoh query) | on demand: the whole trail (§9) |
-| `<ns>/robot/<id>/map/keyframe` | `Keyframe` | the same | one per keyframe, a few a minute; reliable, dropped on congestion (§9) |
+| `<ns>/robot/<id>/map/keyframe` | `Keyframe` | the same | one per keyframe, a few a minute; reliable, dropped on congestion; a query answers with every keyframe of the map (§9) |
 | `<ns>/robot/<id>/map/objects` | `MapObjects` | the labeller (lab server) | on change and every 30 s; reliable, dropped on congestion (§9) |
 | `<ns>/robot/<id>/map/object_edit` | `ObjectEdit` | a console (an operator) | on demand, reliable, never dropped; the labeller acts on each (sender, edit_id) once (robo-control#99) |
 | `<ns>/robot/<id>/map/object_edit_ack` | `ObjectEditAck` | the labeller | one per `ObjectEdit`, also for a repeat; reliable, never dropped |
@@ -774,7 +774,15 @@ accepts, and fetches without following a redirect); the mirror keeps it and serv
 ([lab-server.md](lab-server.md#keyframe-mirror)). A consumer that wants the picture of an old keyframe takes `map_id`
 and `id` from this message and asks the rover first, the mirror second. What the labeller
 needs of each field is in [labeller.md](labeller.md#what-the-labeller-needs-from-a-keyframe-message). A keyframe lost to
-congestion is not resent; the station that took it lists its ids, so a consumer can tell.
+congestion is not resent, and those of a map the robot loaded, continued or joined are not announced again: a message on this
+key always means a keyframe was taken now. The station graph lists every station's keyframe ids, so a consumer can tell what it lacks, and
+*Query*: a Zenoh query on the same key with a `MapRequest` (`map_id` empty = the map the robot is on; any other map, or a
+`saved_map`, is not answered: the picture URLs name no map) is answered with every keyframe of the map, one `Keyframe` a
+reply (`Bus.request_all`), the ones taken in this run too. The replies reach the asker alone: no subscriber, session or ring has
+them. In a reply `pose` is the keyframe's pose **now**, after the corrections so far (a station's keyframe stands where its
+station does in the graph of `map_revision`), `camera` is the one it was taken with, left out when the robot does not know it
+(such a keyframe cannot be placed), and `header.seq` counts replies, not announcements. A map of 600 keyframes is about 150 KB of replies, so
+a consumer asks when the graph names something it lacks, not on a timer. A robot without the query answers nothing.
 
 **Delivery, sizes and rates.** Nothing here may block a robot's publisher, and the Wi-Fi to the rover is the narrowest
 link. `pose` is best effort and dropped on congestion; the four `map/` keys are reliable but also dropped, not blocked,
