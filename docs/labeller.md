@@ -395,7 +395,9 @@ history of, and carries what it has of them into the joined map's history. No ke
 station's `stamp_ns` and every keyframe's `capture_ns` to the nanosecond. A kept keyframe was taken at the station with the newest
 stamp before its capture, and the ids then differ by two offsets, the same for the whole map (`joined.match`). The offsets are
 taken only when one pair of them fits more than half of the map's station keyframes and no other pair fits as many; otherwise the
-note says that the map could not be placed. A join of a join, a map id cut to 64 characters or chosen with `slam-join --id`, and a
+note says that the map could not be placed. A map gone on with after the join holds any number of keyframes the graph does not, all
+taken later than those it does: more than half of its keyframes up to the last one that fits is then enough, at three stations or
+more. What it got later is not carried, also where its ids or its times are those of the other map's stations. A join of a join, a map id cut to 64 characters or chosen with `slam-join --id`, and a
 join loaded days later are found the same way. On the recorded maps of 2026-12-11 and 12-12 (put into a made-up join, crops left
 out) the offsets fit every one of their 293, 251 and 221 station keyframes.
 
@@ -406,10 +408,12 @@ need nothing special; A's and B's own directories are only read:
   was announced with. That takes in the join's transform, how its solve bent the map, and any correction since the keyframe
   was taken. The position, the bearings, the camera's place and the crop's bearing move; the crops and the model's replies are copied;
   the occupancy grid a keyframe was checked against stays as it was drawn, with the robot's pose in it (`occ_at`);
-- *view keyframes* (`station_id` 4294967295), which a join does not keep, move with the station keyframe nearest in id. They keep
+- *view keyframes* (`station_id` 4294967295), which a join does not keep, move with the station keyframe nearest in time. They keep
   their id plus the offset; past the source's last station that id belongs to the joined map's next new keyframe, so they get one from
   900000000 on;
-- *the driven line*, with no line drawn from the end of one map to the start of the next (`gap`);
+- *the driven line*, with no line drawn from the end of one map to the start of the next, nor past a pose that is left out (`gap`).
+  The pose of a keyframe that was never labelled has no time to check, so it is carried only up to the map's last station that has a
+  labelled or waiting keyframe: the ids after that one are the next map's;
 - *the operator's edits and the labeller's splits*, on the new sighting refs. An edit keeps its sender and id, so a console can undo
   it on the joined map; a split gets a new number. An edit undone before the join stays undone. (There is no edit that renames an object.)
 - *the object ids*: the first map's objects keep theirs, the next one's go above them, and an object that both maps saw keeps the
@@ -437,7 +441,13 @@ cannot be labelled later, because the mapper announces no keyframe of a map it l
 
 **Keyframes still waiting.** With JOIN_AND_CONTINUE the last keyframes of B are often still in the queue. The rover serves the pictures
 of the map it is on, by keyframe id, so B's id would now fetch another picture: a waiting station keyframe is asked under its new
-id, map and pose, and a waiting view keyframe, whose picture is not in the joined map, is dropped (`dropped_not_in_join`).
+id, map and pose, and a waiting view keyframe, whose picture is not in the joined map, is dropped (`dropped_not_in_join`). An operator's
+edit that waits is made before the graph is looked at, on the map it names, and is then carried with it.
+
+**When it is cut short.** Each file of the joined map is replaced whole, `poses.jsonl` last. After a crash or a full disk the next graph
+(within 30 s, or after a restart) finds stations without a pose and the carrying is done again: carried lines without a pose are made anew,
+and edits and splits already written stay. No map is removed from the state directory while a graph waits, is being looked into, or could
+not be carried; the pruning is done afterwards.
 
 **What it needs of the mapper** (rover-bot `map_join.hpp` and `main.cpp` do all of it): `Station.stamp_ns` and `Keyframe.capture_ns` kept through a save, a
 load and a join; one offset for all station ids of a map and one for all its keyframe ids; the station graph published after a load,
