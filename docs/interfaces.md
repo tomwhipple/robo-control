@@ -973,6 +973,11 @@ accepted one that is not a dry run as a restart (unless its report says it was n
 when refused, also for a joined map not gone on with, which it calls "joined, not continued", not "refused"). The Map tab has no control for it. The design is rover-bot's
 `docs/2026-12-21-continue-from-join.md` and `docs/slam.md` ("Joining two maps").
 
+*The objects of a joined map.* The mapper announces no keyframe of A or B on the joined map, only its station graph. The labeller
+finds A and B in it by the times (`Station.stamp_ns`, `Keyframe.capture_ns`, which a save and a join keep), carries its objects and
+the operator's edits of both into the joined map, publishes them under the joined map's id, and says in a `session/note` what it
+carried and which stations it knows nothing of ([labeller.md](labeller.md#joined-maps-the-objects-of-both)).
+
 The mapper's judgment of its sensors (robo-control#205; additive): `sensors` (field 38), one `SensorStatus` per sensor the mapper judges
 (`kind` gyro, time-of-flight or camera; `state` not configured, present, absent or failed; `reason`, short words), in every status, idle
 too; and `no_gyro_run` (field 39), true while a run is on without the gyro. A mapper that sends no list reads as `SENSOR_STATE_UNKNOWN`

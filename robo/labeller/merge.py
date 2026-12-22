@@ -290,6 +290,10 @@ class Store:
         self.merge_ms: list[float] = []                    # per keyframe, the last 200
         self.path: list[tuple[float, float]] = []          # the robot's poses at the keyframes, in order
         self.posed: set[int] = set()                       # the keyframes whose pose is in `path`
+        self.gaps: set[int] = set()                        # indices in `path` the robot did not drive to from the one before
+        # keyframe id -> the saved maps it came through, outermost first, for those carried into a joined map (joined.py)
+        self.blocks: dict[int, tuple[str, ...]] = {}
+        self._through: set[tuple[str, ...]] = set()        # the different ones
         self.seen_stations: set[int] = set()
         self._segs: np.ndarray | None = None               # (n, 4) the driven segments, rebuilt when the path grew
 
@@ -297,20 +301,23 @@ class Store:
         return min(GATE_MAX_M, max(GATE_MIN_M, GATE_SIGMAS * math.hypot(t.sigma_m, s.sigma_m)))
 
     # -- what the driving says ---------------------------------------------------------------------------
-    def note_pose(self, keyframe_id: int, x: float, y: float) -> None:
+    def note_pose(self, keyframe_id: int, x: float, y: float, gap: bool = False) -> None:
         """The robot was at (x, y) when keyframe `keyframe_id` was taken (keyframes come in the order they were
-        taken; one that is noted twice counts once)."""
+        taken; one that is noted twice counts once). `gap`: it did not drive there from the pose before (another map's
+        first pose, in a joined map)."""
         if keyframe_id in self.posed:
             return
         self.posed.add(keyframe_id)
+        if gap:
+            self.gaps.add(len(self.path))
         self.path.append((x, y))
         self._segs = None
 
     def _segments(self) -> np.ndarray:
         if self._segs is None:
             pts = self.path
-            segs = [(a[0], a[1], b[0], b[1]) for a, b in zip(pts, pts[1:])
-                    if math.hypot(a[0] - b[0], a[1] - b[1]) <= DRIVEN_MAX_STEP_M]
+            segs = [(a[0], a[1], b[0], b[1]) for i, (a, b) in enumerate(zip(pts, pts[1:]), 1)
+                    if i not in self.gaps and math.hypot(a[0] - b[0], a[1] - b[1]) <= DRIVEN_MAX_STEP_M]
             segs += [(p[0], p[1], p[0], p[1]) for p in pts]          # a pose alone is a place the robot stood
             self._segs = np.array(segs, dtype=float).reshape(-1, 4)
         return self._segs
@@ -371,12 +378,21 @@ class Store:
         out.sort(key=sightings.index)
         return out
 
+    def _in_block(self, t: Track, block: tuple[str, ...]) -> bool:
+        """Whether a keyframe that came through the saved maps `block` has a say about this object: only when all of the
+        object did too. So each map's objects come back as that map had them, and what is one thing in two maps is
+        decided by `consolidate`, whose rule is the stricter one. A keyframe of the map itself (no block) has a say about all."""
+        return not block or all(self.blocks.get(k, ())[:len(block)] == block for k in t.kfs)
+
     def add_keyframe(self, sightings: list[Sighting], t_ns: int, keyframe_id: int,
-                     visible=lambda track: False) -> dict[int, str]:
+                     visible=lambda track: False, block: tuple[str, ...] = ()) -> dict[int, str]:
         """Merge one keyframe's sightings; objects that `visible(track)` says the keyframe should have shown and
         that no sighting named take a miss. Returns {track id: "new" | "merged"} for the objects the sightings
-        went to."""
+        went to. `block`: for a keyframe carried into a joined map, the maps it came through (`_in_block`)."""
         t0 = time.monotonic()
+        if block:
+            self.blocks[keyframe_id] = block
+            self._through.add(block)
         taken: dict[int, str] = {}
         # A sender that does not say which station a keyframe belongs to leaves 0 in every one: then stations tell
         # nothing, and an object is established by its keyframes alone.
@@ -415,12 +431,12 @@ class Store:
                 self._merge(best, s, words)
                 taken[best.id] = "merged"
         for t in self.tracks.values():
-            if t.id not in taken and visible(t):
+            if t.id not in taken and self._in_block(t, block) and visible(t):
                 before = t.confidence
                 t.misses += 1
                 if abs(before - t.confidence) > 1e-9:
                     t.dirty = True
-        self._trim()
+        self._trim(block)
         self.merge_ms = (self.merge_ms + [(time.monotonic() - t0) * 1000.0])[-200:]
         return taken
 
@@ -588,10 +604,11 @@ class Store:
         return got
 
     def _best_track_free(self, s: Sighting, words: tuple[str, ...], taken: dict[int, str]) -> Track | None:
+        block = self.blocks.get(s.keyframe_id, ())
         if s.cam_x is None or s.cam_y is None:        # the old rule
             best, best_d = None, 0.0
             for t in self.tracks.values():
-                if t.id in taken or not compatible(words, t.name):
+                if t.id in taken or not compatible(words, t.name) or not self._in_block(t, block):
                     continue
                 d = math.hypot(t.x_m - s.x_m, t.y_m - s.y_m)
                 if d <= self._gate(t, s) and (best is None or d < best_d):
@@ -602,7 +619,7 @@ class Store:
         cs = self._sighting_cov(s)
         cands = []
         for t in self.tracks.values():
-            if t.id in taken or s.keyframe_id in t.kfs:
+            if t.id in taken or s.keyframe_id in t.kfs or not self._in_block(t, block):
                 continue
             d2, dist = self._d2(t.x_m, t.y_m, t.cov, t.width_m, s.x_m, s.y_m, cs, s.width_m)
             if d2 <= WIDE_D2 or dist <= FEATURE_REACH_M:
@@ -1078,11 +1095,13 @@ class Store:
                 "rays": sum(len(t.rays) for t in self.tracks.values()),
                 "triangulated_now": sum(1 for t in self.tracks.values() if t.triangulated)}
 
-    def _trim(self) -> None:
-        if len(self.tracks) <= MAX_OBJECTS:
+    def _trim(self, block: tuple[str, ...] = ()) -> None:
+        # A joined map has room for the objects of each of its maps, and a keyframe of one of them drops none of another's.
+        limit = MAX_OBJECTS * max(1, sum(b[:len(block)] == block for b in self._through))
+        if len(self.tracks) <= limit:
             return
-        dead = sorted(self.tracks.values(), key=lambda t: (t.confidence, t.last_seen_ns))
-        for t in dead[:len(self.tracks) - MAX_OBJECTS]:
+        dead = sorted((t for t in self.tracks.values() if self._in_block(t, block)), key=lambda t: (t.confidence, t.last_seen_ns))
+        for t in dead[:max(0, len(dead) - limit)]:
             del self.tracks[t.id]
 
     def snapshot(self) -> list[pb.MapObject]:

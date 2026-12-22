@@ -382,6 +382,67 @@ objects go on meanwhile (the worker thread still labels nothing). The crops' fea
 view, `restore()` finds the rest once and keeps it), so a rebuild no longer extracts them: 3.0 s for the same 150 keyframes.
 246 keyframes would take about 5 s by proportion (not measured).
 
+## Joined maps: the objects of both
+
+`joined.py` (rover-bot#164). A join of two saved maps ([interfaces.md §10](interfaces.md#10-driving-a-robots-mapper-explore-new-map-save))
+makes a new map with a new id: A's stations and keyframes under their own ids, B's with an offset added, every station at a
+pose solved again. The mapper announces a keyframe once, when it is taken, so on a joined map it announces none of A's or B's:
+all that comes is the station graph (`map/stations`, at the mapper's start and every 30 s). The labeller follows it, and when it
+names stations none of whose keyframes the labeller was told of on this map, it looks whether they are those of maps it has a
+history of, and carries what it has of them into the joined map's history. No keyframe is asked of the model again.
+
+**Which maps, and which ids.** Nothing on the bus says what a map was joined from, and nothing needs to: a join keeps every
+station's `stamp_ns` and every keyframe's `capture_ns` to the nanosecond. A kept keyframe was taken at the station with the newest
+stamp before its capture, and the ids then differ by two offsets, the same for the whole map (`joined.match`). The offsets are
+taken only when one pair of them fits more than half of the map's station keyframes and no other pair fits as many; otherwise the
+note says that the map could not be placed. A join of a join, a map id cut to 64 characters or chosen with `slam-join --id`, and a
+join loaded days later are found the same way. On the recorded maps of 2026-12-11 and 12-12 (put into a made-up join, crops left
+out) the offsets fit every one of their 293, 251 and 221 station keyframes.
+
+**What is carried**, into the joined map's directory and in the format of any history, so that a restart, an edit and the next join
+need nothing special; A's and B's own directories are only read:
+
+- *the sightings*, each moved with its station: the station's pose in the joined map, times the inverse of the pose the keyframe
+  was announced with. That takes in the join's transform, how its solve bent the map, and any correction since the keyframe
+  was taken. The position, the bearings, the camera's place and the crop's bearing move; the crops and the model's replies are copied;
+  the occupancy grid a keyframe was checked against stays as it was drawn, with the robot's pose in it (`occ_at`);
+- *view keyframes* (`station_id` 4294967295), which a join does not keep, move with the station keyframe nearest in id. They keep
+  their id plus the offset; past the source's last station that id belongs to the joined map's next new keyframe, so they get one from
+  900000000 on;
+- *the driven line*, with no line drawn from the end of one map to the start of the next (`gap`);
+- *the operator's edits and the labeller's splits*, on the new sighting refs. An edit keeps its sender and id, so a console can undo
+  it on the joined map; a split gets a new number. An edit undone before the join stays undone. (There is no edit that renames an object.)
+- *the object ids*: the first map's objects keep theirs, the next one's go above them, and an object that both maps saw keeps the
+  first map's (the other is in `Store.retired`).
+
+`joined.json` in the directory says what came from where, with the offsets. `verdicts.jsonl` is not carried: its lines are about A and B.
+
+**Then the consolidation.** The replay keeps the maps apart (`merge.Store.blocks`): a keyframe of A neither joins nor misses an object of
+B, so each map's objects come back as that map had them (on the recorded maps, with the poses unchanged, to within one object of
+about 250). What is one thing in both is decided by the ordinary consolidation passes over all objects, at `MERGE_P`, not by the
+looser rule for a single sighting: a wrong merge costs more than a duplicate. So two sightings of one thing with no usable crops can
+stay two objects until it is seen again or the operator combines them. Keyframes taken on the joined map afterwards have a say
+about every object. The store's bound of 300 objects is per map carried.
+
+**When A's edits and B's disagree.** They cannot contradict each other outright, because each is about its own map's sightings. If A's
+operator made one object of what B's keeps two, both hold: A's sightings stay one object, B's two parts never share one, and A's object
+can take in one of B's two but not the other. Nothing is dropped; the operator sees both edits in the list and undoes the wrong one.
+An edit loses sightings only where they were made on keyframes the joined map does not hold (map B gone on with after the join); it
+holds for the rest, and the note names it.
+
+**A side that is missing.** A map the labeller was not running for, or whose history has been removed (the 20 newest maps are kept),
+has no records. The log and a `session/note` then say which of the joined map's stations nothing is known of. The rest is carried,
+and the map is labelled like any other: what was seen only from those stations appears when it is seen again. Their pictures
+cannot be labelled later, because the mapper announces no keyframe of a map it loads.
+
+**Keyframes still waiting.** With JOIN_AND_CONTINUE the last keyframes of B are often still in the queue. The rover serves the pictures
+of the map it is on, by keyframe id, so B's id would now fetch another picture: a waiting station keyframe is asked under its new
+id, map and pose, and a waiting view keyframe, whose picture is not in the joined map, is dropped (`dropped_not_in_join`).
+
+**What it needs of the mapper** (rover-bot `map_join.hpp` and `main.cpp` do all of it): `Station.stamp_ns` and `Keyframe.capture_ns` kept through a save, a
+load and a join; one offset for all station ids of a map and one for all its keyframe ids; the station graph published after a load,
+with `keyframe_ids`. Carrying needs a history and the crops' matching: with `--no-history` or `--no-appearance` a joined map starts empty.
+
 ## Clutter, the driven line, and what the map contradicts
 
 `merge.py`, `placement.py` (robo-control#99, [the measurement](2026-12-10-labeller-placement.md)).
@@ -467,7 +528,8 @@ the schema's `Keyframe`; this is what each field must be.
 | `camera.mount_pitch_rad` | the camera's pitch below the horizontal, positive down, at pan 0 and level body (a roll or pitch of the body is not corrected). The rover: 0. |
 | `image_url` | an `http://` or `https://` URL a GET of which returns the **full-size** JPEG of that exposure (half size finds fewer objects, measured), at most 8 MiB, reachable from the lab server (a name that the lab server resolves; `rover.local` must), and kept for as long as a keyframe may wait: up to 15 minutes. Three tries about 5 s apart are made. |
 | `map_revision` | the map revision the pose was in; used as `MapObjects.revision` when the labeller holds no tiles of that map. |
-| `station_id`, `header` | not used. |
+| `station_id` | the station it was taken at (4294967295: a view keyframe, at none): what establishes an object, what is labelled first, and, with `capture_ns`, how a joined map's keyframes are recognised ("Joined maps"). |
+| `header` | not used. |
 
 Rate and quality: a few keyframes a minute (the model takes about 4 s each; more than 8 waiting and the oldest is
 dropped). A frame taken with the head still: a motion-blurred frame is named worse. A keyframe is worth sending when it
@@ -513,7 +575,8 @@ objects. Another model or endpoint: `~/.config/robo-control/labeller-robo.env` w
 
 ## Tests
 
-`tests/test_labeller_placement.py`, `_reply.py`, `_merge.py`, `_service.py` run in the gate, and `_purity.py` (the measure
+`tests/test_labeller_placement.py`, `_reply.py`, `_merge.py`, `_service.py` run in the gate, `_joined.py` (joined maps, on
+synthetic ones) and `_purity.py` (the measure
 of the objects, the split and its log on small cases; the replay floors for purity and completeness are in
 `test_consolidation_replay.py`). The service tests replay the
 benchmark's recorded replies (`~/rover-data/vision-bench/2026-12-06`, `$ROBO_LABELLER_BENCH`; skipped, saying so, where
