@@ -28,6 +28,7 @@ reason and keeps running without sending ([privacy.md](privacy.md)).*
 | `--queue` | 8 | keyframes kept waiting |
 | `--no-appearance` | appearance on | merge by position and name only, keep no crops (the rule before robo-control#99's view matching) |
 | `--pair-check-per-min` | 0 (off) | the optional yes/no question to the model about undecided pairs, at most this many a minute |
+| `--no-ask-rover`, `$ROBO_LABELLER_ASK_ROVER=0` | asking on | label only what the mapper announces; see "Keyframes nobody announced" |
 | `--robot` | every robot | |
 
 The request is the benchmark's: full-size frame, thinking off, structured output (`reply.SCHEMA`), temperature 0, seed
@@ -436,8 +437,8 @@ holds for the rest, and the note names it.
 
 **A side that is missing.** A map the labeller was not running for, or whose history has been removed (the 20 newest maps are kept),
 has no records. The log and a `session/note` then say which of the joined map's stations nothing is known of. The rest is carried,
-and the map is labelled like any other: what was seen only from those stations appears when it is seen again. Their pictures
-cannot be labelled later, because the mapper announces no keyframe of a map it loads.
+and the map is labelled like any other. The keyframes of those stations are then asked of the mapper and labelled ("Keyframes
+nobody announced", below); with a mapper that does not answer, what was seen only from there appears when it is seen again.
 
 **Keyframes still waiting.** With JOIN_AND_CONTINUE the last keyframes of B are often still in the queue. The rover serves the pictures
 of the map it is on, by keyframe id, so B's id would now fetch another picture: a waiting station keyframe is asked under its new
@@ -452,6 +453,31 @@ not be carried; the pruning is done afterwards.
 **What it needs of the mapper** (rover-bot `map_join.hpp` and `main.cpp` do all of it): `Station.stamp_ns` and `Keyframe.capture_ns` kept through a save, a
 load and a join; one offset for all station ids of a map and one for all its keyframe ids; the station graph published after a load,
 with `keyframe_ids`. Carrying needs a history and the crops' matching: with `--no-history` or `--no-appearance` a joined map starts empty.
+
+## Keyframes nobody announced
+
+`old.py` (rover-bot#164). The mapper announces a keyframe once, when it is taken. One that was announced before a restart and never
+labelled, that was dropped from a full queue, or that was taken in a map this one was joined from, is not announced again. The
+station graph names it, and the labeller asks the mapper for it (a query on `map/keyframe`, [interfaces.md](interfaces.md) §9).
+
+- **When.** For the map the rover's `map/status` names (at most 10 s old), when its graph names keyframes that are neither labelled
+  nor waiting; only after anything to carry into the map has been carried; at most every 5 minutes for a map (`reask_s`). The
+  worker thread asks when nothing else waits; a live keyframe that comes meanwhile waits for the answer, 10 s at most.
+- **Behind the live ones.** They are kept apart from the queue, so `--queue` does not bound them and they push nothing out of it. One is
+  taken only when no live keyframe, edit or graph waits: a live one waits at most for the one in hand. First a station with nothing
+  named, then by id. A map of 600 at 4 s each is 40 minutes of the GPU, so this is done between 07:00 and 21:40 only (`old_hours`): the
+  same card trains at night. Live keyframes are labelled at any hour.
+- **The right picture.** The rover serves the pictures of the map it is on, by id. When it leaves the map, those that wait are
+  dropped (`old_dropped_left_map`), and asked for again when it is back or in a map that one is joined into. A label is kept only
+  if a status that came after the picture was fetched still names the map (`old_not_sure_of_map` counts the others).
+- **Giving up.** One without a camera or a picture address, one left out of three answers, and one whose picture failed three times
+  (tried again after 1 and 2 minutes, behind the others) are given up until the labeller restarts. While the model is down
+  nothing is given up; one that keeps failing while others are answered is. While pictures may not be sent, none is tried.
+- **A mapper that does not answer** (one from before the query) is logged once and asked again every 5 minutes; all else goes on.
+
+Only station keyframes are covered: the graph does not name view keyframes. It needs the history and the crops' matching, as the
+carrying does: not with `--no-history` or `--no-appearance`. The status has `old_keyframes` (`waiting`, `given_up`) and the counts
+`rover_asked`, `old_told` and `old_labelled`; the backlog and `MapObjects.keyframes_waiting` include them.
 
 ## Clutter, the driven line, and what the map contradicts
 
@@ -481,7 +507,8 @@ the first keyframe of the newest station if no keyframe of that station is named
 named, newest station first, its first keyframe; then the rest, oldest first; keyframes of an older map come last. The
 labeller carries on after the run ends until the backlog is empty (`max_age_s` is now effectively off). The backlog is
 reported: `status()["backlog"]` (`waiting`, `named`, `seconds_per_keyframe`, `eta_s`) and, on the wire, `MapObjects.
-keyframes_waiting` and `keyframes_named`. A keyframe named before a restart (it is in the history) is not named again.
+keyframes_waiting` and `keyframes_named`. A keyframe named before a restart (it is in the history) is not named again, and one that
+waits already or is being labelled is not queued again (`already_waiting`).
 If the model or its endpoint fails (unreachable, a status other than 200, a reply
 that is not Ollama's, a timeout), the service does not crash: the status says `failing` with the error, a `session/note`
 from `labeller` says so once, the same keyframe is asked again after 2, 4, 8 ... 60 s, and a second note says when the
@@ -586,7 +613,7 @@ objects. Another model or endpoint: `~/.config/robo-control/labeller-robo.env` w
 ## Tests
 
 `tests/test_labeller_placement.py`, `_reply.py`, `_merge.py`, `_service.py` run in the gate, `_joined.py` (joined maps, on
-synthetic ones) and `_purity.py` (the measure
+synthetic ones), `_old.py` (keyframes nobody announced, with a fake bus, fetch and model) and `_purity.py` (the measure
 of the objects, the split and its log on small cases; the replay floors for purity and completeness are in
 `test_consolidation_replay.py`). The service tests replay the
 benchmark's recorded replies (`~/rover-data/vision-bench/2026-12-06`, `$ROBO_LABELLER_BENCH`; skipped, saying so, where

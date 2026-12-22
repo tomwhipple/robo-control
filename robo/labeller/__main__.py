@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import threading
@@ -33,6 +34,9 @@ def parser() -> argparse.ArgumentParser:
                     help="keep each map's sightings and the model's replies here, and restore them on a restart "
                          "(default $ROBO_LABELLER_STATE or ~/.local/state/robo-control/labeller/<namespace>)")
     ap.add_argument("--no-history", action="store_true", help="keep nothing: a restart starts every map afresh")
+    ap.add_argument("--no-ask-rover", action="store_true", default=os.environ.get("ROBO_LABELLER_ASK_ROVER", "1") == "0",
+                    help="label only the keyframes the mapper announces: do not ask it for those of its map there is no record of "
+                         "(also $ROBO_LABELLER_ASK_ROVER=0; needs the history)")
     return ap
 
 
@@ -48,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(sig, lambda *_: stop.set())
     settings = Settings(host=args.host, model=args.model, num_ctx=args.num_ctx, keep_alive=args.keep_alive,
                         queue_max=args.queue, robots=frozenset(args.robot) or None,
-                        appearance=not args.no_appearance, pair_check_per_min=args.pair_check_per_min,
+                        appearance=not args.no_appearance, pair_check_per_min=args.pair_check_per_min, ask_rover=not args.no_ask_rover,
                         state_dir=None if args.no_history else (Path(args.state_dir) if args.state_dir
                                                                 else history.default_state_dir(robo_bus.namespace())))
     bus = robo_bus.Bus()
