@@ -314,6 +314,27 @@ def test_inset_mirror_draws_the_overlay_from_its_source(qtbot):
     assert inset.grab().toImage() != plain.grab().toImage()
 
 
+def test_the_map_tabs_rovers_view_box_hides_the_overlay_on_the_inset_and_follows_the_shared_switch(qtbot):
+    from tests.test_console_map_viewpoint import camera_tab
+    t, mast = camera_tab(qtbot)
+    state = co.OverlayState(True)
+    told: list[bool] = []
+    state.on_change(told.append)
+    t.canvas.inset.age_s = mast.age_s = lambda: 0.1        # as in _view: the age tag must not change between two grabs
+    t.set_overlay_state(state)
+    mast._on_exposure(1000.0)
+    mast._on_frame(_frame_image()[0], 1000.05, 1000.05)
+    plain = t.canvas.inset.grab().toImage()
+    state.add(make_view(1000.0))
+    assert t.overlay_box.isVisible() and t.overlay_box.isChecked()
+    drawn = t.canvas.inset.grab().toImage()
+    assert drawn != plain
+    t.overlay_box.click()
+    assert told == [False] and not state.enabled and t.canvas.inset.grab().toImage() == plain
+    state.set_enabled(True)                                                # switched on in the Current state tab
+    assert t.overlay_box.isChecked() and t.canvas.inset.grab().toImage() == drawn
+
+
 def test_verdict_text_only_while_stopping(qtbot, tmp_path):
     state = co.OverlayState(True)
     state.add(make_view(stopping=True))
