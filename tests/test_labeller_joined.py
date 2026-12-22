@@ -3,6 +3,7 @@ room (generated numbers; a thing's crop is a patch of generated noise; no model)
 station at a new pose, the times kept to the nanosecond."""
 import json
 import math
+import threading
 import time
 
 import numpy as np
@@ -591,3 +592,278 @@ def test_the_logs_read_what_was_carried(tmp_path):
     rb = on(lab, join("j", (0.0, 0.0, 0.0), a, b)[1])
     assert json.loads((rb.history.dir / "edits.jsonl").read_text().splitlines()[0])["from_map"] == "map-a"
     assert [e.edit_id for e in edits_mod.EditLog(rb.history.dir).edits] == [101] and splits_mod.SplitLog(rb.history.dir).splits == []
+
+
+# --- the driven line ------------------------------------------------------------------------------------------------
+def lines(directory, name="poses.jsonl"):
+    return joined.read_rows(directory, name)
+
+
+def at_their_stations(directory, g):
+    """Every pose of a station's keyframe is where the station is; returns the poses by id."""
+    where = {k: (s.pose.x_m, s.pose.y_m) for s in g.stations for k in s.keyframe_ids}
+    poses = {p["id"]: p for p in lines(directory)}
+    for k, p in poses.items():
+        assert k not in where or (p["x"], p["y"]) == pytest.approx(where[k], abs=1e-6), f"pose {k} is another keyframe's"
+    return poses
+
+
+def test_the_line_of_one_map_does_not_run_into_the_next_ones(tmp_path):
+    """A ends with two view keyframes that were never labelled: a join keeps no views, so the ids after A's last station are B's."""
+    lab = make(tmp_path)
+    a, b = two_maps(drift=(0.0, 0.0, 0.0))
+    rb = label(lab, a, [])
+    end = a.keyframes[-1][0]
+    for i in (1, 2):
+        rb.history.pose(end.id + i, end.pose.x_m + 0.05 * i, end.pose.y_m)
+    label(lab, b, [])
+    g = join("j", (0.0, 0.0, 0.0), a, b)[1]
+    rb = on(lab, g)
+    poses = at_their_stations(tmp_path / "j", g)
+    first_of_b = end.id + 1
+    assert set(poses) == {k.id for k, _ in a.keyframes} | {k.id + first_of_b for k, _ in b.keyframes}
+    assert [i for i, p in poses.items() if p.get("gap")] == [0, first_of_b]
+    middle = [(p + q) / 2 for p, q in zip(A_PLACES[-1][:2], B_PLACES[0][:2])]
+    assert rb.store.driven_clearance(*middle) > 0.2, "no line from A's end to B's start"
+
+
+def test_a_map_gone_on_with_after_the_join_does_not_stand_in_for_the_next_one(tmp_path):
+    """What A got after the join has the ids the joined map gives to B's: B has no records here, and that is said."""
+    lab = make(tmp_path)
+    a, b = two_maps()
+    label(lab, a, [CHAIR])
+    more = Map("map-a", (0.0, 0.0, 0.0), B_PLACES, 5000 * S, kf0=1 + max(k.id for k, _ in a.keyframes), station0=4)
+    label(lab, more, [CHAIR], only=lambda kf: kf.id < 30)
+    g = join("j", (0.0, 0.0, 0.0), a, b)[1]
+    on(lab, g)
+    at_their_stations(tmp_path / "j", g)
+    assert "4 of its 8 stations (4 to 7) have no keyframe the labeller knows" in notes(lab)[-1]
+
+
+def test_a_map_gone_on_with_right_after_the_last_stop_of_the_join(tmp_path):
+    """A gone on with a minute after B's last stop, for twice its length: A's later stations fall at B's last one by their time, and
+    one of them has its ids too. A is carried, without them."""
+    lab = make(tmp_path)
+    a, b = two_maps(drift=(0.0, 0.0, 0.0))
+    label(lab, a, [CHAIR])
+    last_stop = b.stations[-1][0].stamp_ns
+    more = Map("map-a", (0.0, 0.0, 0.0), CHAIR_2_PLACES + CHAIR_2_PLACES + B_PLACES[:3], last_stop + 60 * S,
+               kf0=1 + max(k.id for k, _ in a.keyframes), station0=4)
+    label(lab, more, [CHAIR_2])
+    label(lab, b, [CHAIR])
+    j, g = join("j", (0.0, 0.0, 0.0), a, b)
+    rb = on(lab, g)
+    assert "not placed" not in notes(lab)[-1]
+    at_their_stations(tmp_path / "j", g)
+    here = {kf.id: kf.capture_ns for kf, _ in j.keyframes}
+    kept = {kf.id: kf.capture_ns for _, kf in joined.with_keyframes(lines(rb.history.dir, "keyframes.jsonl")) if kf.station_id != VIEW_STATION}
+    assert kept == here
+
+
+def test_a_view_moves_with_the_station_it_was_taken_after(tmp_path):
+    """A's last view has an id of its own (900000000) in the first join, far from A's: the second join moves it with A all the same."""
+    lab = make(tmp_path)
+    a, b = two_maps(drift=(0.0, 0.0, 0.0))
+    rb = label(lab, a, [])
+    end = a.keyframes[-1][0]
+    view = pb.Keyframe()
+    view.CopyFrom(end)
+    view.id, view.station_id, view.capture_ns = end.id + 1, VIEW_STATION, end.capture_ns + 5 * S
+    rb.history.pose(view.id, view.pose.x_m, view.pose.y_m)
+    rb.history.record(view, CAM, [], view.capture_ns, None, False, "{}", "stub")
+    label(lab, b, [])
+    c = Map("map-c", (0.0, 0.0, 0.0), A_PLACES[:2], 400_000 * S)
+    j, g = join("j", (0.0, 0.0, 0.0), a, b)
+    on(lab, g)
+    label(lab, c, [])
+    g2 = join("j2", (0.0, 0.0, 0.0), j, c)[1]
+    for s in g2.stations[4:8]:
+        s.pose.x_m += 0.3                                          # the second solve moves B's part, not A's
+    on(lab, g2)
+    kf, = (k for _, k in joined.with_keyframes(lines(tmp_path / "j2", "keyframes.jsonl")) if k.capture_ns == view.capture_ns)
+    pose, = (p for p in lines(tmp_path / "j2") if p["id"] == kf.id)
+    assert kf.id >= joined.OWN_IDS
+    for x, y in ((kf.pose.x_m, kf.pose.y_m), (pose["x"], pose["y"])):
+        assert (x, y) == pytest.approx((end.pose.x_m, end.pose.y_m), abs=1e-5)
+
+
+def test_the_poses_are_told_when_they_were(tmp_path):
+    """`n`, the keyframes labelled before a pose was told: `label` tells of each just before it labels it, so in the joined map too
+    it is the keyframe's place in the file, for the map's own keyframes as for those carried."""
+    lab = make(tmp_path)
+    a, b = two_maps()
+    label(lab, a, [])
+    label(lab, b, [])
+    j, g = join("j", (0.0, 0.0, 0.0), a, b)
+    label(lab, Map("j", (0.0, 0.0, 0.0), A_PLACES[:2], 300_000 * S, kf0=max(kf.id for kf, _ in j.keyframes) + 1, station0=8), [])
+    on(lab, g)
+    assert {p["id"]: p["n"] for p in lines(tmp_path / "j")} == {r["id"]: i for i, r in enumerate(lines(tmp_path / "j", "keyframes.jsonl"))}
+
+
+def test_a_keyframe_still_waiting_is_on_the_driven_line(tmp_path):
+    lab = make(tmp_path)
+    a, b = two_maps(drift=(0.0, 0.0, 0.0))
+    label(lab, a, [])
+    for kf, _ in b.keyframes:                                      # nothing of B is labelled yet
+        lab.submit("rover", kf)
+    g = join("j", (0.0, 0.0, 0.0), a, b)[1]
+    rb = on(lab, g)
+    poses = at_their_stations(tmp_path / "j", g)
+    assert lab._queue and {kf.id for _, kf, _ in lab._queue} <= set(poses) == rb.store.posed
+    assert "have no keyframe" not in notes(lab)[-1]
+
+
+# --- object ids -----------------------------------------------------------------------------------------------------
+def test_the_ids_of_the_second_map_go_above_the_first_ones_and_the_retired_ones_come_along(tmp_path):
+    lab = make(tmp_path)
+    a, b = two_maps(b_places=CHAIR_2_PLACES)
+    rb = label(lab, a, [CHAIR, PLANT])
+    one, two = sorted(rb.store.tracks)
+    kept, = edit(lab, K.OBJECT_EDIT_COMBINE, [one, two], id_=101)
+    gone = one + two - kept
+    assert rb.store.retired == {gone: kept}
+    up = rb.store._next - 1
+    rb = label(lab, b, [CHAIR_2])
+    in_b, = rb.store.tracks
+    rb.store.retired[in_b + 7] = in_b                              # (an id B retired at some time)
+    rb.store._next = in_b + 8
+    rb.save_ids()
+    rb = on(lab, join("j", (0.0, 0.0, 0.0), a, b)[1])
+    assert set(rb.store.tracks) == {kept, in_b + up}
+    assert [t.id for t in near(rb, *CHAIR_2[1:])] == [in_b + up]
+    assert rb.store.retired == {gone: kept, in_b + 7 + up: in_b + up} and rb.store._next == up + in_b + 8
+    assert rb.history.read_ids()[2] == rb.store.retired
+
+
+# --- which maps, when most of one is not in the graph ---------------------------------------------------------------
+def test_a_map_that_is_mostly_not_in_the_graph_is_not_taken_for_a_part_of_it():
+    a, b = two_maps()
+    g = join("j", (0.0, 0.0, 0.0), a, b)[1]
+    # another map whose last three stops, whose last one, or whose first one, is at the time of one of the graph's
+    long = Map("map-d", (0.0, 0.0, 0.0), A_PLACES + B_PLACES + A_PLACES[:1], 1000 * S - 6 * 40 * S)
+    assert joined.match([kf for kf, _ in long.keyframes], list(g.stations)) == (None, 15, "only 15 of its 45 keyframes fit")
+    ends = Map("map-e", (0.0, 0.0, 0.0), A_PLACES, 1000 * S - 3 * 40 * S)
+    assert joined.match([kf for kf, _ in ends.keyframes], list(g.stations)) == (None, 5, "only 5 of its 20 keyframes fit")
+    starts = Map("map-f", (0.0, 0.0, 0.0), A_PLACES, b.stations[-1][0].stamp_ns)
+    assert joined.match([kf for kf, _ in starts.keyframes], list(g.stations)) == (None, 5, "only 5 of its 20 keyframes fit")
+
+
+# --- a carrying that is cut short -----------------------------------------------------------------------------------
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("cut, with_edits", [
+    *((f, True) for f in ("keyframes.jsonl", "edits.jsonl", "splits.jsonl", "ids.json", "joined.json", "poses.jsonl")),
+    *((f, False) for f in ("keyframes.jsonl", "ids.json", "joined.json", "poses.jsonl"))])
+def test_a_carrying_cut_short_is_finished_with_the_next_graph(tmp_path, monkeypatch, cut, with_edits, restarted):
+    def maps(root):
+        root.mkdir()
+        lab = make(root)
+        a, b = two_maps()
+        rb = label(lab, a, [CHAIR, PLANT])
+        if with_edits:
+            edit(lab, K.OBJECT_EDIT_COMBINE, sorted(rb.store.tracks), id_=101)
+        rb = label(lab, b, [CHAIR, PLANT])
+        if with_edits:
+            t = min(rb.store.tracks.values(), key=lambda t: t.id)
+            refs = sorted(t.refs)
+            rb.splits.record({"reason": "same_keyframe", "keyframes": [refs[0][0]], "from": t.id, "ids": [t.id, 9], "groups": [refs[:2], refs[2:]]})
+        j, g = join("j", (0.0, 0.0, 0.0), a, b)
+        label(lab, Map("j", (0.0, 0.0, 0.0), A_PLACES[:1], 300_000 * S, kf0=max(kf.id for kf, _ in j.keyframes) + 1, station0=8), [CHAIR])
+        return lab, g
+
+    def result(lab):
+        d = lab._robot("rover").history.dir
+        doc, = lines(d, "joined.json")
+        return ([{k: v for k, v in r.items() if k != "time_ns"} for n in ("keyframes.jsonl", "poses.jsonl", "splits.jsonl", "edits.jsonl")
+                 for r in lines(d, n)], doc["sources"], doc["stations_without_records"],
+                {frozenset(t.refs) for t in lab._robot("rover").store.tracks.values()})
+
+    whole, g = maps(tmp_path / "whole")
+    on(whole, g)
+    lab, g = maps(tmp_path / "cut")
+    replace = joined.os.replace
+
+    def full(src, dst):
+        if str(dst).endswith(f"/cut/j/{cut}"):
+            raise OSError(28, "No space left on device")
+        replace(src, dst)
+    with monkeypatch.context() as m:
+        m.setattr(joined.os, "replace", full)
+        for _ in range(2):                                         # (a lasting error: once for each graph)
+            with pytest.raises(OSError):
+                on(lab, g)
+    if restarted:
+        lab = make(tmp_path / "cut")
+    on(lab, g)
+    assert result(lab) == result(whole)
+    assert notes(lab) == notes(whole)
+    on(lab, g)
+    assert len(notes(lab)) == 1
+
+
+def test_an_occupancy_grid_that_was_half_copied_is_copied_again(tmp_path, monkeypatch):
+    lab = make(tmp_path)
+    a, b = two_maps()
+    rb = label(lab, a, [])
+    name = rb.history._occupancy(placement.OccupancyView(np.ones((40, 40), bool), -20, -20, 0.05))
+    rows = lines(tmp_path / "map-a", "keyframes.jsonl")
+    rows[0]["occ"] = name
+    (tmp_path / "map-a" / "keyframes.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    label(lab, b, [])
+    g = join("j", (0.0, 0.0, 0.0), a, b)[1]
+
+    def half(src, dst):
+        dst.write_bytes(src.read_bytes()[:50])
+        raise OSError(28, "No space left on device")
+    with monkeypatch.context() as m:
+        m.setattr(joined.shutil, "copyfile", half)
+        with pytest.raises(OSError):
+            on(lab, g)
+    on(lab, g)
+    assert (tmp_path / "j" / name).read_bytes() == (tmp_path / "map-a" / name).read_bytes()
+
+
+# --- what comes while the graph waits -------------------------------------------------------------------------------
+def test_an_edit_that_was_queued_before_the_graph_is_made_on_its_map_and_carried(tmp_path):
+    lab = make(tmp_path)
+    a, b = two_maps()
+    label(lab, a, [])
+    rb = label(lab, b, [CHAIR, PLANT])
+    lab._on_edit_msg("robo/robot/rover/map/object_edit", pb.ObjectEdit(map_id="map-b", sender="console test", edit_id=7,
+                                                                      kind=K.OBJECT_EDIT_COMBINE, object_ids=sorted(rb.store.tracks)))
+    lab._on_stations_msg("robo/robot/rover/map/stations", join("j", (0.0, 0.0, 0.0), a, b)[1])
+    worker = threading.Thread(target=lab._work_loop, daemon=True)
+    worker.start()
+    deadline = time.monotonic() + 30
+    while not lab.idle() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    lab._stop.set()
+    worker.join(timeout=10)
+    ack, = lab.bus.of("object_edit_ack")
+    rb = lab._robot("rover")
+    assert ack.accepted and ack.map_id == "map-b", ack.detail
+    assert rb.store.map_id == "j" and [e.edit_id for e in rb.edits.edits] == [7] and len(rb.store.tracks) == 1
+
+
+@pytest.mark.parametrize("fails_first", [False, True])
+def test_a_map_is_not_pruned_before_it_is_carried(tmp_path, monkeypatch, fails_first):
+    """The joined map's first own keyframe comes while the graph waits for the worker: a new map, so the oldest would be removed."""
+    lab = make(tmp_path)
+    lab.s.history_max_maps = 3
+    a, b = two_maps()
+    c = Map("map-c", (0.0, 0.0, 0.0), A_PLACES, 50_000 * S)
+    for m in (a, c, b):
+        label(lab, m, [CHAIR])
+    j, g = join("j", (0.0, 0.0, 0.0), a, b)
+    if fails_first:
+        with monkeypatch.context() as m:
+            m.setattr(joined, "carry", lambda *a: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+            with pytest.raises(OSError):
+                on(lab, g)
+    else:
+        lab._on_stations_msg("robo/robot/rover/map/stations", g)
+    lab.submit("rover", Map("j", (0.0, 0.0, 0.0), A_PLACES[:1], 300_000 * S, kf0=60, station0=8).keyframes[0][0])
+    assert {p.name for p in tmp_path.iterdir()} == {"map-a", "map-b", "map-c", "j"}
+    on(lab, g)
+    assert "objects carried from map-a" in notes(lab)[-1] and "and map-b" in notes(lab)[-1]
+    kept = {p.name for p in tmp_path.iterdir()}
+    assert "j" in kept and len(kept) == 3, "and then it is"

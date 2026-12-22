@@ -41,6 +41,8 @@ VIEW_STATION = 0xFFFFFFFF          # Keyframe.station_id of a view keyframe: tak
 OWN_IDS = 900_000_000              # a carried view keyframe whose id a new keyframe of the joined map may get: an id from here on
 EARLY_NS = 1_100_000_000           # a station's first picture may be this much older than its stop (rover-bot station_keeper.hpp: 1 s)
 LATE_NS = 600_000_000_000          # and its last this much younger (180 s is the longest on the maps recorded so far)
+MIN_STATIONS = 3                   # a map mostly not in the graph (gone on with after the join) must fit at this many stations
+FOREVER_NS = 1 << 63
 
 Pose = tuple[float, float, float]
 
@@ -75,6 +77,7 @@ class Source:
     map_id: str
     at: Offsets
     fits: int                                       # keyframes the offsets explain
+    until_ns: int = FOREVER_NS                      # when the last of those was taken: a later one is not in the joined map
     # what `carry` did with it
     keyframes: int = 0
     views: int = 0                                  # of those, view keyframes
@@ -127,28 +130,42 @@ class Times:
         return self.stations[bisect.bisect_left(self.stamps, self.stamps[i - 1]):i]
 
 
+def at_stations(keyframes: list[pb.Keyframe], times: Times) -> list[tuple[pb.Keyframe, list[pb.Station]]]:
+    """The station keyframes of one map that the graph's times put at a station, each with it. Of several stations of the map
+    that fall at one of the graph only the first can be that one: the robot went on to the others after the graph's last stop
+    (a map gone on with after the join), and their ids can be those of the graph's last station by chance."""
+    at = [(kf, ss) for kf in keyframes if kf.station_id != VIEW_STATION and (ss := times.at(kf.capture_ns))]
+    first: dict[int, tuple[int, int]] = {}                # stop -> the first picture taken from then on: (time, the map's station)
+    for kf, ss in at:
+        stop = ss[0].stamp_ns
+        if kf.capture_ns >= stop:                         # (a picture just before a stop may be the last one of the station before)
+            first[stop] = min(first.get(stop, (FOREVER_NS, 0)), (kf.capture_ns, kf.station_id))
+    return [(kf, ss) for kf, ss in at if first.get(ss[0].stamp_ns, (0, kf.station_id))[1] == kf.station_id]
+
+
 def match(keyframes: list[pb.Keyframe], stations: list[pb.Station]) -> tuple[Offsets | None, int, str]:
     """(the offsets that put a map's keyframes into the graph `stations`, how many they explain, why not). Not found
     and no reason: none of the map's keyframes was taken at one of these stations."""
-    times = Times(stations)
-    votes: collections.Counter = collections.Counter()
-    asked = 0
-    for kf in keyframes:
-        if kf.station_id == VIEW_STATION:
-            continue
-        asked += 1
-        for s in times.at(kf.capture_ns):
+    votes: dict[Offsets, list[pb.Keyframe]] = collections.defaultdict(list)
+    for kf, at in at_stations(keyframes, Times(stations)):
+        for s in at:
             for kid in s.keyframe_ids:
-                votes[Offsets(s.id - kf.station_id, kid - kf.id)] += 1
+                votes[Offsets(s.id - kf.station_id, kid - kf.id)].append(kf)
     if not votes:
         return None, 0, ""
-    best = max(votes.values())
-    if 2 * best <= asked:
-        return None, best, f"only {best} of its {asked} keyframes fit"
-    top = sorted((o for o, n in votes.items() if n == best), key=lambda o: (o.station, o.keyframe))
+    asked = [kf for kf in keyframes if kf.station_id != VIEW_STATION]
+    best = max(map(len, votes.values()))
+    top = sorted((o for o, kfs in votes.items() if len(kfs) == best), key=lambda o: (o.station, o.keyframe))
+    if 2 * best <= len(asked):
+        # Gone on with after the join, a map has any number of keyframes the graph does not hold, all of them taken later than
+        # those it does: more than half of the map up to there must fit then, at several stations.
+        fit = [kf for o in top for kf in votes[o]]
+        until = max(kf.capture_ns for kf in fit)
+        if 2 * best <= sum(kf.capture_ns <= until for kf in asked) or len({kf.station_id for kf in fit}) < MIN_STATIONS:
+            return None, best, f"only {best} of its {len(asked)} keyframes fit"
     first = [o for o in top if o.station == top[0].station]
     if len(first) > 1:                               # too few pictures named to say which is which
-        return None, best, f"its {asked} keyframes fit in {len(first)} ways"
+        return None, best, f"its {len(asked)} keyframes fit in {len(first)} ways"
     return top[0], best, ""
 
 
@@ -164,10 +181,12 @@ def find_sources(root: Path, graph: pb.MapStations,
         rows = with_keyframes(read_rows(root / map_id, "keyframes.jsonl")) if map_id in kept else []
         if any(graph.map_id in r.get("block", ()) for r, _ in rows):
             continue                                 # a join of this map, not a part of it
-        at, n, why = match([kf for _, kf in rows] + waiting.get(map_id, []), list(graph.stations))
+        kfs = [kf for _, kf in rows] + waiting.get(map_id, [])
+        at, n, why = match(kfs, list(graph.stations))
         if at is not None:
             src = Source(map_id, at, n)
             placer = Placer(src, graph)
+            src.until_ns = max(kf.capture_ns for kf, _ in at_stations(kfs, placer.times) if placer.moved(kf) is not None)
             if all(placer.moved(kf) is not None for r, kf in rows if r.get("block") and kf.station_id != VIEW_STATION):
                 found.append(src)                    # (else: a join that shares one of its maps with this one)
         elif why:
@@ -206,6 +225,8 @@ class Placer:
         joined map does not hold it. The time must fit as well as the ids: a map gone on with after the join, and the joined map
         gone on with, both give the next ids to new keyframes."""
         new = kf.id + self.source.at.keyframe
+        if kf.capture_ns > self.source.until_ns:
+            return None
         for s in self.times.at(kf.capture_ns):
             if s.id == kf.station_id + self.source.at.station and new in s.keyframe_ids:
                 return self.renamed(kf, new, s.id, pose_of(s.pose))
@@ -248,13 +269,21 @@ def move_row(row: dict, before: pb.Keyframe, after: pb.Keyframe, block: list[str
 
 # -- carrying ------------------------------------------------------------------------------------------------------
 class _Carry:
-    """The joined map's files as they will be: what it has already, then what each source adds that is not there yet."""
+    """The joined map's files as they will be: what it has already, then what each source adds that is not there yet.
+    `waiting`: the sources' keyframes that are not labelled yet, by map; they say where the robot was, as the labelled ones do."""
 
-    def __init__(self, root: Path, graph: pb.MapStations) -> None:
-        self.root, self.graph = Path(root), graph
+    def __init__(self, root: Path, graph: pb.MapStations, sources: list[Source], waiting: dict[str, list[pb.Keyframe]]) -> None:
+        self.root, self.graph, self.waiting = Path(root), graph, waiting
         self.hist = History(self.root, graph.map_id)
         d = self.hist.dir
         self.own_rows, self.own_poses = read_rows(d, "keyframes.jsonl"), read_rows(d, "poses.jsonl")
+        self.posed = {p["id"] for p in self.own_poses}
+        # A carried line whose pose is not there is of a carrying that was cut short (`write` puts the poses last): it is left out
+        # here and carried again, so that the counts and the poses' `n` come out as if nothing had happened.
+        cut = [r for r in self.own_rows if r.get("block") and r["block"][0] in {s.map_id for s in sources} and r["id"] not in self.posed]
+        self.cut_short = {r["block"][0] for r in cut}
+        gone = {r["id"] for r in cut}
+        self.own_rows = [r for r in self.own_rows if r["id"] not in gone]
         self.rows: list[dict] = []
         self.poses: list[dict] = []
         self.edits, self.splits = read_rows(d, "edits.jsonl"), read_rows(d, "splits.jsonl")
@@ -264,7 +293,6 @@ class _Carry:
         self.labelled: set[int] = set()
         for r, kf in with_keyframes(self.own_rows):
             self._note(r["id"], kf.capture_ns)
-        self.posed = {p["id"] for p in self.own_poses}
         self.own_id = max([OWN_IDS - 1, *self.labelled, *self.posed]) + 1
 
     def _note(self, kf_id: int, capture_ns: int) -> None:
@@ -282,18 +310,22 @@ class _Carry:
         placer = Placer(src, self.graph)
         rows = with_keyframes(read_rows(d, "keyframes.jsonl"))
         poses = read_rows(d, "poses.jsonl")
-        moved = {kf.id: m for _, kf in rows if kf.station_id != VIEW_STATION and (m := placer.moved(kf)) is not None}
-        # What the join did to the map around each keyframe, by the station keyframe nearest in the order they were taken (what
-        # else is in the source, a view keyframe or a pose of one never labelled, moves with that one).
-        shifts = sorted((kf.id, compose(pose_of(moved[kf.id].pose), inverse(pose_of(kf.pose)))) for _, kf in rows if kf.id in moved)
-        at = [i for i, _ in shifts]
+        told = [kf for _, kf in rows] + self.waiting.get(src.map_id, [])
+        moved = {kf.id: m for kf in told if kf.station_id != VIEW_STATION and (m := placer.moved(kf)) is not None}
+        # What the join did to the map around each keyframe, by the station keyframe nearest to it (what else is in the source moves
+        # with that one): nearest in time for a view keyframe, whose id can be one of OWN_IDS, in id for a pose never labelled,
+        # of which no time is kept.
+        shifts = [(kf.id, kf.capture_ns, compose(pose_of(moved[kf.id].pose), inverse(pose_of(kf.pose)))) for kf in told if kf.id in moved]
+        by_id, by_time = sorted((i, t) for i, _, t in shifts), sorted((ns, t) for _, ns, t in shifts)
 
-        def shift(kf_id: int) -> Pose:
-            i = bisect.bisect_left(at, kf_id)
-            near = [k for k in (i - 1, i) if 0 <= k < len(at)]
-            return shifts[min(near, key=lambda k: abs(at[k] - kf_id))][1]
+        def shift(of: list[tuple[int, Pose]], key: int) -> Pose:
+            i = bisect.bisect_left(of, key, key=lambda s: s[0])
+            return min(of[max(0, i - 1):i + 1], key=lambda s: abs(s[0] - key))[1]
 
-        last = max((i for i in placer.station_of if i - src.at.keyframe in moved), default=-1)
+        # The source's ids end with its last station that has a keyframe we know: one past it that no keyframe vouches for can be the
+        # next map's (the source was gone on with after the join, or its last keyframes are views, which a join does not keep).
+        ours = {m.station_id for m in moved.values()}
+        last = max((i for i, s in placer.station_of.items() if s.id in ours), default=-1)
         for _, kf in rows:
             if kf.id not in moved and kf.station_id == VIEW_STATION and shifts:
                 new = self.by_capture.get(kf.capture_ns) if kf.capture_ns else None
@@ -301,7 +333,8 @@ class _Carry:
                     new = kf.id + src.at.keyframe
                     if new > last or new < 0 or kf.id >= OWN_IDS or new in self.labelled:   # past the source's last station the id is a new keyframe's
                         new, self.own_id = self.own_id, self.own_id + 1
-                moved[kf.id] = placer.renamed(kf, new, VIEW_STATION, compose(shift(kf.id), pose_of(kf.pose)))
+                by = shift(by_time, kf.capture_ns) if kf.capture_ns else shift(by_id, kf.id)
+                moved[kf.id] = placer.renamed(kf, new, VIEW_STATION, compose(by, pose_of(kf.pose)))
         ids = {i: m.id for i, m in moved.items()}
 
         counted = [0]                                          # after n lines of the source: how many of them were carried
@@ -323,15 +356,23 @@ class _Carry:
 
         fresh = True                                           # the robot was not driven from the last map's end to this one's start
         for p in poses if shifts else []:
+            m = moved.get(p["id"])
             new = ids.get(p["id"], p["id"] + src.at.keyframe)
-            station = placer.station_of.get(new)
-            if new in self.posed or (p["id"] not in ids and station is None and new > last):
+            if new in self.posed or (m is None and new > last):
+                fresh = True                                   # (nor straight past a pose that is left out)
                 continue
-            x, y, _ = pose_of(station.pose) if station is not None else compose(shift(p["id"]), (p["x"], p["y"], 0.0))
+            station = placer.station_of.get(new)
+            x, y, _ = (pose_of(m.pose) if m is not None else pose_of(station.pose) if station is not None
+                       else compose(shift(by_id, p["id"]), (p["x"], p["y"], 0.0)))
             n = base + counted[min(int(p.get("n", 0)), len(rows))]
             self.poses.append({"id": new, "x": x, "y": y, "n": n, **({"gap": True} if fresh or p.get("gap") else {})})
             self.posed.add(new)
             fresh = False
+        for i, (_, kf) in enumerate(rows):                     # every line carried gets a pose: without one it counts as cut short
+            m = moved.get(kf.id)
+            if m is not None and m.id in self.labelled and m.id not in self.posed:
+                self.poses.append({"id": m.id, "x": m.pose.x_m, "y": m.pose.y_m, "n": base + counted[i], "gap": True})
+                self.posed.add(m.id)
         return ids
 
     def _copy(self, d: Path, row: dict, new_id: int) -> None:
@@ -341,7 +382,9 @@ class _Carry:
                 shutil.copyfile(crop, self.hist.dir / "crops" / f"{new_id}-{i}.jpg")
         occ = row.get("occ")
         if occ is not None and (d / occ).exists() and not (self.hist.dir / occ).exists():     # (named by its content)
-            shutil.copyfile(d / occ, self.hist.dir / occ)
+            tmp = self.hist.dir / (occ + ".tmp")
+            shutil.copyfile(d / occ, tmp)                      # (whole or not at all: one that is there is not copied again)
+            os.replace(tmp, self.hist.dir / occ)
 
     def _records(self, src: Source, d: Path, ids: dict[int, int]) -> None:
         """The object ids, the splits and the operator's edits, on the new sighting refs."""
@@ -376,6 +419,9 @@ class _Carry:
 
         split_ids: dict[int, int] = {}
         have = {(json.dumps(s["a"]), json.dumps(s["b"])): int(s["split_id"]) for s in self.splits}
+        # What a carrying that was cut short had written already is counted as this one's.
+        before_cut = src.map_id in self.cut_short
+        src.splits += len({s["split_id"] for s in self.splits if before_cut and s.get("from_map") == src.map_id})
         for s in splits:
             a, b = refs(s["a"]), refs(s["b"])
             if s.get("op") != "split" or not a or not b:
@@ -391,27 +437,31 @@ class _Carry:
             self.splits.append(dict(s, split_id=split_ids[old], a=a, b=b, keyframes=sorted(ids[k] for k in s["keyframes"] if k in ids),
                                     **{"from": oid_of(s["from"]), "ids": [oid_of(i) for i in s["ids"]], "from_map": src.map_id}))
 
-        done = {(e.get("sender"), e.get("edit_id")) for e in self.edits}
+        done = {(e.get("sender"), e.get("edit_id")): e.get("from_map") for e in self.edits}
         undone = {e.get("undo_edit_id") for e in edits if e.get("kind") == pb.OBJECT_EDIT_UNDO}
         for e in edits:
-            if e.get("op") != "edit" or (e["sender"], e["edit_id"]) in done:
+            there = (e.get("sender"), e.get("edit_id")) in done
+            if e.get("op") != "edit" or (there and not (before_cut and done[e["sender"], e["edit_id"]] == src.map_id)):
                 continue
             must = [refs(g) for g in e.get("must", [])]
             cannot = [(refs(a), refs(b)) for a, b in e.get("cannot", [])]
             before = sum(len(g) for g in e.get("must", [])) + sum(len(a) + len(b) for a, b in e.get("cannot", []))
             if sum(map(len, must)) + sum(len(a) + len(b) for a, b in cannot) < before and e["edit_id"] not in undone:
                 src.edits_cut.append(e["edit_id"])
+            src.edits += 1
+            if there:
+                continue
             self.edits.append(dict(
                 e, object_ids=[oid_of(i) for i in e.get("object_ids", [])], result_ids=[oid_of(i) for i in e.get("result_ids", [])],
                 keyframe_ids=[ids[k] for k in e.get("keyframe_ids", []) if k in ids],
                 must=[g for g in must if g], cannot=[p for p in cannot if p[0] and p[1]],
                 parts=[[oid_of(i), refs(rs)] for i, rs in e.get("parts", [])], was=[[oid_of(i), refs(rs)] for i, rs in e.get("was", [])],
                 undo_split_id=split_ids.get(e.get("undo_split_id", 0), 0), from_map=src.map_id))
-            src.edits += 1
 
     def write(self, sources: list[Source]) -> None:
         """Each file whole, through a temporary one; the poses, by which a map's stations count as known, last: a carrying cut
-        short is done again, and adds only what is not there."""
+        short is done again (`cut_short`), and adds only what is not there. (Poses the joined map got of its own between a restart
+        and that second time have counted the lines of the first: their `n` comes out too large, so a replay notes them later.)"""
         n = len(self.rows)
         own = [dict(p, n=int(p.get("n", 0)) + n) for p in self.own_poses]
         self._replace("keyframes.jsonl", self.rows + self.own_rows)
@@ -434,15 +484,17 @@ class _Carry:
         os.replace(tmp, self.hist.dir / name)
 
 
-def carry(root: Path, graph: pb.MapStations, sources: list[Source]) -> list[int]:
+def carry(root: Path, graph: pb.MapStations, sources: list[Source],
+          waiting: dict[str, list[pb.Keyframe]] | None = None) -> list[int]:
     """Write what is kept of `sources` into the joined map's directory; returns the joined map's stations that nothing is
-    known of. Each source says what was carried of it (`Source.keyframes` ...). Raises OSError when it cannot be written."""
-    c = _Carry(root, graph)
+    known of. Each source says what was carried of it (`Source.keyframes` ...). `waiting` as in `find_sources`. Raises OSError
+    when it cannot be written."""
+    c = _Carry(root, graph, sources, waiting or {})
     chosen = []
     for s in sources:
-        had = len(c.rows)
+        had = len(c.rows) + len(c.poses)
         c.add(s)
-        if len(c.rows) > had or s.edits or s.splits:           # (a map that is all in a join carried before it adds nothing)
+        if len(c.rows) + len(c.poses) > had or s.edits or s.splits:   # (a map that is all in a join carried before it adds nothing)
             chosen.append(s)
     if chosen:
         c.write(chosen)
