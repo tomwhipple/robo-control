@@ -19,6 +19,13 @@ has heard the robot on, and fetches each keyframe the archive has and the store 
 than FRESH_S, names that map. For a map the robot has left, the missing pictures wait until it is on that map again
 (or the map is pulled with `pull-maps`), and the health and the log say so. A keyframe the rover answers 404 for twice,
 while on its map, is gone for good: logged, counted and not asked for again.
+
+**Asking the rover** (rover-bot#164). The mapper announces a keyframe once, when it is taken, so a map it loaded or joined
+has keyframes nobody announced under that map id: the archive has none of them either. The station graph
+(`<ns>/robot/*/map/stations`) names them. When it names keyframes this store has no picture of and that are not already
+waiting, the follower asks the mapper (a query on `map/keyframe` with a `MapRequest`, answered with every keyframe of the
+map it is on; docs/interfaces.md §9), at most every REASK_S for a map, and fetches what it lacks slowly, ASKED_PER_PASS
+a pass, since a map can hold 600. A mapper from before the query answers nothing, and the follower goes on as it did.
 """
 from __future__ import annotations
 
@@ -48,6 +55,8 @@ AWAY_RECHECK_S = 300.0     # a map the robot is not on is compared this often (t
 RECENT_S = 24 * 3600.0     # the maps the robot was heard on this recently are compared
 RECENT_MAX = 8             # at most this many maps per robot
 REASK_S = 300.0            # a keyframe given up after its tries is asked for again by the catch-up this much later
+ASK_TIMEOUT_S = 10.0       # the mapper's whole answer to a query on map/keyframe (600 keyframes: about 0.4 s of sending)
+ASKED_PER_PASS = 40        # pictures fetched a pass of those the mapper told of: 2 a second, about 60 KB/s of the rover's Wi-Fi
 ARCHIVE_TIMEOUT_S = 10.0
 ARCHIVE_MAX_BYTES = 64 << 20
 
@@ -130,12 +139,14 @@ class Follower:
     def __init__(self, bus, store: Store, robots: frozenset[str] | None = None,
                  fetch: Callable[[str], bytes] = fetch_jpeg, delays_s: tuple[float, ...] = RETRY_DELAYS_S,
                  clock: Callable[[], float] = time.monotonic, archive_url: str | None = None,
-                 archive: Callable[[str, str], list[dict] | None] | None = None, catchup_s: float = CATCHUP_S) -> None:
+                 archive: Callable[[str, str], list[dict] | None] | None = None, catchup_s: float = CATCHUP_S,
+                 ask: Callable[[str, str], list[pb.Keyframe]] | None = None) -> None:
         self.bus, self.store, self.robots, self._fetch, self.delays_s = bus, store, robots, fetch, delays_s
         self.clock = clock
         self.archive_url = archive_url or None
         self._archive = archive or (
             (lambda rid, map_id: archive_keyframes(self.archive_url, rid, map_id)) if self.archive_url else None)
+        self._ask = ask or (self._ask_mapper if bus is not None else None)
         self.catchup_s = catchup_s
         self._cv = threading.Condition()
         self._queue: collections.deque[tuple[str, str, int, str, int]] = collections.deque()   # ready: (..., tries made)
@@ -154,22 +165,29 @@ class Follower:
         self._away_logged: set[tuple[str, str, str]] = set()
         self._gave_up_at: dict[tuple[str, str, int], float] = {}   # given up after its tries: asked again REASK_S later
         self._archive_down = False
+        # asking the rover: robot -> (map, the keyframe ids its station graph names), and per map what the mapper told of
+        self._named: dict[str, tuple[str, set[int]]] = {}
+        self._told: dict[tuple[str, str], dict[int, pb.Keyframe]] = {}
+        self._asked_at: dict[tuple[str, str], float] = {}
+        self._asked_report: dict[tuple[str, str], dict] = {}
 
     def start(self) -> "Follower":
         self.bus.subscribe(robo_bus.robot_key("*", "map/keyframe"), self._on_msg, pb.Keyframe)
         self.bus.subscribe(robo_bus.robot_key("*", "map/status"), self._on_status, pb.MapStatus)
+        self.bus.subscribe(robo_bus.robot_key("*", "map/stations"), self._on_stations, pb.MapStations)
         for i in range(WORKERS):
             t = threading.Thread(target=self._work, name=f"keyframes-fetch-{i}", daemon=True)
             t.start()
             self._threads.append(t)
-        if self._archive is not None:
+        if self._archive is not None or self._ask is not None:
             t = threading.Thread(target=self._catch_up_loop, name="keyframes-catchup", daemon=True)
             t.start()
             self._threads.append(t)
         log(f"following {robo_bus.robot_key('*', 'map/keyframe')} and map/status; a failed fetch is tried again over "
             f"{sum(self.delays_s):.0f} s; " + (f"the pictures of keyframes the map archive ({self.archive_url}) has and "
                                                f"this store lacks are fetched every {self.catchup_s:g} s"
-                                               if self._archive else "no catch-up from the map archive"))
+                                               if self._archive else "no catch-up from the map archive")
+            + "; keyframes the station graph names and this store lacks are asked of the mapper")
         return self
 
     def stop(self) -> None:
@@ -184,8 +202,9 @@ class Follower:
             waiting, retrying = len(self._queue), len(self._later)
             where = {rid: m for rid, (m, _) in self._where.items()}
             report = {f"{rid}/{m}": dict(v) for (rid, m), v in self._report.items()}
+            asked = {f"{rid}/{m}": dict(v) for (rid, m), v in self._asked_report.items()}
         return {"waiting": waiting, "retrying": retrying, **self.counts,
-                "catchup": {"archive": self.archive_url, "on_map": where, "maps": report}}
+                "catchup": {"archive": self.archive_url, "on_map": where, "maps": report, "asked_of_rover": asked}}
 
     def _on_msg(self, key: str, kf: pb.Keyframe) -> None:
         rid = robo_bus.topic_of(key)[0]
@@ -198,6 +217,14 @@ class Follower:
         rid = robo_bus.topic_of(key)[0]
         if rid and (self.robots is None or rid in self.robots) and st.map_id and valid_names(rid, st.map_id):
             self.note_map(rid, st.map_id)
+
+    def _on_stations(self, key: str, g: pb.MapStations) -> None:
+        rid = robo_bus.topic_of(key)[0]
+        if rid and (self.robots is None or rid in self.robots) and g.map_id and valid_names(rid, g.map_id):
+            ids = {k for s in g.stations for k in s.keyframe_ids}
+            with self._cv:            # a graph over the message's limit comes in parts: the ids add up; only the newest map's are kept
+                old = self._named.get(rid)
+                self._named[rid] = (g.map_id, ids | old[1] if old is not None and old[0] == g.map_id else ids)
 
     # -- which map the robot is on -----------------------------------------------------------------------------------
     def note_map(self, rid: str, map_id: str) -> None:
@@ -233,6 +260,59 @@ class Follower:
             except Exception as e:             # the catch-up's trouble never ends the service
                 self.counts["errors"] += 1
                 log(f"catch-up: unexpected {type(e).__name__}: {e}")
+            try:
+                self.ask_rover()
+            except Exception as e:
+                self.counts["errors"] += 1
+                log(f"asking the rover: unexpected {type(e).__name__}: {e}")
+
+    # -- the keyframes of a map nobody announced (rover-bot#164) ------------------------------------------------------
+    def _ask_mapper(self, rid: str, map_id: str) -> list[pb.Keyframe]:
+        return self.bus.request_all(robo_bus.map_keyframe_key(rid), pb.MapRequest(map_id=map_id), pb.Keyframe, ASK_TIMEOUT_S)
+
+    def ask_rover(self) -> None:
+        """One pass: for each robot heard now, the keyframes its station graph names and nothing here accounts for are asked
+        of its mapper (at most every REASK_S for a map), and up to ASKED_PER_PASS of those it told of and the store lacks are
+        put in the queue."""
+        if self._ask is None:
+            return
+        with self._cv:
+            named = dict(self._named)
+        for rid, (map_id, ids) in named.items():
+            if not self.fresh_on(rid, map_id):
+                continue
+            at = (rid, map_id)
+            held = set(self.store.ids(rid, map_id) or [])
+            with self._cv:
+                for old in [k for k in self._told if k[0] == rid and k != at]:
+                    del self._told[old]                # (a map left: its pictures cannot be had, and it is asked again when back)
+                    self._asked_at.pop(old, None)
+                    self._asked_report.pop(old, None)
+                done = held | self._gone.get(at, set())
+                waiting = {k for r, m, k in self._held if (r, m) == at}
+            told = {k: v for k, v in self._told.get(at, {}).items() if k not in done}
+            now = self.clock()
+            if ids - done - waiting - told.keys() and now - self._asked_at.get(at, -1e18) >= REASK_S:
+                first = at not in self._asked_at
+                self._asked_at[at] = now
+                self.counts["rover_asked"] += 1
+                answer = [k for k in self._ask(rid, map_id) if k.map_id == map_id]
+                told = {k.id: k for k in answer if k.id not in done}
+                if answer or first:
+                    log(f"{rid}'s graph of {map_id} names {len(ids - done)} keyframes not here: " +
+                        (f"its mapper told of {len(answer)}, {len(told)} of them to fetch" if answer else
+                         "its mapper did not answer the question for them (one from before it, or keeping no keyframes)"))
+            missing = ids - done
+            with self._cv:
+                self._told[at] = told
+                self._asked_report[at] = {"named": len(ids), "missing": len(missing), "told": len(told)}
+                now = self.clock()
+                ready = [told[k] for k in sorted(told) if (rid, map_id, k) not in self._held and
+                         now - self._gave_up_at.get((rid, map_id, k), -1e18) >= REASK_S]
+            if self.fresh_on(rid, map_id):             # (the answer took time: the robot may have left the map)
+                for kf in ready[:ASKED_PER_PASS]:
+                    self.submit(rid, kf)
+                    self.counts["rover_told"] += 1
 
     def catch_up(self) -> dict:
         """One comparison of the archive with the store, for the maps the robot was heard on: the keyframes missing here
