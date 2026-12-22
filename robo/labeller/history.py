@@ -11,6 +11,9 @@ Per map, in `<state dir>/<map id>/`:
   ids.json             the numbering of the objects as last published (`write_ids`): the next id, the sightings each id
                        holds and the retired ids. Rewritten whole, through a temporary file, whenever it changes
   edits.jsonl, splits.jsonl, verdicts.jsonl   the operator's edits, the store's own splits, the ground truth (edits.py, splits.py)
+  joined.json      only for a map joined from others: what was carried from which (joined.py). The lines carried say more: `block`,
+                   the map a keyframe came from (`merge.Store.blocks`), `occ_at`, its pose in the frame of its occupancy grid, and
+                   `gap` in a pose: the robot was not driven there from the pose before
 
 A restart replays these through merge.Store (`restore`): the same sightings, in the same order, with the same
 visibility tests, so the objects come back as they were, and the next consolidation pass runs over all of them. The
@@ -27,6 +30,7 @@ import base64
 import dataclasses
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 
@@ -111,6 +115,28 @@ def default_state_dir(namespace: str) -> Path:
     return base / namespace
 
 
+def read_ids(directory: Path) -> tuple[int, dict[tuple, int], dict[int, int]] | None:
+    """The numbering `History.write_ids` kept: (the next id, sighting ref -> object id, retired id -> the id that took its
+    place); None when there is no such file or it is torn or does not hold what it should (the objects are then numbered as the
+    replay numbers them). The next id is at least one past every id the file names."""
+    try:
+        doc = json.loads((Path(directory) / "ids.json").read_text(encoding="utf-8"))
+        owner = {(int(r[0]), int(r[1])): int(oid) for oid, refs in doc["objects"].items() for r in refs}
+        retired = {int(a): int(b) for a, b in doc["retired"].items()}
+        nxt = int(doc["next"])
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+    used = [*owner.values(), *retired, *retired.values()]
+    return max([nxt, *(i + 1 for i in used)]), owner, retired
+
+
+class _Seen:
+    """An object where it is in another frame, for a keyframe's visibility test (placement.visible_fn)."""
+
+    def __init__(self, x_m: float, y_m: float, depth_m: float) -> None:
+        self.x_m, self.y_m, self.depth_m = x_m, y_m, depth_m
+
+
 class History:
     def __init__(self, root: Path, map_id: str) -> None:
         self.map_id = map_id
@@ -193,20 +219,15 @@ class History:
             raise
 
     def read_ids(self) -> tuple[int, dict[tuple, int], dict[int, int]] | None:
-        """The numbering `write_ids` kept: (the next id, sighting ref -> object id, retired id -> the id that took its place);
-        None when there is no such file or it is torn or does not hold what it should (the objects are then numbered as the
-        replay numbers them). The next id is at least one past every id the file names."""
-        try:
-            doc = json.loads((self.dir / "ids.json").read_text(encoding="utf-8"))
-            owner = {(int(r[0]), int(r[1])): int(oid) for oid, refs in doc["objects"].items() for r in refs}
-            retired = {int(a): int(b) for a, b in doc["retired"].items()}
-            nxt = int(doc["next"])
-        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
-            return None
-        used = [*owner.values(), *retired, *retired.values()]
-        return max([nxt, *(i + 1 for i in used)]), owner, retired
+        return read_ids(self.dir)
 
     # -- reading -----------------------------------------------------------------------------------------
+    def reload(self) -> None:
+        """Know the keyframes that are in the files (`restore` does too, while it replays them)."""
+        self._poses = {p["id"] for p in self._lines("poses.jsonl")}
+        self.labelled = {r["id"] for r in self._lines("keyframes.jsonl")}
+        self.records = len(self.labelled)
+
     def _lines(self, name: str):
         p = self.dir / name
         if not p.exists():
@@ -238,7 +259,7 @@ class History:
         j = 0                       # a pose is told to the store when it was: after `n` keyframes were labelled
         for r in self._lines("keyframes.jsonl"):
             while j < len(poses) and poses[j].get("n", 0) <= n:
-                store.note_pose(poses[j]["id"], poses[j]["x"], poses[j]["y"])
+                store.note_pose(poses[j]["id"], poses[j]["x"], poses[j]["y"], poses[j].get("gap", False))
                 j += 1
             kf = pb.Keyframe()
             kf.ParseFromString(base64.b64decode(r["pb"]))
@@ -254,14 +275,30 @@ class History:
                 if v is not None and crop.exists():
                     s.view = self._view(crop, r["id"], i, v)
                 sightings.append(s)
-            visible = placement.visible_fn(kf.pose, kf.pan_rad, cam, self._occ(r["occ"], occs), r["truncated"])
-            store.add_keyframe(sightings, r["t_ns"], r["id"], visible)
+            visible = self._visible(r, kf, cam, self._occ(r["occ"], occs))
+            store.add_keyframe(sightings, r["t_ns"], r["id"], visible, tuple(r.get("block", ())))
             self.labelled.add(r["id"])
             n += 1
         for p in poses[j:]:
-            store.note_pose(p["id"], p["x"], p["y"])
+            store.note_pose(p["id"], p["x"], p["y"], p.get("gap", False))
         self.records = max(self.records, n)
         return n
+
+    @staticmethod
+    def _visible(row: dict, kf: pb.Keyframe, cam: placement.Camera, occ: placement.OccupancyView | None):
+        """The keyframe's visibility test. A keyframe carried into a joined map (joined.py) keeps the occupancy grid of the map
+        it was taken in, and `occ_at`, its pose there: an object is looked for in that grid, where it is from the camera."""
+        at = row.get("occ_at")
+        if at is None:
+            return placement.visible_fn(kf.pose, kf.pan_rad, cam, occ, row["truncated"])
+        seen = placement.visible_fn(pb.Pose2D(x_m=at[0], y_m=at[1], yaw_rad=at[2]), kf.pan_rad, cam, occ, row["truncated"])
+        turn = at[2] - kf.pose.yaw_rad
+        c, s = math.cos(turn), math.sin(turn)
+
+        def visible(t) -> bool:
+            dx, dy = t.x_m - kf.pose.x_m, t.y_m - kf.pose.y_m
+            return seen(_Seen(at[0] + c * dx - s * dy, at[1] + s * dx + c * dy, t.depth_m))
+        return visible
 
     def _view(self, crop: Path, kf_id: int, i: int, v: dict) -> appearance.View | None:
         """The view of a stored crop, from the cache when the file and the numbers are as when it was made. A View is only

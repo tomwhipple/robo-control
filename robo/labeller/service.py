@@ -5,7 +5,8 @@
 Follows `<ns>/robot/<id>/map/keyframe` (and `map/tiles`, for the occupancy it checks distances against), and for
 each keyframe: fetches the JPEG at `image_url`, asks the local vision model for the objects with boxes, places
 each box on the map (placement.py), merges the sightings into objects with stable ids (merge.py) and publishes
-the whole list on `<ns>/robot/<id>/map/objects`, on change and every 30 s. It never publishes a command.
+the whole list on `<ns>/robot/<id>/map/objects`, on change and every 30 s. It never publishes a command. On a map joined
+from saved ones, which it knows by its station graph (`map/stations`), it starts from what it has of those (joined.py).
 
 One request is in flight at a time. Keyframes that arrive meanwhile wait, at most `queue_max` of them; beyond that
 the oldest unlabelled one is dropped and counted (labelling is never urgent). A failure of the model or its
@@ -16,6 +17,7 @@ JPEG cannot be fetched is dropped after three tries; one older than `max_age_s` 
 from __future__ import annotations
 
 import collections
+import functools
 import json
 import sys
 import threading
@@ -27,7 +29,7 @@ from typing import Any, Callable
 import robo_v1_pb2 as pb
 from robo import bus as robo_bus
 from robo import slam
-from robo.labeller import appearance, history, merge, ollama, placement, reply
+from robo.labeller import appearance, history, joined, merge, ollama, placement, reply
 from robo.labeller import edits as edits_mod
 from robo.labeller import splits as splits_mod
 
@@ -164,6 +166,10 @@ class Labeller:
         self._lock = threading.Condition()
         self._queue: list[tuple[str, pb.Keyframe, float]] = []     # waiting keyframes, in arrival order; _pick chooses
         self._edit_queue: collections.deque[tuple[str, pb.ObjectEdit]] = collections.deque()
+        self._graph_parts: dict[str, slam.SnapshotAssembler] = {}   # robot -> its station graph, while its parts come in
+        self._graphs: dict[str, pb.MapStations] = {}                # and the newest whole one, for the worker
+        self._graphs_tried: dict[str, tuple[str, frozenset[int]]] = {}   # (map id, unknown stations) looked into last
+        self._joins_told: set[str] = set()                          # joined maps whose carrying a note has told of
         self._stations_named: set[tuple[str, int]] = set()          # (map id, station) with a keyframe labelled
         self._newest_station: dict[str, int] = {}
         self._latest_map: dict[str, str] = {}                       # robot -> the map id of its newest keyframe
@@ -188,6 +194,7 @@ class Labeller:
     def start(self) -> "Labeller":
         self.bus.subscribe(robo_bus.robot_key("*", "map/keyframe"), self._on_keyframe_msg, pb.Keyframe)
         self.bus.subscribe(robo_bus.robot_key("*", "map/tiles"), self._on_tiles_msg, pb.MapTiles)
+        self.bus.subscribe(robo_bus.robot_key("*", "map/stations"), self._on_stations_msg, pb.MapStations)
         self.bus.subscribe(robo_bus.robot_key("*", "map/object_edit"), self._on_edit_msg, pb.ObjectEdit)
         for name, target in (("labeller-worker", self._work_loop), ("labeller-snapshots", self._snapshot_loop)):
             t = threading.Thread(target=target, name=name, daemon=True)
@@ -295,11 +302,7 @@ class Labeller:
             rb.edits = None
             rb.splits = None
             if self.s.state_dir is not None and map_id:
-                try:
-                    history.prune(self.s.state_dir, keep=map_id, max_maps=self.s.history_max_maps,
-                                  max_bytes=self.s.history_max_bytes)
-                except Exception as e:
-                    self.log(f"history not pruned: {type(e).__name__}: {e}")
+                self._prune(map_id)
                 try:
                     rb.history = history.History(self.s.state_dir, map_id)
                     rb.edits = edits_mod.EditLog(rb.history.dir)
@@ -321,6 +324,13 @@ class Labeller:
                     rb.store = merge.Store(map_id, pair_check=self._pair_check)
         return rb.store
 
+    def _prune(self, map_id: str) -> None:
+        """Bound the state directory, now that the robot is on `map_id`."""
+        try:
+            history.prune(self.s.state_dir, keep=map_id, max_maps=self.s.history_max_maps, max_bytes=self.s.history_max_bytes)
+        except Exception as e:
+            self.log(f"history not pruned: {type(e).__name__}: {e}")
+
     def _adopt_kept_ids(self, rb: _Robot) -> None:
         """After a restore: the objects take the ids they were published with (history.read_ids), which the replay does not
         know. The kept numbering is the exact state, so no hints; the retired ids it kept that the store lacks stay, and the next
@@ -334,6 +344,119 @@ class Labeller:
         for t in rb.store.tracks.values():
             t.dirty = True
         rb._ids_kept = (rb.store.map_id, nxt, dict(owner), dict(retired))
+
+    # -- a map joined from saved ones (joined.py) --------------------------------------------------------
+    def _on_stations_msg(self, key: str, msg: pb.MapStations) -> None:
+        rid = self._robot_of(key)
+        if rid and self.s.state_dir is not None and self.s.appearance:
+            with self._lock:
+                graph = self._graph_parts.setdefault(rid, slam.SnapshotAssembler("stations", "edges")).add(msg)
+                if graph is not None and graph.map_id:
+                    self._graphs[rid] = graph              # (the worker looks at the newest: the whole graph comes every time)
+                    self._lock.notify_all()
+
+    def _handle_graph(self, rid: str, graph: pb.MapStations) -> None:
+        """The station graph of the map the robot is on. When it holds stations this labeller was told no keyframe of, they may be
+        those of maps it knows: it then carries what it has of them into this map and rebuilds the objects. The worker
+        thread only. A set of unknown stations is looked into once."""
+        root = self.s.state_dir
+        known = {int(p["id"]) for p in joined.read_rows(root / graph.map_id, "poses.jsonl")}
+        unknown = joined.unknown_stations(graph, known)
+        tried = (graph.map_id, frozenset(unknown))
+        if not unknown or self._graphs_tried.get(rid) == tried:
+            return
+        self._graphs_tried[rid] = tried
+        waiting: dict[str, list[pb.Keyframe]] = {}
+        with self._lock:
+            for r, kf, _ in self._queue:
+                if r == rid:
+                    waiting.setdefault(kf.map_id, []).append(kf)
+        sources, problems = joined.find_sources(root, graph, waiting)
+        carried = list(sources)
+        left = unknown
+        if sources:
+            with self._lock:
+                left = joined.carry(root, graph, carried)
+                if carried:
+                    self._take_carried(rid, graph)
+                self._requeue(rid, graph, sources)
+            if carried:
+                self._rebuild_carried(rid, graph)
+        before = graph.map_id in self._joins_told or (not carried and (root / graph.map_id / "joined.json").exists())
+        if carried or (not before and (sources or problems or graph.map_id.startswith("join-"))):
+            self._joins_told.add(graph.map_id)
+            self._say_carried(graph, carried, problems, left)
+
+    def _take_carried(self, rid: str, graph: pb.MapStations) -> None:
+        """The robot's store is the joined map's from here on: empty, with the numbering and the keyframes that were carried, for
+        `_rebuild` to fill. Call with the lock held."""
+        rb = self._robot(rid)
+        rb.store = merge.Store(graph.map_id, pair_check=self._pair_check)
+        rb.history = history.History(self.s.state_dir, graph.map_id)
+        rb.history.reload()
+        rb.edits = edits_mod.EditLog(rb.history.dir)
+        rb.splits = splits_mod.SplitLog(rb.history.dir)
+        kept = rb.history.read_ids()
+        if kept is not None:
+            rb.store._next, rb.store._owner, rb.store.retired = kept
+        rb.revision = graph.revision
+        self._latest_map[rid] = graph.map_id
+        self._named[graph.map_id] = len(rb.history.labelled)
+        self._prune(graph.map_id)                   # (after the carrying: what it took from may be the oldest)
+
+    def _rebuild_carried(self, rid: str, graph: pb.MapStations) -> None:
+        rb = self._robot(rid)
+        try:
+            self._rebuild(rb)
+        except Exception as e:                  # (keyframes kept coming, or a damaged line: as a restart would take it)
+            self.log(f"map {graph.map_id}: rebuilt again under the lock: {type(e).__name__}: {e}")
+            with self._lock:
+                rb.store = merge.Store()
+                self._store_of(rb, graph.map_id)
+        with self._lock:
+            map_id, objects, revision = rb.store.map_id, rb.store.snapshot(), rb.revision
+            self._stations_named |= {(map_id, st) for st in rb.store.seen_stations}
+            rb.store.take_dirty()
+        self._publish(rid, map_id, revision, objects)
+        self._publish_edits(rid)
+
+    def _requeue(self, rid: str, graph: pb.MapStations, sources: list[joined.Source]) -> None:
+        """The keyframes of the joined maps that still wait are the joined map's now, under their ids there: the robot serves the
+        pictures of the map it is on, by keyframe id, so the old id would fetch another picture. One the joined map does not hold
+        has no picture any more and is dropped (`dropped_not_in_join`). Call with the lock held."""
+        placers = {s.map_id: joined.Placer(s, graph) for s in sources}
+        rb = self._robot(rid)
+        on_it = rb.history is not None and rb.history.map_id == graph.map_id
+        done = set(rb.history.labelled) if on_it else set()
+        done |= {kf.id for r, kf, _ in self._queue if r == rid and kf.map_id == graph.map_id}
+        queue = []
+        for r, kf, arrived in self._queue:
+            if r == rid and kf.map_id in placers:
+                moved = placers[kf.map_id].moved(kf)
+                if moved is None or moved.id in done:
+                    self._counts["dropped_not_in_join" if moved is None else "already_named"] += 1
+                    continue
+                done.add(moved.id)
+                kf = moved
+            queue.append((r, kf, arrived))
+        self._queue[:] = queue
+
+    def _say_carried(self, graph: pb.MapStations, carried: list[joined.Source], problems: list[str], left: list[int]) -> None:
+        """What became of the objects on a joined map, in the log and as a note on the bus."""
+        def of(s: joined.Source) -> str:
+            text = f"{s.map_id} ({s.keyframes} labelled keyframes, {s.edits} edits"
+            text += f", {s.left_out} keyframes not in the joined map" if s.left_out else ""
+            text += f", edits that lost some of their sightings: {', '.join(map(str, s.edits_cut))}" if s.edits_cut else ""
+            return text + ")"
+        text = f"map {graph.map_id}: " + ("objects carried from " + " and ".join(of(s) for s in carried) if carried
+                                          else "no objects were carried into it")
+        if left:
+            text += (f"; {len(left)} of its {len(graph.stations)} stations ({joined.in_words(left)}) have no keyframe the labeller "
+                     "knows: what was seen there is not on this map until it is seen again")
+        if problems:
+            text += "; not placed: " + "; ".join(problems)
+        self.log(text)
+        self._note(text)
 
     # -- the operator's edits ----------------------------------------------------------------------------
     def _on_edit_msg(self, key: str, msg: pb.ObjectEdit) -> None:
@@ -498,27 +621,28 @@ class Labeller:
 
     def idle(self) -> bool:
         with self._lock:
-            return not self._queue and not self._edit_queue and not self._busy
+            return not self._queue and not self._edit_queue and not self._graphs and not self._busy
 
     def _work_loop(self) -> None:
         while not self._stop.is_set():
-            edit = None
+            what, first = "", None        # what goes before the next keyframe
             with self._lock:
-                while not self._queue and not self._edit_queue and not self._stop.is_set():
+                while not self._queue and not self._edit_queue and not self._graphs and not self._stop.is_set():
                     self._lock.wait(timeout=1.0)
                 if self._stop.is_set():
                     return
-                if self._edit_queue:                       # an operator's edit goes before the next keyframe
-                    edit = self._edit_queue.popleft()
-                    self._busy = True
+                if self._graphs:                           # which map the robot is on, and what is known of it
+                    what, first = "stations", functools.partial(self._handle_graph, *self._graphs.popitem())
+                elif self._edit_queue:                     # an operator's edit
+                    what, first = "edit", functools.partial(self._handle_edit, *self._edit_queue.popleft())
                 else:
                     rid, kf, arrived = self._queue.pop(self._pick())
-                    self._busy = True
-            if edit is not None:
+                self._busy = True
+            if first is not None:
                 try:
-                    self._handle_edit(*edit)
+                    first()
                 except Exception as e:
-                    self.log(f"edit: unexpected {type(e).__name__}: {e}")
+                    self.log(f"{what}: unexpected {type(e).__name__}: {e}")
                 finally:
                     with self._lock:
                         self._busy = False
