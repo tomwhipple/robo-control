@@ -6,6 +6,9 @@ commanded, camera frames arrive and change, `MapStatus`, map tiles and the pose 
 starts Explore and ends it with Stop. The service runs with its defaults (it renders). Judged on what happened, not on
 exact timing: every wait is generous (a loaded machine runs the twin slower than real time).
 
+A second test does the off-limits step with the console's own window (robo-control#98): a rectangle marked in the Map tab,
+Explore keeps out of it by the twin's true path, and Save and Load keep it.
+
 Needs the rover repo's recipe to start its mapper (rover-bot `robo/robot.json`, `launch.sim` with a `mapper`), and the stack
 built for this checkout (`make rover-built`); it skips, saying so, without them.
 """
@@ -26,13 +29,20 @@ from pathlib import Path
 from urllib.request import urlopen
 
 import pytest
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QWheelEvent
+from PyQt6.QtWidgets import QApplication
 
 import robo_v1_pb2 as pb
 from robo import bus, labsim, launch, mapcontrol, robot_lock
 from robo.console.mapmodel import MapModel
+from robo.console.settings import Settings
+from robo.console.usb_scan import UsbScanner
+from robo.console.window import ConsoleWindow
 from robo.controller import Controller, RobotDescription
 from robo.endpoints import reachable_url
 from robo.testing import procs
+from robo.testing.fake_pad import FakePadBackend
 from robo.testing.wire import free_port
 
 REPO = Path(__file__).resolve().parents[1]
@@ -359,6 +369,40 @@ def turn_left(pad: Gamepad, twin: Twin, degrees: float) -> float:
     return abs(angle_delta(yaw0, twin.yaw()))
 
 
+class TrueTrack(threading.Thread):
+    """The twin's true path in the frame of the map that began where the twin stood when this was made, sampled every 50 ms."""
+
+    def __init__(self, twin: Twin) -> None:
+        super().__init__(daemon=True)
+        self.twin, (self.x0, self.y0), self.yaw0 = twin, twin.xy(), math.radians(twin.yaw())
+        self.points: list[tuple[float, float]] = [(0.0, 0.0)]
+        self._halt = threading.Event()
+
+    def run(self) -> None:
+        c, s = math.cos(self.yaw0), math.sin(self.yaw0)
+        while not self._halt.wait(0.05):
+            x, y = self.twin.xy()
+            dx, dy = x - self.x0, y - self.y0
+            self.points.append((c * dx + s * dy, c * dy - s * dx))
+
+    def length(self) -> float:
+        """How far it drove, in steps of 2 cm, so that a pose that trembles at rest adds nothing."""
+        total, last = 0.0, self.points[0]
+        for p in list(self.points):
+            d = math.dist(last, p)
+            if d >= 0.02:
+                total, last = total + d, p
+        return total
+
+    def nearest(self, r: tuple[float, float, float, float]) -> float:
+        """The least distance from the path to the rectangle (0: the path went into it)."""
+        return min(distance(r, x, y) for x, y in list(self.points))
+
+    def close(self) -> None:
+        self._halt.set()
+        self.join(5)
+
+
 @pytest.fixture
 def ollama():
     fake = FakeOllama()
@@ -496,3 +540,137 @@ def test_a_new_rover_simulator_is_driven_seen_and_mapped_like_the_real_one(lab, 
         lab.stop(sim.id)
     # nothing of the simulator outlives its stop
     assert wait_until(lambda: not [p for p, _ in procs.marked(namespace, "ROBO_NS")], 60, "the stack's processes to be gone")
+
+
+# The off-limits step (robo-control#98). The explorer does not take the same way every time, so the rectangle is marked when
+# the rover has set out on a leg (its legs in this room are 0.4 m and longer): a square across its way, AHEAD_M in front of it.
+AHEAD_M = 0.25
+SIDE_M = 0.2                        # small, so that there is a way round it
+ABANDONED = "the off-limits rectangles changed and the leg meets one: abandoned"      # roverslam's log (rover-bot pi/slam)
+DRIVEN_M = 0.2                      # what it drives after that, unless the explorer finds no way on
+# What the mapper promises (rover-bot docs/slam.md, pi/slam/grid_planner.hpp): a leg that would bring the body (0.10 m round
+# the rover's centre) to a new rectangle is abandoned at once, and the next ones are planned 0.18 m clear of it, in its own map.
+# The twin's true path is held to the body's radius less one map cell, for what the pose is off and the way it takes to stop.
+KEPT_CLEAR_M = 0.05
+
+
+def distance(r: tuple[float, float, float, float], x: float, y: float) -> float:
+    """From a point to a rectangle (min x, min y, max x, max y); 0 inside."""
+    return math.hypot(max(r[0] - x, 0.0, x - r[2]), max(r[1] - y, 0.0, y - r[3]))
+
+
+def square_ahead(p: pb.Pose2D) -> tuple[float, float, float, float]:
+    """The square on the robot's heading whose nearest point is AHEAD_M from it."""
+    ahead, h = AHEAD_M, SIDE_M / 2
+    while True:
+        x, y = p.x_m + ahead * math.cos(p.yaw_rad), p.y_m + ahead * math.sin(p.yaw_rad)
+        r = (x - h, y - h, x + h, y + h)
+        if distance(r, p.x_m, p.y_m) >= AHEAD_M:
+            return r
+        ahead += 0.01
+
+
+def test_a_rectangle_marked_in_the_map_tab_is_kept_out_of_and_kept_by_save_and_load(qtbot, lab, monkeypatch, tmp_path):
+    """The console's window, offscreen, on a new simulator: Explore from the Map tab, a rectangle dragged there across the
+    way the rover is driving, and the twin's true path stays out of it; Save, New map (which has no rectangle), and Load
+    brings the rectangle back with the map."""
+    lab_ns = os.environ["ROBO_NS"]
+    monkeypatch.setenv("ROBO_CONFIG_DIR", str(tmp_path / "cfg"))
+    sim = lab.start("rover", timeout_s=300)
+    namespace = sim.namespace
+    monkeypatch.setenv("ROBO_NS", namespace)
+    try:
+        b = bus.Bus(connect=sim.bus_env()["ROBO_ZENOH_CONNECT"].split(","), scouting=False, listen=["tcp/127.0.0.1:0"])
+        track = TrueTrack(Twin(Path(sim.run_dir) / "pose.json"))
+        win = ConsoleWindow(RobotDescription.load(DESCRIPTION), b, label="sim parity console", pad_backend=FakePadBackend(),
+                            settings=Settings("rover", tmp_path / "cfg"), usb_scanner=UsbScanner(enabled=False))
+        t = win.map_tab
+        slow = int(SLOW * 1000)
+
+        def status() -> pb.MapStatus:
+            return t.control.status or pb.MapStatus()
+
+        try:
+            win.resize(1600, 1200)
+            win.show()
+            qtbot.waitUntil(lambda: win.tabs.indexOf(t) >= 0, timeout=slow)
+            win.tabs.setCurrentWidget(t)
+            t.camera_box.setChecked(False)                      # nothing over the map where the mouse goes
+            t.follow_box.setChecked(False)
+            qtbot.waitUntil(lambda: t.model.pose is not None and t.model.has_data and t.mark_button.isEnabled()
+                            and t.explore_button.isEnabled(), timeout=slow)
+            track.start()
+            map_id = status().map_id
+            assert map_id and not status().off_limits
+
+            # zoom out with the wheel until the floor a metre round the robot is in the picture
+            middle = QPointF(t.canvas.rect().center())
+            for _ in range(20):
+                QApplication.sendEvent(t.canvas, QWheelEvent(
+                    middle, QPointF(t.canvas.mapToGlobal(middle.toPoint())), QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+                if all(t.canvas.rect().contains(t.canvas.to_screen(x, y).toPoint()) for x in (-1, 1) for y in (-1, 1)):
+                    break
+
+            # Explore; asked again only while the robot says its state is not fresh enough yet (a loaded machine)
+            t.explore_button.click()
+
+            def exploring() -> bool:
+                if not t.control.exploring and t.explore_button.isEnabled():
+                    assert status().reply_refusal in (pb.REFUSAL_NONE, pb.REFUSAL_ROBOT_UNFIT), \
+                        f"Explore was refused: {t.control.last_reply}"
+                    t.explore_button.click()
+                return t.control.exploring
+
+            qtbot.waitUntil(exploring, timeout=slow)
+
+            # the rover sets out: mark a square across its way as a person does, Mark and a drag on the map
+            qtbot.waitUntil(lambda: status().activity == pb.ACTIVITY_DRIVING and track.length() >= 0.04, timeout=slow)
+            square = square_ahead(t.model.pose.map_pose)
+            a, z = (t.canvas.to_screen(*square[i:i + 2]).toPoint() for i in (0, 2))
+            assert t.canvas.rect().contains(a) and t.canvas.rect().contains(z), "the place to mark is not in the picture"
+            t.mark_button.click()
+            qtbot.mousePress(t.canvas, Qt.MouseButton.LeftButton, pos=a)
+            qtbot.mouseMove(t.canvas, z)
+            qtbot.mouseRelease(t.canvas, Qt.MouseButton.LeftButton, pos=z)
+            t.mark_button.click()
+            qtbot.waitUntil(lambda: len(t.canvas.off_limits) == 1 and t.canvas.off_limits_pending is None, timeout=slow)
+            marked = t.canvas.off_limits[0]
+            assert marked == pytest.approx(square, abs=0.08)    # (grown to whole cells of 0.05 m, from whole pixels)
+
+            # the mapper says that the leg would have met it and gives the leg up; then the rover drives on, and not into it, or
+            # the run ends because the explorer has no other way to look
+            mapper_log = Path(sim.run_dir) / "mapper.log"
+            qtbot.waitUntil(lambda: ABANDONED in mapper_log.read_text(errors="replace"), timeout=slow)
+            before = track.length()
+            qtbot.waitUntil(lambda: not t.control.exploring or track.length() - before >= DRIVEN_M, timeout=slow)
+            if t.control.exploring:
+                t.stop_button.click()
+                qtbot.waitUntil(lambda: status().explore_state == pb.EXPLORE_ENDED, timeout=slow)
+            said = (f"marked {marked}, left the leg after {before:.2f} m, drove {track.length() - before:.2f} m more, no nearer than "
+                    f"{track.nearest(marked):.3f} m; ended after {status().explore_time_s:.0f} s: {status().end_reason} {status().end_text}")
+            print(said)
+            assert status().end_reason in (pb.END_STOPPED_BY_REQUEST, pb.END_DONE) or status().end_text.startswith("open floor"), said
+            assert track.nearest(marked) >= KEPT_CLEAR_M, said
+            assert t.canvas.off_limits == [marked]
+
+            # Save keeps it with the map; a new map has none; Load brings both back (the mapper restarts for each)
+            t.map_name.setText("fenced")
+            qtbot.waitUntil(t.save_button.isEnabled, timeout=slow)
+            t.save_button.click()
+            qtbot.waitUntil(lambda: "fenced" in status().saved_maps, timeout=slow)
+            qtbot.waitUntil(t.new_map_button.isEnabled, timeout=slow)
+            t.new_map_button.click()
+            qtbot.waitUntil(lambda: status().map_id not in ("", map_id) and t.canvas.off_limits == [], timeout=slow)
+            qtbot.waitUntil(t.load_button.isEnabled, timeout=slow)
+            t.load_button.click()
+            qtbot.waitUntil(lambda: status().map_id == map_id and t.canvas.off_limits == [marked], timeout=slow)
+            assert status().map_name == "fenced"
+        finally:
+            track.close()
+            win.shutdown()
+            win.deleteLater()
+            b.close()
+    finally:
+        monkeypatch.setenv("ROBO_NS", lab_ns)
+        lab.stop(sim.id)
