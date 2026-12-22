@@ -131,6 +131,51 @@ def test_go_home_button_is_beside_explore_and_is_not_the_servo_home(tab):
     assert "parked at home, marker seen, about 6 cm" in tab.mapper_status.text() and tab.go_home_button.isEnabled()
 
 
+def test_confirm_position_is_there_only_when_it_is_needed_and_its_tick_is_for_one_confirmation(tab):
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(idle())
+    assert not tab.confirm_pose_button.isVisible() and not tab.confirm_at_home.isVisible()     # nothing to confirm
+    tab.show_status(idle(map_unverified=True))
+    assert tab.confirm_pose_button.isVisible() and tab.confirm_pose_button.isEnabled()
+    assert tab.confirm_at_home.isVisible() and tab.confirm_at_home.isEnabled() and not tab.confirm_at_home.isChecked()
+    tab.confirm_at_home.click()
+    tab.confirm_pose_button.click()
+    assert sent[-1].kind == pb.MAP_COMMAND_CONFIRM_POSE and sent[-1].at_home
+    assert not tab.confirm_at_home.isChecked() and not tab.confirm_pose_button.isEnabled()     # waiting for the answer
+    tab.show_status(idle(map_unverified=True, reply_to=sent[-1].request_id, reply_kind=pb.MAP_COMMAND_CONFIRM_POSE,
+                         reply_accepted=False, reply_refusal=pb.REFUSAL_BUSY, reply_text="the robot is moving"))
+    assert tab.mapper_note.text() == "refused: the robot is moving" and tab.confirm_pose_button.isEnabled()
+    tab.confirm_pose_button.click()
+    assert len(sent) == 2 and sent[-1].kind == pb.MAP_COMMAND_CONFIRM_POSE and not sent[-1].at_home
+    tab.show_status(idle(reply_to=sent[-1].request_id, reply_kind=pb.MAP_COMMAND_CONFIRM_POSE, reply_accepted=True))
+    assert not tab.confirm_pose_button.isVisible() and not tab.confirm_at_home.isVisible()
+    tab.show_pose(pb.PoseEstimate(map_id="m", state=pb.POSE_LOST, flags=["LOST"]))              # a LOST pose brings it back
+    tab.show_status(idle())
+    assert tab.confirm_pose_button.isVisible() and tab.confirm_pose_button.isEnabled()
+
+
+def test_the_at_home_tick_goes_with_one_load(tab):
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(idle(saved_maps=["kitchen"]))
+    assert not tab.load_at_home.isEnabled()                                                    # no name yet, as Load
+    tab.map_name.setText("kitchen")
+    assert tab.load_at_home.isEnabled() and "ON THE HOME MARKER" in tab.load_at_home.toolTip()
+    tab.load_at_home.click()
+    tab.load_button.click()
+    assert sent[-1].kind == pb.MAP_COMMAND_LOAD_MAP and sent[-1].name == "kitchen" and sent[-1].at_home
+    assert not tab.load_at_home.isChecked()
+    tab.show_status(idle(saved_maps=["kitchen"], reply_to=sent[-1].request_id, reply_kind=pb.MAP_COMMAND_LOAD_MAP,
+                         reply_accepted=False, reply_refusal=pb.REFUSAL_BUSY, reply_text="busy"))
+    tab.load_button.click()
+    assert len(sent) == 2 and sent[-1].kind == pb.MAP_COMMAND_LOAD_MAP and not sent[-1].at_home
+    tab.show_status(pb.MapStatus(map_id="m", explore_state=pb.EXPLORE_EXPLORING))
+    assert not tab.load_at_home.isEnabled()
+
+
 def drag(qtbot, canvas, a, b) -> None:
     """A left-button drag on the canvas from map point a to map point b."""
     pa, pb_ = canvas.to_screen(*a).toPoint(), canvas.to_screen(*b).toPoint()

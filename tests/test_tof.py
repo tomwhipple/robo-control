@@ -480,6 +480,23 @@ def test_the_map_draws_the_fan_from_the_pose_and_the_switch_hides_it(qtbot):
     assert t.canvas.tof_fan is None                             # the frames stopped: the fan goes at the next tick
 
 
+def test_the_map_tabs_range_zones_box_hides_the_zones_on_the_inset(qtbot):
+    from tests.test_console_map_viewpoint import camera_tab
+    t, mast = camera_tab(qtbot)
+    st = tof.TofState(GEOM, True, Clock())
+    t.canvas.inset.age_s = mast.age_s = lambda: 0.1             # as in _view: the age tag must not change between two grabs
+    t.set_tof_state(st)
+    mast._on_frame(_view(qtbot, None).image, 1.0, 1.0)
+    plain = t.canvas.inset.grab().toImage()
+    st.add_events(events(scene()))
+    drawn = t.canvas.inset.grab().toImage()
+    assert t.tof_box.isVisible() and t.tof_box.isChecked() and drawn != plain
+    t.tof_box.click()
+    assert not st.enabled and t.canvas.inset.grab().toImage() == plain
+    st.set_enabled(True)                                        # switched on in the Current state tab
+    assert t.tof_box.isChecked() and t.canvas.inset.grab().toImage() == drawn
+
+
 def test_the_window_hears_the_frames_on_the_bus(qtbot, tmp_path, monkeypatch):
     """A fake robot's `rec/events` on a bus of the test's own reaches the store the three views share."""
     import uuid

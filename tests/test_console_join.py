@@ -417,3 +417,21 @@ def test_preview_from_the_window_against_the_fake_mapper(qtbot, rig):
     pv = t.canvas.preview
     qtbot.waitUntil(lambda: pv.note == OLD_MAPPER_TEXT and pv.transform() is not None, timeout=10000)
     assert pv.pictures == {}
+
+
+def test_join_and_load_from_the_window_brings_the_joined_map_up(qtbot, rig):
+    win, mapper = rig
+    t = win.map_tab
+    for name in ("lab", "hall"):
+        t.map_name.setText(name)
+        qtbot.waitUntil(lambda: t.save_button.isEnabled(), timeout=5000)
+        t.save_button.click()
+        qtbot.waitUntil(lambda name=name: name in t.control.status.saved_maps, timeout=5000)
+    t.join_a.setCurrentText("lab")
+    t.join_b.setCurrentText("hall")
+    mapper.restart_s = 3.0                                               # silent meanwhile, as the rover's mapper is
+    qtbot.waitUntil(lambda: t.join_load_button.isEnabled(), timeout=5000)
+    t.join_load_button.click()
+    qtbot.waitUntil(lambda: t.control.status.map_name == "join-lab-hall" and not t.control.restarting, timeout=10000)
+    assert {"lab", "hall", "join-lab-hall"} <= set(t.control.status.saved_maps)
+    qtbot.waitUntil(lambda: t.model.map_id == t.control.status.map_id, timeout=10000)      # and it is the map drawn
