@@ -13,6 +13,8 @@ the oldest unlabelled one is dropped and counted (labelling is never urgent). A 
 endpoint is not a crash: the keyframe is tried again after 2, 4, 8 ... 60 s, the status says `failing` with the
 error, and a `session/note` from `labeller` says so on the bus when it starts and when it ends. A keyframe whose
 JPEG cannot be fetched is dropped after three tries; one older than `max_age_s` is dropped rather than labelled.
+
+When nothing waits, the keyframes of the robot's map that it has no record of (old.py) are asked of the mapper and labelled.
 """
 from __future__ import annotations
 
@@ -31,11 +33,18 @@ from robo import bus as robo_bus
 from robo import slam
 from robo.labeller import appearance, history, joined, merge, ollama, placement, reply
 from robo.labeller import edits as edits_mod
+from robo.labeller import old as old_mod
 from robo.labeller import splits as splits_mod
 
 NOTE_AUTHOR = "labeller"
 STATUS_LOG_S = 60.0
 LOS_CLEARANCE_M = placement.LOS_CLEARANCE_M
+CONFIRM_S = 3.0            # how long the next status is waited for, to know an old keyframe's picture was its own map's
+LINE_GAP_NS = 60_000_000_000       # old keyframes further apart in time than this are not joined by the driven line
+
+
+class LeftMap(RuntimeError):
+    """The robot is not (known to be) on an old keyframe's map any more: the picture fetched may be another map's."""
 
 
 @dataclass
@@ -61,6 +70,11 @@ class Settings:
     state_dir: Path | None = None        # where each map's sightings and model replies are kept (history.py); None: not kept
     history_max_maps: int = history.MAX_MAPS     # maps kept in the state directory (the newest; never the current one)
     history_max_bytes: int = history.MAX_BYTES   # and their size together: the oldest maps go whole until both hold
+    ask_rover: bool = True               # label the keyframes of the robot's map there is no record of (old.py; needs the history)
+    reask_s: float = 300.0               # the mapper is asked for them at most this often for a map
+    ask_timeout_s: float = 10.0          # and has this long for its whole answer
+    old_hours: tuple[int, int] | None = (700, 2140)   # and they are labelled between these local times (HHMM) only: the GPU trains at night
+    old_retry_s: float = 60.0            # one of them that failed waits this long, then twice as long ...; it has `image_tries` tries
 
 
 class PairChecker:
@@ -113,6 +127,7 @@ class _Robot:
         self.splits: splits_mod.SplitLog | None = None
         self._ids_kept: tuple | None = None      # the numbering `history.write_ids` last wrote: (map id, next id, owner, retired)
         self._ids_failing = False
+        self.line_broken = False                 # the newest pose noted is an old keyframe's: no line from it to the next live one
 
     def constraints(self) -> tuple[list, list, list]:
         """(must, the operator's cannot, the store's own splits in force): what a store is given before it takes a keyframe."""
@@ -180,6 +195,11 @@ class Labeller:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._busy = False
+        self._old = old_mod.OldKeyframes(self.s.image_tries, self.s.reask_s, self.s.old_retry_s)
+        self._current: tuple[str, str, int] | None = None           # (robot, map id, keyframe) being labelled
+        self._old_not_before = 0.0          # the model failed on an old keyframe: none before this (monotonic)
+        self._old_delay = self.s.backoff_min_s
+        self._mapper_silent: set[str] = set()                       # robots whose mapper did not answer the question
         self._failing = False
         self._pictures_refused = ""         # why pictures are not being sent (robo.egress), "" when they are
         self._last_error = ""
@@ -198,6 +218,7 @@ class Labeller:
         self.bus.subscribe(robo_bus.robot_key("*", "map/tiles"), self._on_tiles_msg, pb.MapTiles)
         self.bus.subscribe(robo_bus.robot_key("*", "map/stations"), self._on_stations_msg, pb.MapStations)
         self.bus.subscribe(robo_bus.robot_key("*", "map/object_edit"), self._on_edit_msg, pb.ObjectEdit)
+        self.bus.subscribe(robo_bus.robot_key("*", "map/status"), self._on_status_msg, pb.MapStatus)
         for name, target in (("labeller-worker", self._work_loop), ("labeller-snapshots", self._snapshot_loop)):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
@@ -232,7 +253,25 @@ class Labeller:
     def _on_keyframe_msg(self, key: str, kf: pb.Keyframe) -> None:
         rid = self._robot_of(key)
         if rid:
+            self._heard(rid, kf.map_id)
             self.submit(rid, kf)
+
+    def _on_status_msg(self, key: str, msg: pb.MapStatus) -> None:
+        rid = self._robot_of(key)
+        if rid:
+            self._heard(rid, msg.map_id)
+
+    def _heard(self, rid: str, map_id: str) -> None:
+        """The robot says which map it is on (a status, once a second, or a keyframe just taken)."""
+        if not map_id:
+            return
+        with self._lock:
+            dropped = self._old.heard(rid, map_id)
+            self._counts["old_dropped_left_map"] += dropped
+            self._lock.notify_all()
+        if dropped:
+            self.log(f"{rid} is on map {map_id} now: {dropped} old keyframes of the map before are not labelled "
+                     "(asked for again when it is back there, or in a map that one is joined into)")
 
     def _on_tiles_msg(self, key: str, msg: pb.MapTiles) -> None:
         rid = self._robot_of(key)
@@ -248,17 +287,27 @@ class Labeller:
 
     # -- the queue ---------------------------------------------------------------------------------------
     def submit(self, rid: str, kf: pb.Keyframe) -> None:
-        """Queue a keyframe; past the bound the oldest waiting one is dropped and counted."""
+        """Queue a keyframe; past the bound the oldest waiting one is dropped and counted. One that waits already, or is being
+        labelled, is not queued again."""
         with self._lock:
             self._counts["received"] += 1
             # Where the robot was when it took this keyframe is known now, labelled or not: it is the line it drove.
             rb = self._robot(rid)
-            self._store_of(rb, kf.map_id).note_pose(kf.id, kf.pose.x_m, kf.pose.y_m)
+            store = self._store_of(rb, kf.map_id)
+            gap = False
+            if kf.id not in store.posed:
+                gap, rb.line_broken = rb.line_broken, False
+            store.note_pose(kf.id, kf.pose.x_m, kf.pose.y_m, gap)
             if rb.history is not None:
-                rb.history.pose(kf.id, kf.pose.x_m, kf.pose.y_m)
+                rb.history.pose(kf.id, kf.pose.x_m, kf.pose.y_m, gap)
                 if kf.id in rb.history.labelled:           # named before a restart: not again
                     self._counts["already_named"] += 1
                     return
+            if (rid, kf.map_id, kf.id) == self._current or any((r, k.map_id, k.id) == (rid, kf.map_id, kf.id) for r, k, _ in self._queue):
+                self._counts["already_waiting"] += 1
+                return
+            if self._old.at(rid, kf.map_id):
+                self._old.take(rid, kf.id)                 # (told of by the mapper as well: it goes with the live ones)
             self._queue.append((rid, kf, time.monotonic()))
             self._latest_map[rid] = kf.map_id
             self._newest_station[kf.map_id] = max(self._newest_station.get(kf.map_id, -1), kf.station_id)
@@ -285,11 +334,15 @@ class Labeller:
             return (tier, -kf.station_id if tier == 1 else 0, i)
         return min(range(len(self._queue)), key=key)
 
+    def _waiting(self, map_id: str | None = None) -> int:
+        """Keyframes still to be labelled, live and old. Call with the lock held."""
+        return sum(map_id is None or kf.map_id == map_id for _, kf, _ in self._queue) + self._old.waiting(map_id)
+
     def backlog(self, map_id: str | None = None) -> dict[str, float | int | None]:
         """What waits: keyframes told of and not named, those named, the median seconds a keyframe takes and the time the
         waiting ones need at that rate."""
         with self._lock:
-            waiting = sum(1 for _, kf, _ in self._queue if map_id is None or kf.map_id == map_id)
+            waiting = self._waiting(map_id)
             named = sum(self._named.values()) if map_id is None else self._named[map_id]
             secs = sorted(self._seconds)
             per = secs[len(secs) // 2] if secs else None
@@ -364,8 +417,13 @@ class Labeller:
 
     def _handle_graph(self, rid: str, graph: pb.MapStations) -> None:
         """`_carry_into` for one graph, then the pruning that waited for it. When it raises (a full disk) the robot stays in
-        `_graphs_open`, so that what is still to be carried is not pruned, and the next graph (30 s later) tries again."""
+        `_graphs_open`, so that what is still to be carried is not pruned, and the next graph (30 s later) tries again. Only after
+        it may old keyframes of the map be labelled: that notes their poses, and the carrying goes by which stations have none."""
+        with self._lock:
+            self._old.named.pop(rid, None)
         self._carry_into(rid, graph)
+        if self.s.ask_rover:
+            self._name_old(rid, graph)
         with self._lock:
             if rid not in self._graphs:
                 self._graphs_open.discard(rid)
@@ -477,6 +535,146 @@ class Labeller:
             text += "; not placed: " + "; ".join(problems)
         self.log(text)
         self._note(text)
+
+    # -- the keyframes nobody announced (old.py) ----------------------------------------------------------
+    def _name_old(self, rid: str, graph: pb.MapStations) -> None:
+        """Which keyframes the map has, by its graph, and which of them the history has, if the store is not on that map yet."""
+        with self._lock:
+            history_ = self._robot(rid).history
+            on_it = history_ is not None and history_.map_id == graph.map_id
+        kept = frozenset() if on_it else frozenset(
+            int(r["id"]) for r in joined.read_rows(self.s.state_dir / graph.map_id, "keyframes.jsonl"))
+        with self._lock:
+            self._old.named[rid] = (graph.map_id, frozenset(k for s in graph.stations for k in s.keyframe_ids), kept)
+
+    def _accounted(self, rid: str, map_id: str) -> set[int]:
+        """The keyframes of the map that are labelled, wait in the queue or are being labelled. Call with the lock held."""
+        rb = self._robot(rid)
+        ids = {kf.id for r, kf, _ in self._queue if (r, kf.map_id) == (rid, map_id)}
+        if self._current is not None and self._current[:2] == (rid, map_id):
+            ids.add(self._current[2])
+        return ids | rb.history.labelled if rb.history is not None and rb.history.map_id == map_id else ids
+
+    @staticmethod
+    def _hhmm() -> int:
+        return int(time.strftime("%H%M"))
+
+    def _old_work(self) -> tuple[str, str, old_mod.Old | None] | None:
+        """What can be done now about old keyframes: (robot, map id, the one to label, or None: ask the mapper). For when nothing
+        else waits, so that they never hold back a live one but for the one in hand. Call with the lock held."""
+        if self._pictures_refused or not self._old.named or time.monotonic() < self._old_not_before:
+            return None
+        if self.s.old_hours is not None and not self.s.old_hours[0] <= self._hhmm() < self.s.old_hours[1]:
+            return None
+        for rid, (map_id, _, _) in self._old.named.items():
+            if not self._old.fresh(rid, map_id):
+                continue
+            if self._old.ask_due(rid, self._accounted(rid, map_id)):
+                return rid, map_id, None
+            o = self._old.next(rid, self._stations_named)
+            if o is not None:
+                return rid, map_id, o
+        return None
+
+    def _ask_mapper(self, rid: str, map_id: str) -> None:
+        """Ask the robot's mapper for the keyframes of its map and keep those there is no record of. The worker thread only,
+        without the lock; the question takes `ask_timeout_s` at most."""
+        with self._lock:
+            first = self._old.asked(rid, map_id)
+            self._counts["rover_asked"] += 1
+        try:
+            answer = self.bus.request_all(robo_bus.map_keyframe_key(rid), pb.MapRequest(map_id=map_id), pb.Keyframe, self.s.ask_timeout_s)
+            why = "one from before the question, or keeping no keyframes"
+        except Exception as e:
+            answer, why = [], f"{type(e).__name__}: {e}"
+        answer = sorted((kf for kf in answer if kf.map_id == map_id), key=lambda kf: kf.id)
+        with self._lock:
+            silent = rid in self._mapper_silent
+            (self._mapper_silent.discard if answer else self._mapper_silent.add)(rid)
+            named = self._old.named.get(rid)
+            if answer and named is not None and named[0] == map_id and self._old.at(rid, map_id):
+                rb = self._robot(rid)
+                self._store_of(rb, map_id)            # (the robot is on it: what is kept of the map comes back now, if it had not)
+                if rb.history is None:
+                    return                            # (a damaged history, logged: there is no telling what is labelled)
+                self._note_line(rb, answer)
+                took, gave_up = self._old.told(rid, answer, self._accounted(rid, map_id))
+                self._counts["old_told"] += took
+            else:
+                took = gave_up = 0
+        if not answer:
+            if not silent:
+                self.log(f"{rid}'s mapper did not answer the question for the keyframes of {map_id} ({why}): those there is no "
+                         "record of stay unlabelled")
+        elif first or took or gave_up:
+            self.log(f"map {map_id}: the mapper told of {len(answer)} keyframes; {took} without a record are labelled when no new one waits"
+                     + (f", {gave_up} cannot be (no camera or picture, or not told of)" if gave_up else ""))
+
+    @staticmethod
+    def _note_line(rb: _Robot, answer: list[pb.Keyframe]) -> None:
+        """The robot was where it took these (in the order of their ids), labelled or not: `submit` does it for a live one. Call
+        with the lock held."""
+        before = None
+        for kf in answer:
+            if kf.id not in rb.store.posed:
+                gap = before is None or not 0 <= kf.capture_ns - before <= LINE_GAP_NS
+                rb.store.note_pose(kf.id, kf.pose.x_m, kf.pose.y_m, gap)
+                rb.history.pose(kf.id, kf.pose.x_m, kf.pose.y_m, gap)
+                rb.line_broken = True
+                before = kf.capture_ns
+            else:
+                before = None
+
+    def _handle_old(self, rid: str, o: old_mod.Old) -> None:
+        """One try at an old keyframe; what fails goes back behind the others, so that a live one never waits for its retries."""
+        kf, failed = o.kf, None
+        try:
+            self.label(rid, kf, old=True)
+        except LeftMap:
+            with self._lock:
+                self._counts["old_not_sure_of_map"] += 1
+        except ollama.PicturesRefused as e:           # (none is tried again before a live one's picture was sent)
+            self._not_sent(e)
+        except ollama.ModelError as e:
+            self._failed(str(e))
+            with self._lock:
+                self._old_not_before = time.monotonic() + self._old_delay
+                self._old_delay = min(self._old_delay * 2, self.s.backoff_max_s)
+                labelled = self._counts["labelled"]
+                if o.labelled_then is not None and labelled > o.labelled_then:
+                    failed = str(e)                   # (others were answered since it last failed: it is this picture)
+                o.labelled_then = labelled
+                self._old.put_back(rid, o, failed is not None)
+        except Exception as e:                        # (the picture, or a bug in this keyframe's handling)
+            failed = str(e) if isinstance(e, ollama.ImageError) else f"unexpected {type(e).__name__}: {e}"
+            with self._lock:
+                self._last_error = f"image: {e}" if isinstance(e, ollama.ImageError) else failed
+                self._old.put_back(rid, o, True)
+        else:
+            self._recovered()
+            with self._lock:
+                self._old.settle(rid, o)
+                self._old_delay = self.s.backoff_min_s
+                self._counts["old_labelled"] += 1
+            return
+        with self._lock:
+            if failed is None and kf.id not in self._old.todo.get(rid, {}):
+                self._old.put_back(rid, o, False)
+            gone = kf.id in self._old.settled[rid, kf.map_id]
+        if gone:
+            self.log(f"old keyframe {kf.id} of {kf.map_id} given up after {o.tries} tries: {failed}")
+
+    def _confirm_on_map(self, rid: str, map_id: str, since: float) -> None:
+        """Raise LeftMap unless the robot says, after `since` (when the picture was fetched), that it is still on this map."""
+        end = time.monotonic() + CONFIRM_S
+        with self._lock:
+            while self._old.at(rid, map_id) and not self._stop.is_set():
+                if self._old.where[rid][1] > since:
+                    return
+                if time.monotonic() >= end:
+                    break
+                self._lock.wait(timeout=0.2)
+        raise LeftMap(map_id)
 
     # -- the operator's edits ----------------------------------------------------------------------------
     def _on_edit_msg(self, key: str, msg: pb.ObjectEdit) -> None:
@@ -641,13 +839,17 @@ class Labeller:
 
     def idle(self) -> bool:
         with self._lock:
-            return not self._queue and not self._edit_queue and not self._graphs and not self._busy
+            return not self._waits() and not self._busy
+
+    def _waits(self) -> bool:
+        """Whether there is something to do now. Call with the lock held."""
+        return bool(self._queue or self._edit_queue or self._graphs or self._old_work())
 
     def _work_loop(self) -> None:
         while not self._stop.is_set():
             what, first = "", None        # what goes before the next keyframe
             with self._lock:
-                while not self._queue and not self._edit_queue and not self._graphs and not self._stop.is_set():
+                while not self._waits() and not self._stop.is_set():
                     self._lock.wait(timeout=1.0)
                 if self._stop.is_set():
                     return
@@ -655,8 +857,20 @@ class Labeller:
                     what, first = "edit", functools.partial(self._handle_edit, *self._edit_queue.popleft())
                 elif self._graphs:                         # which map the robot is on, and what is known of it
                     what, first = "stations", functools.partial(self._handle_graph, *self._graphs.popitem())
-                else:
+                elif self._queue:
                     rid, kf, arrived = self._queue.pop(self._pick())
+                    self._current = (rid, kf.map_id, kf.id)
+                else:                                      # a keyframe nobody announced, or the question for them
+                    work = self._old_work()
+                    if work is None:
+                        continue                           # (it was due a moment ago)
+                    rid, map_id, o = work
+                    if o is None:
+                        what, first = "asking the mapper", functools.partial(self._ask_mapper, rid, map_id)
+                    else:
+                        self._old.take(rid, o.kf.id)
+                        self._current = (rid, map_id, o.kf.id)
+                        what, first = "old keyframe", functools.partial(self._handle_old, rid, o)
                 self._busy = True
             if first is not None:
                 try:
@@ -665,8 +879,9 @@ class Labeller:
                     self.log(f"{what}: unexpected {type(e).__name__}: {e}")
                 finally:
                     with self._lock:
-                        self._busy = False
+                        self._busy, self._current = False, None
                         self._lock.notify_all()
+                self._maybe_log_status()
                 continue
             try:
                 self._handle(rid, kf, arrived)
@@ -677,7 +892,7 @@ class Labeller:
                 self.log(f"keyframe {kf.id} of {rid}: unexpected {type(e).__name__}: {e}")
             finally:
                 with self._lock:
-                    self._busy = False
+                    self._busy, self._current = False, None
                     self._lock.notify_all()
             self._maybe_log_status()
 
@@ -699,11 +914,7 @@ class Labeller:
             except ollama.PicturesRefused as e:     # the keyframe is dropped, not retried: the service goes on without sending
                 with self._lock:
                     self._counts["dropped_pictures_not_sent"] += 1
-                    first = not self._pictures_refused
-                    self._pictures_refused = self._last_error = str(e)
-                if first:
-                    self.log(f"pictures are not being sent: {e}")
-                    self._note(f"pictures are not being sent: {e}")
+                self._not_sent(e)
                 return
             except ollama.ImageError as e:
                 image_fails += 1
@@ -720,15 +931,25 @@ class Labeller:
                 self._stop.wait(delay)
                 delay = min(delay * 2, self.s.backoff_max_s)
 
+    def _not_sent(self, e: ollama.PicturesRefused) -> None:
+        with self._lock:
+            first = not self._pictures_refused
+            self._pictures_refused = self._last_error = str(e)
+        if first:
+            self.log(f"pictures are not being sent: {e}")
+            self._note(f"pictures are not being sent: {e}")
+
     # -- one keyframe ------------------------------------------------------------------------------------
-    def label(self, rid: str, kf: pb.Keyframe) -> list[pb.MapObject]:
-        """Fetch, ask, place, merge, publish. The whole path of one keyframe; raises ImageError or ModelError."""
+    def label(self, rid: str, kf: pb.Keyframe, old: bool = False) -> list[pb.MapObject]:
+        """Fetch, ask, place, merge, publish. The whole path of one keyframe; raises ImageError or ModelError. `old`: one the
+        mapper told of when asked; LeftMap when the picture may be another map's, and nothing is kept of it then."""
         if not placement.camera_valid(kf.camera) or not kf.image_url:
             with self._lock:
                 self._counts["bad_keyframes"] += 1
             self.log(f"keyframe {kf.id} of {rid}: no usable camera or image_url")
             return []
         jpeg = self._fetch(kf.image_url)
+        fetched = time.monotonic()
         w, h = ollama.jpeg_size(jpeg)
         t0 = time.monotonic()
         answer = self.model.ask(jpeg, w, h)
@@ -737,7 +958,11 @@ class Labeller:
         cam = placement.camera_from_pb(kf.camera, w, h)
         t_ns = kf.capture_ns if kf.capture_ns and kf.capture_clock != pb.TIME_BASE_BOOT else time.time_ns()
         pixels = appearance.decode_jpeg(jpeg) if self.s.appearance else None
+        if old:
+            self._confirm_on_map(rid, kf.map_id, fetched)
         with self._lock:
+            if old and not self._old.at(rid, kf.map_id):
+                raise LeftMap(kf.map_id)
             rb = self._robot(rid)
             store = self._store_of(rb, kf.map_id)
             store.note_pose(kf.id, kf.pose.x_m, kf.pose.y_m)     # (a keyframe not submitted first: a replay, or `_requeue`)
@@ -772,6 +997,8 @@ class Labeller:
                                             bearing_b=placement.bearing_of(kf.pose, kf.pan_rad, cam, bpx[2], vc)))
             local["placed_" + p.source] += 1
         with self._lock:
+            if old and (rb.store.map_id != kf.map_id or not self._old.at(rid, kf.map_id)):
+                raise LeftMap(kf.map_id)
             for k, n in local.items():
                 self._counts[k] += n
 
@@ -802,8 +1029,8 @@ class Labeller:
         return objects
 
     def _publish(self, rid: str, map_id: str, revision: int, objects: list[pb.MapObject]) -> None:
-        waiting = sum(1 for _, kf, _ in self._queue if kf.map_id == map_id)
-        named = self._named[map_id]
+        with self._lock:
+            waiting, named = self._waiting(map_id), self._named[map_id]
         for m in slam.object_messages(map_id, revision, objects, labeller=f"{self.model.model} (robo.labeller)"):
             m.keyframes_waiting, m.keyframes_named = waiting, named
             self.bus.publish(robo_bus.map_objects_key(rid), m)
@@ -904,9 +1131,10 @@ class Labeller:
                 "model": self.model.model, "host": self.model.host, "num_ctx": self.model.num_ctx,
                 "queued": len(self._queue), "last_error": self._last_error,
                 "rebuilding": any(rb.rebuilding for rb in self._robots.values()),     # an operator's edit is being replayed
-                "backlog": {"waiting": len(self._queue), "named": sum(self._named.values()),
+                "old_keyframes": {"waiting": self._old.waiting(), "given_up": self._old.given_up},     # those nobody announced
+                "backlog": {"waiting": self._waiting(), "named": sum(self._named.values()),
                             "seconds_per_keyframe": secs[len(secs) // 2] if secs else None,
-                            "eta_s": round(len(self._queue) * secs[len(secs) // 2], 1) if secs else None},
+                            "eta_s": round(self._waiting() * secs[len(secs) // 2], 1) if secs else None},
                 "counts": dict(self._counts), "refused": dict(self._refused),
                 "seconds_median": secs[len(secs) // 2] if secs else None,
                 "objects": sum(len(s.snapshot()) for s in stores),

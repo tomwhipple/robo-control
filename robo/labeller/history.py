@@ -160,10 +160,11 @@ class History:
         with open(self.dir / name, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, separators=(",", ":")) + "\n")
 
-    def pose(self, kf_id: int, x: float, y: float) -> None:
+    def pose(self, kf_id: int, x: float, y: float, gap: bool = False) -> None:
         if kf_id not in self._poses:
             self._poses.add(kf_id)
-            self._append("poses.jsonl", {"id": kf_id, "x": x, "y": y, "n": self.records})   # n: keyframes labelled so far
+            self._append("poses.jsonl", {"id": kf_id, "x": x, "y": y, "n": self.records,      # n: keyframes labelled so far
+                                         **({"gap": True} if gap else {})})            # not driven to from the pose before
 
     def _occupancy(self, occ: placement.OccupancyView | None) -> str | None:
         if occ is None:

@@ -782,7 +782,8 @@ reply (`Bus.request_all`), the ones taken in this run too. The replies reach the
 them. In a reply `pose` is the keyframe's pose **now**, after the corrections so far (a station's keyframe stands where its
 station does in the graph of `map_revision`), `camera` is the one it was taken with, left out when the robot does not know it
 (such a keyframe cannot be placed), and `header.seq` counts replies, not announcements. A map of 600 keyframes is about 150 KB of replies, so
-a consumer asks when the graph names something it lacks, not on a timer. A robot without the query answers nothing.
+a consumer asks when the graph names something it lacks, not on a timer. A robot without the query answers nothing. The keyframe mirror
+and the labeller ([labeller.md](labeller.md#keyframes-nobody-announced)) ask it.
 
 **Delivery, sizes and rates.** Nothing here may block a robot's publisher, and the Wi-Fi to the rover is the narrowest
 link. `pose` is best effort and dropped on congestion; the four `map/` keys are reliable but also dropped, not blocked,
