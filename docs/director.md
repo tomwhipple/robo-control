@@ -490,3 +490,76 @@ The 8.03 s of seed 1 is a cold start of the 36 GB model and used two thirds of t
 standard error is 4.8 points) against a spread between seeds of 8 to 11 points, so it does not beat the seed spread, and neither arm is shown better
 or worse. The director's runs are more spread (seed 2 reached 24.6 % with 39 legs, 4 of them done and 2.43 m of path; not looked into), its median is
 higher and its mean is not, and it stands about 26 s a run (6 % of the time) for answers that came in time every time.
+
+## On the real floor (2026-12-10 to 12-12)
+
+The real rover's run records do not show whether the director chooses better or worse than the rover's own rule. It answered in time, but there are
+only four on-board explore runs, and no run pairs are controlled. `tools/director_real_runs.py` reads the records (`~/rover-data/recordings`,
+`host=rover`, not in the repository) and prints these figures and more.
+
+Of 31 runs recorded with `director = onboard`, 15 are Go home runs and 12 are hand drives, which leaves 4 explore runs. All 49 runs with
+`director = external` are explore runs; 3 of them ran under 60 s and are left out of the comparison.
+
+| median (min to max) | on-board, 4 runs | director, 46 runs |
+|---|---|---|
+| run length, s | 218 (103 to 300) | 175 (61 to 900) |
+| path, m | 5.3 (0.7 to 7.9) | 3.9 (0.4 to 28.4) |
+| path, m a minute | 1.47 (0.38 to 1.59) | 0.99 (0.25 to 2.22) |
+| stations | 15 (10 to 25) | 11 (3 to 52) |
+| stations a minute | 4.7 (3.8 to 6.4) | 3.5 (2.2 to 5.7) |
+| stations a metre | 3.2 (2.4 to 16.7) | 3.5 (1.1 to 22.5) |
+| legs done, % of legs | 15 (0 to 56) | 6 (0 to 68) |
+| range stops a minute | 2.6 (0.8 to 4.2) | 2.7 (0.0 to 9.1) |
+| range stops a metre | 2.5 (0.6 to 4.6) | 2.4 (0.0 to 16.6) |
+| STUCKs in a run | 0 (0 to 0) | 0 (0 to 1) |
+| time limit asked, s | 300 (300 to 420) | 900 (120 to 900) |
+
+| total | on-board | director |
+|---|---|---|
+| run time, s | 840 | 12587 |
+| path, m | 19.1 | 287.5 |
+| stations | 65 | 719 |
+| path, m a minute | 1.37 | 1.37 |
+| stations a metre | 3.40 | 2.50 |
+| range stops a metre | 1.78 | 1.90 |
+| legs done, % | 27 | 18 |
+
+| how the run ended | on-board | director |
+|---|---|---|
+| no leg could be driven | 1 | 26 |
+| time limit | 1 | 7 |
+| stopped by request | 0 | 6 |
+| stopped by a person | 1 | 3 |
+| open floor the camera could not certify | 1 | 4 |
+
+Stall stops are recorded in 11 of the director runs (0 to 1 a run) and in none of the on-board ones. The records hold no area and no coverage.
+
+The director, over all 49 runs: 1094 decisions, 1075 asked, 1074 of its choices taken, 0 late, 0 invalid, 1 unheard, and 19 on-board picks (not
+asked). It differed from the rover's own pick 983 times (92 % of the choices taken). A taken choice took a median of 1.06 s (0.71 to 11.19 s; the
+first wait allows 12 s). The rover stood waiting for 1235 s, 9.8 % of the runs' time. The model was `qwen4:35b-a3b-nvfp4` throughout.
+
+**What the records support.** On the real floor the director answers within the rover's wait, and it usually picks another frontier than the rover's
+rule would. Path a minute over all runs is the same for both (1.37 m).
+
+**What they do not.** That either chooses better. Maps, start places, time limits and run lengths differ, and nobody assigned the runs at random.
+The records carry no code commit, while the rover's code was changing over these days. They also do not say whether an operator's goal or hint was in
+force. A lower or higher median here can come from any of these.
+
+Two maps have runs of both kinds, and on both the on-board runs came first, on the younger map:
+
+| map | run (chooser, time limit) | ran, s | path, m | stations |
+|---|---|---|---|---|
+| 20261210-181228 | 181520 (on-board, 300 s) | 300 | 7.9 | 19 |
+| | 182031 (on-board, 420 s) | 142 | 3.6 | 10 |
+| | 182507 (director, 420 s) | 420 | 13.7 | 22 |
+| 20261211-163337 | 163525 (on-board, 300 s) | 295 | 6.9 | 25 |
+| | 164313 (director, 900 s) | 498 | 12.3 | 27 |
+
+The closest pair is 182031 and 182507: same map, same hour, same time limit, 1.51 against 1.95 m a minute and 4.2 against 3.1 stations a minute.
+It is one pair, run in one order, and the two measures point opposite ways.
+
+**One controlled comparison** would be pairs of runs, one of each kind, on the same code, from the home marker, on a fresh load of the same saved map,
+with the same time limit and no goal or hint, the order within a pair alternated. The measure should be the floor area the map gains, which needs
+computing from the saved map. The only paired spread we have is the twin's (13.5 points of coverage, above): at that spread, about 16 pairs would
+detect a difference of 10 points and about 60 pairs one of 5 points (two-sided 5 %, power 80 %). The real floor's spread is not known, so a few
+pilot pairs should come first. 16 pairs of 420 s runs are about 4 hours of driving, plus setting the rover back.
