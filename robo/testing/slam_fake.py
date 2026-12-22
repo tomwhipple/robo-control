@@ -435,8 +435,8 @@ class FakeMapper:
       unverified, for an A that is the map being built (`REFUSAL_BAD_NAME`); otherwise the map being built is saved (under
       `join_b`, else its name, else its map id) and joined to A as above; the report carries the robot's pose through the plan's
       transform (`continue_here`, `carried_*`), and unless a dry run the mapper restarts onto the joined map with that pose,
-      verified (`continued`). `join_moves=True`: the robot moved meanwhile, the joined map is saved and not gone on with.
-      See `_join_and_continue`.
+      verified (`continued`). `join_moves=True`: the robot moved meanwhile, the joined map is saved and not gone on with
+      (`REFUSAL_NOT_CONTINUED`; with `knows_not_continued` False an older mapper's `REFUSAL_NONE`). See `_join_and_continue`.
 
     * the explore director (docs/interfaces.md section 11): a run whose limits ask for `DIRECTOR_EXTERNAL` stops before each
       leg of the route and offers an `ExploreCandidates` (one candidate for each leg of the route still to drive, the
@@ -530,6 +530,7 @@ class FakeMapper:
         # continuing from a join (MAP_COMMAND_JOIN_AND_CONTINUE): `join_moves` True is a robot that moved while the join was computed
         # (the joined map is saved, not gone on with); the pose at B's save, in B's frame, is what the join carries
         self.join_moves = False
+        self.knows_not_continued = True   # False: a mapper from before REFUSAL_NOT_CONTINUED, which answers NONE
         self._carry_from = (0.0, 0.0, 0.0)
         self.join_report: pb.MapJoinReport | None = None
         self._join_pending: tuple[pb.MapCommand, float] | None = None
@@ -905,8 +906,8 @@ class FakeMapper:
             if continuing:
                 self._carry(r, plan, self._carry_from)
                 if self.join_moves:
-                    self._answer(cmd, False, pb.REFUSAL_NONE, f"joined as {r.result_name!r} ({map_id}); not continued: the robot "
-                                                               "moved while the join was computed")
+                    self._answer(cmd, False, pb.REFUSAL_NOT_CONTINUED if self.knows_not_continued else pb.REFUSAL_NONE,
+                                 f"joined as {r.result_name!r} ({map_id}); not continued: the robot moved while the join was computed")
                 else:
                     r.continued = True
                     name, carried = r.result_name, (r.carried_x_m, r.carried_y_m, r.carried_heading_rad)

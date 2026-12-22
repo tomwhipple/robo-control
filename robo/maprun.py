@@ -357,7 +357,7 @@ class MapRun:
                 self.say(mapcontrol.join_lines(report)[0])
             self._pump()
         accepted, words = self.control.last_reply or (False, "")
-        self.say(("done: " if accepted else "refused: ") + words)
+        self.say(("done: " if accepted else f"{self.control.refused_as}: ") + words)
         report = self.control.join_report(cmd.request_id)
         if report is not None:
             for text in mapcontrol.join_lines(report):

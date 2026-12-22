@@ -835,7 +835,7 @@ RELEASE), `NONE`. `end_reason`: `DONE` (nothing reachable left to see), `STOPPED
 Also `frontiers_known`/`frontiers_left`, `explore_time_s`, `path_m`, `limits` (the values in force, defaults filled
 in), `map_id`, `map_name` and `saved_revision` (what the last save did). `MapRefusal`: `CONTROL_HELD`,
 `STOP_LATCHED`, `POSE_LOST`, `MAP_UNVERIFIED`, `ROBOT_UNFIT`, `ALREADY_EXPLORING`, `BAD_LIMITS`, `BAD_NAME`,
-`NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`, `BAD_OFF_LIMITS`, `NO_SUCH_MAP`, `JOIN_REFUSED`, `BAD_ALIGNMENT`. A robot that does not
+`NO_MAP_STORE`, `NOT_SUPPORTED`, `BUSY`, `CONTROL_NOT_GRANTED`, `BAD_OFF_LIMITS`, `NO_SUCH_MAP`, `JOIN_REFUSED`, `BAD_ALIGNMENT`, `NOT_CONTINUED`. A robot that does not
 know a command answers `NOT_SUPPORTED`. Also `off_limits` and `saved_maps` (below), and `director`,
 `last_choice_source`, `last_choice_reason`, `last_choice_decision_id` and `last_choice_candidate_id` (§11).
 
@@ -957,8 +957,12 @@ else is saved and the mapper does not restart: the report says where the robot w
 while the pose is LOST (`POSE_LOST`) or unverified (`MAP_UNVERIFIED`), when A is the map being built (`BAD_NAME`), for an A no saved map has
 (`NO_SUCH_MAP`), and on the evidence (`JOIN_REFUSED`); the answer comes when the join is done, as for `JOIN_MAPS`, and `MapStatus.join` is
 its report. The answer is accepted only when the mapper goes on with the joined map (or, with `dry_run`, would): if the robot moved or
-lost its pose while the join was computed, the joined map stays saved, is not gone on with, and the answer is refused with `reply_text`
-saying why (`POSE_LOST` for a lost pose). The
+lost its pose while the join was computed, the joined map stays saved, is not gone on with, and the answer is refused as
+`REFUSAL_NOT_CONTINUED` (17) with `reply_text` saying why. That value covers every way a join that held is not gone on with (the robot moved;
+its pose was lost or not fresh at the join's end; no pose carried, or one too uncertain to take as verified; the mapper busy or ending; the
+restart not prepared), so it always means "the join held, the joined map is saved (with `dry_run`: would be), the mapper stays on B"; the
+refusals before the join and on its evidence keep their own values and leave no joined map. A mapper from before it answers these `NONE`,
+`POSE_LOST` or `BUSY`, so a reader goes by the report (`joined` and not `continued`), as `mapcontrol.held_not_continued` does. The
 report's own fields (33 to 40; a mapper from before them leaves them unset): `continue_here`, the report is of this kind (then `map_b` is
 the name B was saved under); `has_carried_pose` with `carried_x_m`, `carried_y_m`, `carried_heading_rad`, the robot's pose at B's save
 carried into the joined map's frame (A's pose = T o B's pose; also with `dry_run`), and `carried_sd_m`, `carried_sd_heading_rad`, its
@@ -966,7 +970,7 @@ uncertainty as the next start takes it (the pose's own and the transform's, the 
 joined map (false with `dry_run`, a refusal, or a joined map not gone on with). `MapControl.join_and_continue` builds it and counts an
 accepted one that is not a dry run as a restart (unless its report says it was not continued); `python -m robo.maprun continue A
 [--here NAME] [--name N] [--dry-run] [--align X Y DEG]` sends it and prints the verdict and where the robot is in the joined map (exit 2
-when refused, also for a joined map not gone on with). The Map tab has no control for it. The design is rover-bot's
+when refused, also for a joined map not gone on with, which it calls "joined, not continued", not "refused"). The Map tab has no control for it. The design is rover-bot's
 `docs/2026-12-21-continue-from-join.md` and `docs/slam.md` ("Joining two maps").
 
 The mapper's judgment of its sensors (robo-control#205; additive): `sensors` (field 38), one `SensorStatus` per sensor the mapper judges
