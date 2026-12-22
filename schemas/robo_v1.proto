@@ -753,8 +753,8 @@ enum MapCommandKind {
                                     // (POSE_LOST) or unverified (MAP_UNVERIFIED), when A is the map being built (BAD_NAME), for an A no saved
                                     // map has (NO_SUCH_MAP), and on the evidence (JOIN_REFUSED); the answer comes when the join is done. It is
                                     // accepted only when the mapper goes on (or, with dry_run, would): if the robot moved or lost its pose while the
-                                    // join was computed, the joined map stays saved and the answer is refused, reply_text saying why (POSE_LOST for
-                                    // a lost pose).
+                                    // join was computed, the joined map stays saved and the answer is refused (NOT_CONTINUED), reply_text saying
+                                    // why.
 }
 
 // A rectangle in the map frame with its sides along the frame's axes (docs/interfaces.md section 10); min <= max.
@@ -877,6 +877,12 @@ enum MapRefusal {
   // Added for joinable maps (rover-bot#164); nothing above changed.
   REFUSAL_JOIN_REFUSED = 15;      // the two maps' evidence is too thin or disagrees: `reply_text` says why, with the numbers
   REFUSAL_BAD_ALIGNMENT = 16;     // a join's alignment (MapCommand 13 to 16) is not usable: `reply_text` says why
+  // A JOIN_AND_CONTINUE whose join held, but the mapper did not go on with the joined map: it stays on the map it was building. The joined
+  // map IS saved (MapStatus.join: `joined`, `result_name`; with dry_run nothing but B is), and `reply_text` says why it was not gone on with:
+  // the robot moved, its pose was lost or not fresh at the join's end, the join gave no pose worth taking as verified, the mapper was busy or
+  // ending. A mapper from before this value answers those NONE, POSE_LOST or BUSY: MapStatus.join tells it with every mapper (`continue_here`
+  // and `joined`, not `continued`).
+  REFUSAL_NOT_CONTINUED = 17;
 }
 
 // What became of the newest MAP_COMMAND_JOIN_MAPS (rover-bot#164), in every MapStatus once one was asked for. The transform is what a

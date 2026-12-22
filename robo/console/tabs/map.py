@@ -2946,7 +2946,7 @@ class MapTab(QWidget):
             pb.MAP_COMMAND_EXPLORE, pb.MAP_COMMAND_STOP_EXPLORING, pb.MAP_COMMAND_GO_HOME)) or \
             self.control.last_reply_kind == pb.MAP_COMMAND_SET_OFF_LIMITS   # the status line says what a start or stop
         # did, and the Off limits panel what became of a change to the rectangles
-        said = "" if quiet or reply is None else (reply[1] if reply[0] else f"refused: {reply[1]}")
+        said = "" if quiet or reply is None else (reply[1] if reply[0] else f"{self.control.refused_as}: {reply[1]}")
         # wrapped here (a wrapping label is clipped in a scrolling panel), so that a refusal is shown whole, not cut at the strip's end
         self.mapper_note.setText("\n".join(textwrap.wrap(said, 70)))
         self.mapper_note.setToolTip(said)

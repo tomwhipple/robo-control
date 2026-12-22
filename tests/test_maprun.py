@@ -455,12 +455,16 @@ def test_continue_refusals(wire, mapper):
     assert mapper.map_id == built
 
 
-def test_continue_not_gone_on_with_when_the_robot_moved_is_refused(wire, mapper):
+@pytest.mark.parametrize("knows,refusal", [(True, pb.REFUSAL_NOT_CONTINUED), (False, pb.REFUSAL_NONE)])   # False: an older mapper
+def test_continue_not_gone_on_with_when_the_robot_moved_is_refused(wire, mapper, knows, refusal):
     _saved_then_new(wire, mapper)
     built = mapper.map_id
-    mapper.join_moves = True
+    mapper.join_moves, mapper.knows_not_continued = True, knows
     code, out = Tool(wire, "continue", "lab", "--here", "porch", "--name", "both").finish(60)
     assert code == 2 and "not continued: the robot moved" in out and "; not continued" in out, out
+    assert "joined, not continued: joined as 'both'" in out and "refused" not in out.lower(), out
+    assert "joined, saved as 'both'" in out, out                            # said as saved, with an older mapper too
+    assert mapper.reply[3] == refusal
     assert "both" in mapper.saved and mapper.map_id == built                # the joined map is saved, the mapper stays on B
 
 

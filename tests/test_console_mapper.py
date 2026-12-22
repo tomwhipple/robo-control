@@ -105,7 +105,8 @@ def test_nothing_that_existed_changed():
     refusals = pb.DESCRIPTOR.enum_types_by_name["MapRefusal"].values_by_name
     assert (refusals["REFUSAL_CONTROL_NOT_GRANTED"].number, refusals["REFUSAL_BAD_OFF_LIMITS"].number,
             refusals["REFUSAL_NO_SUCH_MAP"].number, refusals["REFUSAL_JOIN_REFUSED"].number,
-            refusals["REFUSAL_BAD_ALIGNMENT"].number) == (12, 13, 14, 15, 16)
+            refusals["REFUSAL_BAD_ALIGNMENT"].number, refusals["REFUSAL_NOT_CONTINUED"].number) == (12, 13, 14, 15, 16, 17)
+    assert set(mapcontrol.REFUSAL_TEXT) == {v.number for v in refusals.values()}          # each has its words
 
 
 # -- the console's model --------------------------------------------------------------------------------
@@ -217,6 +218,30 @@ def test_a_continue_from_a_join_is_waited_for_as_a_join_is():
     m.apply_status(_status(reply_to=s2.request_id, reply_accepted=True,
                            join=pb.MapJoinReport(request_id=j2.request_id, joined=False, continue_here=True)))
     assert not m.sent
+
+
+@pytest.mark.parametrize("refusal", [pb.REFUSAL_NOT_CONTINUED, pb.REFUSAL_NONE, pb.REFUSAL_POSE_LOST, pb.REFUSAL_BUSY])
+def test_a_joined_map_not_continued_is_said_as_joined_whatever_the_refusal(refusal):
+    # (rover-bot#164) a mapper from before REFUSAL_NOT_CONTINUED answers NONE, POSE_LOST or BUSY: its report tells it all the same
+    m, _, _ = _model()
+
+    def answered(text="", code=refusal, **report):
+        c = m.join_and_continue("lab", "porch")
+        m.apply_status(_status(reply_to=c.request_id, reply_kind=c.kind, reply_accepted=False, reply_refusal=code, reply_text=text,
+                               join=pb.MapJoinReport(request_id=c.request_id, continue_here=True, **report)))
+        assert not m.restarting
+        return m.refused_as, m.last_reply
+
+    assert answered("the rover moved", joined=True) == ("joined, not continued", (False, "the rover moved"))
+    assert answered(joined=True) == ("joined, not continued", (False, "the joined map was not gone on with"))      # no words of its own
+    assert answered("sd too large", joined=True, dry_run=True) == ("would join, not continue", (False, "sd too large"))
+    assert answered("too thin", pb.REFUSAL_JOIN_REFUSED, joined=False) == ("refused", (False, "too thin"))         # a join refused: as it was
+    # the next command's refusal is a plain one, the old report still in the status
+    assert answered("moved", joined=True)[0] == "joined, not continued"
+    old = m.status.join
+    s = m.save_map("x")
+    m.apply_status(_status(reply_to=s.request_id, reply_accepted=False, reply_refusal=pb.REFUSAL_BUSY, reply_text="busy", join=old))
+    assert (m.refused_as, m.last_reply) == ("refused", (False, "busy"))
 
 
 def test_join_lines_say_a_continue_and_where_the_robot_is_carried():

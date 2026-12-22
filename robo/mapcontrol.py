@@ -55,7 +55,8 @@ REFUSAL_TEXT = {pb.REFUSAL_NONE: "", pb.REFUSAL_CONTROL_HELD: "someone holds con
                 pb.REFUSAL_BAD_OFF_LIMITS: "the off-limits rectangles are not usable",
                 pb.REFUSAL_NO_SUCH_MAP: "no saved map has that name",
                 pb.REFUSAL_JOIN_REFUSED: "the maps' evidence does not hold for a join",
-                pb.REFUSAL_BAD_ALIGNMENT: "the join's alignment is not usable"}
+                pb.REFUSAL_BAD_ALIGNMENT: "the join's alignment is not usable",
+                pb.REFUSAL_NOT_CONTINUED: "the joined map was not gone on with"}
 ALIGN_MAX_M = 100.0            # a join's alignment: x and y at most this (the rover's align_problem), the heading within one turn
 
 
@@ -74,6 +75,12 @@ def align_problem(align: tuple[float, float, float]) -> str:
     if abs(heading) > 2 * math.pi + 1e-6:
         return "the alignment is not usable: the heading must be within one turn"
     return ""
+
+
+def held_not_continued(report: pb.MapJoinReport) -> bool:
+    """Whether a refused continue's join held all the same: the joined map is saved (a dry run: would be), the mapper stays on the map it was
+    building. By the report, not by REFUSAL_NOT_CONTINUED: a mapper from before that value answers NONE, POSE_LOST or BUSY."""
+    return report.continue_here and report.joined and not report.running and not report.continued
 
 
 def join_lines(report: pb.MapJoinReport) -> list[str]:
@@ -306,6 +313,7 @@ class MapControl:
         self._sent_t: dict[int, float] = {}
         self.last_reply_kind = pb.MAP_COMMAND_UNSPECIFIED
         self.last_reply: tuple[bool, str] | None = None   # (accepted, words) of the newest answer to a command
+        self.refused_as = "refused"   # what the newest answer is called when it was not accepted: "joined, not continued" for a joined map kept
         # A new map or a loaded one is made by roverslam ending and being started again: for some seconds it publishes
         # nothing. (When the accepted answer came, the map's id then, what was asked for.)
         self._restart: tuple[float, str, int] | None = None
@@ -319,7 +327,11 @@ class MapControl:
         answered_restart = False
         if msg.reply_to in self.sent:
             sent = self.sent.pop(msg.reply_to)
-            words = msg.reply_text or ("done" if msg.reply_accepted else REFUSAL_TEXT.get(msg.reply_refusal, "refused"))
+            refusal, self.refused_as = msg.reply_refusal, "refused"
+            if not msg.reply_accepted and msg.join.request_id == sent.request_id and held_not_continued(msg.join):
+                refusal = pb.REFUSAL_NOT_CONTINUED          # (whatever an older mapper calls it)
+                self.refused_as = "would join, not continue" if msg.join.dry_run else "joined, not continued"
+            words = msg.reply_text or ("done" if msg.reply_accepted else REFUSAL_TEXT.get(refusal, "refused"))
             self.last_reply = (msg.reply_accepted, words)
             self.last_reply_kind = sent.kind
             # Older requests are given up on (the robot answers in order), except a join: its answer comes when it is

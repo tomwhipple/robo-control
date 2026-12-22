@@ -147,6 +147,15 @@ def answer(tab, cmd: pb.MapCommand, accepted: bool = True, **kw) -> None:
     tab.show_status(idle(reply_to=cmd.request_id, reply_kind=cmd.kind, reply_accepted=accepted, off_limits=rects, **kw))
 
 
+def test_a_joined_map_not_continued_is_not_called_refused(tab):
+    tab.set_control_context(True, FREE, False)
+    tab.show_status(idle())
+    cmd = tab.control.join_and_continue("lab")
+    answer(tab, cmd, accepted=False, reply_refusal=pb.REFUSAL_NOT_CONTINUED, reply_text="the rover moved 0.20 m",
+           join=pb.MapJoinReport(request_id=cmd.request_id, continue_here=True, joined=True, result_name="join-lab-m"))
+    assert tab.mapper_note.text() == "joined, not continued: the rover moved 0.20 m"
+
+
 def test_a_drag_in_marking_mode_marks_a_rectangle_and_undo_takes_it_back(qtbot, tab):
     sent: list[pb.MapCommand] = []
     tab.command_requested.connect(sent.append)
