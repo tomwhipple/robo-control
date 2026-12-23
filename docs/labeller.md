@@ -200,7 +200,9 @@ through a chain (A with C, then the result with B, when A and B were named toget
 0.35 s (median, 0.6 s worst) while it grows and 12 ms when nothing changed. A second opinion from the local vision model
 (`judge.py`) exists but is **off**: measured at AUC 0.67 and below, it is not a judge. **A new scorer is a drop-in**:
 `pairscore.add_scorer(name, fn)`, then `python tools/score_pairs.py --module M --scorer NAME` scores it on the fixture
-(`robo.labeller.fixture`, `tests/data/consolidation/`). The rule before is `Store(rule="legacy")` (the replay's baseline).
+(`robo.labeller.fixture`, `tests/data/consolidation/`); a model that is not installed here is judged by a table of its
+scores computed elsewhere (`--pair-scores`, `fixture.PairTable`; the embedding was, and is not used:
+[2026-12-23-embedding-score.md](2026-12-23-embedding-score.md)). The rule before is `Store(rule="legacy")` (the replay's baseline).
 It runs at the start for a store that has objects, every 60 s (`consolidate_period_s`) and at the end of a replay. The
 older id survives and takes the other's sightings, names, views and rays. **What a consumer sees when an id is retired:**
 the retired id disappears from `MapObjects` (the whole list is republished; an object absent from it is gone), and the

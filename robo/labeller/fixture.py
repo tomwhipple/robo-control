@@ -24,6 +24,7 @@ Files, per map `<map>`:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import zipfile
 from dataclasses import dataclass, field
@@ -137,6 +138,45 @@ def maps(directory: Path | None = None) -> list[FixtureMap]:
 
 def pairs(verdicts: str = "SDU") -> list[Pair]:
     return [p for fm in maps() for p in fm.pairs if p.verdict in verdicts]
+
+
+class PairTable:
+    """A pair score computed beforehand (an embedding's cosine, a matcher's answer) as a scorer for the replay, so a model
+    can be judged by the objects it would make without being installed here. The file is an .npz with, for each group of
+    crops (a map) `<g>`, `<g>/sha1` (n strings: the sha1 of the crops' JPEG bytes) and `<g>/score` (n by n, higher is the
+    same thing, NaN where there is no answer). Two objects score as their best pair of views; None when no pair of
+    their views is in the table, which `unknown` (views looked up in vain) counts."""
+
+    def __init__(self, path: Path | str) -> None:
+        self.unknown = 0
+        self._row: dict[str, tuple[str, int]] = {}
+        self._score: dict[str, np.ndarray] = {}
+        self._of_view: dict[int, tuple[str, int] | None] = {}
+        with np.load(path, allow_pickle=False) as z:
+            for g in sorted(k[:-len("/sha1")] for k in z.files if k.endswith("/sha1")):
+                sha, score = z[g + "/sha1"], z[g + "/score"]
+                if score.shape != (len(sha), len(sha)):
+                    raise ValueError(f"{path}: {g}: {len(sha)} crops, scores {score.shape}")
+                self._score[g] = score
+                self._row.update((str(h), (g, i)) for i, h in enumerate(sha))
+
+    def _rows(self, views) -> dict[str, list[int]]:
+        out: dict[str, list[int]] = {}
+        for v in views:
+            if v.uid not in self._of_view:
+                self._of_view[v.uid] = self._row.get(hashlib.sha1(v.crop_jpeg).hexdigest())
+                self.unknown += self._of_view[v.uid] is None
+            at = self._of_view[v.uid]
+            if at is not None:
+                out.setdefault(at[0], []).append(at[1])
+        return out
+
+    def __call__(self, e) -> float | None:
+        a, b = self._rows(e.a.views), self._rows(e.b.views)
+        got = [self._score[g][np.ix_(a[g], b[g])].ravel() for g in a if g in b]
+        vals = np.concatenate(got) if got else np.empty(0)
+        vals = vals[np.isfinite(vals)]
+        return float(vals.max()) if len(vals) else None
 
 
 class ReplayStore(merge.Store):
