@@ -496,21 +496,28 @@ class MapControl:
         now = self._clock()      # (sent and not yet said to run: the robot's first status after it says so, within ANSWER_WAIT_S)
         return any(c.kind in JOIN_KINDS and now - self._sent_t.get(i, now) < ANSWER_WAIT_S for i, c in self.sent.items())
 
+    def _join_not_now(self, online: bool) -> Can | None:
+        """Why no join of any kind can be asked for now, or None."""
+        if not online:
+            return Can(False, "the robot is not online")
+        if self.restarting:
+            return Can(False, "the mapper is restarting for the new or loaded map: a few seconds")
+        if not self.present():
+            return Can(False, "the robot's mapper has not been heard from")
+        if self.joining:
+            return Can(False, "a join is being computed (on the rover's Pi it may take a minute)")
+        if self.exploring:
+            return Can(False, "stop the run first: a join is refused while one is on")
+        return None
+
     def join_can(self, a: str, b: str, name: str, *, online: bool) -> tuple[Can, Can]:
         """Whether a join of the saved maps a and b (into `name`, empty: the default) can be asked for now: (preview, join). The preview is
         the dry run; a join saves (and may load). The robot refuses a join while a run is on or another join runs, so the console does too."""
         names = list(self.status.saved_maps) if self.status is not None else []
-        if not online:
-            no = Can(False, "the robot is not online")
-        elif self.restarting:
-            no = Can(False, "the mapper is restarting for the new or loaded map: a few seconds")
-        elif not self.present():
-            no = Can(False, "the robot's mapper has not been heard from")
-        elif self.joining:
-            no = Can(False, "a join is being computed (on the rover's Pi it may take a minute)")
-        elif self.exploring:
-            no = Can(False, "stop the run first: a join is refused while one is on")
-        elif len(names) < 2:
+        no = self._join_not_now(online)
+        if no is not None:
+            return no, no
+        if len(names) < 2:
             no = Can(False, "the robot has fewer than two saved maps: save one, go on with another, save it")
         elif not a.strip() or not b.strip():
             no = Can(False, "pick map A and map B")
@@ -531,6 +538,43 @@ class MapControl:
         else:
             join = Can(True, f"join A and B into a new saved map {(name.strip() or join_default_name(a, b))!r}; A and B stay as they are")
         return preview, join
+
+    def here_name(self) -> str:
+        """What the map being built is saved under when it is continued into a joined map and no name is given: the name it has, else its id."""
+        return (self.status.map_name or self.status.map_id) if self.status is not None else ""
+
+    def continue_can(self, a: str, name: str, *, online: bool, pose_known: bool, pose_lost: bool) -> Can:
+        """Whether "continue map A from here" (join_and_continue, joined into `name`, empty: the default) can be asked for now. The robot's own
+        rules: as for a join, and the robot's place on the map being built must be known and verified (it is carried into the joined map as
+        checked), and A must be another map than that one. (It also refuses while it moves; that is left to it.)"""
+        no = self._join_not_now(online)
+        if no is not None:
+            return no
+        names = list(self.status.saved_maps) if self.status is not None else []
+        a, here = a.strip(), self.here_name()
+        result = name.strip() or join_default_name(a, here)
+        if not a:
+            return Can(False, "pick map A, the saved map to go on with" if names else "the robot has no saved map to go on with")
+        if a not in names:
+            return Can(False, f"no saved map called {a!r}")
+        if not here:
+            return Can(False, "the robot has not said which map it is on")
+        if a == here:
+            return Can(False, f"{a!r} is the map the robot is on: pick another map as A")
+        if pose_lost:
+            return Can(False, "the pose is LOST: there is no pose to carry into the joined map")
+        if self.unverified:
+            return Can(False, "the map's position is not verified: confirm it first")
+        if not pose_known:
+            return Can(False, "the robot has not said where it is on the map")
+        if name.strip() and name_problem(name):
+            return Can(False, name_problem(name))
+        if result == here:
+            return Can(False, f"{result!r} is what the map the robot is on is saved under: give the join another name")
+        if result in names:
+            return Can(False, f"a saved map is called {result!r} already: give the join another name")
+        return Can(True, f"save the map the robot is on as {here!r}, join it to {a!r} as {result!r}, and go on with that from where the robot "
+                         "stands (the mapper restarts). B is not used. Let the robot stand still")
 
     def go_home(self, limits: pb.ExploreLimits | None = None) -> pb.MapCommand:
         """Drive to the map's origin and park on it. Only the limits' time limit and speed cap are used (the box is not)."""

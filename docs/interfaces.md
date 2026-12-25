@@ -991,7 +991,7 @@ uncertainty as the next start takes it (the pose's own and the transform's, the 
 joined map (false with `dry_run`, a refusal, or a joined map not gone on with). `MapControl.join_and_continue` builds it and counts an
 accepted one that is not a dry run as a restart (unless its report says it was not continued); `python -m robo.maprun continue A
 [--here NAME] [--name N] [--dry-run] [--align X Y DEG]` sends it and prints the verdict and where the robot is in the joined map (exit 2
-when refused, also for a joined map not gone on with, which it calls "joined, not continued", not "refused"). The Map tab has no control for it. The design is rover-bot's
+when refused, also for a joined map not gone on with, which it calls "joined, not continued", not "refused"). In the Map tab it is *Continue A from here*. The design is rover-bot's
 `docs/2026-12-21-continue-from-join.md` and `docs/slam.md` ("Joining two maps").
 
 *The objects of a joined map.* The mapper announces no keyframe of A or B on the joined map, only its station graph. The labeller
