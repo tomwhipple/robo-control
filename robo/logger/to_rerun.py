@@ -361,17 +361,21 @@ class Converter:
 
     def _slam_pose(self, rid: str, m: pb.PoseEstimate, src: int, log: int) -> None:
         e = self.e
-        self._map_setup(rid)
         t = self._stamp(m, src)
         base = ("robots", rid, "slam")
-        e.scalar(ep(*base, "x_m"), t, log, m.map_pose.x_m, COMMANDED, "x_m")
-        e.scalar(ep(*base, "y_m"), t, log, m.map_pose.y_m, APPLIED, "y_m")
-        e.scalar(ep(*base, "yaw_rad"), t, log, m.map_pose.yaw_rad, MEASURED, "yaw_rad")
+        placed = m.HasField("map_pose")      # without one it is no pose (interfaces.md section 9): only its state is logged
+        if placed:
+            self._map_setup(rid)
+            e.scalar(ep(*base, "x_m"), t, log, m.map_pose.x_m, COMMANDED, "x_m")
+            e.scalar(ep(*base, "y_m"), t, log, m.map_pose.y_m, APPLIED, "y_m")
+            e.scalar(ep(*base, "yaw_rad"), t, log, m.map_pose.yaw_rad, MEASURED, "yaw_rad")
         flags = ",".join(m.flags)
         state = pb.PoseState.Name(m.state).removeprefix("POSE_") + (f" ({flags})" if flags else "")
         if self._pose_state.get(rid) != state:
             self._pose_state[rid] = state
             e.state(ep("robots", rid, "status", "pose"), t, log, state)
+        if not placed:
+            return
         p = (m.map_pose.x_m, m.map_pose.y_m, 0.01)
         color = robot_color(rid)
         k, pts, last = self._map_path.get(rid, (0, [], t))

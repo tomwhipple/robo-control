@@ -2451,7 +2451,8 @@ class MapTab(QWidget):
 
     def show_pose(self, msg: pb.PoseEstimate) -> None:
         switched = self.model.apply_pose(msg)
-        self._pose_rx = self.clock()
+        if msg.HasField("map_pose"):             # without one it is no pose: the last one goes stale
+            self._pose_rx = self.clock()
         if switched:
             self._new_map()
         self.canvas.follow_pose()

@@ -239,7 +239,7 @@ def test_a_pose_that_stops_arriving_is_marked_stale(qtbot):
     now = [100.0]
     t = MapTab(description(), clock=lambda: now[0])
     qtbot.addWidget(t)
-    t.show_pose(pb.PoseEstimate(map_id="m", state=pb.POSE_TRACKING, flags=["SLIP"]))
+    t.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D(), state=pb.POSE_TRACKING, flags=["SLIP"]))
     t.tick()
     assert t.state_pill.text() == "TRACKING"
     now[0] += 5
