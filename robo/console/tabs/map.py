@@ -2315,6 +2315,9 @@ class MapTab(QWidget):
         self.join_button.clicked.connect(self._join_only_clicked)
         self.join_load_button = QPushButton("Join and load")
         self.join_load_button.clicked.connect(self._join_and_load_clicked)
+        # "Continue map A from here": B is the map being built, whatever B's box says
+        self.continue_button = QPushButton("Continue A from here")
+        self.continue_button.clicked.connect(self._continue_clicked)
         # Placing B by hand in the preview: shown only while one is open
         self.place_button = QPushButton("Place B")
         self.place_button.setCheckable(True)
@@ -2327,7 +2330,8 @@ class MapTab(QWidget):
         self.clear_place_button.clicked.connect(self._clear_place_clicked)
         self.place_buttons = (self.place_button, self.check_button, self.robot_answer_button, self.clear_place_button)
         for row, pair in ((3, (self.preview_button, self.close_preview_button)), (4, (self.place_button, self.check_button)),
-                          (5, (self.robot_answer_button,)), (6, (self.clear_place_button,)), (8, (self.join_button, self.join_load_button))):
+                          (5, (self.robot_answer_button,)), (6, (self.clear_place_button,)), (8, (self.join_button, self.join_load_button)),
+                          (9, (self.continue_button,))):
             box = QHBoxLayout()                  # the whole width: two buttons beside the labels' column would not fit SIDE_W
             box.setSpacing(4)
             for w in pair:
@@ -2337,7 +2341,7 @@ class MapTab(QWidget):
         self.join_text.setStyleSheet(f"color:{theme.MUTED};")
         self.join_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.join_text.hide()
-        jl.addWidget(self.join_text, 9, 0, 1, 3)
+        jl.addWidget(self.join_text, 10, 0, 1, 3)
         self.place_text = QLabel("")            # the placement as numbers, and whether it was checked
         self.place_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.place_text.hide()
@@ -2897,7 +2901,7 @@ class MapTab(QWidget):
         online, control, holds = self._ctx
         limits, problem = self._limits()
         pose = self.model.pose
-        lost = pose is not None and ("LOST" in pose.flags or pose.state == pb.POSE_LOST)
+        lost = self._pose_lost()
         can = self.control.availability(online=online, control=control, holds_control=holds,
                                         name=self.map_name.text(), limits=limits, map_loaded=self.model.has_data, pose_lost=lost)
         if problem and can.explore.ok:
@@ -3256,6 +3260,10 @@ class MapTab(QWidget):
             self._saved_names.setStringList(names)
             self.map_name.setToolTip("saved maps: " + ", ".join(names) if names else "")
 
+    def _pose_lost(self) -> bool:
+        pose = self.model.pose
+        return pose is not None and ("LOST" in pose.flags or pose.state == pb.POSE_LOST)
+
     # -- joining two saved maps (rover-bot#164) ------------------------------------------------------------
     def _join_picks(self) -> tuple[str, str, str]:
         return self.join_a.currentText(), self.join_b.currentText(), self.join_name.text()
@@ -3293,8 +3301,13 @@ class MapTab(QWidget):
                 join_can = mapcontrol.Can(False, pv.join_problem())
             elif pv.placed is not None and join_can.ok:
                 join_can = mapcontrol.Can(True, f"{join_can.why}; sent with your placement, {join_place.pose_text(pv.placed)}")
+        pose = self.model.pose
+        continue_can = self.control.continue_can(a, name, online=online, pose_known=pose is not None, pose_lost=self._pose_lost())
+        if continue_can.ok and self._continue_placement(a) is not None and pv.join_problem():
+            continue_can = mapcontrol.Can(False, pv.join_problem())
         self._refresh_place(pv, (a, b), preview_can)
-        for button, c in ((self.preview_button, preview_can), (self.join_button, join_can), (self.join_load_button, join_can)):
+        for button, c in ((self.preview_button, preview_can), (self.join_button, join_can), (self.join_load_button, join_can),
+                          (self.continue_button, continue_can)):
             button.setEnabled(c.ok and not self.control.pending)
             button.setToolTip(c.why if c.ok or not c.why else f"Not now: {c.why}")
         if join_can.ok:
@@ -3534,6 +3547,22 @@ class MapTab(QWidget):
         cmd = self.control.join_maps(a, b, name, load=load, align=align)
         self._join_sent(cmd.request_id, align)
         if load and self.canvas.preview is not None:
+            self.canvas.set_preview(None)       # the joined map comes up as the live one
+        self._refresh_mapper()
+
+    def _continue_placement(self, a: str) -> join_place.Pose | None:
+        """The placement by hand that goes with "Continue A from here": the open preview's, when it is of A and the map the robot is on."""
+        pv = self.canvas.preview
+        return pv.placed if pv is not None and (pv.a, pv.b) == (a, self.control.here_name()) else None
+
+    def _continue_clicked(self) -> None:
+        a, _b, name = self._join_picks()
+        if not self.continue_button.isEnabled():
+            return
+        align = self._continue_placement(a)
+        cmd = self.control.join_and_continue(a, name=name, align=align)
+        self._join_sent(cmd.request_id, align)
+        if self.canvas.preview is not None:
             self.canvas.set_preview(None)       # the joined map comes up as the live one
         self._refresh_mapper()
 

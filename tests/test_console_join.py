@@ -184,6 +184,34 @@ def test_join_can_says_why_not():
     assert "being computed" in m.join_can("lab", "hall", "", online=True)[0].why
 
 
+def test_continue_can_says_why_not():
+    m = mapcontrol.MapControl(lambda _c: None, clock=Clock())
+
+    def can(a: str = "lab", name: str = "", known: bool = True, lost: bool = False, online: bool = True) -> mapcontrol.Can:
+        return m.continue_can(a, name, online=online, pose_known=known, pose_lost=lost)
+
+    assert "not online" in can(online=False).why and "not been heard" in can().why
+    m.apply_status(pb.MapStatus(map_id="m"))
+    assert "no saved map to go on with" in can(a="").why
+    m.apply_status(pb.MapStatus(map_id="m", saved_maps=["lab"]))                    # one saved map is enough: B is the map being built
+    ok = can()
+    assert ok.ok and "as 'm'" in ok.why and "'join-lab-m'" in ok.why
+    assert "no saved map called 'den'" in can(a="den").why
+    assert "LOST" in can(lost=True).why and "not said where it is" in can(known=False).why
+    assert "another name" in can(name="lab").why and "another name" in can(name="m").why
+    assert can(name="both").ok
+    m.apply_status(pb.MapStatus(map_id="m", map_name="lab", saved_maps=["lab"]))
+    assert "is the map the robot is on" in can().why
+    m.apply_status(pb.MapStatus(map_id="m", map_name="porch", saved_maps=["lab", "porch", "join-lab-porch"]))
+    assert "'join-lab-porch' already" in can().why
+    m.apply_status(pb.MapStatus(map_id="m", saved_maps=["lab"], map_unverified=True))
+    assert "confirm it first" in can().why
+    m.apply_status(pb.MapStatus(map_id="m", saved_maps=["lab"], explore_state=pb.EXPLORE_EXPLORING))
+    assert "stop the run first" in can().why
+    m.apply_status(pb.MapStatus(map_id="m", saved_maps=["lab"], join=pb.MapJoinReport(request_id=5, running=True)))
+    assert "being computed" in can().why
+
+
 # -- the tab ----------------------------------------------------------------------------------------------
 @pytest.fixture
 def tab(qtbot):
@@ -364,6 +392,55 @@ def test_the_join_is_off_while_a_run_is_on(tab):
     assert "fewer than two" in tab.preview_button.toolTip()
 
 
+def placed_at(tab, **kw) -> None:
+    tab.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D(x_m=1.0, y_m=0.5), state=pb.POSE_TRACKING, **kw))
+
+
+def test_continue_a_from_here_sends_a_and_the_name_and_says_where_the_robot_is(tab):
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    tab.show_status(idle(saved_maps=["lab"]))
+    assert not tab.continue_button.isEnabled() and "not said where it is" in tab.continue_button.toolTip()
+    placed_at(tab)
+    tab.show_status(idle(saved_maps=["lab"]))
+    assert tab.continue_button.isEnabled() and not tab.join_button.isEnabled()      # one saved map: nothing to join it with but this one
+    tab.join_name.setText("both")
+    tab.continue_button.click()
+    cmd = sent[-1]
+    assert (cmd.kind, cmd.join_a, cmd.join_b, cmd.name) == (pb.MAP_COMMAND_JOIN_AND_CONTINUE, "lab", "", "both")
+    assert not cmd.dry_run and not cmd.has_align
+    assert not tab.continue_button.isEnabled()                                      # waiting for the answer
+    tab.show_status(idle(saved_maps=["lab", "m", "both"], reply_to=cmd.request_id, reply_kind=cmd.kind, reply_accepted=True, join=report(
+        cmd.request_id, dry_run=False, map_b="m", result_name="both", continue_here=True, continued=True, has_carried_pose=True,
+        carried_x_m=1.25, carried_y_m=-0.4)))
+    assert "x +1.250 m, y -0.400 m" in said(tab) and "continuing: the mapper restarts on it" in said(tab)
+    assert not tab.continue_button.isEnabled() and "restarting" in tab.continue_button.toolTip()
+
+
+def test_continue_takes_a_placement_only_of_a_and_the_map_the_robot_is_on(tab):
+    sent: list[pb.MapCommand] = []
+    tab.command_requested.connect(sent.append)
+    placed_at(tab)
+    for here, taken in (("hall", True), ("", False)):          # hall is the map the robot is on; then it is on a map with no name
+        tab.show_status(idle(map_name=here))
+        tab.preview_button.click()
+        tab.show_status(idle(map_name=here, reply_to=sent[-1].request_id, reply_kind=pb.MAP_COMMAND_JOIN_MAPS, reply_accepted=True,
+                             join=report(sent[-1].request_id)))
+        tab.canvas.preview.placed = (0.4, 0.3, 0.5)
+        tab.show_status(idle(map_name=here))
+        assert tab.continue_button.isEnabled() != taken        # (not checked yet: the same rule as Join's)
+        if taken:
+            assert "Check it first" in tab.continue_button.toolTip()
+            tab.canvas.preview.check_sent(77)
+            tab.show_status(idle(map_name=here, join=report(77, has_align=True, align_x_m=0.4, align_y_m=0.3, align_heading_rad=0.5)))
+        tab.continue_button.click()
+        assert sent[-1].kind == pb.MAP_COMMAND_JOIN_AND_CONTINUE and sent[-1].has_align == taken
+        assert tab.canvas.preview is None
+        tab.show_status(idle(map_name=here, reply_to=sent[-1].request_id, reply_kind=sent[-1].kind, reply_accepted=False,
+                             reply_refusal=pb.REFUSAL_JOIN_REFUSED, reply_text="too few matches"))
+        assert "too few matches" in said(tab)
+
+
 # -- in the window, against the fake mapper ----------------------------------------------------------------
 @pytest.fixture
 def wire(monkeypatch):
@@ -434,4 +511,22 @@ def test_join_and_load_from_the_window_brings_the_joined_map_up(qtbot, rig):
     t.join_load_button.click()
     qtbot.waitUntil(lambda: t.control.status.map_name == "join-lab-hall" and not t.control.restarting, timeout=10000)
     assert {"lab", "hall", "join-lab-hall"} <= set(t.control.status.saved_maps)
+    qtbot.waitUntil(lambda: t.model.map_id == t.control.status.map_id, timeout=10000)      # and it is the map drawn
+
+
+def test_continue_from_the_window_goes_on_with_the_joined_map(qtbot, rig):
+    win, mapper = rig
+    t = win.map_tab
+    t.map_name.setText("lab")
+    qtbot.waitUntil(lambda: t.save_button.isEnabled(), timeout=5000)
+    t.save_button.click()
+    qtbot.waitUntil(lambda: "lab" in t.control.status.saved_maps, timeout=5000)
+    qtbot.waitUntil(lambda: "is the map the robot is on" in t.continue_button.toolTip(), timeout=5000)
+    mapper.restart_s = 3.0                                               # silent meanwhile, as the rover's mapper is
+    t.new_map_button.click()
+    qtbot.waitUntil(lambda: t.control.status.map_name == "" and t.continue_button.isEnabled(), timeout=10000)
+    here = t.control.status.map_id
+    t.continue_button.click()
+    qtbot.waitUntil(lambda: t.control.status.map_name == f"join-lab-{here}" and not t.control.restarting, timeout=10000)
+    assert {"lab", here} <= set(t.control.status.saved_maps) and not t.control.status.map_unverified
     qtbot.waitUntil(lambda: t.model.map_id == t.control.status.map_id, timeout=10000)      # and it is the map drawn
