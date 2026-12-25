@@ -432,7 +432,7 @@ class Converter:
         if whole is None:
             return
         self._map_setup(rid)
-        at = {s.id: (s.pose.x_m, s.pose.y_m, 0.02) for s in whole.stations}
+        at = {s.id: (s.pose.x_m, s.pose.y_m, 0.02) for s in whole.stations if s.HasField("pose")}
         edges = [[at[x.from_id], at[x.to_id]] for x in whole.edges if x.from_id in at and x.to_id in at]
         color = robot_color(rid)
         items: list[tuple[str, Any]] = [(ep("map", rid, "stations"), rr.Points3D(

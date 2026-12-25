@@ -1174,17 +1174,17 @@ class MapCanvas(QWidget):
         f = p.font()
         f.setPixelSize(10)
         p.setFont(f)
-        for sid, s in sorted(m.stations.items()):
+        for s in m.placed_stations():
             c = self.to_screen(s.pose.x_m, s.pose.y_m)
             p.setPen(QPen(theme.qc("#0d0f12"), 1))
             p.setBrush(theme.qc(PATH_COLOUR))
             p.drawEllipse(c, 4, 4)
-            if sid == self.selected_station:                      # the one whose pictures are shown
+            if s.id == self.selected_station:                     # the one whose pictures are shown
                 p.setPen(QPen(theme.qc(OBJECT_COLOUR), 2))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawEllipse(c, 8, 8)
             p.setPen(theme.qc(theme.MUTED))
-            p.drawText(QPointF(c.x() + 6, c.y() - 5), str(sid))
+            p.drawText(QPointF(c.x() + 6, c.y() - 5), str(s.id))
 
     def _label_font(self) -> QFont:
         f = QFont()
@@ -3751,7 +3751,8 @@ class MapTab(QWidget):
         s = self.model.stations.get(sid)
         if s is None:
             return
-        self.selected_text.setText(f"station {s.id}: {s.pose.x_m:.2f}, {s.pose.y_m:.2f} m, "
+        where = f"{s.pose.x_m:.2f}, {s.pose.y_m:.2f} m" if s.HasField("pose") else "place not known"
+        self.selected_text.setText(f"station {s.id}: {where}, "
                                    f"{len(self.model.station_keyframes(s))} picture(s)")
         self.selected_text.setStyleSheet(f"color:{theme.TEXT};")
         self._set_frames([ObjectView(kf, None) for kf in self.model.station_keyframes(s)], None)

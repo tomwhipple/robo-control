@@ -95,9 +95,13 @@ def system_text() -> str:
 
 
 def brief_text(msg: pb.ExploreCandidates, objects: Sequence[Obj], past: Sequence[Past], s: Settings | None = None) -> str:
-    """The text of the brief for one decision."""
+    """The text of the brief for one decision. An offer without a `pose` says that the rover's place is not known, and gives
+    each frontier's place on the map instead of its direction and distance from the rover."""
     s = s or Settings()
+    placed = msg.HasField("pose")
     px, py, yaw = msg.pose.x_m, msg.pose.y_m, msg.pose.yaw_rad
+    rover = (f"Rover: x {px:.2f}, y {py:.2f}, facing {heading_compass(yaw)}; {math.hypot(px, py):.1f} m from home. " if placed
+             else "Rover: where it is on the map is not known. ")
     cands = offered(msg)
     lim = msg.limits
     left = max(0.0, lim.time_limit_s - msg.explore_time_s) if lim.time_limit_s else None
@@ -106,14 +110,15 @@ def brief_text(msg: pb.ExploreCandidates, objects: Sequence[Obj], past: Sequence
         "(north is -x, west is -y). All compass points below follow that frame."
         + (" The picture is north-up: up is north, right is east, 1 grid line = 1 m." if s.picture else ""),
         "",
-        f"Rover: x {px:.2f}, y {py:.2f}, facing {heading_compass(yaw)}; {math.hypot(px, py):.1f} m from home. "
+        rover +
         f"Run so far: {msg.explore_time_s:.0f} s" + (f" of {lim.time_limit_s:.0f} s ({left:.0f} s left)" if left is not None else "")
         + f", {msg.path_m:.1f} m driven.",
         *([f"The run has a box, x {lim.box_min_x_m:g}..{lim.box_max_x_m:g}, y {lim.box_min_y_m:g}..{lim.box_max_y_m:g} m: "
            "candidates outside that box were left out by the robot."] if lim.has_box else []),
         "",
-        "Frontiers you may choose (an edge between floor the rover has seen and floor it has not). Direction and distance are "
-        "straight-line from the rover; way = the length of the path the planner found; tried = legs already driven at it; "
+        "Frontiers you may choose (an edge between floor the rover has seen and floor it has not). "
+        + ("Direction and distance are straight-line from the rover; " if placed else "x and y are its place on the map; ") +
+        "way = the length of the path the planner found; tried = legs already driven at it; "
         "stopped = how many of those ended on a stop short of it"
         + ("; would show = the unseen floor a look from there would uncover:" if any(c.unknown_m2 > 0 for c in cands) else ":"),
     ]
@@ -121,7 +126,8 @@ def brief_text(msg: pb.ExploreCandidates, objects: Sequence[Obj], past: Sequence
         dx, dy = c.x_m - px, c.y_m - py
         near = sorted(((math.hypot(o.x_m - c.x_m, o.y_m - c.y_m), o) for o in objects), key=lambda t: t[0])
         near = [f"{o.label} {d:.1f} m" for d, o in near if d <= NEAR_OBJECT_M][:MAX_OBJECTS_PER_CANDIDATE]
-        lines.append(f"#{c.id}: {compass(dx, dy)} {math.hypot(dx, dy):.1f} m, edge {c.size_m:.1f} m long, way {c.path_m:.1f} m, "
+        where = f"{compass(dx, dy)} {math.hypot(dx, dy):.1f} m" if placed else f"x {c.x_m:.1f}, y {c.y_m:.1f}"
+        lines.append(f"#{c.id}: {where}, edge {c.size_m:.1f} m long, way {c.path_m:.1f} m, "
                      f"tried {c.tries}, stopped {c.stops}"
                      + (f", would show about {c.unknown_m2:.1f} m2 of unseen floor" if c.unknown_m2 > 0 else "")
                      + (f", near: {', '.join(near)}" if near else "")

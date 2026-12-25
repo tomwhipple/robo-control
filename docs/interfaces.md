@@ -698,6 +698,11 @@ reports no position from it and keeps the last pose it had, which goes stale as 
 the message holds: its `map_id`, when not empty, still names the map. A `map_pose` that is present with every field
 zero is a pose, at the map's origin.
 
+The same holds for the `pose` of a `Station`, a `Keyframe` and an `ExploreCandidates` (§11); the rover sets all of them.
+A station without one is counted, and drawn and archived nowhere. A keyframe without one keeps its picture, but no object
+is framed in it and the labeller does not label it. The director's brief for an offer without one says that the rover's
+place is not known, and gives the frontiers' places on the map instead of their directions from the rover.
+
 **`MapTiles`** (`robot/<id>/map/tiles`). The grid is `cell_m` (0.05 on the rover) cells in tiles of `tile_cells` (64)
 square, a tile `(tx, ty)` holding cells `tx*n .. tx*n+n-1` by `ty*n ..`; both can be negative, because the map grows
 every way. A tile that does not exist is unknown. Each tile is one layer of one tile: `MapTile{tx, ty, layer, cells}`,

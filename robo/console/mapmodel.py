@@ -51,11 +51,11 @@ class TrailSegment:
 
 def project(kf: pb.Keyframe, x: float, y: float, z: float = 0.0) -> tuple[float, float] | None:
     """The pixel (u, v), at the size of the keyframe's CameraModel, where the map point (x, y) at height z above the
-    floor appears in that keyframe; None when it is behind the camera or the camera model is unusable. A pinhole
-    without the lens distortion: near enough to frame an object, not to measure one (the inverse of
-    robo/labeller/placement.py's `ray`)."""
+    floor appears in that keyframe; None when it is behind the camera, the camera model is unusable or
+    the keyframe does not say where it was taken (no `pose`). A pinhole without the lens distortion: near enough to
+    frame an object, not to measure one (the inverse of robo/labeller/placement.py's `ray`)."""
     cam = kf.camera
-    if not (cam.fx > 0 and cam.fy > 0 and cam.width > 0 and cam.height > 0):
+    if not (cam.fx > 0 and cam.fy > 0 and cam.width > 0 and cam.height > 0 and kf.HasField("pose")):
         return None
     yaw = kf.pose.yaw_rad
     lens_x, lens_y = kf.pose.x_m + cam.mount_x_m * math.cos(yaw), kf.pose.y_m + cam.mount_x_m * math.sin(yaw)
@@ -427,7 +427,7 @@ class MapModel:
         for (_, tx, ty), (cx0, cy0, cx1, cy1) in self._extent.items():
             xs += [(tx * n + cx0) * self.cell_m, (tx * n + cx1) * self.cell_m]
             ys += [(ty * n + cy0) * self.cell_m, (ty * n + cy1) * self.cell_m]
-        for s in self.stations.values():
+        for s in self.placed_stations():
             xs.append(s.pose.x_m)
             ys.append(s.pose.y_m)
         if self.pose is not None:
@@ -453,15 +453,21 @@ class MapModel:
         lam1, lam2 = max(mean + diff, 0.0), max(mean - diff, 0.0)
         return math.sqrt(lam1), math.sqrt(lam2), 0.5 * math.atan2(2 * b, a - d)
 
+    def placed_stations(self) -> list[pb.Station]:
+        """The stations that have a place on the map, by id. One without a `pose` is a station (counted, with its pictures)
+        that is drawn nowhere."""
+        return [s for _, s in sorted(self.stations.items()) if s.HasField("pose")]
+
     def path(self) -> list[tuple[float, float]]:
         """The stations in order, as the path the robot took through them."""
-        return [(s.pose.x_m, s.pose.y_m) for _, s in sorted(self.stations.items())]
+        return [(s.pose.x_m, s.pose.y_m) for s in self.placed_stations()]
 
     def match_edges(self) -> list[tuple[tuple[float, float], tuple[float, float]]]:
         """Pairs of station positions the robot recognised as the same place (a loop closure)."""
         out = []
+        placed = {s.id: s for s in self.placed_stations()}
         for e in self.edges:
-            a, b = self.stations.get(e.from_id), self.stations.get(e.to_id)
+            a, b = placed.get(e.from_id), placed.get(e.to_id)
             if e.kind == "match" and a is not None and b is not None:
                 out.append(((a.pose.x_m, a.pose.y_m), (b.pose.x_m, b.pose.y_m)))
         return out
@@ -591,7 +597,7 @@ class MapModel:
     def station_at(self, x: float, y: float, slack_m: float) -> pb.Station | None:
         """The station nearest the point, within slack_m."""
         best, best_d = None, slack_m
-        for s in self.stations.values():
+        for s in self.placed_stations():
             d = math.hypot(s.pose.x_m - x, s.pose.y_m - y)
             if d <= best_d:
                 best, best_d = s, d

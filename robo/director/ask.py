@@ -44,7 +44,8 @@ def ask(model: Ollama, msg: pb.ExploreCandidates, *, occupancy: tuple[np.ndarray
     t0 = time.monotonic()
     cands = brief.offered(msg)
     ids = [c.id for c in cands]
-    png = render.render_png(occupancy, cell_m, msg.pose, msg.candidates, trail, objects) if s.picture else None
+    pose = msg.pose if msg.HasField("pose") else None        # absent: not known, and no rover is drawn
+    png = render.render_png(occupancy, cell_m, pose, msg.candidates, trail, objects) if s.picture else None
     prompt = brief.brief_text(msg, objects, past, brief.Settings(allow_end=s.allow_end, show_own=s.show_own,
                                                                  picture=png is not None, history_lines=s.history_lines,
                                                                  goal=s.goal, hints=s.hints))
