@@ -195,8 +195,11 @@ class MapModel:
         return False
 
     def apply_pose(self, msg: pb.PoseEstimate) -> bool:
-        """True when the pose belongs to a new map (the whole picture is to be redrawn)."""
+        """True when the pose belongs to a new map (the whole picture is to be redrawn). A message without a `map_pose` is no
+        pose (docs/interfaces.md section 9): it names the map, and the pose held and the trail stay as they are."""
         switched = bool(msg.map_id) and self._enter(msg.map_id)
+        if not msg.HasField("map_pose"):
+            return switched
         self.pose = msg
         self._extend_trail(msg.map_pose.x_m, msg.map_pose.y_m, msg.map_pose.yaw_rad,
                            msg.stamp_ns if msg.stamp_clock == pb.TIME_BASE_UTC else 0)

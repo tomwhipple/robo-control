@@ -125,7 +125,8 @@ class MapRun:
         elif kind == "director":
             self.director.apply_state(msg)            # type: ignore[arg-type]
         elif kind == "pose":
-            self.pose = msg                           # type: ignore[assignment]
+            if msg.HasField("map_pose"):              # type: ignore[attr-defined]   # else no pose (interfaces.md section 9)
+                self.pose = msg                       # type: ignore[assignment]
         else:
             self._stations(msg)                       # type: ignore[arg-type]
         return True

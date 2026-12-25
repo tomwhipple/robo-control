@@ -348,8 +348,9 @@ class Archiver:
         self.counts["keyframes"] = self.counts.get("keyframes", 0) + len(lines)
 
     def _on_pose(self, r: _Robot, m: pb.PoseEstimate, t: int) -> None:
-        r.pose = {**_pose(m.map_pose), "state": pb.PoseState.Name(m.state).removeprefix("POSE_"), "map_id": m.map_id,
-                  "map_revision": m.map_revision, "t_ns": t}
+        if m.HasField("map_pose"):           # without one it is no pose (interfaces.md section 9), but it names the map
+            r.pose = {**_pose(m.map_pose), "state": pb.PoseState.Name(m.state).removeprefix("POSE_"), "map_id": m.map_id,
+                      "map_revision": m.map_revision, "t_ns": t}
         if r.status is None and m.map_id and r.cur is None:      # no mapper status heard: the pose names the map
             self._set_current(r, m.map_id, t, None)
 

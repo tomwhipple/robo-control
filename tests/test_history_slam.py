@@ -106,7 +106,7 @@ def test_the_blueprint_has_a_map_view_only_for_a_robot_with_a_map():
     assert [v.origin for v in tr._map_views(shape)] == ["/map/a"]
 
 
-def test_a_recording_that_starts_mid_map_waits_for_a_full_map(tmp_path):
+def test_a_recording_that_starts_mid_map_waits_for_a_full_map(monkeypatch):
     """Deltas with no map under them are not drawn; the first full message is."""
     from robo.testing.slam_fake import FakeSlam
     msgs = [(k, m, t) for k, m, t in FakeSlam().messages(30, 1_800_000_000_000_000_000, full_period_s=12)
@@ -114,11 +114,8 @@ def test_a_recording_that_starts_mid_map_waits_for_a_full_map(tmp_path):
     skipped = msgs[3:]                         # the first full message is lost
     conv = tr.Converter(tr.Emitter(), raw_messages=False)
     drawn = []
-    tr.Converter._log_at = staticmethod(lambda src, log, *items: drawn.append(items[0][0]))   # noqa: E731
-    try:
-        for k, m, t in skipped:
-            conv._slam_tiles("rover", m, t, t)
-    finally:
-        del tr.Converter._log_at
+    monkeypatch.setattr(tr.Converter, "_log_at", staticmethod(lambda src, log, *items: drawn.append(items[0][0])))
+    for k, m, t in skipped:
+        conv._slam_tiles("rover", m, t, t)
     first_full = next(i for i, (_, m, _) in enumerate(skipped) if m.full)
     assert first_full > 0 and len(drawn) == len(skipped) - first_full

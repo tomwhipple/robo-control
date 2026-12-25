@@ -691,6 +691,13 @@ rover: `gain_left`, `gain_right` in m/s per volt, `deadband_v`; others add names
 message stands alone: the newest replaces the last, and a lost one costs nothing. Best effort, dropped on congestion
 (the same as `state`).
 
+*No map yet, no pose.* Before the rover has a map, `map_id` is empty and `map_pose` equals `odom_pose`: a pose in the
+frame the rover started in, which no map shares. The rover sets `map_pose` in every message. A message whose `map_pose`
+is absent (`HasField("map_pose")` is false) carries no pose, which is not a pose at (0, 0, 0): a consumer draws and
+reports no position from it and keeps the last pose it had, which goes stale as if nothing had been heard. The rest of
+the message holds: its `map_id`, when not empty, still names the map. A `map_pose` that is present with every field
+zero is a pose, at the map's origin.
+
 **`MapTiles`** (`robot/<id>/map/tiles`). The grid is `cell_m` (0.05 on the rover) cells in tiles of `tile_cells` (64)
 square, a tile `(tx, ty)` holding cells `tx*n .. tx*n+n-1` by `ty*n ..`; both can be negative, because the map grows
 every way. A tile that does not exist is unknown. Each tile is one layer of one tile: `MapTile{tx, ty, layer, cells}`,

@@ -116,7 +116,7 @@ def test_go_home_button_is_beside_explore_and_is_not_the_servo_home(tab):
     tab.set_control_context(True, FREE, False)
     tab.show_status(idle())
     assert not tab.go_home_button.isEnabled() and "no map" in tab.go_home_button.toolTip()   # nothing loaded yet
-    tab.show_pose(pb.PoseEstimate(map_id="m"))
+    tab.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D()))
     assert tab.go_home_button.isEnabled()
     tab.time_limit.setValue(90)
     tab.go_home_button.click()
@@ -151,7 +151,7 @@ def test_confirm_position_is_there_only_when_it_is_needed_and_its_tick_is_for_on
     assert len(sent) == 2 and sent[-1].kind == pb.MAP_COMMAND_CONFIRM_POSE and not sent[-1].at_home
     tab.show_status(idle(reply_to=sent[-1].request_id, reply_kind=pb.MAP_COMMAND_CONFIRM_POSE, reply_accepted=True))
     assert not tab.confirm_pose_button.isVisible() and not tab.confirm_at_home.isVisible()
-    tab.show_pose(pb.PoseEstimate(map_id="m", state=pb.POSE_LOST, flags=["LOST"]))              # a LOST pose brings it back
+    tab.show_pose(pb.PoseEstimate(map_id="m", map_pose=pb.Pose2D(), state=pb.POSE_LOST, flags=["LOST"]))              # a LOST pose brings it back
     tab.show_status(idle())
     assert tab.confirm_pose_button.isVisible() and tab.confirm_pose_button.isEnabled()
 

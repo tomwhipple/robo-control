@@ -186,7 +186,7 @@ class Director:
 
     def _on_pose(self, key: str, msg: pb.PoseEstimate) -> None:
         rid = self._robot_of(key)
-        if rid:
+        if rid and msg.HasField("map_pose"):    # without one it is no pose (interfaces.md section 9): the last one ages
             with self._lock:
                 rb = self._robot(rid)
                 rb.pose = msg
@@ -462,8 +462,9 @@ class Director:
                 return questions.Picture(pb.ASK_VIEW_MAP, "map", note="no map heard from the robot")
             occ = rb.mirror.array("occupancy")
             cell_m, map_id, rev = rb.mirror.cell_m, rb.mirror.map_id, rb.mirror.revision
-            pose = pb.Pose2D()
+            pose = None                         # no pose on this map: the picture has no rover in it
             if rb.pose is not None and rb.pose.map_id == map_id:
+                pose = pb.Pose2D()
                 pose.CopyFrom(rb.pose.map_pose)
             trail = list(rb.trail)
             objects = list(rb.objects) if rb.objects_map == map_id else []

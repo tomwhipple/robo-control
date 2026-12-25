@@ -188,7 +188,8 @@ def measured_lines(pose: pb.PoseEstimate | None, pose_age_s: float | None, statu
     """What the robot (and the lab's tag service) measured, in words with source and age: its pose, the home marker, the
     lab cameras' pose. Only fresh values (MEASURED_FRESH_S); a parked go-home run's result is the robot's last word on it."""
     out: list[str] = []
-    if pose is not None and pose_age_s is not None and pose_age_s <= MEASURED_FRESH_S:
+    if (pose is not None and pose.HasField("map_pose")
+            and pose_age_s is not None and pose_age_s <= MEASURED_FRESH_S):
         p = pose.map_pose
         home = status is not None and status.home_map
         origin = "the home marker (the map's origin)" if home else "the map's origin"
