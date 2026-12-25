@@ -202,7 +202,8 @@ through a chain (A with C, then the result with B, when A and B were named toget
 `pairscore.add_scorer(name, fn)`, then `python tools/score_pairs.py --module M --scorer NAME` scores it on the fixture
 (`robo.labeller.fixture`, `tests/data/consolidation/`); a model that is not installed here is judged by a table of its
 scores computed elsewhere (`--pair-scores`, `fixture.PairTable`; the embedding was, and is not used:
-[2026-12-23-embedding-score.md](2026-12-23-embedding-score.md)). The rule before is `Store(rule="legacy")` (the replay's baseline).
+[2026-12-23-embedding-score.md](2026-12-23-embedding-score.md), nor where a sighting joins an object:
+[2026-12-25-embedding-at-join.md](2026-12-25-embedding-at-join.md)). The rule before is `Store(rule="legacy")` (the replay's baseline).
 It runs at the start for a store that has objects, every 60 s (`consolidate_period_s`) and at the end of a replay. The
 older id survives and takes the other's sightings, names, views and rays. **What a consumer sees when an id is retired:**
 the retired id disappears from `MapObjects` (the whole list is republished; an object absent from it is gone), and the
