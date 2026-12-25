@@ -294,12 +294,15 @@ class Labeller:
             # Where the robot was when it took this keyframe is known now, labelled or not: it is the line it drove.
             rb = self._robot(rid)
             store = self._store_of(rb, kf.map_id)
+            placed = kf.HasField("pose")                   # (without one it is no point of the line, and `label` refuses it)
             gap = False
-            if kf.id not in store.posed:
-                gap, rb.line_broken = rb.line_broken, False
-            store.note_pose(kf.id, kf.pose.x_m, kf.pose.y_m, gap)
+            if placed:
+                if kf.id not in store.posed:
+                    gap, rb.line_broken = rb.line_broken, False
+                store.note_pose(kf.id, kf.pose.x_m, kf.pose.y_m, gap)
             if rb.history is not None:
-                rb.history.pose(kf.id, kf.pose.x_m, kf.pose.y_m, gap)
+                if placed:
+                    rb.history.pose(kf.id, kf.pose.x_m, kf.pose.y_m, gap)
                 if kf.id in rb.history.labelled:           # named before a restart: not again
                     self._counts["already_named"] += 1
                     return
@@ -608,7 +611,7 @@ class Labeller:
                          "record of stay unlabelled")
         elif first or took or gave_up:
             self.log(f"map {map_id}: the mapper told of {len(answer)} keyframes; {took} without a record are labelled when no new one waits"
-                     + (f", {gave_up} cannot be (no camera or picture, or not told of)" if gave_up else ""))
+                     + (f", {gave_up} cannot be (no camera, picture or pose, or not told of)" if gave_up else ""))
 
     @staticmethod
     def _note_line(rb: _Robot, answer: list[pb.Keyframe]) -> None:
@@ -616,6 +619,8 @@ class Labeller:
         with the lock held."""
         before = None
         for kf in answer:
+            if not kf.HasField("pose"):
+                continue
             if kf.id not in rb.store.posed:
                 gap = before is None or not 0 <= kf.capture_ns - before <= LINE_GAP_NS
                 rb.store.note_pose(kf.id, kf.pose.x_m, kf.pose.y_m, gap)
@@ -943,10 +948,10 @@ class Labeller:
     def label(self, rid: str, kf: pb.Keyframe, old: bool = False) -> list[pb.MapObject]:
         """Fetch, ask, place, merge, publish. The whole path of one keyframe; raises ImageError or ModelError. `old`: one the
         mapper told of when asked; LeftMap when the picture may be another map's, and nothing is kept of it then."""
-        if not placement.camera_valid(kf.camera) or not kf.image_url:
+        if not placement.camera_valid(kf.camera) or not kf.image_url or not kf.HasField("pose"):
             with self._lock:
                 self._counts["bad_keyframes"] += 1
-            self.log(f"keyframe {kf.id} of {rid}: no usable camera or image_url")
+            self.log(f"keyframe {kf.id} of {rid}: no usable camera, image_url or pose")
             return []
         jpeg = self._fetch(kf.image_url)
         fetched = time.monotonic()

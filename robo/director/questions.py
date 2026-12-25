@@ -79,6 +79,7 @@ class Picture:
     time_ns: int = 0
     time_source: str = ""          # "camera", "receipt", "keyframe", "drawn"
     note: str = ""
+    rover_drawn: bool = True       # the map: the rover is in it (False: its pose on that map is not known)
 
     def frame(self, sent: bool) -> pb.DirectorFrame:
         return pb.DirectorFrame(view=self.view, name=self.name, time_ns=self.time_ns, time_source=self.time_source,
@@ -175,8 +176,9 @@ def prompt_text(question: str, robot: str, pictures: Sequence[Picture], now_ns: 
             what = f"the rover's camera at an earlier stop ({p.name}), {_ago(p.time_ns, now_ns)}"
         else:
             what = ("the rover's map, drawn north-up (up is north, right is east, 1 grid line = 1 m): off-white floor it has "
-                    "seen free, black obstacles, dark slate unknown, the rover a blue arrow, its path a blue line, home an "
-                    "\"H\", labelled objects in green")
+                    "seen free, black obstacles, dark slate unknown, "
+                    + ("the rover a blue arrow, " if p.rover_drawn else "the rover not drawn (where it is on this map is not known), ")
+                    + "its path a blue line, home an \"H\", labelled objects in green")
         lines.append(f"Picture {i}: {what}.")
     lines += ["", f"The operator's question: {question}"]
     return "\n".join(lines)

@@ -516,8 +516,8 @@ If the model or its endpoint fails (unreachable, a status other than 200, a repl
 that is not Ollama's, a timeout), the service does not crash: the status says `failing` with the error, a `session/note`
 from `labeller` says so once, the same keyframe is asked again after 2, 4, 8 ... 60 s, and a second note says when the
 model answers again. A keyframe whose JPEG cannot be fetched is dropped after three tries (`dropped_image`); one older
-than `max_age_s` is dropped (`dropped_stale`; off by default); one without a usable camera or `image_url` is refused
-(`bad_keyframes`).
+than `max_age_s` is dropped (`dropped_stale`; off by default); one without a usable camera, `image_url` or `pose` is
+refused (`bad_keyframes`): nothing seen in it could be placed.
 
 The status (a JSON line in the journal every minute and on a change of state; `Labeller.status()`) has the state
 (`idle`, `working`, `failing`), the queue length, the last error, the counts (`received`, `labelled`, `dropped_*`,

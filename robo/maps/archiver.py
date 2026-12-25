@@ -245,7 +245,8 @@ class Archiver:
         mp = self._map(r, m.map_id, t)
         whole = mp.st_asm.add(m) if mp else None
         if whole is not None:
-            mp.stations = [station_dict(s) for s in whole.stations]
+            # A station without a pose has no place on the map: every reader of a snapshot draws its stations, so it is left out.
+            mp.stations = [station_dict(s) for s in whole.stations if s.HasField("pose")]
             mp.edges = [edge_dict(e) for e in whole.edges]
             mp.stations_revision = whole.revision
             self._flush_keyframes(r, mp)

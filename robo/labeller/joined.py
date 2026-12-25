@@ -222,13 +222,13 @@ class Placer:
 
     def moved(self, kf: pb.Keyframe) -> pb.Keyframe | None:
         """A station keyframe as the joined map has it (its picture there is the same one, under its new id); None when the
-        joined map does not hold it. The time must fit as well as the ids: a map gone on with after the join, and the joined map
-        gone on with, both give the next ids to new keyframes."""
+        joined map does not hold it or does not say where the station is. The time must fit as well as the ids: a map gone on
+        with after the join, and the joined map gone on with, both give the next ids to new keyframes."""
         new = kf.id + self.source.at.keyframe
         if kf.capture_ns > self.source.until_ns:
             return None
         for s in self.times.at(kf.capture_ns):
-            if s.id == kf.station_id + self.source.at.station and new in s.keyframe_ids:
+            if s.id == kf.station_id + self.source.at.station and new in s.keyframe_ids and s.HasField("pose"):
                 return self.renamed(kf, new, s.id, pose_of(s.pose))
         return None
 
@@ -315,7 +315,8 @@ class _Carry:
         # What the join did to the map around each keyframe, by the station keyframe nearest to it (what else is in the source moves
         # with that one): nearest in time for a view keyframe, whose id can be one of OWN_IDS, in id for a pose never labelled,
         # of which no time is kept.
-        shifts = [(kf.id, kf.capture_ns, compose(pose_of(moved[kf.id].pose), inverse(pose_of(kf.pose)))) for kf in told if kf.id in moved]
+        shifts = [(kf.id, kf.capture_ns, compose(pose_of(moved[kf.id].pose), inverse(pose_of(kf.pose))))
+                  for kf in told if kf.id in moved and kf.HasField("pose")]
         by_id, by_time = sorted((i, t) for i, _, t in shifts), sorted((ns, t) for _, ns, t in shifts)
 
         def shift(of: list[tuple[int, Pose]], key: int) -> Pose:
@@ -362,7 +363,7 @@ class _Carry:
                 fresh = True                                   # (nor straight past a pose that is left out)
                 continue
             station = placer.station_of.get(new)
-            x, y, _ = (pose_of(m.pose) if m is not None else pose_of(station.pose) if station is not None
+            x, y, _ = (pose_of(m.pose) if m is not None else pose_of(station.pose) if station is not None and station.HasField("pose")
                        else compose(shift(by_id, p["id"]), (p["x"], p["y"], 0.0)))
             n = base + counted[min(int(p.get("n", 0)), len(rows))]
             self.poses.append({"id": new, "x": x, "y": y, "n": n, **({"gap": True} if fresh or p.get("gap") else {})})

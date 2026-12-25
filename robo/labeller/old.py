@@ -85,7 +85,7 @@ class OldKeyframes:
                 self._untold[rid, map_id, i] += 1
                 if self._untold[rid, map_id, i] < UNTOLD_MAX:
                     continue
-            elif placement.camera_valid(kf.camera) and kf.image_url:
+            elif placement.camera_valid(kf.camera) and kf.image_url and kf.HasField("pose"):
                 self.todo.setdefault(rid, {})[i] = Old(kf)
                 took += 1
                 continue

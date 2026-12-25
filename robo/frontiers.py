@@ -56,7 +56,7 @@ class FrontierBoard:
         self.decision = 0                         # the newest decision id heard in this run
         self.informational = False                # the newest offer was for information (the robot did not wait)
         self.wait_s = 0.0
-        self.pose: pb.Pose2D | None = None        # the robot when it made the newest offer
+        self.pose: pb.Pose2D | None = None        # the robot when it made the newest offer; None: not said
         self.explore_time_s = 0.0
         self.seen: dict[int, Frontier] = {}
         self.choices: dict[int, pb.ExploreChoice] = {}
@@ -76,8 +76,10 @@ class FrontierBoard:
         self.decision = msg.decision_id
         self.informational = bool(getattr(msg, "for_information", False)) or msg.wait_s <= 0
         self.wait_s = msg.wait_s
-        self.pose = pb.Pose2D()
-        self.pose.CopyFrom(msg.pose)
+        self.pose = None
+        if msg.HasField("pose"):
+            self.pose = pb.Pose2D()
+            self.pose.CopyFrom(msg.pose)
         self.explore_time_s = msg.explore_time_s
         self.run_over = False
         for c in msg.candidates:

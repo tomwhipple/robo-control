@@ -469,7 +469,8 @@ class Director:
             trail = list(rb.trail)
             objects = list(rb.objects) if rb.objects_map == map_id else []
         png = render.render_png(occ, cell_m, pose, [], trail, objects)
-        return questions.Picture(pb.ASK_VIEW_MAP, f"map {map_id} revision {rev}", png, time.time_ns(), "drawn")
+        return questions.Picture(pb.ASK_VIEW_MAP, f"map {map_id} revision {rev}", png, time.time_ns(), "drawn",
+                                 rover_drawn=pose is not None)
 
     def answer_question(self, job: _Question) -> pb.DirectorAnswer:
         """One question, whole path: the egress check, the pictures, the model, the reply and the record. Public for the
