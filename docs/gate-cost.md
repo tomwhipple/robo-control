@@ -92,6 +92,44 @@ parity-test run, then 3 until wander-test ends. With the bench's 2 that made 8 o
 simulators by day. A gate alone on an otherwise idle machine is over the cap; one beside rover-bot's gate, whose sim-test
 also runs twins in parallel workers, is further over. So no beside run was started and the series stopped at six.
 
+## The slow tests first in pytest (the Mac, 18 CPUs, 2026-12-26, main 83c2b4d, robo-control#240)
+
+Under pytest-xdist the tests of tests/slow_tests.tsv run first, longest first (robo/testing/slowfirst.py, called from
+tests/conftest.py); a group of `XDIST_GROUPS` moves as one, with the sum of its tests' seconds. The file is a hint
+for the order and nothing else: a test missing from it runs in its place in the collection, and one process
+(`PYTEST_WORKERS=0`) keeps the collection's order. Write it again when the slow tests have changed:
+
+    make pytest PYTEST_ARGS="tests --junitxml=build/pytest-junit.xml"
+    python3 tools/slow_tests.py build/pytest-junit.xml
+
+Why: the tests' own time adds up to 1817 s, 3 to 5 CPUs are busy, so the wall time should be that sum over the
+workers. xdist hands a worker its next test while the one before still runs and never takes it back, and in the
+collection's order (alphabetical) the slow tests of test_video_from, test_wander and test_maprun come late: a 21 s
+test waited behind the 47 s of a simulator-stack lane, and one worker ended at 114 s when the other 23 had ended
+between 70 and 93 s.
+
+The pytest gate alone (`make pytest`, seconds as pytest reports them; one run each, three at 24 in the collection's order):
+
+| workers | collection's order | slow tests first |
+|---|---|---|
+| 16 (the default on this machine) | 125 s | 116 s |
+| 24 | 99, 109 and 114 s | 80 s |
+| 32 | 106 s | 63 s |
+
+Whole gates (`make prepush`, every gate, nothing else running a gate; run in turn, the collection's order first):
+
+| | gate wall | pytest | wander / playback | result |
+|---|---|---|---|---|
+| collection's order, 16 workers | 127 and 140 s | 126 and 138 s | 125 / 43 to 44 s | passed, passed |
+| slow tests first, 16 workers | 126 and 127 s | 117 and 117 s | 125 / 43 s | passed, passed |
+| slow tests first, `PYTEST_WORKERS=24` | 126 and 126 s | 82 and 81 s | 125 / 43 s | passed, passed |
+| slow tests first, `PYTEST_WORKERS=32` | 126 and 126 s | 68 and 65 s | 125 / 43 to 44 s | 1 test failed (robo-control#243), passed |
+
+With the slow tests first the gate's wall time on the Mac is wander-test's, 120 s of the twin's clock, as on the lab
+server. A push of documents alone runs host and pytest only, so its gate is pytest's time. The default number of
+workers is unchanged: more of them shorten only that push (117 s to 82 s at 24), and the one failure of the series
+was at 32, a test that reads a fake adapter's events before the last has arrived. Not measured: the lab server.
+
 ## Which gates a push runs (tools/gate_plan.py)
 
 Before the gates, `common-rules`, `image-guard`, `generated` and the robots' builds always run. Then the plan:
