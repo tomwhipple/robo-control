@@ -8,8 +8,11 @@ its own per xdist worker.
 """
 import os
 import tempfile
+from pathlib import Path
 
 import pytest
+
+from robo.testing import slowfirst
 
 # One thread per numeric library in each test process (robo-control#155). Every xdist worker and every process a
 # test starts otherwise opens a pool as wide as the machine (32 threads on the lab server: OpenBLAS, OpenCV),
@@ -85,6 +88,14 @@ XDIST_GROUPS: dict[str, str] = {"test_labsim": "sim_stack_1", "test_launch": "si
 assert len(set(XDIST_GROUPS.values())) <= SIM_STACK_LANES
 
 
+# --- pytest-xdist: the slow tests first, longest first (robo/testing/slowfirst.py, docs/gate-cost.md) ---
+SLOW_TESTS = Path(__file__).with_name("slow_tests.tsv")
+
+
+def _key(item) -> str:
+    return f"{item.module.__name__.rsplit('.', 1)[-1]}::{getattr(item, 'originalname', None) or item.name}"
+
+
 # tryfirst: xdist's own modifyitems hook reads the xdist_group markers to tag each nodeid
 # "@<group>"; a marker added after it is silently ignored and the group's tests scatter.
 @pytest.hookimpl(tryfirst=True)
@@ -93,6 +104,17 @@ def pytest_collection_modifyitems(config, items):
         group = XDIST_GROUPS.get(item.module.__name__.rsplit(".", 1)[-1])
         if group:
             item.add_marker(pytest.mark.xdist_group(group))
+    seconds = slowfirst.read(SLOW_TESTS) if hasattr(config, "workerinput") else {}    # one process keeps its order
+    if not seconds:
+        return
+    units: dict[object, tuple[list, list]] = {}
+    for item in items:
+        marker = item.get_closest_marker("xdist_group")
+        name = (marker.args[0] if marker.args else marker.kwargs.get("name")) if marker else None
+        keys, members = units.setdefault(("group", name) if name else ("test", item.nodeid), ([], []))
+        keys.append(_key(item))
+        members.append(item)
+    items[:] = slowfirst.slow_first(list(units.values()), seconds)
 
 
 def pytest_configure(config):
