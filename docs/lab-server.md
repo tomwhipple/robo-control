@@ -27,8 +27,18 @@ cd ~/code/robo-control && git pull --ff-only && make lab-services
 `make lab-services` (`tools/lab_services.py install`) fills in the paths, writes every unit into
 `~/.config/systemd/user/`, enables them and restarts them. `tools/lab_services.py status` shows them;
 `uninstall` stops, disables and removes them (recorded sessions stay). Each unit rebuilds the message classes
-before it starts (`make proto`), so after a pull `systemctl --user restart <unit>` is enough unless
-`requirements.txt` changed (`make venv`). Logs: `journalctl --user -u <unit>`.
+before it starts (`make proto`), so after a pull `systemctl --user restart <unit>` is enough.
+Logs: `journalctl --user -u <unit>`.
+
+**The lab server's Python environment is never installed by a pull.** `make lab-services` and the units do not
+run `make venv`. When a pull changes `requirements.txt`, the change first gets a dependency review (a fresh Opus
+subagent; the records and the gate's list of reviewed `requirements.txt` checksums are in `~/code/claude-runs`), and
+anything the review says to install comes from its hash-pinned file (`uv pip install --no-deps --require-hashes
+--only-binary :all: -r`, as [lab-tags.md](lab-tags.md) does for OpenCV). After such a pull, `touch .venv/.stamp`, so
+that no other target (`make console`, `make generated`) takes the file's new date for a reason to install from it. The
+generated message classes need a `protobuf` package no older than the `protoc` in `~/.local/bin`: `make proto` checks
+it and, when it fails, keeps the classes it had. Move `protoc` up only after a reviewed `protobuf` that new is
+installed.
 
 **Native libraries off the default path.** The simulator service builds a robot's programs on a simulator's first
 start (`make robo-control`). They link zenoh-c, zenoh-cpp, protobuf and OpenCV. Where those are not on the default
