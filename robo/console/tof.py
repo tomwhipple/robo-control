@@ -458,6 +458,7 @@ class TofState:
 
 # ---- painting -------------------------------------------------------------------------------------------------------
 INVALID_COLOUR = "#9aa3b5"
+DROP_COLOUR = "#e879f9"       # a return from below the floor's level, on the map and the schematic
 
 
 def paint_zones(p, box, f: TofFrame, mount: Mount, lens: Lens, compact: bool = False) -> None:

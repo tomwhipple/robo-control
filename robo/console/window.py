@@ -237,7 +237,7 @@ class ConsoleWindow(QMainWindow):
         self.tof_state = tof.TofState(description.geometry, bool(self.settings.get("tof_overlay", True)))
         self.tof_state.camera_model = self.map_tab.model.camera_model
         self.tof_state.on_change(lambda on: self.settings.set("tof_overlay", on))
-        self.state_tab.perception.set_tof_state(self.tof_state)
+        self.state_tab.set_tof_state(self.tof_state)
         self.map_tab.set_tof_state(self.tof_state)
         self.bridge.rec_events.connect(self.tof_state.add_events)
         self.map_tab.command_requested.connect(self.bridge.send_map_command)

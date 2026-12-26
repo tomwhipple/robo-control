@@ -72,7 +72,9 @@ nothing to the robot.
   says "forward slows inside N cm, creeps inside M cm"), drawn solid and tagged `SLOWED` on the reading while
   the firmware caps; nothing is drawn when nothing says where the zone is; where the range sensor rides on the mast
   (`"range_on": "pan"`), the beam turns with the pan and the last return seen at each pan angle is drawn
-  where it is in the robot's frame, fading over a minute and cleared when a wheel turns); a table of every
+  where it is in the robot's frame, fading over a minute and cleared when a wheel turns; a time-of-flight sensor on
+  the pan head as a small board where it sits beside the pan axis, with its newest frame as a fan of rays: *The range
+  sensor's zones* below); a table of every
   actuator (commanded / applied / measured) and of every sensor that is there (*A sensor that is not there* below: the
   beam, the slow zone and the table's row come with the sensor's first real reading), loop time and deadline misses, and the console's
   own command tick (mean and worst interval over the last 5 s; amber when a tick ran late, red when one
@@ -338,7 +340,7 @@ nothing to the robot.
 
   ![The overlay on the rover's video: the far rule stopping on a foot at 0.56 m](img/camera-view-overlay.png)
 - **The range sensor's zones** (robo-control#190, `robo/console/tof.py`). A robot with a time-of-flight range sensor on its
-  pan head (the rover's VL53L8CX, 8 x 8 zones beside the camera) is shown in three places, from the frames in its run's
+  pan head (the rover's VL53L8CX, 8 x 8 zones beside the camera) is shown in four places, from the frames in its run's
   record (`rec/events`, records of kind 19: docs/interfaces.md §15) and nothing else.
   **Over the video** of the camera the sensor sits beside (the Current state tab's views and the Map tab's inset): every
   zone as a four-cornered cell where it falls in the picture, filled and outlined in its range's colour (red at 0.2 m,
@@ -364,11 +366,20 @@ nothing to the robot.
   below the floor by its height, from the sensor's height (the description's `tof_height_m`, else the keyframe camera's)
   with a tolerance of 3 cm or 6 % of its distance; with no height known only the level and rising zones are placed.
   This is the console's reading of one frame for a person to look at, not the mapper's classification, which is what the
-  occupancy layer shows. **Toggle.** *Range zones* (beside *Rover's view* on the Current state tab and in the Map tab's
-  View panel; one switch for the videos and the map; on by default; shown once a frame has been heard) is remembered in the
+  occupancy layer shows.
+  **On the schematic** of the Current state tab (`robo/console/schematic/diff_drive.py`), the same fan in the robot's
+  frame: the sensor is a small board at its place on the head (the description's `tof_x_m`, `tof_y_m`), turning with the
+  pan and lit while its frames are fresh; from it, the field (faint, dotted edges) and a ray a column with the map's
+  marks and colours, over range rings that span every angle the head can turn the sensor to. The rings zoom to the
+  farthest ray (0.5, 1, 2 or 4 m); when a sonar's beam is drawn too, the fan reads on the sonar's rings. A legend row
+  names the nearest thing standing ("range sensor, nearest 0.42 m"). The board is drawn once a frame has been heard,
+  whatever the switch says; the fan and its legend row go with the switch and with a stale frame.
+  **Toggle.** *Range zones* (beside *Rover's view* on the Current state tab and in the Map tab's
+  View panel; one switch for the videos, the schematic's fan and the map; on by default; shown once a frame has been heard) is remembered in the
   console's settings (`tof_overlay`). Tests: `tests/test_tof.py` (the record's bytes,
   staleness and rate, the projection and the map's rays, offscreen paints of the three places with made-up frames;
-  `ROBO_TOF_SHOTS=docs/img` rewrites the two pictures here).
+  `ROBO_TOF_SHOTS=docs/img` rewrites the two pictures here) and `tests/test_schematic.py` (the schematic's fan: its
+  place and turn, where a ray ends, the switch, a stale frame, the sonar's rings).
 
   ![The zones over a flat grey picture: a wall at 2.1 m, a box at 0.42 m, the floor below](img/tof-zones-over-video.png)
 
@@ -382,7 +393,7 @@ nothing to the robot.
   |---|---|---|
   | a sensor of the description (`State.sensors`) | it has given a real reading: a valid one; for `range` a real echo (valid, above 0, below the firmware's 999 and within `range_max_cm`) | its row in the sensors table; for `range` also "RANGE ..." over the video and the schematic's beam, rings, slow zone and "range: no echo" |
   | the sonar on the map | a real echo came in the last 20 s | the cone, its legend row |
-  | the time-of-flight sensor | a frame has been heard (`rec/events`, kind 19) | *Range zones* (both boxes), the *TIME OF FLIGHT* line, the zones, the map's rays and legend rows |
+  | the time-of-flight sensor | a frame has been heard (`rec/events`, kind 19) | *Range zones* (both boxes), the *TIME OF FLIGHT* line, the zones, the schematic's board, fan and legend row, the map's rays and legend rows |
   | the rover's view | a `CameraView` has been heard | *Rover's view* (both boxes), the overlay |
 
   Once a sensor has been seen, its silence is something to show: the row reads "no reading", the video "RANGE  no
