@@ -5,7 +5,7 @@ mujoco
 eclipse-zenoh
 mcap
 mcap-protobuf-support
-protobuf>=7.36.2,<7.37
+protobuf>=7.36.2,<8  # never older than the protoc on PATH: its classes refuse an older runtime (make proto checks, make venv upgrades)
 rerun-sdk
 numpy
 opencv-python-headless==5.1.0.95  # lab tags (#42, #69); install from the reviewed hash-pinned file, see docs/lab-tags.md
