@@ -17,7 +17,9 @@ uninstall: ## remove what make install wrote (APPS=dir as for install)
 	$(PY) -m robo.console.install --uninstall $(if $(APPS),--apps $(APPS))
 
 .PHONY: lab-services
-lab-services: venv proto ## on the lab server: install, enable and restart its systemd --user services (lab/systemd; ARGS="--camera NAME=URL")
+# Not `venv`: the lab server's environment is installed from reviewed, hash-pinned files only, never by a pull.
+lab-services: proto ## on the lab server: install, enable and restart its systemd --user services (lab/systemd; ARGS="--camera NAME=URL")
+	@test -x $(PY) || { echo "lab-services: no $(PY): install the reviewed environment first (docs/lab-server.md)" >&2; exit 1; }
 	$(PY) tools/lab_services.py install $(ARGS)
 
 .PHONY: lab-tags-sheet lab-calibrate

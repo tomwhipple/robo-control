@@ -10,10 +10,14 @@ $(VENV)/.stamp: requirements.txt
 venv: $(VENV)/.stamp ## create or refresh the Python environment
 
 $(GEN_PY)/robo_v1_pb2.py: schemas/robo_v1.proto
-	mkdir -p $(GEN_PY)/new
-	protoc -Ischemas --python_out=$(GEN_PY)/new --pyi_out=$(GEN_PY)/new $<
-	@! test -x $(PY) || PYTHONPATH=$(GEN_PY)/new $(PY) -c 'import robo_v1_pb2' || { \
+	mkdir -p $(GEN_PY)
+	@# Into a directory of this run's own, then renamed into place: several runs at once (the lab's units) each succeed.
+	@new=$$(mktemp -d $(GEN_PY)/new.XXXXXX) && echo "protoc -Ischemas --python_out=$$new --pyi_out=$$new $<" && \
+	protoc -Ischemas --python_out=$$new --pyi_out=$$new $< && \
+	{ ! test -x $(PY) || PYTHONPATH=$$new $(PY) -B -c 'import robo_v1_pb2' || { \
 	  echo "proto: $(PY) cannot load what $$(protoc --version) generates (above): its protobuf is older than protoc." >&2; \
-	  echo "proto: upgrade it: uv pip install --python $(PY) --upgrade 'protobuf<8'. The classes in $(GEN_PY) are unchanged." >&2; exit 1; }
-	mv $(GEN_PY)/new/robo_v1_pb2.py $(GEN_PY)/new/robo_v1_pb2.pyi $(GEN_PY)/
+	  echo "proto: it needs a protobuf no older than protoc. Here: uv pip install --python $(PY) --upgrade 'protobuf<8'." >&2; \
+	  echo "proto: on the lab server: a dependency review first (docs/lab-server.md). The classes in $(GEN_PY) are unchanged." >&2; \
+	  false; }; } && mv $$new/robo_v1_pb2.py $$new/robo_v1_pb2.pyi $(GEN_PY)/; \
+	status=$$?; rm -f $$new/robo_v1_pb2.py $$new/robo_v1_pb2.pyi; rmdir $$new; exit $$status
 proto: $(GEN_PY)/robo_v1_pb2.py ## generate the Python message classes
