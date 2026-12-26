@@ -207,6 +207,7 @@ def test_a_rover_whose_range_sensors_are_gone_shows_neither(qtbot, monkeypatch, 
         win.tof_state.add_events(events(frame()))
         win.refresh()
         assert t.tof_row.isVisible() and t.perception.tof_box.isVisible() and t.schematic.range_there()
+        assert t.schematic.tof_state is win.tof_state and t.schematic.tof_fan() is not None
 
         wire.adapter.no_echo = True                # the sonar goes quiet before the other robot answers
         qtbot.waitUntil(lambda: t.sensors.item(t.sensor_rows["range"], 1).text() == "no reading", timeout=3000)
@@ -216,6 +217,7 @@ def test_a_rover_whose_range_sensors_are_gone_shows_neither(qtbot, monkeypatch, 
         win._on_info(other)
         win.refresh()
         assert "range" not in shown_rows(t) and not t.schematic.range_there() and not win.tof_state.present()
+        assert t.schematic.tof_fan() is None
         assert not t.tof_row.isVisible() and not t.perception.tof_box.isVisible() and not m.tof_box.isVisible()
         same = pb.Info()
         same.CopyFrom(other)

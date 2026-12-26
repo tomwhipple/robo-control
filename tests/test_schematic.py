@@ -158,3 +158,98 @@ def test_a_capped_reading_says_SLOWED(sch, monkeypatch):
     texts.clear()
     sch.grab()
     assert texts.count("40 cm  SLOWED") == 1, texts
+
+
+# ---- the time-of-flight sensor on the pan head (robo/console/tof.py) -------------------------------------------------
+from PyQt6.QtGui import QColor                                                      # noqa: E402
+
+from robo.console import tof                                                        # noqa: E402
+from tests.test_tof import GEOM, ZONE, Clock, frame, open_floor                     # noqa: E402
+
+
+def wall_ahead() -> tof.TofFrame:
+    zones = open_floor()
+    zones.update({(3, 3): 1000, (3, 4): 1000})      # something standing 1 m straight ahead, floor to both sides
+    return frame(zones=zones)
+
+
+@pytest.fixture
+def tsch(qtbot):
+    """The rover as it is: the sonar in the description has never given an echo, the head carries the sensor."""
+    d = description(**GEOM)
+    w = DiffDriveSchematic(d)
+    qtbot.addWidget(w)
+    w.resize(640, 480)
+    w.seen = frozenset()
+    w.tof_clock = Clock()
+    w.set_tof_state(tof.TofState(d.geometry, True, w.tof_clock))
+    w.show_state(state(0, None))
+    return w
+
+
+def colour_at(w, point) -> str:
+    return QColor(w.grab().toImage().pixel(round(point.x()), round(point.y()))).name()
+
+
+def test_the_fan_is_in_the_robots_frame_and_turns_with_the_pan(tsch):
+    assert tsch.tof_fan() is None and tsch.tof_ends() == [] and tsch.tof_legend() is None      # no frame yet
+    tsch.tof_state.store.add(wall_ahead())
+    fan = tsch.tof_fan()
+    assert (fan.x, fan.y) == pytest.approx((0.08 + 0.0232, 0.0208)) and fan.yaw == 0.0
+    assert [r.kind for r in fan.rays][2:6] == [tof.FLOOR, tof.STANDING, tof.STANDING, tof.FLOOR]
+    assert tsch.tof_legend() == (tof.range_colour(1000 * math.cos(0.5 * ZONE)), "range sensor, nearest 1.00 m")
+    tsch.show_state(state(90, None))                                # the head turned left
+    fan = tsch.tof_fan()
+    assert (fan.x, fan.y) == pytest.approx((0.08 - 0.0208, 0.0232)) and fan.yaw == pytest.approx(math.pi / 2)
+
+
+def test_a_ray_ends_at_its_range_on_the_rings_and_left_is_left(tsch):
+    tsch.tof_state.store.add(wall_ahead())
+    origin, px_per_cm, length, fan = tsch.tof_layout()
+    assert px_per_cm == pytest.approx(length / 400)                 # floor is seen past 2 m: the view is the sensor's reach
+    ends = tsch.tof_ends()
+    assert len(ends) == 8 and ends[0][0].x() < origin.x() < ends[7][0].x()      # column 0 is drawn on the left
+    end, ray = ends[3]
+    assert ray.kind == tof.STANDING
+    assert math.hypot(end.x() - origin.x(), end.y() - origin.y()) == pytest.approx(100 * ray.dist_m * px_per_cm)
+    assert end.y() < origin.y()                                     # ahead is up
+    assert colour_at(tsch, end) == QColor(tof.range_colour(ray.dist_m * 1000)).name()
+
+    near = open_floor()
+    near.update({(r, c): 300 for r in range(8) for c in range(8)})  # everything 0.3 m away: the view zooms in
+    tsch.tof_state.store.add(frame(boot_ns=2_000_000_000, zones=near))
+    assert tsch.tof_layout()[1] == pytest.approx(length / 50)
+
+
+def test_the_fan_goes_with_the_switch_a_stale_frame_and_the_mappers_word_the_board_stays(tsch):
+    never = tsch.grab().toImage()
+    tsch.tof_state.store.add(wall_ahead())
+    drawn = tsch.grab().toImage()
+    assert drawn != never
+
+    tsch.tof_state.set_enabled(False)
+    off = tsch.grab().toImage()
+    assert tsch.tof_fan() is None and off != drawn
+    assert off != never, "the sensor's board is drawn once the sensor is there, whatever the switch says"
+    tsch.tof_state.set_enabled(True)
+    assert tsch.grab().toImage() == drawn
+
+    tsch.tof_clock.t += 2 * tof.STALE_S
+    stale = tsch.grab().toImage()
+    assert tsch.tof_fan() is None and stale not in (drawn, off, never)          # no fan, and the board is no longer lit
+
+    tsch.tof_state.set_mapper_ok(False)                             # the mapper says the sensor is not there
+    assert tsch.grab().toImage() == never
+
+
+def test_with_the_sonar_drawn_the_fan_reads_on_the_sonars_rings(tsch):
+    tsch.seen = None                                                # the sonar is there
+    tsch.show_state(state(0, 100))
+    tsch.tof_state.store.add(wall_ahead())
+    tsch.grab()
+    scale = tsch._range_px_per_cm
+    assert scale is not None
+    origin, px_per_cm, _length, _fan = tsch.tof_layout(scale)
+    assert px_per_cm == scale
+    end, ray = tsch.tof_ends(scale)[3]
+    assert math.hypot(end.x() - origin.x(), end.y() - origin.y()) == pytest.approx(100 * ray.dist_m * scale)

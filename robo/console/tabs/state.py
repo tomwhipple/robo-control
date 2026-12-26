@@ -174,6 +174,13 @@ class StateTab(QWidget):
         if forget is not None:
             forget()
 
+    def set_tof_state(self, state) -> None:
+        """Share the range sensor's switch and store (tof.TofState) with the videos and the schematic."""
+        self.perception.set_tof_state(state)
+        share = getattr(self.schematic, "set_tof_state", None)    # optional on a schematic
+        if share is not None:
+            share(state)
+
     def show_tof(self, status: tof.TofStatus, present: bool, basis: str = "") -> None:
         """The range sensor's line: hidden until a frame has been heard from it. `basis`: what its zones are placed with."""
         self.tof_row.setVisible(present)

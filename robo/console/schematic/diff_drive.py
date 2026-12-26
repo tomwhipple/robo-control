@@ -13,6 +13,10 @@ With the range sensor on the mast, the schematic keeps the last return seen at e
 them where they are in the robot's frame, so panning builds a picture of what is around the robot. A
 return fades with age and is dropped after RETURN_KEEP_S; all of them go when a wheel turns, because
 nothing here knows how far the robot then moved.
+
+A time-of-flight sensor on the pan head (geometry keys tof_x_m, tof_y_m, tof_fov_deg, tof_height_m; robo/console/tof.py)
+is drawn where it sits beside the pan axis, with its newest frame as a fan in the robot's frame: one ray a column, as
+on the map, on rings of its own, or on the sonar's when that is drawn too.
 """
 from __future__ import annotations
 
@@ -24,7 +28,7 @@ from PyQt6.QtGui import QFont, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QSizePolicy, QWidget
 
 import robo_v1_pb2 as pb
-from robo.console import theme
+from robo.console import theme, tof
 from robo.console.schematic import register
 from robo.console.schematic.generic import draw_bar, draw_legend
 from robo.controller import RobotDescription
@@ -34,6 +38,21 @@ RETURN_FADE_S = 60.0     # a return is at full strength when new and faintest fr
 RETURN_KEEP_S = 300.0
 VIEW_STEPS_CM = (50, 100, 200, 400, 800, 1600)   # the range the display zooms to, and its ring spacing
 RING_STEP_CM = {50: 10, 100: 25, 200: 50, 400: 100, 800: 200, 1600: 400}
+RANGE_TOP = 44.0         # the range drawings end this far below the widget's top, under the legend
+TOF_SENSOR_M = 0.013     # the time-of-flight sensor's board, as wide as it is drawn
+
+
+def _at(origin: QPointF, angle: float, r: float) -> QPointF:
+    """A point r pixels from the origin, `angle` radians left of straight ahead."""
+    return QPointF(origin.x() - math.sin(angle) * r, origin.y() - math.cos(angle) * r)
+
+
+def _arc(origin: QPointF, r: float, a0: float, a1: float) -> QPainterPath:
+    path = QPainterPath()
+    rect = QRectF(origin.x() - r, origin.y() - r, 2 * r, 2 * r)
+    path.arcMoveTo(rect, math.degrees(math.pi / 2 + a0))      # Qt arcs: degrees counter-clockwise from 3 o'clock
+    path.arcTo(rect, math.degrees(math.pi / 2 + a0), math.degrees(a1 - a0))
+    return path
 
 
 def _font(px: int, bold: bool = False) -> QFont:
@@ -78,6 +97,8 @@ class DiffDriveSchematic(QWidget):
                     "fov_deg": float(g.get("range_fov_deg", 15)),
                     "on_pan": g.get("range_on") == "pan" and self.mast is not None} if sensor else None)
         self.returns: dict[int, tuple[float, float]] = {}   # pan angle (whole degrees) -> (cm, time seen)
+        self.tof_state: tof.TofState | None = None          # the time-of-flight sensor's switch and store, when shared
+        self._range_px_per_cm: float | None = None          # the sonar's scale in the paint under way, when it is drawn
         self.seen = None      # the sensors that have given a real reading (seen.SensorsSeen); None: the description's
         self.clock = time.monotonic
         self.range_max = float(g.get("range_max_cm") or (sensor.max if sensor else 400.0))
@@ -136,6 +157,147 @@ class DiffDriveSchematic(QWidget):
         self.returns.clear()
         self.update()
 
+    # -- the time-of-flight sensor -----------------------------------------------------------------
+    def set_tof_state(self, state: tof.TofState) -> None:
+        """Share the time-of-flight sensor's switch and store: its newest frame is drawn as a fan."""
+        self.tof_state = state
+        state.on_change(lambda _on: self.update())
+        state.on_frames(self.update)
+
+    def _pan_now(self) -> float:
+        a = self._act(self.mast["actuator"]) if self.mast else None
+        return self._pan_angle(a.applied) if a is not None else 0.0
+
+    def tof_fan(self) -> tof.Fan | None:
+        """The sensor's newest frame in the robot's frame (x forward, y left; a ray's `yaw` is radians left of straight
+        ahead), turned with the pan. None without a pan head, the sensor, a fresh frame or the *Range zones* switch."""
+        if self.tof_state is None or self.mast is None or not self.tof_state.present():
+            return None
+        return self.tof_state.fan(0.0, 0.0, 0.0, self._pan_now())
+
+    def tof_layout(self, px_per_cm: float | None = None) -> tuple[QPointF, float, float, tof.Fan] | None:
+        """Where the fan is drawn: the sensor in pixels, the pixels a cm of range takes, how far the drawing reaches in
+        pixels, and the fan. None when there is no fan or no room. `px_per_cm`: the sonar's scale when its beam is
+        drawn, so both read on the same rings; else the fan zooms to its own farthest ray, up to the sensor's reach."""
+        fan = self.tof_fan()
+        if fan is None:
+            return None
+        origin = self._pt(fan.x, fan.y)
+        length = min(origin.y() - RANGE_TOP - 6, self.width() / 2 - 64)
+        if length < 40:
+            return None
+        if px_per_cm is None:
+            far = tof.FAR_M * 100.0
+            need = max([50.0] + [100.0 * r.dist_m for r in fan.rays])
+            px_per_cm = length / next((v for v in VIEW_STEPS_CM if need <= v <= far), far)
+        return origin, px_per_cm, length, fan
+
+    def tof_ends(self, px_per_cm: float | None = None) -> list[tuple[QPointF, tof.FanRay]]:
+        """Where each ray that sees something ends in the widget, left to right."""
+        lay = self.tof_layout(px_per_cm)
+        if lay is None:
+            return []
+        origin, k, length, fan = lay
+        return [(_at(origin, r.yaw, min(100.0 * r.dist_m * k, length)), r) for r in fan.rays if r.kind != tof.NOTHING]
+
+    def _draw_tof_field(self, p: QPainter) -> None:
+        """Under the robot: rings over the angles the head can turn the sensor to (unless the sonar drew its own) and
+        the sensor's field, faint with dotted edges."""
+        shared = self._range_px_per_cm
+        lay = self.tof_layout(shared)
+        if lay is None:
+            return
+        origin, k, length, fan = lay
+        p.save()
+        if shared is None:
+            spec = self.d.actuator(self.mast["actuator"])
+            ends = sorted(self._pan_angle(v) for v in ((spec.min, spec.max) if spec else (-90.0, 90.0)))
+            lo = max(ends[0], -math.pi / 2) - fan.half_angle
+            hi = min(ends[1], math.pi / 2) + fan.half_angle
+            view = round(length / k)
+            step = RING_STEP_CM.get(view, 100)
+            p.setFont(_font(10))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for cm in range(step, view + 1, step):
+                p.setPen(QPen(theme.qc(theme.BORDER), 1))
+                p.drawPath(_arc(origin, cm * k, lo, hi))
+                p.setPen(theme.qc(theme.DIM))
+                pos = _at(origin, lo, cm * k)
+                p.drawText(QPointF(pos.x() + 4, pos.y() - 2), f"{cm} cm" if view <= 100 else f"{cm / 100:g} m")
+        field = QPainterPath(origin)
+        field.lineTo(_at(origin, fan.yaw - fan.half_angle, length))
+        field.lineTo(_at(origin, fan.yaw + fan.half_angle, length))
+        field.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.qc(theme.INFO, 18))
+        p.drawPath(field)
+        p.setPen(QPen(theme.qc(tof.INVALID_COLOUR, 130), 1, Qt.PenStyle.DotLine))
+        for side in (-1, 1):
+            p.drawLine(origin, _at(origin, fan.yaw + side * fan.half_angle, length))
+        p.restore()
+
+    def _draw_tof_rays(self, p: QPainter) -> None:
+        """Over the robot and the camera's cone, so a range keeps its colour: a ray a column as on the map, ending in a
+        dot of its range's colour where something stands, in a ring where the return is from below the floor; a faint
+        line as far as only floor was seen."""
+        shared = self._range_px_per_cm
+        lay = self.tof_layout(shared)
+        if lay is None:
+            return
+        origin = lay[0]
+        p.save()
+        for end, r in self.tof_ends(shared):
+            if r.kind == tof.FLOOR:
+                p.setPen(QPen(theme.qc(theme.OK, 90), 1))
+                p.drawLine(origin, end)
+                continue
+            colour = tof.DROP_COLOUR if r.kind == tof.DROP else tof.range_colour(r.dist_m * 1000)
+            p.setPen(QPen(theme.qc(colour, 150), 1.2))
+            p.drawLine(origin, end)
+            p.setPen(QPen(theme.qc(colour), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush if r.kind == tof.DROP else theme.qc(colour))
+            p.drawEllipse(end, 3.5, 3.5)
+        p.restore()
+
+    def tof_legend(self) -> tuple[str, str] | None:
+        """The fan's legend row, (colour, text), in the map legend's words; None when no fan is drawn."""
+        fan = self.tof_fan()
+        if fan is None:
+            return None
+        near = fan.nearest_standing_m()
+        return (tof.range_colour(1000 * near if near is not None else 1e9),
+                "range sensor" + (f", nearest {near:.2f} m" if near is not None else ", nothing standing"))
+
+    def _draw_tof_legend(self, p: QPainter, x: float, y: float) -> None:
+        row = self.tof_legend()
+        if row is None:
+            return
+        p.save()
+        p.setFont(_font(11))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.qc(row[0]))
+        p.drawEllipse(QPointF(x + 7, y + 6), 3.5, 3.5)
+        p.setPen(theme.qc(theme.MUTED))
+        p.drawText(QPointF(x + 20, y + 10), row[1])
+        p.restore()
+
+    def _draw_tof_sensor(self, p: QPainter) -> None:
+        """The sensor's board where it sits on the head, turned with the pan: lit while its frames are fresh. Drawn
+        once the sensor is there (a frame has been heard), whatever the switch says."""
+        if self.tof_state is None or self.mast is None or not self.tof_state.present():
+            return
+        mount, pan = self.tof_state.mount(), self._pan_now()
+        x = self.mast["x_m"] + math.cos(pan) * mount.x_m - math.sin(pan) * mount.y_m
+        y = self.mast["y_m"] + math.sin(pan) * mount.x_m + math.cos(pan) * mount.y_m
+        side = max(5.0, TOF_SENSOR_M * self.d_ppm(self._body()[0]))
+        p.save()
+        p.translate(self._pt(x, y))
+        p.rotate(-math.degrees(pan))
+        p.setPen(QPen(theme.qc("#0d0f12"), 1.5))
+        p.setBrush(theme.qc(theme.INFO if self.tof_state.store.fresh() is not None else "#8b93a5"))
+        p.drawRect(QRectF(-side / 2, -side / 4, side, side / 2))
+        p.restore()
+
     def show_state(self, state: pb.State | None) -> None:
         self.state = state
         self._note_return()
@@ -185,6 +347,18 @@ class DiffDriveSchematic(QWidget):
                     return s
         return None
 
+    def _body(self) -> tuple[float, float, float]:
+        """The chassis in the widget: its diameter and its centre, in pixels."""
+        w, h = self.width(), self.height()
+        d_px = max(90.0, min(w * 0.24, h * 0.30))
+        return d_px, w / 2, h - 58 - d_px / 2
+
+    def _pt(self, x_m: float, y_m: float) -> QPointF:
+        """A point of the robot's frame (x forward, y left) in the widget, at the chassis's scale."""
+        d_px, cx, cy = self._body()
+        ppm = d_px / self.diameter
+        return QPointF(cx - y_m * ppm, cy - x_m * ppm)
+
     def paintEvent(self, _ev) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -192,17 +366,19 @@ class DiffDriveSchematic(QWidget):
         p.fillRect(self.rect(), theme.qc(theme.PANEL))
         draw_legend(p, 16, 14)
         self._draw_slow_zone_legend(p, 200, 14)
+        self._draw_tof_legend(p, 16, 30)
 
-        d_px = max(90.0, min(w * 0.24, h * 0.30))
+        d_px, cx, cy = self._body()
         ppm = d_px / self.diameter
-        cx, cy = w / 2, h - 58 - d_px / 2
+        pt = self._pt
 
-        def pt(x_m: float, y_m: float) -> QPointF:
-            return QPointF(cx - y_m * ppm, cy - x_m * ppm)
-
-        self._draw_range(p, pt, top=44.0, width=w)
+        self._range_px_per_cm = None
+        self._draw_range(p, pt, top=RANGE_TOP, width=w)
+        self._draw_tof_field(p)
         self._draw_chassis(p, pt, d_px, cx, cy)
         self._draw_pan(p, pt, d_px)
+        self._draw_tof_rays(p)
+        self._draw_tof_sensor(p)
         self._draw_wheel_bars(p, ppm, d_px, cx, cy, w)
         if self.state is None:
             p.setPen(theme.qc(theme.BAD))
@@ -311,8 +487,10 @@ class DiffDriveSchematic(QWidget):
             aim = self._pan_angle(a.applied) if a is not None else 0.0
             length = min(origin.y() - top - 6, width / 2 - 64)
             offset_cm = self.rs["x_m"] * 100.0
+            fan = self.tof_fan()
             need = max([50.0, self.slow_cm or 0.0] + [cm for cm, _ in self.returns.values()]
-                       + ([reading.value] if reading is not None and reading.valid else []))
+                       + ([reading.value] if reading is not None and reading.valid else [])
+                       + ([100.0 * r.dist_m for r in fan.rays] if fan is not None else []))
             view = next((v for v in VIEW_STEPS_CM if v >= need and v <= self.range_max), self.range_max)
             step = RING_STEP_CM.get(int(view), 100 if view <= 500 else 200)
         else:
@@ -324,6 +502,7 @@ class DiffDriveSchematic(QWidget):
         if length < 40:
             return
         scale = length / (view + offset_cm)
+        self._range_px_per_cm = scale
         half = math.radians(float(self.rs.get("fov_deg", 15)) / 2)
         p.setFont(_font(10))
 
