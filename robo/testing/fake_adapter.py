@@ -203,10 +203,6 @@ class FakeAdapter:
         with self._lock:
             return [r.msg for r in self.received if r.topic == topic]
 
-    def relayed_since(self, t: float) -> list[Relayed]:
-        with self._lock:
-            return [r for r in self.relayed if r.t >= t]
-
     def wait_until(self, pred: Callable[[], bool], timeout: float = 3.0) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

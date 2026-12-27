@@ -14,8 +14,6 @@ ROBOT_TOPICS = ("state", "info", "event", "control/state", "control/request", "c
 MAP_TOPICS = ("pose", "map/tiles", "map/stations", "map/keyframe", "map/objects")
 FETCH_TIMEOUT_S = 4.0
 SAVED_FETCH_TIMEOUT_S = 20.0      # a saved map is read from the robot's card first, one at a time (B's waits behind A's) (rover-bot#164)
-# What the robot's mapper says about itself (docs/interfaces.md section 10); a robot without one never publishes it.
-MAP_STATUS_TOPIC = "map/status"
 SESSION_TOPICS = ("state", "note")
 
 

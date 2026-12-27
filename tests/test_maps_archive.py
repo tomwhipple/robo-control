@@ -6,7 +6,6 @@ import os
 import struct
 import threading
 import time
-import urllib.request
 import zlib
 from pathlib import Path
 

@@ -48,7 +48,6 @@ QUEUE_MAX = 2000
 RETRY_DELAYS_S = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 30.0, 30.0, 30.0, 30.0)     # 180 s in all: the rover's ring
 FETCH_TIMEOUT_S = 5.0
 WORKERS = 2
-DEFAULT_ARCHIVE_URL = "http://127.0.0.1:7454"    # the map archive (robo.maps serve) on this machine
 CATCHUP_S = 20.0           # how often the archive is compared with the store
 FRESH_S = 10.0             # a catch-up fetch needs a status naming the map no older than this (the rover sends one a second)
 AWAY_RECHECK_S = 300.0     # a map the robot is not on is compared this often (to report what it lacks)
