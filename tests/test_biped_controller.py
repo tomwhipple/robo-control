@@ -136,8 +136,9 @@ def test_an_armed_robot_is_taken_at_1_and_disarm_is_an_edge(wire):
     assert first.channels["arm"] == 1.0
     assert codes(wire, "ARMED", "BENCHED") == ["ARMED"], "the take armed or benched"
     assert c.set_arm(False)
-    assert tick_until(c, lambda: not wire.adapter.L), "DISARM is a 1 -> 0 edge"
-    assert codes(wire, "ARMED", "BENCHED") == ["ARMED", "BENCHED"]
+    # The adapter drops L before it records BENCHED: wait for the event, not the level.
+    assert tick_until(c, lambda: codes(wire, "ARMED", "BENCHED") == ["ARMED", "BENCHED"]), "DISARM is a 1 -> 0 edge"
+    assert not wire.adapter.L
 
 
 def test_a_lost_and_regained_lease_waits_for_a_state_again(wire):
@@ -226,8 +227,9 @@ def test_arm_and_disarm_put_the_channel_on_the_wire(wire):
     assert codes(wire, "ARMED", "BENCHED") == ["ARMED"]
     assert c.set_arm(False)
     assert c.tick().channels["arm"] == 0.0
-    assert wait(lambda: not wire.adapter.L)
-    assert codes(wire, "ARMED", "BENCHED") == ["ARMED", "BENCHED"]
+    # The adapter drops L before it records BENCHED: wait for the event, not the level.
+    assert wait(lambda: codes(wire, "ARMED", "BENCHED") == ["ARMED", "BENCHED"]), codes(wire, "ARMED", "BENCHED")
+    assert not wire.adapter.L
     assert tick_until(c, lambda: c.arm_status().robot_armed is False)
 
 
