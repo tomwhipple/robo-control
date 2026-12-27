@@ -52,7 +52,6 @@ def tables(rows_by_id, ids, title, out, js, key):
         c = Counter(ans(rows_by_id[i]) for i in s)
         out.append("| %s | %d | %d | %d | %d | %d |" % (k, len(s), c["floor"], c["obstacle"], c["unsure"], c["malformed"]))
     obs = [i for i in ids if labels[i]["cls"] == "obstacle"]
-    obs_in = [i for i in obs if not labels[i]["beyond_strip"]]
     fl = [i for i in ids if labels[i]["cls"] == "floor"]
     wr = [i for i in ids if labels[i]["kind"] == "floor_wrong"]
     danger = [i for i in obs if ans(rows_by_id[i]) == "floor"]
