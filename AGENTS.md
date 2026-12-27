@@ -142,8 +142,8 @@ no failure there blocks a change here (nor does this repo's gate run in a robot 
 platform-specific code (Linux-only, macOS-only) runs on its platform only and elsewhere skips with a
 reason.
 
-The pre-push hook (`make hooks` turns it on) runs `make prepush`. On the lab server it runs it only
-through the sandbox wrapper `ROBO_GATE` names, by default `~/code/claude-runs/bin/robo-gate` (a private
+The pre-push hook (`make hooks` turns it on) runs `make prepush` in the worktree being pushed, whichever
+checkout's copy of the hook git runs. On the lab server it runs it only through the sandbox wrapper `ROBO_GATE` names, by default `~/code/claude-runs/bin/robo-gate` (a private
 network namespace, the reviewed venv only); without one there it refuses the push.
 Run the gate by hand there the same way (`robo-gate -C <worktree>`), not as a plain `make prepush`.
 

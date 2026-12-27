@@ -10,11 +10,15 @@
 # runs `make prepush` itself.
 set -eu
 
+# The worktree being pushed, not the one this file is in: with an absolute core.hooksPath every worktree runs
+# one checkout's hook (robo-control#244). Read before the GIT_* variables go.
+top=$(git rev-parse --show-toplevel)
+
 # git runs hooks with GIT_DIR, GIT_INDEX_FILE and friends set. Anything below that runs git in another
 # directory (a test's temporary clone, say) would act on the pushing worktree instead.
 for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 
-cd "$(dirname "$0")/.."
+cd "$top"
 gate=${ROBO_GATE:-$HOME/code/claude-runs/bin/robo-gate}
 if [ -n "${ROBO_GATE:-}" ] || [ "$(hostname -s 2>/dev/null || hostname)" = mira ]; then
   if [ ! -x "$gate" ]; then
