@@ -92,6 +92,12 @@ class LabServer:
         svc = self.client.service(0)
         return {s.id: s for s in svc.simulators} if svc else {}
 
+    def running(self, qtbot, sim_id: str) -> labsim.Simulator:
+        """The simulator as the service lists it once it runs: the listing is published on its own, so it can still
+        say "starting" when the reply to the start has already been acted on."""
+        qtbot.waitUntil(lambda: getattr(self.listed().get(sim_id), "state", "") == "running", timeout=8000)
+        return self.listed()[sim_id]
+
     def log(self, part: str) -> list[str]:
         return [ln.strip() for ln in list(self.lines) if part in ln]
 
@@ -413,7 +419,7 @@ def test_new_simulator_starts_off_the_gui_thread_then_opens(qtbot, repos, cfg, l
     assert dlg.status.text().startswith(f"Starting a Rover simulator on the lab server ({host}): it builds")
     assert not dlg.open_btn.isEnabled()
     qtbot.waitUntil(lambda: len(spawner.jobs) == 1, timeout=60000)
-    sim = lab.listed()["rover-sim1"]
+    sim = lab.running(qtbot, "rover-sim1")
     assert sim.state == "running" and sim.requester == nc.lab_requester()
     assert sim.requester.endswith(" console") and "@" in sim.requester
     [job] = spawner.jobs
@@ -539,7 +545,7 @@ def test_listed_started_and_stopped_through_the_configured_endpoint(qtbot, repos
     dlg._select("labnew:rover")
     dlg.open_selected()
     qtbot.waitUntil(lambda: len(spawner.jobs) == 1, timeout=60000)
-    sim = lab.listed()["rover-sim1"]
+    sim = lab.running(qtbot, "rover-sim1")
     assert sim.requester == nc.lab_requester()
     assert robo_env(spawner.jobs[0].env) == {**sim.bus_env(), "ROBO_ROBOT_PATH_ROVER": "/repos/rover"}
     qtbot.waitUntil(lambda: "lab:rover-sim1" in keys(dlg), timeout=5000)
