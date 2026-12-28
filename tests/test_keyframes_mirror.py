@@ -795,6 +795,107 @@ def heapq_pop(f):
     return heapq.heappop(f._later)[2]
 
 
+# -- the pace of the catch-up (rover-bot#164) -------------------------------------------------------------------------
+def queued_ids(f) -> list[int]:
+    return [x[2] for x in f._queue]
+
+
+def drain(f) -> list[int]:
+    """Try everything queued, in order; the ids tried."""
+    tried = []
+    while f._queue:
+        item = f._queue.popleft()
+        tried.append(item[2])
+        f.try_once(item)
+    return tried
+
+
+def test_a_map_of_600_is_caught_up_a_pass_at_a_time_in_order(store, capfd):
+    lines, clock = [archive_line("map-1", n) for n in range(600)], [1000.0]
+    f = Follower(None, store, fetch=lambda url: GOOD, archive=lambda r, m: lines, clock=lambda: clock[0])
+    tried, passes = [], 0
+    while len(tried) < 600:
+        f.note_map("rover", "map-1")
+        rep = f.catch_up()[("rover", "map-1")]
+        assert len(f._queue) == min(service_mod.ASKED_PER_PASS, 600 - len(tried)) and rep["state"] == "fetching"
+        assert rep["missing"] == 600 - len(tried)
+        tried += drain(f)
+        passes += 1
+        clock[0] += service_mod.CATCHUP_S
+    assert passes == 15 and tried == list(range(600)) and f.counts["catchup_asked"] == 600
+    assert capfd.readouterr().err.count("catch-up rover/map-1") == 5            # once a PROGRESS_S, not once a pass
+    f.note_map("rover", "map-1")
+    assert f.catch_up()[("rover", "map-1")]["state"] == "complete" and not f._queue
+    assert "0 missing (complete)" in capfd.readouterr().err                     # the end is said at once
+
+
+def test_what_is_in_flight_takes_the_room_and_a_long_retry_does_not(store):
+    lines, clock = [archive_line("map-1", n) for n in range(100)], [1000.0]
+    def fail(url):
+        raise FetchError(f"{url}: no route to host")
+    f = Follower(None, store, fetch=fail, delays_s=(30.0,), archive=lambda r, m: lines, clock=lambda: clock[0])
+    f.note_map("rover", "map-1")
+    f.catch_up()
+    f.catch_up()                                              # a slow link: nothing has left the queue
+    assert queued_ids(f) == list(range(40))
+    f._on_msg(robo_bus.map_keyframe_key("rover"), told("map-1", 500))       # announced: queued whatever the pace
+    assert queued_ids(f)[-1] == 500
+    f._queue.pop()
+    f._held.discard(("rover", "map-1", 500))
+    for _ in range(10):
+        f.try_once(f._queue.popleft())                        # ten wait 30 s, longer than a pass: out of the way
+    f.catch_up()
+    assert queued_ids(f) == list(range(10, 50))
+    clock[0] += 15.0                                          # now they are due within a pass: they count
+    f.note_map("rover", "map-1")
+    for _ in range(5):
+        f._held.discard(f._queue.popleft()[:3])
+    f.catch_up()
+    assert len(f._queue) == 35 and len(f._later) == 10
+
+
+def test_the_catch_up_and_the_asking_share_the_room_of_a_pass(store):
+    lines = [archive_line("map-1", n) for n in range(30)]
+    f = Follower(None, store, fetch=lambda url: GOOD, archive=lambda r, m: lines,
+                 ask=lambda rid, m: [told("map-1", n) for n in range(100)])
+    f.note_map("rover", "map-1")
+    f._on_stations(STATIONS_KEY, graph("map-1", range(100)))
+    queued = collections.Counter()
+    f.catch_up(queued)
+    drain(f)                                                  # fetched before the rover is asked: still one pass
+    f.ask_rover(queued)
+    assert queued_ids(f) == list(range(30, 40)) and queued["rover"] == 40 and f.counts["rover_told"] == 10
+    drain(f)
+    queued = collections.Counter()                            # the next pass
+    lines.clear()
+    f.catch_up(queued)
+    f.ask_rover(queued)
+    assert queued_ids(f) == list(range(40, 80))
+
+
+def test_given_up_and_unusable_keyframes_do_not_keep_the_others_out(store):
+    lines, clock = [archive_line("map-1", n) for n in range(150)], [1000.0]
+    for x in lines[:45]:
+        x["keyframe"]["image_url"] = ""                       # unusable: takes no room
+    def fetch(url):
+        if int(url.rsplit("/", 1)[1].removesuffix(".jpg")) < 95:
+            raise FetchError(f"{url}: not a whole JPEG")
+        return GOOD
+    f = Follower(None, store, fetch=fetch, delays_s=(), archive=lambda r, m: lines, clock=lambda: clock[0])
+
+    def one_pass():
+        f.note_map("rover", "map-1")
+        f.catch_up()
+        tried = drain(f)
+        clock[0] += service_mod.CATCHUP_S
+        return tried
+
+    assert one_pass() == list(range(45, 85))                  # given up
+    assert one_pass() == list(range(85, 125))                 # the next ones, not the same again
+    clock[0] += service_mod.REASK_S                           # those given up may be asked again ...
+    assert one_pass() == list(range(125, 150)) + list(range(45, 60))     # ... after the ones never tried
+
+
 def test_the_catch_up_asks_the_map_archive_over_http(tmp_path):
     from robo.maps.server import Server as MapsServer
     from robo.maps.store import Archive

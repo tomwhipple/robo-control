@@ -18,14 +18,21 @@ records). Every CATCHUP_S the follower asks the archive (`GET /maps/<robot>/<map
 has heard the robot on, and fetches each keyframe the archive has and the store lacks while the robot's status, no older
 than FRESH_S, names that map. For a map the robot has left, the missing pictures wait until it is on that map again
 (or the map is pulled with `pull-maps`), and the health and the log say so. A keyframe the rover answers 404 for twice,
-while on its map, is gone for good: logged, counted and not asked for again.
+while on its map, is gone for good: logged, counted and not asked for again. A long catch-up is logged when its state
+changes, else at most every PROGRESS_S.
 
 **Asking the rover** (rover-bot#164). The mapper announces a keyframe once, when it is taken, so a map it loaded or joined
 has keyframes nobody announced under that map id: the archive has none of them either. The station graph
 (`<ns>/robot/*/map/stations`) names them. When it names keyframes this store has no picture of and that are not already
 waiting, the follower asks the mapper (a query on `map/keyframe` with a `MapRequest`, answered with every keyframe of the
-map it is on; docs/interfaces.md §9), at most every REASK_S for a map, and fetches what it lacks slowly, ASKED_PER_PASS
-a pass, since a map can hold 600. A mapper from before the query answers nothing, and the follower goes on as it did.
+map it is on; docs/interfaces.md §9), at most every REASK_S for a map. A mapper from before the query answers nothing, and
+the follower goes on as it did.
+
+**The pace** (rover-bot#164). A map can hold 600 keyframes, so the catch-up and the asking together put at most
+ASKED_PER_PASS of one robot's pictures in the queue a pass, less what is already in flight (queued, being fetched, or due
+to be retried within the pass): a slow link does not pile them up. A keyframe waiting longer for a retry, or given up,
+takes none of that room, and those given up before come after those never tried. An announced keyframe is queued at once,
+whatever the pace.
 """
 from __future__ import annotations
 
@@ -55,7 +62,8 @@ RECENT_S = 24 * 3600.0     # the maps the robot was heard on this recently are c
 RECENT_MAX = 8             # at most this many maps per robot
 REASK_S = 300.0            # a keyframe given up after its tries is asked for again by the catch-up this much later
 ASK_TIMEOUT_S = 10.0       # the mapper's whole answer to a query on map/keyframe (600 keyframes: about 0.4 s of sending)
-ASKED_PER_PASS = 40        # pictures fetched a pass of those the mapper told of: 2 a second, about 60 KB/s of the rover's Wi-Fi
+ASKED_PER_PASS = 40        # a robot's pictures the catch-up and the asking queue a pass: 2 a second, about 60 KB/s of its Wi-Fi
+PROGRESS_S = 60.0          # a catch-up whose state has not changed is logged at most this often
 ARCHIVE_TIMEOUT_S = 10.0
 ARCHIVE_MAX_BYTES = 64 << 20
 
@@ -161,6 +169,7 @@ class Follower:
         self._gone: dict[tuple[str, str], set[int]] = {}         # the rover answered 404 on that map: gone for good
         self._report: dict[tuple[str, str], dict] = {}          # the last catch-up's account of each map
         self._checked: dict[tuple[str, str], float] = {}
+        self._said: dict[tuple[str, str], tuple[float, dict]] = {}   # the catch-up account last logged, and when
         self._away_logged: set[tuple[str, str, str]] = set()
         self._gave_up_at: dict[tuple[str, str, int], float] = {}   # given up after its tries: asked again REASK_S later
         self._archive_down = False
@@ -251,16 +260,43 @@ class Follower:
         w = self._where.get(rid)
         return w is not None and w[0] == map_id and self.clock() - w[1] <= FRESH_S
 
+    # -- the pace of what is fetched unannounced ---------------------------------------------------------------------
+    def _room(self, rid: str, queued: int) -> int:
+        """How many more of a robot's pictures may be queued this pass, `queued` having been already."""
+        with self._cv:
+            soon = self.clock() + self.catchup_s
+            busy = sum(1 for r, _, _ in self._held if r == rid)
+            busy -= sum(1 for due, _, item in self._later if item[0] == rid and due > soon)
+        return max(0, ASKED_PER_PASS - max(busy, queued))
+
+    def _queue_paced(self, rid: str, kfs: list[pb.Keyframe], queued: collections.Counter) -> int:
+        """Queue those of these keyframes (of one map, in order) there is room for; how many were. One waiting already or
+        given up lately is passed over, and those given up before go last, so they do not keep the others out."""
+        now = self.clock()
+        with self._cv:
+            gave_up = {kf.id: self._gave_up_at.get((rid, kf.map_id, kf.id), -1e18) for kf in kfs}
+            ready = [kf for kf in kfs if (rid, kf.map_id, kf.id) not in self._held and now - gave_up[kf.id] >= REASK_S]
+        ready.sort(key=lambda kf: gave_up[kf.id])              # (stable: never given up first, in the order given)
+        room, n = self._room(rid, queued[rid]), 0
+        for kf in ready:
+            if n >= room:
+                break
+            if self.submit(rid, kf):                           # (an unusable one takes no room)
+                n += 1
+                queued[rid] += 1
+        return n
+
     # -- catch-up from the map archive ------------------------------------------------------------------------------
     def _catch_up_loop(self) -> None:
         while not self._stop.wait(self.catchup_s):
+            queued: collections.Counter = collections.Counter()     # robot -> pictures queued this pass, by both
             try:
-                self.catch_up()
+                self.catch_up(queued)
             except Exception as e:             # the catch-up's trouble never ends the service
                 self.counts["errors"] += 1
                 log(f"catch-up: unexpected {type(e).__name__}: {e}")
             try:
-                self.ask_rover()
+                self.ask_rover(queued)
             except Exception as e:
                 self.counts["errors"] += 1
                 log(f"asking the rover: unexpected {type(e).__name__}: {e}")
@@ -269,12 +305,13 @@ class Follower:
     def _ask_mapper(self, rid: str, map_id: str) -> list[pb.Keyframe]:
         return self.bus.request_all(robo_bus.map_keyframe_key(rid), pb.MapRequest(map_id=map_id), pb.Keyframe, ASK_TIMEOUT_S)
 
-    def ask_rover(self) -> None:
+    def ask_rover(self, queued: collections.Counter | None = None) -> None:
         """One pass: for each robot heard now, the keyframes its station graph names and nothing here accounts for are asked
-        of its mapper (at most every REASK_S for a map), and up to ASKED_PER_PASS of those it told of and the store lacks are
-        put in the queue."""
+        of its mapper (at most every REASK_S for a map), and those it told of and the store lacks are put in the queue, as
+        many as the pace allows (`queued`: what this pass has queued already)."""
         if self._ask is None:
             return
+        queued = collections.Counter() if queued is None else queued
         with self._cv:
             named = dict(self._named)
         for rid, (map_id, ids) in named.items():
@@ -305,20 +342,16 @@ class Follower:
             with self._cv:
                 self._told[at] = told
                 self._asked_report[at] = {"named": len(ids), "missing": len(missing), "told": len(told)}
-                now = self.clock()
-                ready = [told[k] for k in sorted(told) if (rid, map_id, k) not in self._held and
-                         now - self._gave_up_at.get((rid, map_id, k), -1e18) >= REASK_S]
             if self.fresh_on(rid, map_id):             # (the answer took time: the robot may have left the map)
-                for kf in ready[:ASKED_PER_PASS]:
-                    self.submit(rid, kf)
-                    self.counts["rover_told"] += 1
+                self.counts["rover_told"] += self._queue_paced(rid, [told[k] for k in sorted(told)], queued)
 
-    def catch_up(self) -> dict:
+    def catch_up(self, queued: collections.Counter | None = None) -> dict:
         """One comparison of the archive with the store, for the maps the robot was heard on: the keyframes missing here
-        are fetched while the robot is on their map, and each map's account is kept for the health and logged when it
-        changes. Returns the accounts."""
+        are fetched while the robot is on their map, as many as the pace allows (`queued`: what this pass has queued
+        already), and each map's account is kept for the health and logged as it changes. Returns the accounts."""
         if self._archive is None:
             return {}
+        queued = collections.Counter() if queued is None else queued
         now = self.clock()
         with self._cv:
             maps = [(rid, m, t) for rid, ms in self._recent.items() for m, t in ms.items()]
@@ -329,6 +362,7 @@ class Follower:
                 with self._cv:
                     self._recent.get(rid, {}).pop(map_id, None)
                     self._report.pop((rid, map_id), None)
+                    self._said.pop((rid, map_id), None)
                 continue
             here = self.fresh_on(rid, map_id)
             if not here and now - self._checked.get((rid, map_id), -1e18) < AWAY_RECHECK_S:
@@ -346,10 +380,10 @@ class Follower:
             if self._archive_down:
                 log("catch-up: the map archive answers again")
             self._archive_down = False
-            out[(rid, map_id)] = self._account(rid, map_id, lines or [], here)
+            out[(rid, map_id)] = self._account(rid, map_id, lines or [], here, queued)
         return out
 
-    def _account(self, rid: str, map_id: str, lines: list[dict], here: bool) -> dict:
+    def _account(self, rid: str, map_id: str, lines: list[dict], here: bool, queued: collections.Counter) -> dict:
         held = set(self.store.ids(rid, map_id) or [])
         with self._cv:
             gone = set(self._gone.get((rid, map_id), ()))
@@ -357,17 +391,8 @@ class Follower:
         missing = [x for x in lines if int(x["id"]) not in held and int(x["id"]) not in gone]
         asked = 0
         if here:
-            now = self.clock()
-            for x in missing:
-                kf = line_keyframe(x)
-                if kf is None or kf.map_id != map_id:
-                    continue
-                with self._cv:
-                    waiting = (rid, map_id, kf.id) in self._held
-                    recently = now - self._gave_up_at.get((rid, map_id, kf.id), -1e18) < REASK_S
-                if not waiting and not recently:
-                    self.submit(rid, kf)
-                    asked += 1
+            kfs = [line_keyframe(x) for x in missing]
+            asked = self._queue_paced(rid, [k for k in kfs if k is not None and k.map_id == map_id], queued)
         self.counts["catchup_asked"] += asked
         on = self.on_map(rid)
         if not missing:
@@ -380,32 +405,37 @@ class Follower:
             state = f"waiting: {rid} not heard for {FRESH_S:g} s"
         rep = {"archive": len(ids), "held": len(ids & held), "missing": len(missing), "gone": len(gone & ids),
                "state": state}
-        prev = self._report.get((rid, map_id))
         with self._cv:
             self._report[(rid, map_id)] = rep
-        if prev != rep and (missing or (prev and prev.get("missing"))):
+        now = self.clock()
+        said_at, said = self._said.get((rid, map_id), (-1e18, None))
+        news = said is None or (said["state"], said["gone"]) != (state, rep["gone"]) or now - said_at >= PROGRESS_S
+        if said != rep and news and (missing or (said and said["missing"])):
+            self._said[(rid, map_id)] = (now, rep)
             log(f"catch-up {rid}/{map_id}: the archive has {rep['archive']} keyframes, the store {rep['held']} of them; "
                 f"{rep['missing']} missing ({state})" + (f", {asked} asked for now" if asked else "") +
                 (f"; {rep['gone']} gone for good" if rep["gone"] else ""))
         return rep
 
-    def submit(self, rid: str, kf: pb.Keyframe) -> None:
+    def submit(self, rid: str, kf: pb.Keyframe) -> bool:
+        """Queue a keyframe's picture to be fetched; False when it is not (unusable, held or waiting already)."""
         if not kf.image_url or not kf.map_id or not valid_names(rid, kf.map_id, kf.id):
             self.counts["refused"] += 1
             log(f"keyframe {kf.id} of map {kf.map_id!r} ({rid!r}): not a usable name or no image_url, skipped")
-            return
+            return False
         if self.store.has(rid, kf.map_id, kf.id):
             self.counts["already_held"] += 1
-            return
+            return False
         with self._cv:
             if (rid, kf.map_id, kf.id) in self._held:
                 self.counts["already_waiting"] += 1
-                return
+                return False
             if len(self._queue) + len(self._later) >= QUEUE_MAX:
                 self._drop_oldest()
             self._held.add((rid, kf.map_id, kf.id))
             self._queue.append((rid, kf.map_id, kf.id, kf.image_url, 0))
             self._cv.notify()
+            return True
 
     def _drop_oldest(self) -> None:
         """Called with the lock held: make room by dropping the oldest ready keyframe, else the one retried last."""
