@@ -117,6 +117,20 @@ def test_a_failed_build_runs_nothing(tmp_path):
     assert "ran" not in p.stdout.read()
 
 
+@pytest.mark.parametrize("own_venv", [False, True])
+def test_a_robot_with_a_venv_of_its_own_generates_with_it(tmp_path, own_venv):
+    repo = tmp_path / "robot"
+    (repo / "robo").mkdir(parents=True)
+    (repo / "robo" / "robot.json").write_text("{}")
+    (repo / "Makefile").write_text("robo-control:\n\t@echo '$(PY) $(ROBO_PY)' > pythons.txt\n")
+    own = repo / ".venv" / "bin" / "python"
+    if own_venv:
+        own.parent.mkdir(parents=True)
+        own.touch()
+    assert robot_lock.RobotLock(repo, "biped", tmp_path / "rc").build(python="/robo/python")
+    assert (repo / "pythons.txt").read_text().split() == [str(own) if own_venv else "/robo/python", "/robo/python"]
+
+
 def test_a_directory_that_is_not_a_robot_checkout_runs_the_command_without_a_lock(tmp_path):
     a = tmp_path / "a"
     p = cli(tmp_path / "nothing", a, "--build", "--", sys.executable, "-c", "raise SystemExit(7)",

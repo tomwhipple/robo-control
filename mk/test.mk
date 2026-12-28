@@ -78,7 +78,7 @@ robots-test: proto ## each robot repo's tests against this checkout, the target 
 	@if [ "$(word 1,$(BIPED_INFO))" != 1 ]; then $(BIPED_SKIP); else \
 	  echo "$(MAKE) -C $(BIPED_DIR) $(BIPED_TEST)"; \
 	  $(BIPED_LOCK) $(MAKE) -C $(BIPED_DIR) $(BIPED_TEST) ROBO_CONTROL_DIR=$(CURDIR) ROBO_CONTROL_BUILD=$(BIPED_BUILD) \
-	    PY=$(PY) ROBO_PY=$(PY); fi
+	    PY=$(firstword $(wildcard $(abspath $(BIPED_DIR))/.venv/bin/python) $(PY)) ROBO_PY=$(PY); fi
 
 launch-test: proto ## the simulated stack starts and can be driven
 	$(call run_pytest,$(ROVER_LOCK),tests/test_launch.py)

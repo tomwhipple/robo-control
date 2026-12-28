@@ -118,11 +118,13 @@ class RobotLock:
 
     def build(self, python: str = sys.executable) -> bool:
         """`make robo-control` in the robot's repo, for this checkout into its build dir, alone among this
-        checkout's steps. False if the build failed."""
+        checkout's steps. False if the build failed. A robot repo with a .venv of its own runs its own generators on it
+        (PY): the biped's need packages this checkout's `python` does not have. ROBO_PY is always `python`."""
+        own = self.repo / ".venv" / "bin" / "python"
         with self._flock(exclusive=True):
             self._event("build-start")
             rc = subprocess.run(["make", "-C", str(self.repo), "robo-control", f"ROBO_CONTROL_DIR={self.checkout}",
-                                 f"{BUILD_ENV}={self.build_dir}", f"PY={python}"]).returncode
+                                 f"{BUILD_ENV}={self.build_dir}", f"PY={own if own.exists() else python}", f"ROBO_PY={python}"]).returncode
             self._event("build-end", rc=rc)
             return rc == 0
 
