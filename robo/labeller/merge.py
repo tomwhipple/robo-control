@@ -102,6 +102,9 @@ CLUTTER_PER_KEYFRAME = 3      # and at most this many of one kind are taken from
 ESTABLISH_KEYFRAMES = 3       # sightings (in different keyframes) before an object is established: chosen on the hand-checked
                               # maps (docs/2026-12-18-object-marks.md); triangulation is no part of it, it decided nothing there
 ESTABLISH_STATIONS = 2        # ... and from this many different stations when the keyframes say which (Keyframe.station_id)
+VIEW_STATION = 0xFFFFFFFF     # Keyframe.station_id of a view keyframe: taken on the way, at no station (rover-bot view_keyframe.hpp)
+VIEW_APART_M = 0.4            # a view stands for a second station when its camera was this far from another sighting's (as
+                              # pairscore.STITCH_CAMERA_M; turning on the spot moves the rover's camera by 0.26 m at most)
 TENTATIVE_MAX_CONF = 0.4      # a tentative object is published with at most this confidence
 ESTABLISHED_MIN_CONF = slam.ESTABLISHED_MIN_CONF      # and an established one with at least this: what a reader goes by (slam.established)
 DRIVEN_CLEAR_M = 0.20         # an object this near the line the robot drove is contradicted by the driving
@@ -165,11 +168,15 @@ class Sighting:
     cam_y: float | None = None
     sigma_range_m: float = 0.0
     view: "appearance.View | None" = None
-    station: int = -1             # the station the keyframe was taken at (-1: not known)
+    station: int = -1             # the station the keyframe was taken at (-1: not known; VIEW_STATION: at none)
     box: tuple | None = None      # the box in the keyframe's pixels (u1, v1, u2, v2), where the sender has it
     bearing_a: float = 0.0        # the map bearings of the box's left and right columns (with `box`)
     bearing_b: float = 0.0
     ref: tuple | None = None      # (keyframe id, index in that keyframe's list): Store.add_keyframe sets it; stable across a rebuild
+
+    @property
+    def at_station(self) -> bool:
+        return 0 <= self.station != VIEW_STATION
 
 
 @dataclass
@@ -198,9 +205,9 @@ class Track:
     views: list = field(default_factory=list)                 # appearance.View, at most MAX_VIEWS
     kfs: set = field(default_factory=set)                     # every keyframe that named it
     triangulated: bool = False
-    stations: set = field(default_factory=set)                # the stations (>= 0) of the keyframes that named it
+    stations: set = field(default_factory=set)                # the stations of the keyframes that named it (a view has none)
     contradicted: bool = False                                # the driven line passes through it: not published
-    use_stations: bool = False                                # the store has seen more than one station id
+    use_stations: bool = False                                # the keyframes say where they were taken (Store._places_told)
     obs: list = field(default_factory=list)                   # Store._obs of the sightings (at most MAX_OBS)
     rev: int = 0                                              # rises whenever the object changes (pair verdict cache)
     refs: set = field(default_factory=set)                    # the Sighting.ref of every sighting it took
@@ -224,12 +231,22 @@ class Track:
         return head(self.name) in CLUTTER
 
     @property
+    def from_two_places(self) -> bool:
+        """Seen from ESTABLISH_STATIONS stations, or by a view keyframe taken VIEW_APART_M or more from where another
+        sighting of it was: a view is no station, but one taken elsewhere is as good as a second one."""
+        if len(self.stations) >= ESTABLISH_STATIONS:
+            return True
+        placed = [s for s in self.members.values() if s.station >= 0 and s.cam_x is not None and s.cam_y is not None]
+        return any(math.hypot(v.cam_x - s.cam_x, v.cam_y - s.cam_y) >= VIEW_APART_M
+                   for v in placed if not v.at_station for s in placed)
+
+    @property
     def established(self) -> bool:
-        """Seen in enough different keyframes (and from enough different stations, where the keyframes say which)
+        """Seen in enough different keyframes (and from two places, where the keyframes say where they were taken)
         and not lost again since."""
         if len(self.kfs) < ESTABLISH_KEYFRAMES:
             return False
-        if self.use_stations and len(self.stations) < ESTABLISH_STATIONS:
+        if self.use_stations and not self.from_two_places:
             return False
         return self.raw_confidence >= ESTABLISHED_MIN_CONF
 
@@ -294,7 +311,8 @@ class Store:
         # keyframe id -> the saved maps it came through, outermost first, for those carried into a joined map (joined.py)
         self.blocks: dict[int, tuple[str, ...]] = {}
         self._through: set[tuple[str, ...]] = set()        # the different ones
-        self.seen_stations: set[int] = set()
+        self.seen_stations: set[int] = set()               # real ones; `_seen_view`: a view keyframe came too
+        self._seen_view = False
         self._segs: np.ndarray | None = None               # (n, 4) the driven segments, rebuilt when the path grew
 
     def _gate(self, t: Track, s: Sighting) -> float:
@@ -394,14 +412,12 @@ class Store:
             self.blocks[keyframe_id] = block
             self._through.add(block)
         taken: dict[int, str] = {}
-        # A sender that does not say which station a keyframe belongs to leaves 0 in every one: then stations tell
-        # nothing, and an object is established by its keyframes alone.
-        self.seen_stations |= {s.station for s in sightings if s.station >= 0}
-        use = len(self.seen_stations) > 1
+        self.seen_stations |= {s.station for s in sightings if s.at_station}
+        self._seen_view |= any(s.station == VIEW_STATION for s in sightings)
         for i, s in enumerate(sightings):
             s.ref = (keyframe_id, i)
         for t in self.tracks.values():
-            t.use_stations = use
+            t.use_stations = self._places_told
         if any(s.cam_x is not None for s in sightings):          # the labeller's, with cameras
             sightings = self._thin_clutter(sightings)
             moved = []
@@ -439,6 +455,12 @@ class Store:
         self._trim(block)
         self.merge_ms = (self.merge_ms + [(time.monotonic() - t0) * 1000.0])[-200:]
         return taken
+
+    @property
+    def _places_told(self) -> bool:
+        """Whether the keyframes say where they were taken. A sender that does not leaves station 0 in every one: then
+        stations tell nothing, and an object is established by its keyframes alone."""
+        return len(self.seen_stations) > 1 or self._seen_view
 
     # -- deciding ----------------------------------------------------------------------------------------
     @staticmethod
@@ -681,18 +703,18 @@ class Store:
     @staticmethod
     def _obs(s: Sighting) -> tuple:
         """What the same-station rule needs of a sighting: (station, keyframe, bearing interval, box rows, box width,
-        camera x, camera y)."""
+        camera x, camera y). A view's station is -1, not known: two views are not from one station."""
         u1, v1, u2, v2 = s.box
         lo, hi = sorted((s.bearing_a, s.bearing_b))
-        return (s.station, s.keyframe_id, lo, hi, v1, v2, u2 - u1, s.cam_x, s.cam_y)
+        return (s.station if s.at_station else -1, s.keyframe_id, lo, hi, v1, v2, u2 - u1, s.cam_x, s.cam_y)
 
     def _new(self, s: Sighting, words: tuple[str, ...]) -> Track:
         t = Track(id=self._next, x_m=s.x_m, y_m=s.y_m, sigma_m=max(SIGMA_FLOOR_M, s.sigma_m), width_m=s.width_m,
                   depth_m=s.depth_m, height_m=s.height_m, yaw_rad=s.yaw_rad, first_seen_ns=s.t_ns,
                   last_seen_ns=s.t_ns, hits=1, names={words: 1}, name_order=[words], name=words,
                   display={words: " ".join(s.label.lower().split())}, keyframe_ids=[s.keyframe_id],
-                  kfs={s.keyframe_id}, stations={s.station} if s.station >= 0 else set(),
-                  use_stations=len(self.seen_stations) > 1)
+                  kfs={s.keyframe_id}, stations={s.station} if s.at_station else set(),
+                  use_stations=self._places_told)
         if s.cam_x is not None and s.cam_y is not None:
             t.cov = self._sighting_cov(s)
             t.fused = (np.array([s.x_m, s.y_m]), t.cov.copy())
@@ -726,7 +748,7 @@ class Store:
             self._refit(t)
             self._take_view(t, s)
         t.kfs.add(s.keyframe_id)
-        if s.station >= 0:
+        if s.at_station:
             t.stations.add(s.station)
         n = t.hits
         t.width_m = (t.width_m * n + s.width_m) / (n + 1)

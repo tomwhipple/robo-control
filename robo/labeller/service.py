@@ -313,7 +313,8 @@ class Labeller:
                 self._old.take(rid, kf.id)                 # (told of by the mapper as well: it goes with the live ones)
             self._queue.append((rid, kf, time.monotonic()))
             self._latest_map[rid] = kf.map_id
-            self._newest_station[kf.map_id] = max(self._newest_station.get(kf.map_id, -1), kf.station_id)
+            if kf.station_id != merge.VIEW_STATION:
+                self._newest_station[kf.map_id] = max(self._newest_station.get(kf.map_id, -1), kf.station_id)
             while len(self._queue) > self.s.queue_max:
                 self._queue.pop(0)
                 self._counts["dropped_queue"] += 1
@@ -322,10 +323,11 @@ class Labeller:
     def _pick(self) -> int:
         """Which waiting keyframe to label next (lock held, queue not empty): the one that covers the map first. The first
         keyframe of the newest station if nothing of that station is named yet; then, for each station with nothing named
-        yet, newest station first, its first keyframe; then the rest, oldest first. Keyframes of an older map come last."""
+        yet, newest station first, its first keyframe; then the rest, oldest first (a view keyframe, at no
+        station, is one of these). Keyframes of an older map come last."""
         def key(i: int):
             rid, kf, _ = self._queue[i]
-            fresh = (kf.map_id, kf.station_id) not in self._stations_named
+            fresh = kf.station_id != merge.VIEW_STATION and (kf.map_id, kf.station_id) not in self._stations_named
             if kf.map_id != self._latest_map.get(rid):
                 tier = 3
             elif fresh and kf.station_id == self._newest_station.get(kf.map_id):

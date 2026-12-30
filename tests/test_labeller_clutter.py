@@ -15,7 +15,7 @@ import pytest
 
 import robo_v1_pb2 as pb
 from robo import slam
-from robo.labeller import appearance, merge, ollama, placement
+from robo.labeller import appearance, merge, ollama, pairscore, placement
 from robo.labeller.service import Labeller, Settings
 
 SLICE = Path(__file__).parent / "data" / "labeller_map-20261210-222933_slice.json"
@@ -149,6 +149,51 @@ def test_stations_that_are_not_given_do_not_hold_objects_back():
         st.add_keyframe([sight("box", 1.0, 1.0, k, station=0)], k, k)        # a sender that leaves every station 0
     (t,) = st.tracks.values()
     assert t.established and t.confidence >= 0.5
+
+
+VIEW = merge.VIEW_STATION
+
+
+@pytest.mark.parametrize("taken, established", [
+    ([(0, 0.0), (0, 0.0), (VIEW, 0.0)], False),              # a view at the station's own spot adds no place
+    ([(0, 0.0), (0, 0.0), (VIEW, 0.26)], False),             # ... nor one after turning on the spot
+    ([(0, 0.0), (0, 0.0), (VIEW, 0.5)], True),               # one taken elsewhere does
+    ([(VIEW, 0.0), (VIEW, 0.0), (VIEW, 0.0)], False),        # only views, all from one spot
+    ([(VIEW, 0.0), (VIEW, 0.3), (VIEW, 0.6)], True),         # only views, the outer two apart
+    ([(0, 0.0), (1, 0.1), (VIEW, 0.0)], True),               # two stations are two, however near, as without views
+])
+def test_a_view_keyframe_is_no_station_but_counts_as_a_place_of_its_own(taken, established):
+    st = merge.Store("m")
+    for k, (station, cam_y) in enumerate(taken, start=1):
+        st.add_keyframe([sight("box", 1.0, 0.2, k, cam=(0.0, cam_y), station=station)], k, k)
+    (box,) = st.tracks.values()
+    assert len(box.kfs) == 3 and box.raw_confidence >= 0.5
+    assert VIEW not in box.stations and VIEW not in st.seen_stations
+    assert box.established is established and slam.established(st.snapshot()[0]) is established
+
+
+def test_a_view_far_from_the_object_s_others_still_counts_after_a_merge():
+    st = merge.Store("m")
+    st.add_keyframe([sight("box", 1.0, 0.0, 1, station=0)], 1, 1)
+    st.add_keyframe([sight("box", 1.0, 0.0, 2, station=0)], 2, 2)
+    st.add_keyframe([sight("chair", 1.0, 0.0, 3, cam=(0.0, 1.0), station=VIEW)], 3, 3)
+    a, b = st.tracks.values()
+    assert not a.established and not b.established
+    st._absorb(a, b)
+    assert a.established
+
+
+def test_two_views_are_not_from_one_station():
+    def pair(station):
+        got = []
+        for kf in (1, 2):
+            s = sight("box", 1.0, 0.0, kf, station=station)
+            s.box, s.bearing_a, s.bearing_b = (100.0, 100.0, 200.0, 200.0), 0.1, -0.1
+            store = merge.Store("m")
+            store.add_keyframe([s], kf, kf)
+            got += store.tracks.values()
+        return pairscore.stitch_count(*got)
+    assert pair(3) == 1 and pair(VIEW) == 0
 
 
 def test_the_colour_objection_is_ignored_when_the_places_agree_or_the_thing_is_flat():

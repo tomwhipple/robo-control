@@ -36,8 +36,8 @@ from google.protobuf.message import DecodeError
 
 import robo_v1_pb2 as pb
 from robo.labeller.history import History, read_ids
+from robo.labeller.merge import VIEW_STATION
 
-VIEW_STATION = 0xFFFFFFFF          # Keyframe.station_id of a view keyframe: taken on the way, at no station (rover-bot view_keyframe.hpp)
 OWN_IDS = 900_000_000              # a carried view keyframe whose id a new keyframe of the joined map may get: an id from here on
 EARLY_NS = 1_100_000_000           # a station's first picture may be this much older than its stop (rover-bot station_keeper.hpp: 1 s)
 LATE_NS = 600_000_000_000          # and its last this much younger (180 s is the longest on the maps recorded so far)

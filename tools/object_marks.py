@@ -32,7 +32,7 @@ def established(keyframes: int):
     """Track.established with this many keyframes asked of everything but clutter, which needs 3 at least."""
     def rule(t: merge.Track) -> bool:
         return (len(t.kfs) >= (max(keyframes, 3) if t.clutter else keyframes) and t.raw_confidence >= merge.ESTABLISHED_MIN_CONF
-                and (not t.use_stations or len(t.stations) >= merge.ESTABLISH_STATIONS))
+                and (not t.use_stations or t.from_two_places))
     return rule
 
 

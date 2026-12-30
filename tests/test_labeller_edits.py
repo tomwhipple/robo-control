@@ -629,6 +629,14 @@ def test_the_backlog_covers_the_map_first():
     assert got[4:] == [11, 12, 21, 22, 31, 32, 41, 42], "then the rest, oldest first"
 
 
+def test_a_view_keyframe_waits_with_the_rest_and_does_not_hide_the_newest_station():
+    lab = Labeller(FakeBus(), Settings(snapshot_period_s=3600))
+    for i, station in ((1, merge.VIEW_STATION), (10, 1), (11, 1), (2, merge.VIEW_STATION), (20, 2)):
+        lab.submit("rover", kf(i, station))
+    assert lab._newest_station == {"m1": 2}
+    assert order(lab) == [20, 10, 1, 11, 2]
+
+
 def test_a_keyframe_of_a_new_station_jumps_the_queue_and_an_old_map_waits():
     lab = Labeller(FakeBus(), Settings(snapshot_period_s=3600))
     lab.submit("rover", kf(1, 1, "old"))

@@ -100,7 +100,10 @@ different keyframes, from at least two different stations when the
 keyframes say which (`Keyframe.station_id`; a sender that leaves every station 0 is read as not saying), and it has not
 been looked for and missed since (the sighting confidence above is at least 0.5). Anything else is *tentative*, and a
 tentative object is published with `confidence` at most **0.4** (what a single sighting gives; more sightings from one
-spot are held down to 0.4 until the object is seen from elsewhere). The rule is the labeller's alone
+spot are held down to 0.4 until the object is seen from elsewhere). A view keyframe is no station: it stands for a second one
+only when its camera was at least 0.4 m (`merge.VIEW_APART_M`) from that of another sighting of the object, so an object seen
+only from views is established once two of them were taken that far apart; and the same-station score ("Consolidation") leaves
+views out. The rule is the labeller's alone
 (`merge.Track.established`); a reader asks `slam.established(o)`, which is **`confidence >= 0.5`**. The console draws an
 established object in full and a tentative one as a faint dot ([console.md](console.md), "Objects choice"). The status
 counts both: `objects` (published) and `objects_established`.
@@ -507,7 +510,7 @@ One request is in flight. **Every keyframe the labeller is told of waits its tur
 the oldest waiting one is dropped and counted, `dropped_queue`); the picture stays in the keyframe mirror, so nothing is
 labelled in a hurry and nothing is lost to the model being slow. The next keyframe is chosen to **cover the map first**:
 the first keyframe of the newest station if no keyframe of that station is named yet; then, for each station with none
-named, newest station first, its first keyframe; then the rest, oldest first; keyframes of an older map come last. The
+named, newest station first, its first keyframe; then the rest, views among them, oldest first; keyframes of an older map come last. The
 labeller carries on after the run ends until the backlog is empty (`max_age_s` is now effectively off). The backlog is
 reported: `status()["backlog"]` (`waiting`, `named`, `seconds_per_keyframe`, `eta_s`) and, on the wire, `MapObjects.
 keyframes_waiting` and `keyframes_named`. A keyframe named before a restart (it is in the history) is not named again, and one that
