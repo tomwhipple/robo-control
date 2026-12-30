@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 import robo_v1_pb2 as pb
-from robo import bus, launch, registry
+from robo import bus, launch, registry, robot_lock
 from robo.agent.client import Client, result_text
 from robo.controller import INTENT_HZ
 from robo.testing import procs
@@ -51,7 +51,7 @@ def pose(run_dir: Path) -> dict:
 
 @pytest.fixture
 def stack(tmp_path):
-    assert (ROVER / "build" / "roverd" / "roverd").exists(), "the rover is not built: make rover-built"
+    assert (robot_lock.build_dir("rover") / "roverd" / "roverd").exists(), "the rover is not built: make rover-built"
     port = free_port()
     ns = "t_agent_" + uuid.uuid4().hex[:8]
     cfg, sessions = tmp_path / "cfg", tmp_path / "sessions"

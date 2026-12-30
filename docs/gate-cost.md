@@ -117,8 +117,9 @@ off-limits rectangle). parity-test took 111, 228, 121 and 113 s in the four pair
 in two runs of it side by side with nothing else.
 
 The long ones are the first test's wait for Explore to move the rover 0.15 m, not load: with no gate running, 22 of 24 runs
-of that test waited 12 to 22 s, one 73 s and one 95 s. In the 95 s the explorer chose a leg, stopped at VISION_LOST as it
-turned to it, swept the head, and chose nearly the same leg again, nine times. A turn of 30 degrees now counts as moving too (that Explore
+of that test waited 12 to 22 s, one 73 s and one 95 s. In the 95 s the explorer was stopped nine times by VISION_LOST before a
+leg got away, and mostly chose nearly the same leg again (rover-bot#332). The robo gates above ran the rover of 84df54c; with
+the rover's main of 2026-12-30 (d890f2f) 3 of 12 runs waited 64 to 121 s. A turn of 30 degrees now counts as moving too (that Explore
 drives legs is the second test's to show): four runs of the test took 52 to 53 s. `make parity-test` prints each test's time
 and any wait of 10 s or more, and the mapper's log when Explore takes over 30 s to move the rover.
 
