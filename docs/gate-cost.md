@@ -114,9 +114,13 @@ pose log, so a test that opened the log at once found no file. rover-bot PR #331
 
 A robo gate is as long as its longest part: pytest (131 s) or parity-test, which has a second test since 2026-12-22 (the
 off-limits rectangle). parity-test took 111, 228, 121 and 113 s in the four pairs, 121 s in the gate alone, and 110 and 130 s
-in two runs of it side by side with nothing else. Exploring explains the 20 s between the last two (41 and 61 s). It does not
-explain the 228 s: the rover explored for 42 s in that run, and its stack's logs were not kept. `make parity-test` now
-prints the time of each test, so the next slow run says which one it was.
+in two runs of it side by side with nothing else.
+
+The long ones are the first test's wait for Explore to move the rover 0.15 m, not load: with no gate running, 22 of 24 runs
+of that test waited 12 to 22 s, one 73 s and one 95 s. In the 95 s the explorer chose a leg, stopped at VISION_LOST as it
+turned to it, swept the head, and chose nearly the same leg again, nine times. A turn of 30 degrees now counts as moving too (that Explore
+drives legs is the second test's to show): four runs of the test took 52 to 53 s. `make parity-test` prints each test's time
+and any wait of 10 s or more, and the mapper's log when Explore takes over 30 s to move the rover.
 
 ## The slow tests first in pytest (the Mac, 18 CPUs, 2026-12-26, main 83c2b4d, robo-control#240)
 

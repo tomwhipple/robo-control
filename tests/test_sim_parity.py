@@ -140,10 +140,13 @@ SLOW = 240.0
 
 
 def wait_until(cond, timeout: float, what: str, poll: float = 0.1):
-    deadline = time.monotonic() + timeout
+    began = time.monotonic()
+    deadline = began + timeout
     while time.monotonic() < deadline:
         value = cond()
         if value:
+            if time.monotonic() - began >= 10.0:       # (a gate's log says which wait made the test slow)
+                print(f"waited {time.monotonic() - began:.0f} s for {what}")
             return value
         time.sleep(poll)
     raise AssertionError(f"timed out after {timeout:g} s waiting for {what}")
@@ -517,14 +520,22 @@ def test_a_new_rover_simulator_is_driven_seen_and_mapped_like_the_real_one(lab, 
             # Explore starts, the rover moves by itself, and Stop ends it
             pad.release()
             wait_until(lambda: not watch.holder, 30, "control to be free")
-            before = twin.xy()
+            before, faced = twin.xy(), twin.yaw()
             cmd = watch.control.explore(pb.ExploreLimits(time_limit_s=300))
             wait_until(lambda: watch.control.last_reply is not None and watch.status().reply_to == cmd.request_id, 60,
                        "the mapper's answer to Explore")
             assert watch.control.last_reply[0], f"Explore was refused: {watch.control.last_reply}"
             wait_until(lambda: watch.control.exploring, 60, "the status to say EXPLORING")
-            wait_until(lambda: math.hypot(twin.xy()[0] - before[0], twin.xy()[1] - before[1]) > 0.15, SLOW,
-                       "the rover to drive by itself")
+            mapper_log = Path(sim.run_dir) / "mapper.log"
+            asked, said = time.monotonic(), len(mapper_log.read_text(errors="replace"))
+            # A turn counts as well as a drive: after this square the explorer sometimes turns for a minute and a half, stopping at
+            # every VISION_LOST, before a leg gets away. That Explore drives legs is the next test's.
+            try:
+                wait_until(lambda: math.hypot(twin.xy()[0] - before[0], twin.xy()[1] - before[1]) > 0.15
+                           or abs(angle_delta(faced, twin.yaw())) > 30.0, SLOW, "the rover to move by itself")
+            finally:
+                if time.monotonic() - asked > 30:       # (the service removes the log with the simulator)
+                    print("the mapper meanwhile:\n" + mapper_log.read_text(errors="replace")[said:][-20000:])
             stop = watch.control.stop_exploring()
             wait_until(lambda: watch.status().reply_to == stop.request_id, 60, "the mapper's answer to Stop")
             wait_until(lambda: not watch.control.exploring, 60, "the exploring run to end")
