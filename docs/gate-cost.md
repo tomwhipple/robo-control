@@ -92,6 +92,32 @@ parity-test run, then 3 until wander-test ends. With the bench's 2 that made 8 o
 simulators by day. A gate alone on an otherwise idle machine is over the cap; one beside rover-bot's gate, whose sim-test
 also runs twins in parallel workers, is further over. So no beside run was started and the series stopped at six.
 
+## Four gates beside a rover-bot gate (2026-12-30, 08:55 to 09:29, robo-control b16057b, rover-bot 8e76152)
+
+`PREPUSH_ALL=1`, both gates started in the same second on fresh worktrees of the two mains, after one run of each alone.
+No other simulator was running at a start; a GPU training job ran throughout. A pre-push gate's own simulators do not count
+against the cap of 4. The robo gate ran wholly inside the rover gate's time.
+
+| run | robo wall (s) | robo result | rover wall (s) | rover result | most twins | least memory available (GB) | robo log dir | rover log dir |
+|---|---|---|---|---|---|---|---|---|
+| alone, robo (cold builds) | 209 | passed | | | 6 | 94 | 20261230-085508-515477 | |
+| alone, rover (cold builds) | | | 445 | failed: `test_worlds.py::test_true_pose_on_the_bus` | 11 | 89 | | 20261230-085839-541978 |
+| beside 1 | 132 | passed | 302 | passed | 15 | 89 | 20261230-090635-598463 | 20261230-090635-598416 |
+| beside 2 | 229 | passed | 339 | passed | 15 | 87 | 20261230-091149-666427 | 20261230-091149-666379 |
+| beside 3 | 132 | passed | 300 | passed | 15 | 89 | 20261230-091740-735546 | 20261230-091740-735499 |
+| beside 4 | 132 | passed | 389 | passed | 15 | 89 | 20261230-092251-803503 | 20261230-092251-803456 |
+
+Four of four passed on each side: with the six alone of 2026-12-15, ten robo-gates in a row.
+
+The rover gate's one failure was in the run alone, and it was the gate's fault: the twin printed READY before it made its
+pose log, so a test that opened the log at once found no file. rover-bot PR #331 makes the log first.
+
+A robo gate is as long as its longest part: pytest (131 s) or parity-test, which has a second test since 2026-12-22 (the
+off-limits rectangle). parity-test took 111, 228, 121 and 113 s in the four pairs, 121 s in the gate alone, and 110 and 130 s
+in two runs of it side by side with nothing else. Exploring explains the 20 s between the last two (41 and 61 s). It does not
+explain the 228 s: the rover explored for 42 s in that run, and its stack's logs were not kept. `make parity-test` now
+prints the time of each test, so the next slow run says which one it was.
+
 ## The slow tests first in pytest (the Mac, 18 CPUs, 2026-12-26, main 83c2b4d, robo-control#240)
 
 Under pytest-xdist the tests of tests/slow_tests.tsv run first, longest first (robo/testing/slowfirst.py, called from

@@ -95,8 +95,8 @@ playback-test: proto ## a driven session replayed into a fresh rover twin reprod
 
 # A new rover simulator from the lab service, with its camera and mapper, driven by a gamepad's Intents (robo-control#153).
 parity-test: proto ## a new rover simulator is driven, seen and mapped like the real one: square, camera frames, map, Explore and Stop (needs the rover's recipe with its mapper)
-	@echo "$(PY) -m pytest -q -s -m sim_parity tests/test_sim_parity.py"; \
-	$(ROVER_LOCK) $(PY) -m pytest -q -s -m sim_parity tests/test_sim_parity.py
+	@echo "$(PY) -m pytest -q -s --durations=0 -m sim_parity tests/test_sim_parity.py"; \
+	$(ROVER_LOCK) $(PY) -m pytest -q -s --durations=0 -m sim_parity tests/test_sim_parity.py
 
 # The rover side the gates run from (make robo-control into ROVER_BUILD): built once, alone, before them.
 rover-built: generated
