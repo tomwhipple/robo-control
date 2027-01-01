@@ -326,6 +326,15 @@ interpreter, `{run_dir}` a per-run scratch directory, and `{port:<name>}` a free
 a process that serves more than the bus listens on (`0.0.0.0` when the launcher runs with `--listen-all`, so a console on
 another machine can connect; else `127.0.0.1`).
 
+For a `biped`, `geometry` may give the segment lengths the console poses its figure with (docs/console.md, Current
+state; metres, in the torso's frame: x forward, y left, z up, origin at the hip yaw axes' height on the centre line):
+`hip_y_m`, `hip_roll_drop_m`, `hip_pitch_drop_m`, `thigh_m`, `shin_m`, `ankle_roll_drop_m`, `sole_drop_m`, the sole
+about the ankle (`foot_fwd_m`, `foot_back_m`, `foot_out_m`, `foot_in_m`), `shoulder_y_m`, `shoulder_z_m`,
+`upper_arm_m`, `forearm_m`, the head (`head_z_m`, `head_h_m`, `head_half_w_m`, `head_fwd_m`, `head_back_m`) and the
+torso's box (`torso_fwd_m`, `torso_back_m`, `torso_half_w_m`, `torso_top_m`). A key that is absent takes the lab
+biped's value (`Build` in `robo/console/schematic/biped.py`). The joints' order, axes and signs are not keys: they are
+the kind's (§5a: the angles in `State.actuators` are the biped's simulator model's, radians, zero standing straight).
+
 `geometry` may place a time-of-flight range sensor that rides on the pan head beside a camera (the console draws its
 zones over that camera's video and on the map, docs/console.md "The range sensor's zones"): `tof_fov_deg` (its field,
 each way; 45 when absent), `tof_x_m` and `tof_y_m` (its face ahead of the pan axis and to the left of it; absent: at the
