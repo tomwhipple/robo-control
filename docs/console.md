@@ -83,10 +83,18 @@ nothing to the robot.
   range overlaid ("RANGE  150 cm", "RANGE  no echo" in the muted colour, once the range sensor has given a real echo).
   Under the tables, once a time-of-flight frame has been heard, that sensor's status line (*The range sensor's zones*
   below). Other kinds register their own schematic (`robo/console/schematic`); an unknown kind gets
-  one bar per actuator. **The biped** (`biped`): a front view (the robot's right on the left) of its joints
-  grouped as the body from the description's actuator names (the neck on top, then right and left arm,
-  right and left leg, hip to ankle), each a bar of its measured angle against its limits with the angle in
-  degrees, amber at a limit and red with FAULT when `State` says the joint is not active (a servo fault);
+  one bar per actuator. **The biped** (`biped`): the robot posed by its measured joint angles
+  (`robo/console/schematic/biped.py`), in the torso's frame, twice: a front view (the robot's right on the left) and
+  a side view facing right, with the right limbs in front. The chain, axes and signs are the biped's own (hip yaw,
+  roll and pitch, knee, ankle pitch and roll down each leg; shoulder and elbow; neck yaw; all zeros is standing
+  straight with the arms down), the segment lengths the description's `geometry` ([interfaces.md](interfaces.md) §3),
+  and the scale is fixed, so the figure moves but does not change size. Right limbs are light, left ones darker. Each
+  joint is a dot: green, amber within 2 % of its range of a stop, red with a ring when `State` says the joint is not
+  active (a servo fault), hollow grey when the State carries no measured angle for it (it is then drawn at zero);
+  pointing at a dot names the joint, its angle and its range. With no measured angle at all the figure is faint and
+  a line says it is not the robot's pose. Arms and a head are drawn only for a robot whose description has their
+  joints; a joint the figure has no place for is named under it with its angle. The torso's tilt is not in the
+  figure:
   the attitude from `up_x/up_y/up_z` as a tilt dial (a ring every 15°, the 45° fall angle dashed red, the
   dot green, amber past 20°, red past 45°); pack, servo rail and servo bus voltages against the
   description's power range and the battery guard's level (OK, WARN, LANDING, SAFE); the faulted joints
